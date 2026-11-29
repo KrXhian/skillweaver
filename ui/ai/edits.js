@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -227,7 +227,7 @@ export function compactAssistantHistoryContent(msg) {
           : status === "rejected"
             ? "Rejected by user"
             : "Pending review";
-      out += `[Proposed ${countLabel} — ${statusLabel}]`;
+      out += `[Proposed ${countLabel}: ${statusLabel}]`;
     } else {
       const proposal = parseSkillProposal(f.rawJson);
       const label = proposal ? `@${proposal.slug}` : "skill";
@@ -240,7 +240,7 @@ export function compactAssistantHistoryContent(msg) {
             : status === "rejected"
               ? "Rejected by user"
               : "Pending review";
-      out += `[Proposed skill ${label} — ${statusLabel}]`;
+      out += `[Proposed skill ${label}: ${statusLabel}]`;
     }
     lastIdx = f.end;
   }

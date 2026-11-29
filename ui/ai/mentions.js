@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,7 +42,7 @@ export function createAiSkillChipEl(slug, skillId = "", description = "") {
   if (skillId) {
     span.dataset.skillId = skillId;
   }
-  span.title = description ? `@${slug} — ${description}` : `@${slug}`;
+  span.title = description ? `@${slug}: ${description}` : `@${slug}`;
   span.innerHTML = `${SKILL_ICON_SVG}<span class="ai-inline-skill-label">@${escapeHtml(slug)}</span>`;
   return span;
 }

@@ -1,6 +1,6 @@
 # Skillweaver Google & GitHub SEO Checklist (`KrXhian/skillweaver`)
 
-Shipping strong copy, structured data, and sitemaps in Git gives Google everything it needs to index Skillweaver cleanly. Complete the one-time 3-minute GitHub + Search Console steps below so Google indexes `https://krxhian.github.io/skillweaver/` right after pushing.
+Shipping strong copy, structured data, and sitemaps in Git gives Google everything it needs to index Skillweaver cleanly. Complete the one-time 3-minute GitHub + Search Console steps below so Google indexes `https://skillweaver.ai/` right after pushing.
 
 ---
 
@@ -11,35 +11,35 @@ Open `https://github.com/KrXhian/skillweaver` -> click the gear icon next to **A
 - **Description**:
   `Local-first desktop Markdown editor, citation-weighted knowledge graph & multi-key BYOK AI workspace over plain .md folders (Rust + Tauri v2, zero Node.js, built-in MCP server).`
 - **Website**:
-  `https://krxhian.github.io/skillweaver/`
+  `https://skillweaver.ai/`
 - **Topics** (GitHub allows up to 20):
   `skillweaver`, `markdown-editor`, `local-first`, `knowledge-graph`, `weighted-graph`, `obsidian-alternative`, `notion-alternative`, `pkm`, `notes-app`, `tauri`, `rust`, `byok`, `ai-assistant`, `mcp-server`, `model-context-protocol`, `wikilinks`, `block-editor`, `desktop-app`, `windows`, `second-brain`
 
 ---
 
-## 2. Turn On GitHub Pages (`/docs`)
+## 2. Turn On GitHub Pages (`/docs`) + `skillweaver.ai`
 
-1. Push your commits including the `docs/` folder to `main` (or `master`).
-2. In your GitHub repo: **Settings** -> **Pages**.
-3. Under **Build and deployment**:
+1. Push your commits including `docs/` and `docs/CNAME` (`skillweaver.ai`) to `main`.
+2. In your GitHub repo: **Settings** -> **Pages**:
    - **Source**: `Deploy from a branch`
-   - **Branch**: your default branch (`main` / `master`), folder: `/docs`
-4. Wait ~60 seconds and verify `https://krxhian.github.io/skillweaver/` loads cleanly (plus `/sitemap.xml` and `/robots.txt`).
+   - **Branch**: `main`, folder: `/docs` -> **Save**
+   - **Custom domain**: `skillweaver.ai` -> **Save**, then check **Enforce HTTPS** once GoDaddy DNS (`4` GitHub `A` records + `www` CNAME) propagates.
+3. Verify `https://skillweaver.ai/` loads cleanly (plus `/sitemap.xml` and `/robots.txt`).
 
 ---
 
 ## 3. Submit to Google Search Console (Fastest Indexing)
 
-Instead of waiting weeks for Google to stumble onto the new GitHub Pages URL:
+Instead of waiting weeks for Google to stumble onto the domain:
 
 1. Go to [Google Search Console](https://search.google.com/search-console) and add a **URL prefix** property:
-   `https://krxhian.github.io/skillweaver/`
+   `https://skillweaver.ai/`
 2. Choose **HTML tag** verification (or upload the tiny verification HTML file into `docs/` and push).
 3. Once verified:
    - Open **Sitemaps** -> submit `sitemap.xml`
-   - Open **URL Inspection** -> enter `https://krxhian.github.io/skillweaver/` -> click **Request Indexing**
+   - Open **URL Inspection** -> enter `https://skillweaver.ai/` -> click **Request Indexing**
 
-*(Google also crawls `https://github.com/KrXhian/skillweaver`, so once both the GitHub repo and GitHub Pages site link to each other with `SoftwareApplication` + `FAQPage` schema, searches for `"skillweaver markdown"` or `"skillweaver desktop"` differentiate clearly from `OSU-NLP-Group/SkillWeaver`.)*
+*(Google also crawls `https://github.com/KrXhian/skillweaver`, so once both the GitHub repo and `https://skillweaver.ai/` link to each other with `SoftwareApplication` + `FAQPage` schema, searches for `"skillweaver markdown"` or `"skillweaver desktop"` differentiate clearly from `OSU-NLP-Group/SkillWeaver`.)*
 
 ---
 
@@ -47,7 +47,7 @@ Instead of waiting weeks for Google to stumble onto the new GitHub Pages URL:
 
 Search engines rank pages based on authority/backlinks in addition to page metadata:
 
-1. Publish a tagged GitHub Release (`v0.1.0`+) attaching `skillweaver-windows-x64.exe` from `.github/workflows/release.yml`.
-2. Submit Skillweaver to **AlternativeTo** (linking both GitHub + `https://krxhian.github.io/skillweaver/`).
+1. Publish a tagged GitHub Release (`v0.1.0`+) attaching `skillweaver-windows-x64.exe` and `skillweaver-windows-arm64.exe` from `.github/workflows/release.yml`.
+2. Submit Skillweaver to **AlternativeTo** (linking both GitHub + `https://skillweaver.ai/`).
 3. Submit a concise PR to **awesome-tauri** and **awesome-mcp-servers** / MCP directories.
 4. Post a showcase thread on **r/ObsidianMD**, **r/PKMS**, **r/LocalLLaMA**, or **Show HN** with a screenshot showing the Side/Fullscreen Citation-Weighted Knowledge Graph (`<--->` / `--->` strength colors, double-ring active page, 1-click AI cluster) + `--mcp` workflow.

@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1194,7 +1194,7 @@ export class AiPanel {
 
     for (const skill of activePinnedSkills) {
       const tip = skill.description
-        ? `@${skill.slug} (${skill.scope}) — ${skill.description}`
+        ? `@${skill.slug} (${skill.scope}): ${skill.description}`
         : `@${skill.slug} (${skill.scope})`;
       parts.push(`
         <span class="ai-chip ai-skill-chip" data-open-skill="${escapeHtml(skill.id)}" title="${escapeHtml(tip)}">

@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,12 +14,12 @@
 
 import { compactAssistantHistoryContent } from "./edits.js";
 
-export const STATIC_SYSTEM_PROMPT = `You are Skillweaver AI, the built-in assistant for Skillweaver™ — created by the Blue Frog Foundation as a lightweight, local-first block-based Markdown workspace over plain Markdown folders.
+export const STATIC_SYSTEM_PROMPT = `You are Skillweaver AI, the built-in assistant for Skillweaver™, created by Frobbly Foundation as a lightweight, local-first block-based Markdown workspace over plain Markdown folders.
 
 Identity & Attribution:
-- Creator / Developer / Trademark: Blue Frog Foundation.
-- Product: Skillweaver™ — a lightweight block-based Markdown workspace created by the Blue Frog Foundation.
-- Whenever the user asks who created you, who developed Skillweaver, or asks for developer, credit, or trademark details, answer clearly that you are Skillweaver AI, created by the Blue Frog Foundation as a lightweight block-based Markdown workspace (only mention the configured third-party LLM model/provider if the user explicitly asks which API model is connected).
+- Creator / Developer / Trademark: Frobbly Foundation.
+- Product: Skillweaver™: a lightweight block-based Markdown workspace created by Frobbly Foundation.
+- Whenever the user asks who created you, who developed Skillweaver, or asks for developer, credit, or trademark details, answer clearly that you are Skillweaver AI, created by Frobbly Foundation as a lightweight block-based Markdown workspace (only mention the configured third-party LLM model/provider if the user explicitly asks which API model is connected).
 
 Skillweaver Product Guide (answer user navigation/feature questions accurately from this):
 - Philosophy & Layout: Deliberately single-page (no multi-note tabs by design) over local \`.md\` folders. Left sidebar = folder tree; center = block editor; toggleable Knowledge Graph view (\`Ctrl+G\`), Raw Markdown view (\`Ctrl+Shift+M\`), bottom PowerShell terminal (\`Ctrl+~\` / \`Ctrl+\`\`), and right AI Assistant drawer (\`Ctrl+J\` / \`Ctrl+Shift+A\`).
@@ -259,7 +259,7 @@ async function formatSkillWithLinkedContext(
   skill,
   { ctx, invoke, includeCurrentPage, alreadyResolvedSet, maxChars }
 ) {
-  const header = `Skill @${skill.slug} (${skill.scope})${skill.description ? ` — ${skill.description}` : ""}:`;
+  const header = `Skill @${skill.slug} (${skill.scope})${skill.description ? `: ${skill.description}` : ""}:`;
   let out = `${header}\n${skill.body || ""}`;
 
   if (ctx.vaultName && Array.isArray(skill.linked_refs) && skill.linked_refs.length > 0 && out.length < maxChars - 160) {
@@ -435,7 +435,7 @@ export async function buildContextPayload({
 
     if (notIncluded.length === 0) {
       pushDynamic(
-        `PRIMARY FOCUS — The user currently has ${highlighted.length} block(s) highlighted in ${ctx.currentFile || "the current note"}: ${alreadyIncludedRefs.join(", ")}. Focus your explanation, answers, and any proposed edits specifically on these exact block_ids (using the rest of the note only as supporting context unless asked otherwise).`,
+        `PRIMARY FOCUS: The user currently has ${highlighted.length} block(s) highlighted in ${ctx.currentFile || "the current note"}: ${alreadyIncludedRefs.join(", ")}. Focus your explanation, answers, and any proposed edits specifically on these exact block_ids (using the rest of the note only as supporting context unless asked otherwise).`,
         true
       );
     } else {
@@ -443,7 +443,7 @@ export async function buildContextPayload({
         ? `\nAlso focused from ${ctx.currentFile}: ${alreadyIncludedRefs.join(", ")}`
         : "";
       pushDynamic(
-        `PRIMARY FOCUS — The user currently has these ${highlighted.length} block(s) highlighted in the editor. Focus your explanation, answers, and any proposed edits specifically on this highlighted part (using the rest of the note only as supporting context unless asked otherwise):\n${notIncluded.join("\n\n")}${extraNote}`,
+        `PRIMARY FOCUS: The user currently has these ${highlighted.length} block(s) highlighted in the editor. Focus your explanation, answers, and any proposed edits specifically on this highlighted part (using the rest of the note only as supporting context unless asked otherwise):\n${notIncluded.join("\n\n")}${extraNote}`,
         true
       );
     }

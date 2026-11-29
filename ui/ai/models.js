@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -303,7 +303,7 @@ export class AiModelPicker {
       const missing = this.isSavedModelMissing(providerKey, cacheKey, activeModel);
       this.modelBadgeEl.classList.toggle("deprecated", missing);
       this.modelBadgeEl.title = missing
-        ? `${profileName} (${preset.label}) · "${activeModel}" was not found in the latest live list — click to switch`
+        ? `${profileName} (${preset.label}) · "${activeModel}" was not found in the latest live list (click to switch)`
         : `${profileName} (${preset.label})${activeModel ? ` · ${activeModel}` : ""}`;
     }
   }
@@ -500,7 +500,7 @@ export class AiModelPicker {
     if (okCount > 0) {
       this.onToast?.(`Synced live models across ${okCount} saved key${okCount === 1 ? "" : "s"}`);
     } else {
-      this.onToast?.("Failed to sync models — check your API keys and Base URLs", true);
+      this.onToast?.("Failed to sync models. Check your API keys and Base URLs", true);
     }
   }
 
@@ -639,7 +639,7 @@ export class AiModelPicker {
     const statusText = this.isFetching
       ? "Syncing live models..."
       : isDeprecated
-        ? `"${ctx.currentModel}" may be retired — pick another`
+        ? `"${ctx.currentModel}" may be retired; pick another`
         : hasLiveList
           ? `${formatCacheAge(fetchedAt)} · ${all.length} models`
           : "Cached list empty";
@@ -655,7 +655,7 @@ export class AiModelPicker {
     if (!profiles.length) {
       return {
         tabsHtml: "",
-        listHtml: `<div class="popover-section-label">No saved API keys yet — open Settings to add one.</div>`,
+        listHtml: `<div class="popover-section-label">No saved API keys yet. Open Settings to add one.</div>`,
         statusText: "No API keys configured",
         isDeprecated: false,
       };
@@ -710,7 +710,7 @@ export class AiModelPicker {
           isFetchingThis
             ? "Fetching live models..."
             : preset.needsKey && !p.api_key
-              ? "Missing API key — edit in Settings"
+              ? "Missing API key (edit in Settings)"
               : "Click ↻ to load available models for this key"
         }</div>`;
       } else {
@@ -766,7 +766,7 @@ export class AiModelPicker {
     const listHtml = groupHtmls.length
       ? groupHtmls.join("")
       : `<div class="popover-section-label">${
-          q ? "No matching models across keys" : "No cached models yet — click ↻ Fetch"
+          q ? "No matching models across keys" : "No cached models yet. Click ↻ Fetch"
         }</div>`;
 
     const activeCache = this.getCacheEntryForProfile(active);
@@ -778,7 +778,7 @@ export class AiModelPicker {
     const statusText = this.isFetching
       ? "Syncing live models..."
       : isDeprecated
-        ? `"${active.model}" may be retired — pick another`
+        ? `"${active.model}" may be retired; pick another`
         : q
           ? `${totalMatches} match${totalMatches === 1 ? "" : "es"}`
           : `${active.name} · ${
