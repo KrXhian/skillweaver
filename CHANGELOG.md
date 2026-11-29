@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ## [Unreleased]
 
+---
+
+## [0.1.0] - 2026-11-29
+
 ### Added
 - **Citation-Weighted Local Knowledge Graph (`core-engine/src/vault.rs`, `ui/graph.js`)**:
   - Tracks how many times note A cites note B via `[[wikilinks]]` (`GraphEdge.weight`, surfaced as `×N` weights in physics, midpoint edge pills on hover/selection, and weighted `Outgoing →` / `Incoming ←` chips in the Inspector).
@@ -20,15 +24,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
   - Added a dedicated **Reset (`R`)** button in both the fullscreen toolbar and side header (`ui/graph.js`, `ui/index.html`).
 - **Left Collapsible Document Outline (`Ctrl+Shift+O`, `ui/outline.js`)**:
   - Replaced the hover right-edge rail with a stationary top-left `#btn-toggle-outline` button and collapsible left outline drawer synced two-way with `#`–`###` heading folds and live scroll position (zero startup overhead while closed).
-- **GitHub Pages Landing Site & Structured SEO (`docs/`)**:
-  - Added [`docs/index.html`](docs/index.html), [`docs/og-card.svg`](docs/og-card.svg), [`docs/robots.txt`](docs/robots.txt), [`docs/sitemap.xml`](docs/sitemap.xml), and [`docs/SEO_CHECKLIST.md`](docs/SEO_CHECKLIST.md) with `SoftwareApplication` and `FAQPage` JSON-LD metadata.
-- **MCP Graph Enrichment (`core-engine/src/mcp.rs`, `core-engine/src/vault.rs`)**:
+- **`skillweaver.ai` Dawn Blue Website & Structured SEO (`docs/`)**:
+  - Added [`docs/index.html`](docs/index.html), [`docs/CNAME`](docs/CNAME), [`docs/og-card.svg`](docs/og-card.svg), [`docs/robots.txt`](docs/robots.txt), [`docs/sitemap.xml`](docs/sitemap.xml), and [`docs/SEO_CHECKLIST.md`](docs/SEO_CHECKLIST.md) with `SoftwareApplication` and `FAQPage` JSON-LD metadata in the Frobbly Foundation Dawn Blue identity.
+- **MCP Graph Enrichment & `--read-only` Mode (`core-engine/src/main.rs`, `core-engine/src/mcp.rs`, `core-engine/src/vault.rs`)**:
   - Extended `get_vault_graph` output with node `kind` (`note` / `skill` / `ghost`), `skill_slug`, `folder`, `in_degree`, `out_degree`, `est_tokens`, and directed edge citation `weight`.
-- **MCP `--read-only` Mode, `SECURITY.md` & Release Provenance (`core-engine/src/main.rs`, `core-engine/src/mcp.rs`, `.github/workflows/release.yml`)**:
   - Added `--read-only` CLI flag for `--mcp` to omit `create_note` and `append_to_note` from `tools/list` and reject write calls server-side.
-  - Added [`SECURITY.md`](SECURITY.md) documenting DPAPI threat boundaries, native TLS transport, MCP guardrails, and release verification, plus GitHub Build Provenance Attestations (`actions/attest-build-provenance`) in [`release.yml`](.github/workflows/release.yml).
+- **Windows x64 + ARM64 CI Releases, `SECURITY.md` & Build Provenance (`.github/workflows/release.yml`)**:
+  - Added native Windows ARM64 (`skillweaver-windows-arm64.exe` on `windows-11-arm`) alongside Windows x64 (`skillweaver-windows-x64.exe` on `windows-latest`), unified `SHA256SUMS.txt`, and GitHub Build Provenance Attestations (`actions/attest-build-provenance`).
+  - Added [`SECURITY.md`](SECURITY.md) documenting DPAPI threat boundaries, native TLS transport, MCP guardrails, and release verification.
 
 ### Changed
+- **Frobbly Foundation Identity & App Icons (`core-engine/icons/`, `LICENSE`, `NOTICE`, `core-engine/`, `ui/`)**:
+  - Rebranded from Blue Frog Foundation to **Frobbly Foundation** across source headers, app metadata, documentation, and updated Skillweaver app icons (`128x128.png`, `32x32.png`, `icon.ico`) to the Frobbly Dawn Blue palette.
 - **In-Process Native Rust HTTP/TLS AI Client (`core-engine/src/ai/`)**:
   - Replaced `curl.exe` subprocesses and `%TEMP%` request-body staging with in-process streaming via `reqwest` (`native-tls` / Windows Schannel + `system-proxy`) across chat SSE streaming and live model discovery.
 - **Single Clean `<--->` & `--->` Arrows + Strength Color Coding (`ui/graph.js`)**:

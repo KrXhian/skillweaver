@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -204,7 +204,7 @@ export class DocOutline {
             `;
           })
           .join("")
-      : '<div class="doc-outline-empty">No headings yet &mdash; type <code># Title</code> to add sections.</div>';
+      : '<div class="doc-outline-empty">No headings yet. Type <code># Title</code> to add sections.</div>';
 
     this.panelEl.innerHTML = `
       <div class="doc-outline-header">

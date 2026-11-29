@@ -39,12 +39,13 @@ Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio 
 
 ## 4. Release Build Verification
 
-Portable Windows executables attached to [GitHub Releases](https://github.com/KrXhian/skillweaver/releases) are compiled directly on GitHub Actions runners ([`.github/workflows/release.yml`](.github/workflows/release.yml)) — never manually uploaded — and include:
+Portable Windows x64 and ARM64 executables (`skillweaver-windows-x64.exe` and `skillweaver-windows-arm64.exe`) attached to [GitHub Releases](https://github.com/KrXhian/skillweaver/releases) are compiled directly on GitHub Actions runners ([`.github/workflows/release.yml`](.github/workflows/release.yml)), never manually uploaded, and include:
 
-1. **SHA-256 checksums** (`SHA256SUMS.txt`) generated during the CI build job.
+1. **SHA-256 checksums** (`SHA256SUMS.txt`) generated during the CI build jobs.
 2. **GitHub Build Provenance Attestations** (`actions/attest-build-provenance`), verifiable locally with the GitHub CLI:
    ```powershell
    gh attestation verify skillweaver-windows-x64.exe -R KrXhian/skillweaver
+   gh attestation verify skillweaver-windows-arm64.exe -R KrXhian/skillweaver
    ```
 
 You can also inspect and compile the full source yourself via `cargo build --release --manifest-path core-engine/Cargo.toml`.

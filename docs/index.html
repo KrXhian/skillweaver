@@ -1,38 +1,46 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver — Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
+  <title>Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
   <meta
     name="description"
-    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Blue Frog Foundation combining structured block editing over plain .md folders, citation-weighted local knowledge graphs with strength-coded bidirectional arrows, multi-key BYOK AI, reusable SKILL.md workflows, and a built-in MCP server."
+    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, citation-weighted local knowledge graphs with strength-coded bidirectional arrows, multi-key BYOK AI, reusable SKILL.md workflows, and a built-in MCP server."
   />
   <meta
     name="keywords"
-    content="Skillweaver, local-first markdown editor, Obsidian alternative, Notion alternative, citation-weighted knowledge graph, bidirectional relationship arrows, strength-coded local graph, edge citation weights, BYOK AI notes, SKILL.md, MCP server markdown, Rust Tauri notes app, Blue Frog Foundation"
+    content="Skillweaver, local-first markdown editor, Obsidian alternative, Notion alternative, citation-weighted knowledge graph, bidirectional relationship arrows, strength-coded local graph, edge citation weights, BYOK AI notes, SKILL.md, MCP server markdown, Rust Tauri notes app, Frobbly Foundation"
   />
-  <meta name="author" content="Blue Frog Foundation" />
+  <meta name="author" content="Frobbly Foundation (maintained by KrXhian)" />
   <meta name="robots" content="index, follow" />
-  <link rel="canonical" href="https://krxhian.github.io/skillweaver/" />
+  <link rel="canonical" href="https://skillweaver.ai/" />
+  <link rel="icon" href="./assets/skillweaver-logo.png" type="image/png" />
 
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Skillweaver" />
-  <meta property="og:title" content="Skillweaver — Local-First Markdown Editor, Weighted Knowledge Graph &amp; BYOK AI" />
+  <meta property="og:title" content="Skillweaver: Local-First Markdown Editor, Weighted Knowledge Graph &amp; BYOK AI" />
   <meta
     property="og:description"
-    content="A lightweight Notion + Obsidian alternative built in Rust &amp; Tauri v2 over plain .md folders, featuring live agent hot-reload, multi-key BYOK AI, citation-weighted knowledge graphs with strength-coded arrows, and built-in MCP."
+    content="A lightweight Notion and Obsidian alternative built in Rust and Tauri v2 over plain .md folders, featuring live agent hot-reload, multi-key BYOK AI, citation-weighted knowledge graphs with strength-coded arrows, and built-in MCP."
   />
-  <meta property="og:url" content="https://krxhian.github.io/skillweaver/" />
-  <meta property="og:image" content="https://krxhian.github.io/skillweaver/og-card.svg" />
+  <meta property="og:url" content="https://skillweaver.ai/" />
+  <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
 
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Skillweaver — Local-First Markdown Editor, Weighted Graph &amp; AI Workspace" />
+  <meta name="twitter:title" content="Skillweaver: Local-First Markdown Editor, Weighted Graph &amp; AI Workspace" />
   <meta
     name="twitter:description"
     content="Plain .md folders meet structured blocks, citation-weighted local graphs with strength-coded arrows, multi-key BYOK AI, and zero-dependency MCP."
   />
-  <meta name="twitter:image" content="https://krxhian.github.io/skillweaver/og-card.svg" />
+  <meta name="twitter:image" content="https://skillweaver.ai/og-card.svg" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
 
   <script type="application/ld+json">
   {
@@ -43,17 +51,17 @@
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
         "applicationCategory": "ProductivityApplication",
-        "operatingSystem": "Windows 10, Windows 11",
+        "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
         "license": "https://www.apache.org/licenses/LICENSE-2.0",
-        "url": "https://krxhian.github.io/skillweaver/",
+        "url": "https://skillweaver.ai/",
         "downloadUrl": "https://github.com/KrXhian/skillweaver/releases",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
         "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server with edge citation weights.",
         "author": {
           "@type": "Organization",
-          "name": "Blue Frog Foundation (maintained by KrXhian)"
+          "name": "Frobbly Foundation (maintained by KrXhian)"
         },
         "offers": {
           "@type": "Offer",
@@ -69,7 +77,7 @@
             "name": "What is Skillweaver desktop Markdown editor?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Skillweaver is a local-first Windows desktop Markdown editor built with Rust and Tauri v2 by Blue Frog Foundation (maintained by KrXhian). It stores notes purely as plain .md files inside regular folders while providing structured block editing, side-docked and fullscreen citation-weighted knowledge graphs, multi-key BYOK AI, reusable SKILL.md workflows, an integrated terminal, and a zero-dependency stdio MCP server."
+              "text": "Skillweaver is a local-first Windows desktop Markdown editor built with Rust and Tauri v2 by Frobbly Foundation (maintained by KrXhian). It stores notes purely as plain .md files inside regular folders while providing structured block editing, side-docked and fullscreen citation-weighted knowledge graphs, multi-key BYOK AI, reusable SKILL.md workflows, an integrated terminal, and a zero-dependency stdio MCP server."
             }
           },
           {
@@ -85,7 +93,7 @@
             "name": "Can external AI agents connect to Skillweaver vaults via MCP?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server exposing list_notes, read_note, search_vault, resolve_block, get_vault_graph (with node metadata and edge citation weights), create_note, and append_to_note. File changes made by agents hot-reload live into open notes with safe conflict detection."
+              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server exposing list_notes, read_note, search_vault, resolve_block, get_vault_graph (with node metadata and edge citation weights), create_note, and append_to_note (plus --read-only to omit write tools). File changes made by agents hot-reload live into open notes with safe conflict detection."
             }
           },
           {
@@ -104,355 +112,718 @@
 
   <style>
     :root {
-      --bg: #0f1117;
-      --surface: #171a22;
-      --surface-2: #1e222d;
-      --border: #2a3040;
-      --text: #eceff6;
-      --muted: #9aa4b8;
-      --accent: #5b8def;
-      --accent-soft: rgba(91, 141, 239, 0.14);
-      --violet: #a78bfa;
-      --green: #34d399;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg-canvas: #F7FAFF;
+      --surface: #FFFFFF;
+      --surface-2: #EDF4FF;
+      --surface-3: #E1EDFF;
+      --ink: #071A38;
+      --muted: #465B7D;
+      --cobalt: #0047AB;
+      --cerulean: #0B84FF;
+      --ice-cyan: #9BE2FF;
+      --mint: #C9F7EE;
+      --mint-ink: #064E43;
+      --border: #D5E3F8;
+      --shadow-sm: 0 4px 16px rgba(7, 26, 56, 0.06);
+      --shadow-lg: 0 24px 64px rgba(7, 26, 56, 0.16);
+      --sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --serif: "Newsreader", Georgia, "Times New Roman", serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
     }
 
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f8f9fc;
-        --surface: #ffffff;
-        --surface-2: #f1f4f9;
-        --border: #dfe4ee;
-        --text: #1c2026;
-        --muted: #5a6475;
-        --accent: #2e6be6;
-        --accent-soft: rgba(46, 107, 230, 0.10);
-        --violet: #7c3aed;
-        --green: #059669;
-      }
+    html[data-theme="dark"] {
+      --bg-canvas: #061226;
+      --surface: #0B1D3A;
+      --surface-2: #11294F;
+      --surface-3: #173566;
+      --ink: #EDF4FF;
+      --muted: #9CB6DC;
+      --cobalt: #3B82F6;
+      --cerulean: #55A8FF;
+      --ice-cyan: #9BE2FF;
+      --mint: #8EF0DF;
+      --mint-ink: #05332C;
+      --border: #1C3966;
+      --shadow-sm: 0 6px 20px rgba(0, 0, 0, 0.35);
+      --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.55);
     }
 
-    * { box-sizing: border-box; }
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
     body {
       margin: 0;
       font-family: var(--sans);
-      background: var(--bg);
-      color: var(--text);
+      background: var(--bg-canvas);
+      color: var(--ink);
       line-height: 1.65;
       -webkit-font-smoothing: antialiased;
+      transition: background-color 0.25s ease, color 0.25s ease;
     }
-    a { color: var(--accent); text-decoration: none; }
-    a:hover { text-decoration: underline; }
 
-    .container { max-width: 1020px; margin: 0 auto; padding: 0 22px; }
+    a {
+      color: var(--cerulean);
+      text-decoration: none;
+    }
 
-    header.nav {
-      border-bottom: 1px solid var(--border);
-      background: color-mix(in srgb, var(--bg) 90%, transparent);
+    a:hover {
+      text-decoration: underline;
+    }
+
+    img {
+      display: block;
+      max-width: 100%;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Sticky Top Navigation */
+    header.topbar {
       position: sticky;
       top: 0;
-      backdrop-filter: blur(10px);
-      z-index: 10;
+      z-index: 40;
+      background: color-mix(in srgb, var(--bg-canvas) 86%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
     }
-    .nav-inner {
+
+    .topbar-inner {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 58px;
       gap: 16px;
+      height: 64px;
     }
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 700;
-      font-size: 16px;
-      color: var(--text);
-    }
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 999px;
-      background: var(--accent);
-      box-shadow: 0 0 0 4px var(--accent-soft);
-    }
-    .nav-links { display: flex; align-items: center; gap: 18px; font-size: 14px; }
-    .nav-links a { color: var(--muted); }
-    .nav-links a:hover { color: var(--text); }
 
-    .hero {
-      padding: 68px 0 48px;
-      text-align: center;
-    }
-    .eyebrow {
+    .brand-lockup-nav {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      padding: 4px 12px;
+      gap: 11px;
+      color: var(--ink);
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.015em;
+      text-decoration: none;
+    }
+
+    .brand-lockup-nav:hover {
+      text-decoration: none;
+    }
+
+    .brand-lockup-nav img {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      box-shadow: 0 4px 12px rgba(7, 26, 56, 0.16);
+    }
+
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+    }
+
+    nav.nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    nav.nav-links a {
+      color: var(--muted);
+      transition: color 0.15s ease;
+    }
+
+    nav.nav-links a:hover {
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 12px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--surface);
-      font-size: 12.5px;
-      color: var(--muted);
-      margin-bottom: 18px;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.15s ease;
     }
+
+    .theme-btn:hover {
+      border-color: var(--cerulean);
+      transform: translateY(-1px);
+    }
+
+    .theme-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--cobalt);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--ice-cyan) 45%, transparent);
+    }
+
+    /* Hero: Dawn-Blue Canvas Framing */
+    .hero {
+      position: relative;
+      padding: 64px 24px 72px;
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(circle at 16% 20%, rgba(11, 132, 255, 0.18), transparent 44%),
+        radial-gradient(circle at 84% 22%, rgba(155, 226, 255, 0.34), transparent 46%),
+        radial-gradient(circle at 50% 92%, rgba(0, 71, 171, 0.16), transparent 52%),
+        linear-gradient(to right, rgba(11, 132, 255, 0.06) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(11, 132, 255, 0.06) 1px, transparent 1px);
+      background-size: auto, auto, auto, 36px 36px, 36px 36px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    html[data-theme="dark"] .hero {
+      background-image:
+        radial-gradient(circle at 16% 20%, rgba(11, 132, 255, 0.25), transparent 46%),
+        radial-gradient(circle at 84% 22%, rgba(155, 226, 255, 0.16), transparent 46%),
+        radial-gradient(circle at 50% 92%, rgba(0, 71, 171, 0.28), transparent 54%),
+        linear-gradient(to right, rgba(155, 226, 255, 0.06) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(155, 226, 255, 0.06) 1px, transparent 1px);
+    }
+
+    .canvas-easel {
+      max-width: 840px;
+      margin: 0 auto;
+      background: #FFFFFF;
+      color: #071A38;
+      border: 1px solid #C6DAF7;
+      border-radius: 18px;
+      padding: 44px 38px 38px;
+      text-align: center;
+      box-shadow: var(--shadow-lg), 0 0 0 10px rgba(255, 255, 255, 0.36);
+      position: relative;
+    }
+
+    .canvas-easel::after {
+      content: "";
+      position: absolute;
+      inset: 10px;
+      border: 1px solid rgba(11, 132, 255, 0.13);
+      border-radius: 12px;
+      pointer-events: none;
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 13px;
+      border-radius: 999px;
+      background: #EDF4FF;
+      border: 1px solid #CBE0FF;
+      color: #0047AB;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      margin-bottom: 22px;
+    }
+
+    .hero-icon-wrap {
+      width: 96px;
+      height: 96px;
+      margin: 0 auto 20px;
+      border-radius: 22px;
+      box-shadow: 0 14px 32px rgba(0, 71, 171, 0.2);
+      overflow: hidden;
+    }
+
+    .hero-icon-wrap img {
+      width: 100%;
+      height: 100%;
+    }
+
     .hero h1 {
-      margin: 0 auto 18px;
-      max-width: 820px;
-      font-size: clamp(30px, 4.6vw, 48px);
-      line-height: 1.15;
+      margin: 0 auto 14px;
+      max-width: 740px;
+      font-size: clamp(28px, 4.2vw, 44px);
+      font-weight: 800;
       letter-spacing: -0.025em;
+      color: #071A38;
+      line-height: 1.14;
     }
-    .hero p.lead {
-      margin: 0 auto 28px;
-      max-width: 720px;
-      font-size: 17px;
-      color: var(--muted);
+
+    .hero-lead {
+      margin: 0 auto 26px;
+      max-width: 640px;
+      font-family: var(--serif);
+      font-style: italic;
+      font-size: clamp(18px, 2.1vw, 21px);
+      color: #2E466E;
+      line-height: 1.48;
     }
+
     .cta-row {
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
       gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 24px;
+      position: relative;
+      z-index: 2;
     }
+
     .btn-primary, .btn-secondary {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 10px 18px;
-      border-radius: 8px;
-      font-weight: 600;
+      padding: 11px 20px;
+      border-radius: 10px;
+      font-weight: 700;
       font-size: 14.5px;
+      transition: transform 0.15s ease, filter 0.15s ease, border-color 0.15s ease;
     }
-    .btn-primary { background: var(--accent); color: #ffffff; }
-    .btn-primary:hover { filter: brightness(1.08); text-decoration: none; }
-    .btn-secondary {
-      background: var(--surface);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-    .btn-secondary:hover { background: var(--surface-2); text-decoration: none; }
 
-    .meta-strip {
+    .btn-primary {
+      background: #0047AB;
+      color: #FFFFFF;
+      box-shadow: 0 6px 18px rgba(0, 71, 171, 0.28);
+    }
+
+    .btn-primary:hover {
+      background: #0B84FF;
+      text-decoration: none;
+      transform: translateY(-1px);
+    }
+
+    .btn-secondary {
+      background: #F7FAFF;
+      color: #071A38;
+      border: 1px solid #C6DAF7;
+    }
+
+    .btn-secondary:hover {
+      background: #EDF4FF;
+      border-color: #0B84FF;
+      text-decoration: none;
+      transform: translateY(-1px);
+    }
+
+    .frobbly-strip {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 14px 6px 7px;
+      border-radius: 999px;
+      background: #F7FAFF;
+      border: 1px solid #DCE8FA;
       font-family: var(--mono);
       font-size: 12px;
+      color: #465B7D;
+    }
+
+    .frobbly-strip img {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: #FFFFFF;
+    }
+
+    /* Section Scaffolding */
+    section.section {
+      padding: 64px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    section.section:last-of-type {
+      border-bottom: none;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+
+    .section-kicker {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--cerulean);
+      margin-bottom: 6px;
+      display: block;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: clamp(24px, 3vw, 32px);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .section-sub {
+      margin: 0;
+      max-width: 520px;
+      font-size: 15px;
       color: var(--muted);
     }
 
-    section.band { padding: 36px 0; }
-    section.band h2 {
-      font-size: 24px;
-      letter-spacing: -0.015em;
-      margin: 0 0 18px;
-    }
-    .grid {
+    .grid-3 {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 16px;
+      gap: 18px;
     }
+
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 18px 20px;
+      border-radius: 14px;
+      padding: 22px 24px;
+      box-shadow: var(--shadow-sm);
     }
+
     .card h3 {
       margin: 0 0 8px;
-      font-size: 16px;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
     }
+
     .card p {
       margin: 0;
-      font-size: 14px;
+      font-size: 14.5px;
       color: var(--muted);
     }
 
+    .pillar-num {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--cobalt);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 6px;
+      margin-bottom: 12px;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      background: var(--surface-2);
+      color: var(--ink);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    /* Comparison Table */
     .table-wrap {
       overflow-x: auto;
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 14px;
       background: var(--surface);
+      box-shadow: var(--shadow-sm);
     }
+
     table {
       width: 100%;
       border-collapse: collapse;
       font-size: 14px;
     }
+
     th, td {
-      padding: 11px 14px;
+      padding: 13px 16px;
       border-bottom: 1px solid var(--border);
       text-align: left;
     }
+
     th {
       background: var(--surface-2);
-      font-size: 12.5px;
+      font-family: var(--mono);
+      font-size: 12px;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--muted);
+      letter-spacing: 0.05em;
+      color: var(--cobalt);
     }
-    tr:last-child td { border-bottom: none; }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* Code Pre Block */
+    .mcp-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      box-shadow: var(--shadow-sm);
+    }
 
     pre {
       margin: 0;
-      padding: 16px;
+      padding: 16px 18px;
       border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--surface);
+      border: 1px solid #1C3966;
+      background: #071A38;
+      color: #EDF4FF;
       overflow-x: auto;
       font-family: var(--mono);
       font-size: 13px;
-      line-height: 1.5;
+      line-height: 1.55;
     }
-    code {
-      font-family: var(--mono);
-      font-size: 0.92em;
-      background: var(--surface-2);
-      padding: 2px 5px;
-      border-radius: 4px;
-    }
-    pre code { background: transparent; padding: 0; }
 
-    .faq-item {
-      border-bottom: 1px solid var(--border);
-      padding: 14px 0;
+    pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      font-size: inherit;
     }
-    .faq-item h3 { margin: 0 0 6px; font-size: 16px; }
-    .faq-item p { margin: 0; font-size: 14.5px; color: var(--muted); }
+
+    .mcp-note {
+      margin: 14px 0 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    /* FAQ */
+    .faq-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+    }
 
     footer {
-      border-top: 1px solid var(--border);
-      padding: 26px 0 42px;
-      margin-top: 28px;
+      padding: 34px 0 52px;
       font-size: 13px;
       color: var(--muted);
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 14px;
+    }
+
+    .footer-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .footer-brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    @media (max-width: 760px) {
+      nav.nav-links {
+        display: none;
+      }
+
+      .canvas-easel {
+        padding: 32px 20px;
+      }
     }
   </style>
 </head>
 <body>
-  <header class="nav">
-    <div class="container nav-inner">
-      <a class="brand" href="https://krxhian.github.io/skillweaver/">
-        <span class="brand-dot" aria-hidden="true"></span>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand-lockup-nav" href="#top">
+        <img src="./assets/skillweaver-logo.png" alt="Skillweaver app icon" />
         <span>Skillweaver</span>
       </a>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#features">Features</a>
-        <a href="#comparison">Comparison</a>
-        <a href="#mcp">MCP Server</a>
-        <a href="#security">Security</a>
-        <a href="#faq">FAQ</a>
-        <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
-      </nav>
+      <div class="nav-right">
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#features">Features</a>
+          <a href="#comparison">Comparison</a>
+          <a href="#mcp">MCP Server</a>
+          <a href="#security">Security</a>
+          <a href="#faq">FAQ</a>
+          <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
+        </nav>
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle light and dark theme">
+          <span class="theme-dot" aria-hidden="true"></span>
+          <span id="theme-label">Blue Hour</span>
+        </button>
+      </div>
     </div>
   </header>
 
-  <main class="container">
+  <main id="top">
     <section class="hero">
-      <div class="eyebrow">Rust + Tauri v2 &middot; Zero Node.js &middot; Plain <code>.md</code> Vaults &middot; Apache-2.0</div>
-      <h1>Local-First Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</h1>
-      <p class="lead">
-        <strong>Skillweaver</strong> combines Notion-style structured blocks and Obsidian-grade <code>[[wikilinks]]</code> directly over ordinary folders of Markdown files — featuring live agent hot-reload, side-by-side &amp; fullscreen citation-weighted knowledge graphs (<code>&lt;---&gt;</code> / <code>---&gt;</code> strength colors), multi-key DPAPI-encrypted BYOK AI, portable <code>SKILL.md</code> instructions, and a built-in stdio MCP server.
-      </p>
-      <div class="cta-row">
-        <a class="btn-primary" href="https://github.com/KrXhian/skillweaver/releases">Download Windows Executable</a>
-        <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View Source on GitHub</a>
-      </div>
-      <div class="meta-strip">An open-source project by Blue Frog Foundation (maintained by @KrXhian) &middot; Portable <code>skillweaver.exe</code> &middot; Apache-2.0</div>
-    </section>
-
-    <section id="features" class="band">
-      <h2>Built for Humans &amp; LLMs Alike</h2>
-      <div class="grid">
-        <article class="card">
-          <h3>Structured Block Editor + Raw Mode</h3>
-          <p>Collapsible <code>#</code>&ndash;<code>###</code> sections, <code>Shift+Tab</code> outdenting, 9 semantic colors, Prism code blocks, resizable GFM tables, pasted images, and instant toggle to raw <code>.md</code>.</p>
-        </article>
-        <article class="card">
-          <h3>Side &amp; Fullscreen Weighted Knowledge Graph</h3>
-          <p>Explore the local relationship network side-docked (<code>Ctrl+G</code>) or edge-to-edge fullscreen (<code>Ctrl+Shift+G</code>): repeated citations increase edge weights (<code>&times;N</code>), collapse reciprocal ties into single <code>&lt;---&gt;</code> or <code>---&gt;</code> strength-colored arrows (green/blue/slate), mute unrelated hops around the active page, support 1-click AI cluster loading, and reset cleanly via <code>R</code>.</p>
-        </article>
-        <article class="card">
-          <h3>Multi-Key BYOK AI &amp; <code>SKILL.md</code> Bank</h3>
-          <p>Keep multiple keys across OpenAI, Google Gemini, Anthropic, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI. Switch models in one click and reuse portable <code>@skill</code> prompts.</p>
-        </article>
-        <article class="card">
-          <h3>Live Hot-Reload &amp; Conflict Diff</h3>
-          <p>Debounced Rust filesystem watcher syncs changes made by external agents or Git into open notes smoothly — and guards unsaved edits with a non-blocking diff resolver.</p>
-        </article>
-        <article class="card">
-          <h3>Folder Explorer &amp; Templates</h3>
-          <p>Browse folders as structured overviews with <code>.skillweaver/frontmatter.yml</code> metadata and reusable templates supporting <code>{{title}}</code> and <code>{{date}}</code> placeholders.</p>
-        </article>
-        <article class="card">
-          <h3>Collapsible Left Outline &amp; Token Bar</h3>
-          <p>Navigate headings two-way from a distraction-free left outline drawer (<code>Ctrl+Shift+O</code>) while monitoring live words, characters, and BPE-aware LLM <code>~tokens</code>.</p>
-        </article>
+      <div class="canvas-easel">
+        <div class="hero-eyebrow">Rust + Tauri v2 &middot; Plain .md &middot; Windows x64 &amp; ARM64 &middot; Apache-2.0</div>
+        <div class="hero-icon-wrap">
+          <img src="./assets/skillweaver-logo.png" alt="Skillweaver blue squircle icon" />
+        </div>
+        <h1>Local-First Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</h1>
+        <p class="hero-lead">
+          "Structured Notion-like blocks and Obsidian-grade <code>[[wikilinks]]</code> directly over ordinary folders of Markdown files, with citation-weighted knowledge graphs, multi-key BYOK AI, reusable <code>SKILL.md</code> workflows, and a built-in stdio MCP server."
+        </p>
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/KrXhian/skillweaver/releases">Download Windows x64 / ARM64</a>
+          <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View Source on GitHub</a>
+        </div>
+        <div class="frobbly-strip">
+          <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation emblem" />
+          <span>An open-source project by Frobbly Foundation, maintained by @KrXhian</span>
+        </div>
       </div>
     </section>
 
-    <section id="comparison" class="band">
-      <h2>Why Skillweaver vs. Obsidian, Notion &amp; Logseq</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Feature</th>
-              <th>Skillweaver</th>
-              <th>Obsidian</th>
-              <th>Notion</th>
-              <th>Logseq</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>100% Plain <code>.md</code> Folders</td>
-              <td>Yes</td>
-              <td>Yes</td>
-              <td>No (cloud DB)</td>
-              <td>Partial (outliner)</td>
-            </tr>
-            <tr>
-              <td>Built-In Core Workflow (No Plugins Required)</td>
-              <td>Yes</td>
-              <td>Via plugins</td>
-              <td>Cloud SaaS</td>
-              <td>Via plugins</td>
-            </tr>
-            <tr>
-              <td>Citation-Weighted Knowledge Graph</td>
-              <td>Yes (<code>&lt;---&gt;</code>/<code>---&gt;</code> strength &amp; <code>&times;N</code>)</td>
-              <td>Unweighted</td>
-              <td>No</td>
-              <td>Unweighted</td>
-            </tr>
-            <tr>
-              <td>Multi-Key BYOK AI (Local DPAPI)</td>
-              <td>Yes</td>
-              <td>Third-party</td>
-              <td>Paid add-on</td>
-              <td>Third-party</td>
-            </tr>
-            <tr>
-              <td>Built-In Stdio MCP Server (<code>--mcp</code>)</td>
-              <td>Yes (native binary)</td>
-              <td>External bridges</td>
-              <td>Hosted API</td>
-              <td>No</td>
-            </tr>
-          </tbody>
-        </table>
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">01 / Core Features</span>
+            <h2>Built for Humans &amp; LLMs Alike</h2>
+          </div>
+          <p class="section-sub">
+            One self-contained desktop binary over standard <code>.md</code> files on your filesystem, with zero bundler or cloud database.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <span class="pillar-num">01 / EDITOR</span>
+            <h3>Structured Block Editor + Raw Mode</h3>
+            <p>Collapsible <code>#</code> to <code>###</code> sections, <code>Shift+Tab</code> outdenting, 9 semantic colors, Prism code blocks, resizable GFM tables, pasted images, and instant toggle to raw <code>.md</code>.</p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">02 / GRAPH</span>
+            <h3>Side &amp; Fullscreen Weighted Knowledge Graph</h3>
+            <p>Explore relationships side-docked (<code>Ctrl+G</code>) or fullscreen (<code>Ctrl+Shift+G</code>): repeated citations increase edge weights (<code>&times;N</code>), collapse reciprocal ties into single <code>&lt;---&gt;</code> or <code>---&gt;</code> strength-colored arrows, mute distant hops, load 1-hop AI clusters, and reset via <code>R</code>.</p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">03 / BYOK AI</span>
+            <h3>Multi-Key BYOK AI &amp; <code>SKILL.md</code> Bank</h3>
+            <p>Save multiple keys across OpenAI, Google Gemini, Anthropic, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI. Switch keys and models in one click and reuse portable <code>@skill</code> prompts.</p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">04 / HOT-RELOAD</span>
+            <h3>Live Hot-Reload &amp; Conflict Diff</h3>
+            <p>Debounced Rust filesystem watcher syncs changes made by external agents or Git into open notes smoothly, and guards unsaved edits with a non-blocking diff resolver.</p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">05 / WORKSPACE</span>
+            <h3>Folder Explorer &amp; Templates</h3>
+            <p>Browse folders as structured overviews with <code>.skillweaver/frontmatter.yml</code> metadata and reusable templates supporting <code>{{title}}</code> and <code>{{date}}</code> placeholders.</p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">06 / OUTLINE</span>
+            <h3>Collapsible Left Outline &amp; Token Bar</h3>
+            <p>Navigate headings two-way from a distraction-free left outline drawer (<code>Ctrl+Shift+O</code>) while monitoring live words, characters, and BPE-aware LLM <code>~tokens</code>.</p>
+          </article>
+        </div>
       </div>
     </section>
 
-    <section id="mcp" class="band">
-      <h2>Zero-Dependency MCP Server for AI Coding Agents</h2>
-      <p style="color: var(--muted); margin-top: 0;">Point Claude Code, Cursor, Codex, or Antigravity directly at the desktop binary with zero Node.js runtime:</p>
-      <pre><code>{
+    <section id="comparison" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">02 / Comparison</span>
+            <h2>Skillweaver vs. Obsidian, Notion &amp; Logseq</h2>
+          </div>
+          <p class="section-sub">
+            Different tools shine for different workflows. Here is where Skillweaver focuses.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th>Skillweaver</th>
+                <th>Obsidian</th>
+                <th>Notion</th>
+                <th>Logseq</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Plain <code>.md</code> Folders on Disk</td>
+                <td>Yes (100% local folders)</td>
+                <td>Yes (local Markdown)</td>
+                <td>No (cloud database)</td>
+                <td>Partial (outliner)</td>
+              </tr>
+              <tr>
+                <td>Built-In Core Workflow (No Plugins Required)</td>
+                <td>Yes</td>
+                <td>Via community plugins</td>
+                <td>Integrated cloud workspace</td>
+                <td>Via plugins</td>
+              </tr>
+              <tr>
+                <td>Citation-Weighted Knowledge Graph</td>
+                <td>Yes (<code>&lt;---&gt;</code>/<code>---&gt;</code> strength &amp; <code>&times;N</code>)</td>
+                <td>Unweighted</td>
+                <td>No</td>
+                <td>Unweighted</td>
+              </tr>
+              <tr>
+                <td>Multi-Key BYOK AI (Local DPAPI)</td>
+                <td>Yes</td>
+                <td>Via plugins</td>
+                <td>Paid add-on</td>
+                <td>Via plugins</td>
+              </tr>
+              <tr>
+                <td>Built-In Stdio MCP Server (<code>--mcp</code>)</td>
+                <td>Yes (native binary)</td>
+                <td>External bridges</td>
+                <td>Hosted API</td>
+                <td>No</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="mcp" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">03 / Agent Integration</span>
+            <h2>Zero-Dependency MCP Server</h2>
+          </div>
+          <p class="section-sub">
+            Point Claude Code, Cursor, Codex, or Antigravity directly at the desktop binary with zero Node.js runtime.
+          </p>
+        </div>
+
+        <div class="mcp-card">
+          <pre><code>{
   "mcpServers": {
     "skillweaver": {
       "command": "C:\\path\\to\\skillweaver.exe",
@@ -460,53 +831,114 @@
     }
   }
 }</code></pre>
-      <p style="color: var(--muted); margin: 12px 0 0; font-size: 14px;">
-        Want read-only inspection first? Pass <code>["--mcp", "--read-only", "C:\\path\\to\\your-markdown-folder"]</code> to omit write tools (<code>create_note</code> and <code>append_to_note</code>). All MCP paths enforce traversal guards, <code>.md</code>-only access, and dotfile blocking (<code>.git</code>, <code>.env</code>, <code>.skillweaver</code>).
-      </p>
-    </section>
-
-    <section id="security" class="band">
-      <h2>Security &amp; Known Tradeoffs</h2>
-      <div class="grid">
-        <article class="card">
-          <h3>Native Rust HTTP/TLS &amp; Windows DPAPI</h3>
-          <p>BYOK requests stream in-process via <code>reqwest</code> over Windows Schannel TLS (no external <code>curl</code> subprocesses or temp prompt files). Keys are encrypted individually at rest via Windows DPAPI, protecting against other OS users while sharing your active user session boundary.</p>
-        </article>
-        <article class="card">
-          <h3>MCP Guardrails &amp; <code>--read-only</code> Mode</h3>
-          <p>External agents can only access non-hidden <code>.md</code> notes inside the opened folder, with no delete or full-overwrite tools. Use <code>--read-only</code> or pair write access with Git backups.</p>
-        </article>
-        <article class="card">
-          <h3>Windows-First &amp; Verifiable CI Releases</h3>
-          <p>Packaged for Windows 10/11 (WebView2, PowerShell, Win32 DPAPI) with block-level HTML comment metadata (<code>&lt;!-- outdent:N --&gt;</code>, <code>&lt;!-- style:... --&gt;</code>). Releases are built in GitHub Actions with <code>SHA256SUMS.txt</code> and build provenance attestations — see <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>.</p>
-        </article>
+          <p class="mcp-note">
+            Want read-only inspection first? Pass <code>["--mcp", "--read-only", "C:\\path\\to\\your-markdown-folder"]</code> to omit write tools (<code>create_note</code> and <code>append_to_note</code>) while keeping search, block resolution, and weighted graph inspection active.
+          </p>
+        </div>
       </div>
     </section>
 
-    <section id="faq" class="band">
-      <h2>Frequently Asked Questions</h2>
-      <div class="faq-item">
-        <h3>What is Skillweaver desktop Markdown editor?</h3>
-        <p>Skillweaver is a local-first Windows desktop Markdown editor built with Rust and Tauri v2 by Blue Frog Foundation (maintained by @KrXhian). It stores notes purely as plain <code>.md</code> files inside regular folders while providing structured block editing, side-docked and fullscreen citation-weighted knowledge graphs, multi-key BYOK AI, reusable <code>SKILL.md</code> workflows, an integrated terminal, and a zero-dependency stdio MCP server.</p>
-      </div>
-      <div class="faq-item">
-        <h3>How is Skillweaver different from Obsidian and Notion?</h3>
-        <p>Unlike Notion, all Skillweaver notes live locally in plain Markdown folders without a proprietary cloud database. Unlike Obsidian's plugin-driven model, Skillweaver includes structured blocks, outdenting, a citation-weighted local relationship graph with strength-coded bidirectional arrows, multi-provider BYOK AI, live token telemetry, portable <code>SKILL.md</code> workflows, and an MCP server natively out of the box in a lightweight Rust + WebView2 desktop binary without needing to assemble a separate plugin stack.</p>
-      </div>
-      <div class="faq-item">
-        <h3>Can external AI agents connect to Skillweaver vaults via MCP?</h3>
-        <p>Yes. Running <code>skillweaver.exe --mcp</code> starts a zero-dependency stdio MCP server exposing <code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, <code>get_vault_graph</code> (with node metadata and edge citation weights), <code>create_note</code>, and <code>append_to_note</code>. File changes made by agents hot-reload live into open notes with safe conflict detection.</p>
-      </div>
-      <div class="faq-item">
-        <h3>How does Skillweaver's citation-weighted knowledge graph work?</h3>
-        <p>Repeated <code>[[wikilink]]</code> citations between notes increase each edge's citation weight, pulling closely cited topics tighter together and boosting 1-hop relevance. Reciprocal links collapse into a single bidirectional arrow (<code>&lt;---&gt;</code>) while one-way links stay single arrows (<code>---&gt;</code>), color-coded emerald green for strong ties, blue for medium ties, and slate for passing mentions, with hop-based calm fading around the active page and instant reset via <code>R</code>.</p>
+    <section id="security" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">04 / Privacy, Security &amp; Scope</span>
+            <h2>Plain Files, Local Keys &amp; Verifiable Builds</h2>
+          </div>
+          <p class="section-sub">
+            Clear guarantees on how your notes, API keys, and release binaries are handled.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <span class="pillar-num">LOCAL-FIRST</span>
+            <h3>Private &amp; Local-First</h3>
+            <p>
+              Notes stay on your disk as plain <code>.md</code> files and never touch a proprietary cloud. API keys are encrypted locally with Windows DPAPI and sent straight to your chosen AI provider over native Windows TLS.
+            </p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">MCP SANDBOX</span>
+            <h3>Scoped Agent Access (<code>--mcp</code>)</h3>
+            <p>
+              External agents only see Markdown notes inside the folder you choose, with hidden and system files blocked, no delete tools, and an optional <code>--read-only</code> mode.
+            </p>
+          </article>
+          <article class="card">
+            <span class="pillar-num">TRANSPARENCY</span>
+            <h3>Open Source &amp; Verifiable Builds</h3>
+            <p>
+              Built for Windows 10/11 (x64 &amp; ARM64). Every release is compiled publicly in GitHub Actions with SHA-256 checksums and build provenance attestations. See <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a> for the full threat model and tradeoffs.
+            </p>
+          </article>
+        </div>
       </div>
     </section>
 
-    <footer>
-      <span>Skillweaver &middot; Blue Frog Foundation (@KrXhian) &middot; Apache-2.0 License</span>
-      <span><a href="https://github.com/KrXhian/skillweaver">GitHub Repository</a> &middot; <a href="https://github.com/KrXhian/skillweaver/releases">Releases</a> &middot; <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">Changelog</a> &middot; <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">Security</a></span>
-    </footer>
+    <section id="faq" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">05 / FAQ</span>
+            <h2>Frequently Asked Questions</h2>
+          </div>
+          <p class="section-sub">
+            Common questions on format portability, AI agents, and graph weighting.
+          </p>
+        </div>
+
+        <div class="faq-grid">
+          <article class="card">
+            <h3>What is Skillweaver desktop Markdown editor?</h3>
+            <p>Skillweaver is a local-first Windows desktop Markdown editor built with Rust and Tauri v2 by Frobbly Foundation (maintained by @KrXhian). It stores notes purely as plain <code>.md</code> files inside regular folders while providing structured block editing, weighted knowledge graphs, multi-key BYOK AI, reusable <code>SKILL.md</code> workflows, an integrated terminal, and a zero-dependency stdio MCP server.</p>
+          </article>
+          <article class="card">
+            <h3>How is Skillweaver different from Obsidian and Notion?</h3>
+            <p>Unlike Notion, all Skillweaver notes live locally in plain Markdown folders without a proprietary cloud database. Unlike Obsidian's plugin-driven model, Skillweaver includes structured blocks, outdenting, a citation-weighted local relationship graph with strength-coded bidirectional arrows, multi-provider BYOK AI, live token telemetry, portable <code>SKILL.md</code> workflows, and an MCP server natively out of the box.</p>
+          </article>
+          <article class="card">
+            <h3>Can external AI agents connect to Skillweaver vaults via MCP?</h3>
+            <p>Yes. Running <code>skillweaver.exe --mcp</code> starts a zero-dependency stdio MCP server exposing <code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, <code>get_vault_graph</code> (with node metadata and edge citation weights), <code>create_note</code>, and <code>append_to_note</code> (plus <code>--read-only</code>). Agent changes hot-reload live into open notes with safe conflict detection.</p>
+          </article>
+          <article class="card">
+            <h3>How does Skillweaver's citation-weighted knowledge graph work?</h3>
+            <p>Repeated <code>[[wikilink]]</code> citations between notes increase each edge's citation weight, pulling closely cited topics tighter together and boosting 1-hop relevance. Reciprocal links collapse into a single bidirectional arrow (<code>&lt;---&gt;</code>) while one-way links stay single arrows (<code>---&gt;</code>), color-coded emerald green for strong ties, blue for medium ties, and slate for passing mentions, with hop-based calm fading and instant reset via <code>R</code>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <footer class="container">
+    <div class="footer-brand">
+      <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" />
+      <span>Skillweaver &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0 License</span>
+    </div>
+    <div class="footer-links">
+      <a href="https://github.com/KrXhian/skillweaver">GitHub Repository</a>
+      <a href="https://github.com/KrXhian/skillweaver/releases">Releases</a>
+      <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">Security</a>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const toggleBtn = document.getElementById("theme-toggle");
+      const themeLabel = document.getElementById("theme-label");
+
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+        themeLabel.textContent = theme === "dark" ? "Canvas Dawn" : "Blue Hour";
+      }
+
+      toggleBtn.addEventListener("click", function () {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        applyTheme(next);
+      });
+    })();
+  </script>
 </body>
 </html>
