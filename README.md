@@ -1,15 +1,15 @@
-# Skillweaver — Local-First Desktop Markdown Editor, Knowledge Graph & BYOK AI Workspace
+# Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph & BYOK AI Workspace
 
 [![Release](https://img.shields.io/github/v/release/KrXhian/skillweaver?style=flat-square&color=5b8def)](https://github.com/KrXhian/skillweaver/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
 [![Built with Rust & Tauri v2](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20v2-orange?style=flat-square)](core-engine/Cargo.toml)
-[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?style=flat-square)](https://github.com/KrXhian/skillweaver/releases)
+[![Platform: Windows x64 & ARM64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%26%20ARM64)-0078d4?style=flat-square)](https://github.com/KrXhian/skillweaver/releases)
 [![MCP Server Included](https://img.shields.io/badge/MCP-Stdio%20Server%20Built--In-7c3aed?style=flat-square)](#mcp-server-mode-external-ai-agents)
-[![Website](https://img.shields.io/badge/Docs-krxhian.github.io%2Fskillweaver-10b981?style=flat-square)](https://krxhian.github.io/skillweaver/)
+[![Website](https://img.shields.io/badge/Website-skillweaver.ai-0b84ff?style=flat-square)](https://skillweaver.ai/)
 
-> **A fast, local-first Notion & Obsidian alternative built over plain `.md` folders — combining structured block editing, side-by-side & fullscreen citation-weighted knowledge graphs (`<--->` / `--->` strength colors), multi-key BYOK AI, reusable `SKILL.md` agent workflows, and a zero-dependency MCP server in a single Rust + Tauri desktop binary.**
+> **A fast, local-first Notion & Obsidian alternative built over plain `.md` folders, combining structured block editing, side-by-side & fullscreen citation-weighted knowledge graphs (`<--->` / `--->` strength colors), multi-key BYOK AI, reusable `SKILL.md` agent workflows, and a zero-dependency MCP server in a single Rust + Tauri desktop binary.**
 
-*Skillweaver — An open-source project by Blue Frog Foundation (created & maintained by [@KrXhian](https://github.com/KrXhian)). Releases, docs, changelog & security: [github.com/KrXhian/skillweaver](https://github.com/KrXhian/skillweaver) · [krxhian.github.io/skillweaver](https://krxhian.github.io/skillweaver/) · [CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md)*
+*Skillweaver: An open-source project by Frobbly Foundation (created & maintained by [@KrXhian](https://github.com/KrXhian)). Releases, docs, changelog & security: [github.com/KrXhian/skillweaver](https://github.com/KrXhian/skillweaver) · [skillweaver.ai](https://skillweaver.ai/) · [CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md)*
 
 ---
 
@@ -17,7 +17,7 @@
 
 **Skillweaver** is a native Windows desktop Markdown knowledge base and AI-ready editor built around **plain-file portability** and an **integrated core workflow**. Every note is stored directly on disk as standard human- and LLM-readable Markdown (`.md`), while giving you structured Notion-like blocks, Obsidian-style `[[wikilinks]]` and knowledge graphs, collapsible outlines, an integrated terminal, and multi-provider BYOK AI in a self-contained Rust + Tauri v2 desktop binary.
 
-*(Note: This is the **Skillweaver desktop Markdown editor & knowledge workspace** by Blue Frog Foundation, maintained by `@KrXhian` — distinct from the OSU-NLP-Group SkillWeaver web-agent research repository.)*
+*(Note: This is the **Skillweaver desktop Markdown editor & knowledge workspace** by Frobbly Foundation, maintained by `@KrXhian`, distinct from the OSU-NLP-Group SkillWeaver web-agent research repository.)*
 
 ---
 
@@ -39,7 +39,7 @@
 ## Core Features
 
 ### 1. Structured Block Editor & Plain Markdown Round-Tripping
-- **Structured Blocks & Raw Mode (`Ctrl+Shift+M`)**: Edit headings (`#`, `##`, `###`), paragraphs, bullet/numbered lists, interactive checklists (`- [ ]`), quotes, dividers, embedded images (`assets/`), Prism-highlighted fenced code blocks, and resizable GFM tables (`/table` or `| A | B |` + Enter) — or flip instantaneously to Raw Markdown.
+- **Structured Blocks & Raw Mode (`Ctrl+Shift+M`)**: Edit headings (`#`, `##`, `###`), paragraphs, bullet/numbered lists, interactive checklists (`- [ ]`), quotes, dividers, embedded images (`assets/`), Prism-highlighted fenced code blocks, and resizable GFM tables (`/table` or `| A | B |` + Enter), or flip instantaneously to Raw Markdown.
 - **Collapsible Sections & Block Outdenting (`Shift+Tab`)**: Fold any `#`, `##`, or `###` section (`ui.prefs` persists collapsed headings per note) and outdent callouts cleanly without breaking heading nesting (`<!-- outdent:N -->`).
 - **9 Semantic Text & Block Colors (`Ctrl+Shift+H`)**: Style inline spans or whole blocks using `<!-- style:color=...;bg=... -->` tokens tuned for Dark and Light themes.
 - **Image Pasting & Drag-Drop**: Paste screenshots (`Ctrl+V`) or drop image files to save automatically into `<vault>/assets/` as portable `![alt](assets/...)` Markdown.
@@ -55,9 +55,9 @@
 - **Side Drawer by Default (`Ctrl+G`)**: Opens docked on the right alongside your active note (mutually exclusive with the AI drawer) while keeping editing live; single-click any node to open it in the editor.
 - **True Fullscreen Explorer (`Ctrl+Shift+G` or `⤢`)**: Expands edge-to-edge across the entire window (`100vw × 100vh`) with folder-color legend filtering, Local 1-hop Subgraph (`L`), `@skill` violet diamond badges, unresolved coral ghost links, and a floating **Node Inspector Card** (`Open/Create Note`, `Focus 1-Hop`, `Ask AI (Node / Cluster)`).
 - **Citation-Frequency Edge Weights (`×N`)**: Repeated `[[wikilink]]` citations between two notes increment directed edge `weight` (`×2`, `×3`, ...) in Rust, pulling strongly tied pages closer in the force simulation, boosting 1-hop relevance, ranking Inspector neighbor chips by citation strength, and rendering midpoint `×N` citation pills on focus/hover.
-- **Single Clean `<--->` & `--->` Arrows + Strength Color Coding**: Consolidates reciprocal links into a single bidirectional arrow (`<--->`) and one-way references into a single directional arrow (`--->`). Relationships are color-coded by composite tie strength (`tieScore` combining citations, mutual links, and shared neighbors) — **Emerald Green** (strong citation/mutual tie), **Accent Blue** (mutual/medium tie), and **Calm Slate** (single passing mention) — with line thickness scaling smoothly by `log2(weight)`.
+- **Single Clean `<--->` & `--->` Arrows + Strength Color Coding**: Consolidates reciprocal links into a single bidirectional arrow (`<--->`) and one-way references into a single directional arrow (`--->`). Relationships are color-coded by composite tie strength (`tieScore` combining citations, mutual links, and shared neighbors): **Emerald Green** (strong citation/mutual tie), **Accent Blue** (mutual/medium tie), and **Calm Slate** (single passing mention), with line thickness scaling smoothly by `log2(weight)`.
 - **Unmistakable Active-Page Focus & Calm Muting**: Highlights your currently open page with a crisp double blue ring while proportionally fading and muting distant or unrelated nodes by hop distance and tie strength so the active neighborhood stands out cleanly instead of getting lost in a crowded full-vault graph.
-- **Auto-Reset & Manual Reset (`R`)**: Closing the graph or exiting Fullscreen back to Side resets filters, selection, Local mode, and dragged positions to default automatically — or press `R` / click **Reset** anytime.
+- **Auto-Reset & Manual Reset (`R`)**: Closing the graph or exiting Fullscreen back to Side resets filters, selection, Local mode, and dragged positions to default automatically, or press `R` / click **Reset** anytime.
 
 ### 5. Multi-Key BYOK AI Assistant & Portable `SKILL.md` Bank
 - **Unlimited Named Key Profiles**: Save multiple keys side-by-side across **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Ollama (local), and custom OpenAI-compatible endpoints** inside `%USERPROFILE%\.skillweaver\ai.prefs` (each key encrypted individually at rest using Windows DPAPI). Switch keys and fetched models in one click from the header badge.
@@ -102,17 +102,17 @@
 
 ## Architecture
 
-Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with an embedded **vanilla ES-module frontend (`ui/`)** — zero bundler, zero Node.js runtime:
+Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
 
-- `core-engine/src/main.rs` & `lib.rs` — Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and command handlers.
-- `core-engine/src/vault.rs` — Traversal-guarded `.md` CRUD, `PageIndex`, link/backlink indexing, search, token/degree/citation-weighted graph builder, and asset embeds.
-- `core-engine/src/folder.rs` — Folder Explorer overviews, `.skillweaver/frontmatter.yml` metadata, and template substitution.
-- `core-engine/src/markdown.rs` — Structured block parser/serializer, `[[wikilink]]` rewriter, lazy `^block-id` anchors, outdent, and style metadata.
-- `core-engine/src/watcher.rs` — Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression.
-- `core-engine/src/mcp.rs` — Zero-dependency JSON-RPC 2.0 MCP server.
-- `core-engine/src/ai/` — In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
-- `core-engine/src/terminal.rs` — Integrated PowerShell host with UTF-8/CP1252 handling and path completion.
-- `ui/` — Vanilla HTML/CSS/ES modules (`app.js`, `editor.js`, `outline.js`, `graph.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
+- `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and command handlers.
+- `core-engine/src/vault.rs`: Traversal-guarded `.md` CRUD, `PageIndex`, link/backlink indexing, search, token/degree/citation-weighted graph builder, and asset embeds.
+- `core-engine/src/folder.rs`: Folder Explorer overviews, `.skillweaver/frontmatter.yml` metadata, and template substitution.
+- `core-engine/src/markdown.rs`: Structured block parser/serializer, `[[wikilink]]` rewriter, lazy `^block-id` anchors, outdent, and style metadata.
+- `core-engine/src/watcher.rs`: Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression.
+- `core-engine/src/mcp.rs`: Zero-dependency JSON-RPC 2.0 MCP server.
+- `core-engine/src/ai/`: In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
+- `core-engine/src/terminal.rs`: Integrated PowerShell host with UTF-8/CP1252 handling and path completion.
+- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `editor.js`, `outline.js`, `graph.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
 
 ---
 
@@ -120,7 +120,7 @@ Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with 
 
 ### Run Portable Executable
 
-Download `skillweaver-windows-x64.exe` from [GitHub Releases](https://github.com/KrXhian/skillweaver/releases), or build locally and run `core-engine\target\release\skillweaver.exe` — no installer required.
+Download `skillweaver-windows-x64.exe` (Intel/AMD) or `skillweaver-windows-arm64.exe` (Windows ARM64) from [GitHub Releases](https://github.com/KrXhian/skillweaver/releases), or build locally and run `core-engine\target\release\skillweaver.exe` (no installer required).
 
 ### Prerequisites
 
@@ -143,7 +143,7 @@ cargo test --manifest-path core-engine/Cargo.toml
 cargo clippy --manifest-path core-engine/Cargo.toml --all-targets -- -D warnings
 ```
 
-GitHub Actions in [`.github/workflows/`](.github/workflows) enforces `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo check --all-targets`, and `cargo test` on pushes/PRs (`ci.yml`), and builds portable Windows binaries with `SHA256SUMS.txt` and GitHub build provenance attestations on releases (`release.yml`).
+GitHub Actions in [`.github/workflows/`](.github/workflows) enforces `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo check --all-targets`, and `cargo test` on pushes/PRs (`ci.yml`), and builds portable Windows x64 and ARM64 binaries with `SHA256SUMS.txt` and GitHub build provenance attestations on releases (`release.yml`).
 
 ---
 
@@ -168,13 +168,13 @@ Pass `--read-only` to disable `create_note` and `append_to_note` while keeping r
 "args": ["--mcp", "--read-only", "C:\\path\\to\\your-markdown-folder"]
 ```
 
-Omit the folder path (`["--mcp"]` or `["--mcp", "--read-only"]`) to automatically attach external agents to whichever vault folder was last opened in the desktop app. The MCP server blocks path traversal, dotfiles (`.git`, `.env`, `.skillweaver`), `node_modules`/`target`, and non-`.md` files, refuses overwrites, and exposes no delete tools — back up your vault with Git when granting write access. See [`SECURITY.md`](SECURITY.md) for the full threat model.
+Omit the folder path (`["--mcp"]` or `["--mcp", "--read-only"]`) to automatically attach external agents to whichever vault folder was last opened in the desktop app. The MCP server blocks path traversal, dotfiles (`.git`, `.env`, `.skillweaver`), `node_modules`/`target`, and non-`.md` files, refuses overwrites, and exposes no delete tools. Back up your vault with Git when granting write access. See [`SECURITY.md`](SECURITY.md) for the full threat model.
 
 ---
 
 ## Platform & Known Tradeoffs
 
-- **Windows-first desktop release**: Built and packaged for Windows 10/11 (WebView2, PowerShell terminal, Win32 DPAPI encryption). Basic POSIX `sh` terminal fallbacks exist in Rust, while macOS/Linux binaries are not currently packaged.
+- **Windows-first desktop release**: Built and packaged for Windows 10/11 (x64 and ARM64) using WebView2, PowerShell terminal, and Win32 DPAPI encryption. Basic POSIX `sh` terminal fallbacks exist in Rust, while macOS/Linux binaries are not currently packaged.
 - **Block-oriented Markdown scope**: Supports headings (`#`–`###`), paragraphs, lists, checklists, quotes, dividers, GFM tables, images, and fenced code blocks, persisting optional block metadata via HTML comments (`<!-- outdent:N -->`, `<!-- style:... -->`) and lazy `^block-id` anchors.
 - **Local-first vaults**: All data stays plain `.md` on your filesystem; pair with Git, Syncthing, or cloud drive sync if you need multi-device syncing.
 
@@ -183,7 +183,7 @@ Omit the folder path (`["--mcp"]` or `["--mcp", "--read-only"]`) to automaticall
 ## FAQ
 
 **How is Skillweaver different from Obsidian?**
-Obsidian excels at deep customization through a broad third-party plugin ecosystem. Skillweaver takes an opinionated, batteries-included approach — shipping structured block editing, citation-weighted graphs, multi-key BYOK AI, `SKILL.md` workflows, a terminal, and `--mcp` support natively in a single Rust + Tauri binary over plain `.md` files with minimal setup.
+Obsidian excels at deep customization through a broad third-party plugin ecosystem. Skillweaver takes an opinionated, batteries-included approach, shipping structured block editing, citation-weighted graphs, multi-key BYOK AI, `SKILL.md` workflows, a terminal, and `--mcp` support natively in a single Rust + Tauri binary over plain `.md` files with minimal setup.
 
 **Can AI tools like Claude Code or Cursor read and edit my Skillweaver vault directly?**
 Yes. Launch `skillweaver.exe --mcp "<vault>"` (or `--mcp --read-only "<vault>"` for read-only exploration) in your MCP client config. External edits are detected automatically by Skillweaver's file watcher and hot-reloaded safely without overwriting unsaved typing.

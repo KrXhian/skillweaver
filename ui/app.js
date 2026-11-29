@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -739,7 +739,7 @@ function showConflictBanner(conflict) {
     }
   } else {
     el.conflictBannerText.textContent =
-      "Modified on disk by another program — your unsaved edits are preserved.";
+      "Modified on disk by another program. Your unsaved edits are preserved.";
     el.btnConflictDiff.hidden = false;
     el.btnConflictKeep.textContent = "Keep Mine";
     el.btnConflictKeep.className = "conflict-btn";
@@ -1814,7 +1814,7 @@ async function promptRenameEntry(node) {
   const nextName = isDir ? trimmed : trimmed.replace(/\.md$/i, "").trim();
   if (!nextName || nextName === currentName) return;
   if (/[\\/]/.test(nextName)) {
-    showToast("Name cannot contain / or \\ — drag in the sidebar to move between folders", true);
+    showToast("Name cannot contain / or \\. Drag in the sidebar to move between folders", true);
     return;
   }
   const newRel = parentDir ? `${parentDir}/${nextName}` : nextName;

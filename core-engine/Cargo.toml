@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 publish = false
 description = "Lightweight local-first block-based Markdown editor and knowledge base"
-authors = ["Blue Frog Foundation"]
+authors = ["Frobbly Foundation"]
 license = "Apache-2.0"
 
 [lib]

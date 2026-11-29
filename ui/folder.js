@@ -1,4 +1,4 @@
-// Copyright 2026 Blue Frog Foundation
+// Copyright 2026 Frobbly Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -264,7 +264,7 @@ export class FolderView {
           <span class="folder-meta-path" title="Stored automatically inside this folder">${escapeHtml(ov.props_rel_path)}</span>
         </div>
         <div class="folder-card-body"${this.propsCollapsed ? " hidden" : ""}>
-          <p class="folder-hint">A title, description, tags — anything that describes this folder.</p>
+          <p class="folder-hint">A title, description, tags, or anything that describes this folder.</p>
           ${
             hasRows
               ? `<div class="folder-prop-list">${rowsHtml}</div>`
