@@ -1186,13 +1186,17 @@ export class GraphView {
   }
 
   nodeRadius(node, currentFile = null) {
+    const nodeCount = Math.max(1, this.rawNodes.length);
+    const prRatio =
+      typeof node.pagerank === "number" && node.pagerank > 0 ? node.pagerank * nodeCount : 1;
+    const excessPr = Math.max(0, prRatio - 1);
     let base;
     if (!node.exists || node.kind === "ghost") {
       base = 6;
     } else if (node.kind === "skill") {
-      base = Math.min(13, 6.5 + Math.sqrt(node.visDegree || 0) * 1.4);
+      base = Math.min(14.5, 6.5 + Math.sqrt(excessPr) * 2.2 + Math.sqrt(node.visDegree || 0) * 0.8);
     } else {
-      base = Math.min(16, 6.5 + Math.sqrt(node.visDegree || 0) * 2.1);
+      base = Math.min(19, 6.5 + Math.sqrt(excessPr) * 3.4 + Math.sqrt(node.visDegree || 0) * 0.85);
     }
     if (this.isCurrentNode(node, currentFile)) {
       return Math.max(10.5, base + 3.0);
@@ -1338,8 +1342,12 @@ export class GraphView {
     const dotColor = isCurrent ? colors.accent : this.nodeColor(node, colors);
     const inCount = node.in_degree ?? (this.inAdjMap.get(node.id)?.size || 0);
     const outCount = node.out_degree ?? (this.outAdjMap.get(node.id)?.size || 0);
+    const prBadge =
+      node.exists && typeof node.pagerank === "number" && node.pagerank > 0
+        ? ` &middot; PR ${(node.pagerank * 100).toFixed(1)}%`
+        : "";
     const metaText = node.exists
-      ? `&larr;${inCount} &rarr;${outCount} &middot; ${formatTokens(node.est_tokens)}`
+      ? `&larr;${inCount} &rarr;${outCount} &middot; ${formatTokens(node.est_tokens)}${prBadge}`
       : `&larr;${inCount} unresolved`;
 
     this.sideFooterEl.innerHTML = `
@@ -1398,7 +1406,7 @@ export class GraphView {
       .sort((a, b) => {
         const wa = this.directedWeightMap.get(`${node.id}\0${a.id}`) || 1;
         const wb = this.directedWeightMap.get(`${node.id}\0${b.id}`) || 1;
-        return wb - wa || (b.degree || 0) - (a.degree || 0);
+        return wb - wa || (b.pagerank || 0) - (a.pagerank || 0) || (b.degree || 0) - (a.degree || 0);
       });
     const inNodes = inIds
       .map((id) => this.nodeMap.get(id))
@@ -1406,14 +1414,25 @@ export class GraphView {
       .sort((a, b) => {
         const wa = this.directedWeightMap.get(`${a.id}\0${node.id}`) || 1;
         const wb = this.directedWeightMap.get(`${b.id}\0${node.id}`) || 1;
-        return wb - wa || (b.degree || 0) - (a.degree || 0);
+        return wb - wa || (b.pagerank || 0) - (a.pagerank || 0) || (b.degree || 0) - (a.degree || 0);
       });
 
     const neighborMap = new Map();
     for (const item of [...outNodes, ...inNodes]) {
       if (item.exists && item.id !== node.id) neighborMap.set(item.id, item);
     }
-    const existingNeighbors = Array.from(neighborMap.values());
+    const nodeCount = Math.max(1, this.rawNodes.length);
+    const existingNeighbors = Array.from(neighborMap.values()).sort((a, b) => {
+      const scoreNeighbor = (item) => {
+        const fwd = this.directedWeightMap.get(`${node.id}\0${item.id}`) || 0;
+        const rev = this.directedWeightMap.get(`${item.id}\0${node.id}`) || 0;
+        const edgeWeight = fwd + rev;
+        const prRatio =
+          typeof item.pagerank === "number" && item.pagerank > 0 ? item.pagerank * nodeCount : 0;
+        return edgeWeight + prRatio;
+      };
+      return scoreNeighbor(b) - scoreNeighbor(a) || (b.degree || 0) - (a.degree || 0);
+    });
     const clusterTokens =
       (node.est_tokens || 0) +
       existingNeighbors.reduce((acc, n) => acc + (n.est_tokens || 0), 0);
@@ -1453,6 +1472,10 @@ export class GraphView {
         })
         .join("");
 
+    const prHtml =
+      node.exists && typeof node.pagerank === "number" && node.pagerank > 0
+        ? `<span>&middot;</span><span>PR ${(node.pagerank * 100).toFixed(1)}%</span>`
+        : "";
     const metricsHtml = node.exists
       ? `
         <span>&larr; ${node.in_degree ?? inNodes.length} in</span>
@@ -1460,6 +1483,7 @@ export class GraphView {
         <span>&rarr; ${node.out_degree ?? outNodes.length} out</span>
         <span>&middot;</span>
         <span>${formatTokens(node.est_tokens)} tok</span>
+        ${prHtml}
         ${
           existingNeighbors.length > 0
             ? `<span>&middot; 1-hop ${formatTokens(clusterTokens)}</span>`
@@ -1952,20 +1976,23 @@ export class GraphView {
     const placedRects = [];
     const pillHeight = fontSize + 8;
 
+    const nodeCount = Math.max(1, this.rawNodes.length);
     const labelCandidates = this.nodes.slice().sort((a, b) => {
+      const prTie = (n) => Math.round((n.pagerank || 0) * nodeCount * 120);
       const score = (n) => {
         if (n.id === this.hoveredNodeId) return 10000;
         if (n.id === activeCurrentId) return 9500;
         if (this.displayMode === "fullscreen" && n.id === this.selectedNodeId) return 9000;
-        if (focusNeighbors && focusNeighbors.has(n.id)) return 6000 + (n.visDegree || 0);
-        if (folderHover && n.groupKey === folderHover) return 4000 + (n.visDegree || 0);
+        const tie = prTie(n);
+        if (focusNeighbors && focusNeighbors.has(n.id)) return 6000 + (n.visDegree || 0) + Math.min(450, tie);
+        if (folderHover && n.groupKey === folderHover) return 4000 + (n.visDegree || 0) + Math.min(450, tie);
         if (hasActiveRest) {
           const relItem = this.relevanceMap?.get(n.id);
-          if (relItem?.hop === 1) return 3000 + Math.round(relItem.score * 1000);
-          if (relItem?.hop === 2) return 1200 + Math.round(relItem.score * 500);
+          if (relItem?.hop === 1) return 3000 + Math.round(relItem.score * 1000) + Math.min(450, tie);
+          if (relItem?.hop === 2) return 1200 + Math.round(relItem.score * 500) + Math.min(450, tie);
         }
-        if (n.kind === "skill") return 1500 + (n.visDegree || 0);
-        return (n.visDegree || 0) * 10 + (n.exists ? 1 : 0);
+        if (n.kind === "skill") return 1500 + (n.visDegree || 0) + Math.min(450, tie);
+        return (n.visDegree || 0) * 10 + tie + (n.exists ? 1 : 0);
       };
       return score(b) - score(a);
     });

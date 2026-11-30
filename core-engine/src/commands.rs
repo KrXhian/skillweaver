@@ -21,14 +21,15 @@ use crate::markdown::{self, Block};
 use crate::prefs::{self, UiPrefs};
 use crate::terminal::{TerminalStartPayload, TerminalState};
 use crate::vault::{
-    self, BacklinkEntry, ResolvedBlockRef, VaultGraph, VaultScan, VaultSearchHit, VaultSnapshot,
+    self, BacklinkEntry, FileTreeNode, ResolvedBlockRef, VaultGraph, VaultScan, VaultSearchHit,
+    VaultSnapshot,
 };
 use crate::watcher::{SelfWriteKind, VaultWatcherState};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 /// Pre-computed startup snapshot & initial note prepared asynchronously while WebView2 initializes.
 pub struct PrewarmedStartup {
@@ -112,6 +113,26 @@ pub struct RenameResult {
 pub struct SavedImagePayload {
     pub src: String,
     pub data_url: String,
+    pub tree: Vec<FileTreeNode>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssetTrashPayload {
+    pub changed: bool,
+    pub tree: Option<Vec<FileTreeNode>>,
+}
+
+/// Purges `.skillweaver/.trash/` for whichever vault folder is currently active.
+pub fn purge_active_vault_trash(app: &AppHandle) {
+    let root_opt = app
+        .state::<AppState>()
+        .vault_root
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(root) = root_opt {
+        vault::purge_asset_trash(&root);
+    }
 }
 
 fn active_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
@@ -155,12 +176,16 @@ fn open_folder_internal(
     if !folder.is_dir() {
         return Err(format!("Folder does not exist: {}", folder.display()));
     }
+    vault::purge_asset_trash(folder);
     let scan = vault::snapshot_vault_with_known(folder, remembered_file)?;
     {
         let mut guard = state
             .vault_root
             .lock()
             .map_err(|_| "App state lock poisoned".to_string())?;
+        if let Some(prev_root) = guard.as_ref() {
+            vault::purge_asset_trash(prev_root);
+        }
         *guard = Some(PathBuf::from(&scan.snapshot.root_path));
     }
     let mut ui_prefs = prefs::load_prefs();
@@ -201,6 +226,7 @@ pub fn prepare_startup_data() -> PrewarmedStartup {
         };
     }
 
+    vault::purge_asset_trash(&folder);
     let Ok(scan) = vault::snapshot_vault_with_known(&folder, ui_prefs.last_file.as_deref()) else {
         return PrewarmedStartup {
             prefs: ui_prefs,
@@ -682,10 +708,44 @@ pub fn save_pasted_image(
 ) -> Result<SavedImagePayload, String> {
     let root = active_root(&state)?;
     let saved = vault::save_pasted_image(&root, current_rel.as_deref(), &data_url)?;
+    let tree = vault::build_tree(&root).unwrap_or_default();
     Ok(SavedImagePayload {
         src: saved.markdown_src,
         data_url: saved.data_url,
+        tree,
     })
+}
+
+#[tauri::command(async)]
+pub fn trash_unused_asset(
+    state: State<'_, AppState>,
+    current_rel: Option<String>,
+    src: String,
+) -> Result<AssetTrashPayload, String> {
+    let root = active_root(&state)?;
+    let changed = vault::trash_unused_asset(&root, current_rel.as_deref(), &src)?;
+    let tree = if changed {
+        Some(vault::build_tree(&root)?)
+    } else {
+        None
+    };
+    Ok(AssetTrashPayload { changed, tree })
+}
+
+#[tauri::command(async)]
+pub fn restore_trashed_asset(
+    state: State<'_, AppState>,
+    current_rel: Option<String>,
+    src: String,
+) -> Result<AssetTrashPayload, String> {
+    let root = active_root(&state)?;
+    let changed = vault::restore_trashed_asset(&root, current_rel.as_deref(), &src)?;
+    let tree = if changed {
+        Some(vault::build_tree(&root)?)
+    } else {
+        None
+    };
+    Ok(AssetTrashPayload { changed, tree })
 }
 
 #[tauri::command(async)]

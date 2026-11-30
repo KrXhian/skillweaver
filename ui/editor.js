@@ -103,6 +103,203 @@ const CODE_LANGUAGES = [
   "markdown",
 ];
 
+const CODE_LANG_ALIASES = {
+  js: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  ts: "typescript",
+  tsx: "typescript",
+  py: "python",
+  rs: "rust",
+  sh: "bash",
+  shell: "bash",
+  zsh: "bash",
+  ps1: "powershell",
+  pwsh: "powershell",
+  cs: "csharp",
+  "c#": "csharp",
+  "c++": "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  h: "c",
+  yml: "yaml",
+  md: "markdown",
+  dockerfile: "docker",
+  htm: "html",
+};
+
+function normalizeCodeLangAlias(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (!key) return "";
+  if (CODE_LANGUAGES.includes(key)) return key;
+  return CODE_LANG_ALIASES[key] || "";
+}
+
+function detectCodeLanguage(source) {
+  const raw = String(source || "").slice(0, 1500);
+  const trimmed = raw.trim();
+  if (trimmed.length < 6) return "";
+
+  if (/^(?:diff --git |@@ -\d+,\d+ \+\d+,\d+ @@|--- a\/|\+\+\+ b\/)/m.test(raw)) {
+    return "diff";
+  }
+
+  if (
+    /^\s*(?:FROM\s+[\w./:-]+(?:\s+AS\s+\w+)?\s*$|RUN\s+\S|CMD\s+\[|ENTRYPOINT\s+\[|WORKDIR\s+\/|COPY\s+\S+\s+\S+|EXPOSE\s+\d+)/m.test(
+      raw
+    )
+  ) {
+    return "docker";
+  }
+
+  if (
+    ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))) &&
+    trimmed.includes('"')
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") {
+        return "json";
+      }
+    } catch {
+      // Not valid JSON
+    }
+  }
+
+  if (
+    /^\s*<!DOCTYPE\s+html/i.test(trimmed) ||
+    /<(?:html|head|body|div|span|section|main|header|footer|button|input|script|style|table|form|ul|ol|li|h[1-6]|p|a)\b[^>]*>/i.test(
+      raw
+    )
+  ) {
+    return "html";
+  }
+
+  if (
+    /^\s*(?:SELECT\s+(?:\*|DISTINCT\b|[a-zA-Z_"`[]+\s*(?:,|\bFROM\b|\())|INSERT\s+INTO\s+\S+|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\s+\S+|CREATE\s+(?:TABLE|VIEW|INDEX|DATABASE|OR\s+REPLACE)\b|ALTER\s+TABLE\b|DROP\s+(?:TABLE|VIEW|INDEX|DATABASE)\b|WITH\s+[a-zA-Z_]\w*\s+AS\s*\()/im.test(
+      raw
+    )
+  ) {
+    return "sql";
+  }
+
+  if (
+    /\b(?:fn\s+[a-z_]\w*\s*\(|let\s+mut\s+\w+|impl(?:<[^>]+>)?\s+\w+|pub\s+(?:fn|struct|enum|mod|trait|use)\b|use\s+[a-z_]\w*::|#\[derive\(|println!\s*\(|eprintln!\s*\()/m.test(
+      raw
+    )
+  ) {
+    return "rust";
+  }
+
+  if (
+    /^\s*(?:def\s+[a-zA-Z_]\w*\s*\([^)]*\)\s*:|class\s+[a-zA-Z_]\w*(?:\([^)]*\))?\s*:|from\s+[a-zA-Z_][\w.]*\s+import\s+|if\s+__name__\s*==\s*['"]__main__['"]\s*:|elif\s+[^:]+:\s*$)/m.test(
+      raw
+    ) ||
+    (/^\s*import\s+[a-zA-Z_]\w*(?:\s+as\s+\w+)?\s*$/m.test(raw) && !raw.includes(";"))
+  ) {
+    return "python";
+  }
+
+  if (
+    /^\s*(?:package\s+[a-z_]\w*\s*$|func\s+(?:\([^)]+\)\s*)?[a-zA-Z_]\w*\s*\(|import\s+\(\s*$|fmt\.(?:Println|Printf|Sprintf)\()/m.test(
+      raw
+    ) ||
+    (/:=\s*\S+/.test(raw) && /\b(?:func|go|chan|defer)\b/.test(raw))
+  ) {
+    return "go";
+  }
+
+  if (
+    /^\s*(?:Get-|Set-|New-|Remove-|Write-Host\b|Write-Output\b|Select-String\b|ForEach-Object\b|\$[a-zA-Z_]\w*\s*=|\$(?:env|PSVersionTable):)/m.test(
+      raw
+    )
+  ) {
+    return "powershell";
+  }
+
+  if (
+    /^\s*(?:#!\/(?:usr\/bin\/env\s+)?(?:ba)?sh\b|(?:export|chmod|chown|mkdir|rm\s+-rf|grep|awk|sed|curl|git|npm|cargo|docker)\s+\S+)/m.test(
+      raw
+    )
+  ) {
+    return "bash";
+  }
+
+  if (
+    /^\s*(?:using\s+System(?:\.\w+)*;|namespace\s+[\w.]+\s*\{?|public\s+(?:class|interface|record|static\s+void\s+Main)\b|Console\.Write(?:Line)?\()/m.test(
+      raw
+    )
+  ) {
+    return "csharp";
+  }
+
+  if (
+    /^\s*(?:package\s+[\w.]+;|import\s+java\.|public\s+class\s+\w+|System\.out\.print(?:ln)?\(|public\s+static\s+void\s+main\s*\()/m.test(
+      raw
+    )
+  ) {
+    return "java";
+  }
+
+  if (
+    /^\s*#include\s*<(?:iostream|vector|string|map|unordered_map|memory|algorithm)>/m.test(raw) ||
+    /\bstd::(?:cout|cin|string|vector|unique_ptr|shared_ptr|move)\b/.test(raw)
+  ) {
+    return "cpp";
+  }
+
+  if (
+    /^\s*#include\s*<(?:stdio|stdlib|string|stdint|stdbool)\.h>/m.test(raw) ||
+    /\b(?:printf|malloc|calloc|sizeof)\s*\([^)]*\)\s*;/.test(raw)
+  ) {
+    return "c";
+  }
+
+  if (
+    /\b(?:interface\s+[A-Z]\w*\s*\{|type\s+[A-Z]\w*\s*=|:\s*(?:string|number|boolean|unknown|never|void|Record<|Promise<)\b|as\s+(?:const|string|number)\b)/.test(
+      raw
+    )
+  ) {
+    return "typescript";
+  }
+
+  if (
+    /\b(?:const|let|var)\s+[a-zA-Z_$][\w$]*\s*=/.test(raw) ||
+    /^\s*(?:import\s+.*?\s+from\s+['"]|export\s+(?:default\s+|async\s+)?(?:function|const|class)|function\s+[a-zA-Z_$][\w$]*\s*\(|async\s+function\b)/m.test(
+      raw
+    ) ||
+    /=>\s*\{|console\.(?:log|error|warn)\(/.test(raw)
+  ) {
+    return "javascript";
+  }
+
+  if (
+    /^\s*(?:@(?:media|keyframes|import|layer)\b|[.#]?[a-zA-Z_-][\w-]*(?:\s*,\s*[.#]?[a-zA-Z_-][\w-]*)*\s*\{[^}]*:[^{};]+;)/m.test(
+      raw
+    )
+  ) {
+    return "css";
+  }
+
+  if (
+    /^\s*\[[a-zA-Z0-9_.-]+\]\s*$/m.test(raw) &&
+    /^\s*[a-zA-Z0-9_-]+\s*=\s*(?:"[^"]*"|\d+|true|false|\[)/m.test(raw)
+  ) {
+    return "toml";
+  }
+
+  if (!raw.includes("{") && !raw.includes(";")) {
+    const yamlLines = raw.split(/\r?\n/).filter((line) => /^\s*(?:-\s+)?[a-zA-Z0-9_.-]+:\s*(?:\S.*)?$/.test(line));
+    if (yamlLines.length >= 2) {
+      return "yaml";
+    }
+  }
+
+  return "";
+}
+
 const SLASH_ITEMS = [
   { id: "paragraph", label: "Text", hint: "Plain text block" },
   { id: "h1", label: "Heading 1", hint: "# Collapsible header" },
@@ -544,6 +741,43 @@ function extractInlineMdBeforeAndAfterCaret(editableEl) {
   };
 }
 
+function isLocalAssetImageSrc(src) {
+  if (!src) return false;
+  const s = String(src).trim();
+  if (!s || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+  return true;
+}
+
+function collectLocalImageSrcs(blocks) {
+  const out = new Set();
+  for (const b of blocks || []) {
+    if (b?.type === "image" && isLocalAssetImageSrc(b.src)) {
+      out.add(String(b.src).trim());
+    }
+  }
+  return out;
+}
+
+function stripBlockTriggerPrefix(text, targetType) {
+  const s = String(text || "");
+  if (targetType === "heading") {
+    return s.replace(/^#{1,3}(?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "bullet_list") {
+    return s.replace(/^[-*+](?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "numbered_list") {
+    return s.replace(/^\d+\.(?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "todo") {
+    return s.replace(/^(?:[-*+][\u00A0 ]*\[[ xX]?\]|\[\])(?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "quote") {
+    return s.replace(/^>(?:[\u00A0 ]+|$)/, "");
+  }
+  return s;
+}
+
 /**
  * Block-based editor with collapsible headings, bold/inline-code, code blocks, and @@ links.
  */
@@ -585,6 +819,8 @@ export class BlockEditor {
       onAskAiSelection,
       onCopyBlockLink,
       onBlockSelectionChange,
+      onImagesRemoved,
+      onImagesRestored,
     }
   ) {
     this.containerEl = containerEl;
@@ -611,9 +847,13 @@ export class BlockEditor {
     this.onAskAiSelection = onAskAiSelection;
     this.onCopyBlockLink = onCopyBlockLink;
     this.onBlockSelectionChange = onBlockSelectionChange;
+    this.onImagesRemoved = onImagesRemoved;
+    this.onImagesRestored = onImagesRestored;
 
     this.blocks = [];
     this.docGen = 0;
+    this.isRendering = false;
+    this.autoDetectedCodeIds = new Set();
     this.collapsedIds = new Set();
     this.selectedBlockIds = new Set();
     this.lastSelectedBlockId = null;
@@ -982,6 +1222,10 @@ export class BlockEditor {
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
+    this.autoDetectedCodeIds = new Set();
+    for (const b of this.blocks) {
+      if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
+    }
     this.collapsedIds = new Set();
     this.selectedBlockIds.clear();
     this.lastSelectedBlockId = null;
@@ -1085,6 +1329,10 @@ export class BlockEditor {
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
+    this.autoDetectedCodeIds = new Set();
+    for (const b of this.blocks) {
+      if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
+    }
 
     this.collapsedIds = new Set();
     this.selectedBlockIds.clear();
@@ -1285,6 +1533,19 @@ export class BlockEditor {
     this.redoStack = [];
   }
 
+  notifyImageSrcDiff(beforeSrcs, afterSrcs) {
+    const removed = [];
+    for (const src of beforeSrcs) {
+      if (!afterSrcs.has(src)) removed.push(src);
+    }
+    const restored = [];
+    for (const src of afterSrcs) {
+      if (!beforeSrcs.has(src)) restored.push(src);
+    }
+    if (removed.length) this.onImagesRemoved?.(removed);
+    if (restored.length) this.onImagesRestored?.(restored);
+  }
+
   undo() {
     if (!this.undoStack.length) return false;
     this.syncAllEditableFromDom();
@@ -1293,8 +1554,15 @@ export class BlockEditor {
       collapsed: Array.from(this.collapsedIds),
     });
     const prev = this.undoStack.pop();
+    const hasImg =
+      this.blocks.some((b) => b.type === "image") ||
+      (prev.blocks || []).some((b) => b.type === "image");
+    const beforeSrcs = hasImg ? collectLocalImageSrcs(this.blocks) : null;
     this.blocks = cloneBlocks(prev.blocks);
     this.collapsedIds = new Set(prev.collapsed);
+    if (hasImg) {
+      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
+    }
     this.render();
     this.onDirty();
     this.onCollapseChange(this.getCollapsedIndices());
@@ -1309,8 +1577,15 @@ export class BlockEditor {
       collapsed: Array.from(this.collapsedIds),
     });
     const next = this.redoStack.pop();
+    const hasImg =
+      this.blocks.some((b) => b.type === "image") ||
+      (next.blocks || []).some((b) => b.type === "image");
+    const beforeSrcs = hasImg ? collectLocalImageSrcs(this.blocks) : null;
     this.blocks = cloneBlocks(next.blocks);
     this.collapsedIds = new Set(next.collapsed);
+    if (hasImg) {
+      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
+    }
     this.render();
     this.onDirty();
     this.onCollapseChange(this.getCollapsedIndices());
@@ -1422,24 +1697,29 @@ export class BlockEditor {
     const lookup = buildPageLookup(this.getPages());
     const { visible, hiddenCounts, depths } = this.computeVisibility();
 
-    this.containerEl.innerHTML = "";
-    this.containerEl.dataset.docGen = String(this.docGen);
-    const frag = document.createDocumentFragment();
-    let numberedSeq = 0;
+    this.isRendering = true;
+    try {
+      this.containerEl.innerHTML = "";
+      this.containerEl.dataset.docGen = String(this.docGen);
+      const frag = document.createDocumentFragment();
+      let numberedSeq = 0;
 
-    for (let i = 0; i < this.blocks.length; i++) {
-      const block = this.blocks[i];
-      if (block.type === "numbered_list") {
-        numberedSeq += 1;
-      } else {
-        numberedSeq = 0;
+      for (let i = 0; i < this.blocks.length; i++) {
+        const block = this.blocks[i];
+        if (block.type === "numbered_list") {
+          numberedSeq += 1;
+        } else {
+          numberedSeq = 0;
+        }
+        if (!visible[i]) continue;
+        const row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq);
+        frag.appendChild(row);
       }
-      if (!visible[i]) continue;
-      const row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq);
-      frag.appendChild(row);
-    }
 
-    this.containerEl.appendChild(frag);
+      this.containerEl.appendChild(frag);
+    } finally {
+      this.isRendering = false;
+    }
 
     if (focusBlockId) {
       this.focusBlock(focusBlockId, caretMode, charOffset);
@@ -1765,6 +2045,7 @@ export class BlockEditor {
     select.addEventListener("change", () => {
       const b = this.blocks.find((x) => x.id === block.id);
       if (!b) return;
+      this.autoDetectedCodeIds.add(block.id);
       this.pushUndoSnapshot();
       b.language = select.value === "text" ? "" : select.value;
       syncHighlight();
@@ -1815,7 +2096,30 @@ export class BlockEditor {
     syncHighlight();
 
     let typedSinceSnap = false;
-    ta.addEventListener("input", () => {
+    let detectTimer = null;
+    const tryDetectOnce = () => {
+      if (detectTimer) {
+        clearTimeout(detectTimer);
+        detectTimer = null;
+      }
+      if (!ta.isConnected || this.autoDetectedCodeIds.has(block.id)) return;
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b || (b.language && b.language !== "text")) {
+        this.autoDetectedCodeIds.add(block.id);
+        return;
+      }
+      if (ta.value.trim().length < 6) return;
+      const detected = detectCodeLanguage(ta.value);
+      if (detected) {
+        b.language = detected;
+        select.value = detected;
+        this.autoDetectedCodeIds.add(block.id);
+        syncHighlight();
+        this.onDirty();
+      }
+    };
+
+    ta.addEventListener("input", (e) => {
       if (!typedSinceSnap) {
         this.pushUndoSnapshot();
         typedSinceSnap = true;
@@ -1824,10 +2128,20 @@ export class BlockEditor {
       if (b) b.content = ta.value;
       syncHighlight();
       this.onDirty();
+
+      if (!this.autoDetectedCodeIds.has(block.id) && (!b?.language || b.language === "text")) {
+        if (e.inputType === "insertFromPaste" || ta.value.includes("\n")) {
+          tryDetectOnce();
+        } else {
+          if (detectTimer) clearTimeout(detectTimer);
+          detectTimer = setTimeout(tryDetectOnce, 220);
+        }
+      }
     });
 
     ta.addEventListener("blur", () => {
       typedSinceSnap = false;
+      tryDetectOnce();
     });
 
     ta.addEventListener("keydown", (e) => {
@@ -2994,12 +3308,12 @@ export class BlockEditor {
       undoArmed = true;
       cellEl.spellcheck = false;
       cellEl.setAttribute("spellcheck", "false");
+      if (this.isRendering || !cellEl.isConnected) return;
       const idx = this.blocks.findIndex((b) => b.id === blockId);
-      if (idx !== -1) {
-        const rawMd = domToInlineMarkdown(cellEl);
-        this.syncEditableElToBlock(cellEl, idx);
-        cellEl.innerHTML = inlineMarkdownToHtml(rawMd, buildPageLookup(this.getPages()));
-      }
+      if (idx === -1 || this.blocks[idx]?.type !== "table") return;
+      const rawMd = domToInlineMarkdown(cellEl);
+      this.syncEditableElToBlock(cellEl, idx);
+      cellEl.innerHTML = inlineMarkdownToHtml(rawMd, buildPageLookup(this.getPages()));
     });
 
     cellEl.addEventListener("keydown", (e) => {
@@ -3271,16 +3585,46 @@ export class BlockEditor {
           return;
         }
 
-        // Code block trigger: ``` or ```lang + space
-        const codeMatch = rawMd.match(/^```([a-zA-Z0-9_+-]*)[\u00A0 ]$/);
-        if (codeMatch) {
+        // Code block trigger: ``` immediately (empty or engulfing trailing text), or ```lang + space
+        if (rawMd.startsWith("```")) {
+          const afterFence = rawMd.slice(3);
+          const langSpaceMatch = afterFence.match(/^([a-zA-Z0-9_+-]+)[\u00A0 ]$/);
+          const explicitLang = langSpaceMatch ? normalizeCodeLangAlias(langSpaceMatch[1]) : "";
+          if (afterFence === "") {
+            this.blocks[idx] = {
+              id: block.id,
+              type: "code",
+              language: "",
+              content: "",
+            };
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
+          if (explicitLang) {
+            this.autoDetectedCodeIds.add(block.id);
+            this.blocks[idx] = {
+              id: block.id,
+              type: "code",
+              language: explicitLang,
+              content: "",
+            };
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
+          const engulfed = afterFence.replace(/^[\u00A0 ]/, "");
+          const detected = detectCodeLanguage(engulfed);
+          if (detected) {
+            this.autoDetectedCodeIds.add(block.id);
+          }
           this.blocks[idx] = {
             id: block.id,
             type: "code",
-            language: codeMatch[1] || "",
-            content: "",
+            language: detected,
+            content: engulfed,
           };
-          this.render(block.id, "start");
+          this.render(block.id, engulfed ? "end" : "start");
           this.onDirty();
           return;
         }
@@ -3378,12 +3722,16 @@ export class BlockEditor {
       undoArmed = true;
       editable.spellcheck = false;
       editable.setAttribute("spellcheck", "false");
+      if (this.isRendering || !editable.isConnected) return;
       const idx = this.blocks.findIndex((b) => b.id === blockId);
-      if (idx !== -1) {
-        const rawMd = domToInlineMarkdown(editable);
-        this.blocks[idx].content = rawMd;
-        editable.innerHTML = inlineMarkdownToHtml(rawMd, buildPageLookup(this.getPages()));
+      if (idx === -1) return;
+      const cur = this.blocks[idx];
+      if (!cur || cur.type === "code" || cur.type === "divider" || cur.type === "table" || cur.type === "image") {
+        return;
       }
+      const rawMd = domToInlineMarkdown(editable);
+      cur.content = rawMd;
+      editable.innerHTML = inlineMarkdownToHtml(rawMd, buildPageLookup(this.getPages()));
     });
 
     editable.addEventListener("keydown", (e) => {
@@ -3458,7 +3806,7 @@ export class BlockEditor {
 
         // ``` or ```lang + Enter -> Code block, --- -> Divider, or Markdown table autogeneration
         if (block.type === "paragraph") {
-          const codeEnter = currentMd.match(/^```([a-zA-Z0-9_+-]*)$/);
+          const codeEnter = currentMd.trim().match(/^```([a-zA-Z0-9_+-]*)$/);
           if (codeEnter) {
             this.pushUndoSnapshot();
             this.blocks[idx] = {
@@ -4581,11 +4929,17 @@ export class BlockEditor {
     const sortedRemove = Array.from(removeIdxSet).sort((a, b) => a - b);
     const firstRemoved = sortedRemove[0];
 
+    let anyImage = false;
     for (const idx of sortedRemove) {
+      if (this.blocks[idx]?.type === "image") anyImage = true;
       this.collapsedIds.delete(this.blocks[idx].id);
     }
 
+    const beforeSrcs = anyImage ? collectLocalImageSrcs(this.blocks) : null;
     this.blocks = this.blocks.filter((_, idx) => !removeIdxSet.has(idx));
+    if (anyImage) {
+      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
+    }
     this.selectedBlockIds.clear();
     this.lastSelectedBlockId = null;
 
@@ -5303,6 +5657,7 @@ export class BlockEditor {
   }
 
   turnBlockInto(idx, type, level = 1) {
+    this.syncAllEditableFromDom();
     const old = this.blocks[idx];
     if (!old) return;
     this.pushUndoSnapshot();
@@ -5310,8 +5665,10 @@ export class BlockEditor {
     const styleBase = {};
     if (isValidColorName(old.color)) styleBase.color = old.color;
     if (isValidColorName(old.bg)) styleBase.bg = old.bg;
-    const fallbackText =
+    const rawFallback =
       old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
+    const fallbackText =
+      old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
     if (type === "paragraph") {
       this.blocks[idx] = { id: old.id, ...styleBase, type: "paragraph", content: fallbackText };
     } else if (type === "heading") {
@@ -5329,12 +5686,21 @@ export class BlockEditor {
     } else if (type === "divider") {
       this.blocks[idx] = { id: old.id, ...styleBase, type: "divider" };
     } else if (type === "code") {
+      let codeLang = old.language || "";
+      let codeContent = fallbackText;
+      if (old.type === "paragraph") {
+        const fenceMatch = rawFallback.trim().match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+        if (fenceMatch) {
+          if (!codeLang && fenceMatch[1]) codeLang = fenceMatch[1];
+          codeContent = "";
+        }
+      }
       this.blocks[idx] = {
         id: old.id,
         ...styleBase,
         type: "code",
-        language: old.language || "",
-        content: fallbackText,
+        language: codeLang,
+        content: codeContent,
       };
     } else if (type === "table") {
       if (old.type === "table") {
@@ -5373,12 +5739,20 @@ export class BlockEditor {
   deleteBlock(idx) {
     this.pushUndoSnapshot();
     const removed = this.blocks[idx];
+    const trackImage = Boolean(removed?.type === "image" && isLocalAssetImageSrc(removed.src));
+    const beforeSrcs = trackImage ? collectLocalImageSrcs(this.blocks) : null;
     if (removed) this.collapsedIds.delete(removed.id);
     if (this.blocks.length === 1) {
       this.blocks[0] = { id: genBlockId(), type: "paragraph", content: "" };
+      if (trackImage) {
+        this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
+      }
       this.render(this.blocks[0].id, "start");
     } else {
       this.blocks.splice(idx, 1);
+      if (trackImage) {
+        this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
+      }
       const focusIdx = Math.max(0, idx - 1);
       this.render(this.blocks[focusIdx].id, "end");
     }

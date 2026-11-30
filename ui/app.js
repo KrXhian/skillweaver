@@ -94,6 +94,12 @@ const el = {
   statusChars: document.getElementById("status-chars"),
   statusTokens: document.getElementById("status-tokens"),
   statusReadtime: document.getElementById("status-readtime"),
+  assetPreviewModal: document.getElementById("asset-preview-modal"),
+  assetPreviewTitle: document.getElementById("asset-preview-title"),
+  assetPreviewImg: document.getElementById("asset-preview-img"),
+  assetPreviewCopy: document.getElementById("asset-preview-copy"),
+  assetPreviewClose: document.getElementById("asset-preview-close"),
+  assetPreviewDone: document.getElementById("asset-preview-done"),
   toast: document.getElementById("toast"),
 };
 
@@ -142,6 +148,75 @@ const imageCache = new Map();
 function imageCacheKey(src) {
   return `${state.currentFile || ""}::${src}`;
 }
+
+let assetOpQueue = Promise.resolve();
+function enqueueAssetOp(fn) {
+  const run = assetOpQueue.then(fn, fn);
+  assetOpQueue = run.catch(() => {});
+  return run;
+}
+
+const IMAGE_ASSET_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+let activePreviewRelPath = null;
+
+function computeRelativeAssetRef(assetRelPath, fromNoteRel) {
+  const cleanAsset = String(assetRelPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!fromNoteRel) return cleanAsset;
+  const cleanFrom = String(fromNoteRel).replace(/\\/g, "/").replace(/^\/+/, "");
+  const depth = Math.max(0, cleanFrom.split("/").length - 1);
+  return depth === 0 ? cleanAsset : `${"../".repeat(depth)}${cleanAsset}`;
+}
+
+async function copyAssetMarkdown(relPath) {
+  const mdSrc = computeRelativeAssetRef(relPath, state.currentFile);
+  const mdSnippet = `![](${mdSrc})`;
+  try {
+    await navigator.clipboard.writeText(mdSnippet);
+    showToast(`Copied ${mdSnippet}`);
+  } catch {
+    showToast(mdSnippet);
+  }
+}
+
+function closeAssetPreview() {
+  if (!el.assetPreviewModal) return;
+  el.assetPreviewModal.hidden = true;
+  el.assetPreviewImg?.removeAttribute("src");
+  activePreviewRelPath = null;
+}
+
+async function openAssetPreview(relPath) {
+  if (!relPath || !el.assetPreviewModal) return;
+  try {
+    const cacheKey = `::${relPath}`;
+    let dataUrl = imageCache.get(cacheKey);
+    if (!dataUrl) {
+      await assetOpQueue;
+      dataUrl = await invoke("read_image_data_url", {
+        currentRel: null,
+        src: relPath,
+      });
+      imageCache.set(cacheKey, dataUrl);
+    }
+    activePreviewRelPath = relPath;
+    el.assetPreviewTitle.textContent = relPath;
+    el.assetPreviewImg.src = dataUrl;
+    el.assetPreviewImg.alt = relPath;
+    el.assetPreviewModal.hidden = false;
+    el.assetPreviewDone?.focus();
+  } catch (err) {
+    showToast(`Failed to preview image: ${err}`, true);
+  }
+}
+
+el.assetPreviewClose?.addEventListener("click", closeAssetPreview);
+el.assetPreviewDone?.addEventListener("click", closeAssetPreview);
+el.assetPreviewModal?.addEventListener("mousedown", (e) => {
+  if (e.target === el.assetPreviewModal) closeAssetPreview();
+});
+el.assetPreviewCopy?.addEventListener("click", () => {
+  if (activePreviewRelPath) copyAssetMarkdown(activePreviewRelPath);
+});
 
 function isGraphOpen() {
   return state.graphDisplayMode === "side" || state.graphDisplayMode === "fullscreen";
@@ -296,6 +371,8 @@ const sidebar = new SidebarController(
   },
   {
     onOpenFile: (relPath) => openNote(relPath),
+    onOpenAsset: (relPath) => openAssetPreview(relPath),
+    onCopyAssetMarkdown: (relPath) => copyAssetMarkdown(relPath),
     onOpenFolder: (relDir) => openFolderView(relDir),
     onNewNote: (folderRel) => promptCreateNote(folderRel),
     onNewFolder: (folderRel) => promptCreateFolder(folderRel),
@@ -391,6 +468,10 @@ const editor = new BlockEditor(
           dataUrl,
         });
         imageCache.set(imageCacheKey(res.src), res.data_url);
+        if (Array.isArray(res.tree) && state.vault) {
+          state.vault.tree = res.tree;
+          sidebar.setTree(res.tree, state.currentFile);
+        }
         return res.src;
       } catch (err) {
         showToast(`Failed to paste image: ${err}`, true);
@@ -411,6 +492,7 @@ const editor = new BlockEditor(
       if (imageCache.has(key)) {
         return imageCache.get(key);
       }
+      await assetOpQueue;
       const dataUrl = await invoke("read_image_data_url", {
         currentRel: state.currentFile,
         src,
@@ -429,6 +511,48 @@ const editor = new BlockEditor(
         return src;
       }
       return imageCache.get(imageCacheKey(src)) || "";
+    },
+    onImagesRemoved: (srcs) => {
+      const noteRel = state.currentFile;
+      if (!state.vault || !srcs?.length) return;
+      enqueueAssetOp(async () => {
+        let latestTree = null;
+        for (const src of srcs) {
+          try {
+            const res = await invoke("trash_unused_asset", { currentRel: noteRel, src });
+            if (res?.changed && Array.isArray(res.tree)) {
+              latestTree = res.tree;
+            }
+          } catch {
+            // Ignore missing or external assets
+          }
+        }
+        if (latestTree && state.vault) {
+          state.vault.tree = latestTree;
+          sidebar.setTree(latestTree, state.currentFile);
+        }
+      });
+    },
+    onImagesRestored: (srcs) => {
+      const noteRel = state.currentFile;
+      if (!state.vault || !srcs?.length) return;
+      enqueueAssetOp(async () => {
+        let latestTree = null;
+        for (const src of srcs) {
+          try {
+            const res = await invoke("restore_trashed_asset", { currentRel: noteRel, src });
+            if (res?.changed && Array.isArray(res.tree)) {
+              latestTree = res.tree;
+            }
+          } catch {
+            // Ignore restore miss
+          }
+        }
+        if (latestTree && state.vault) {
+          state.vault.tree = latestTree;
+          sidebar.setTree(latestTree, state.currentFile);
+        }
+      });
     },
     onAskAiBlock: (block) => aiPanel.attachBlock(block),
     onAskAiBlocks: (blocks) => aiPanel.focusOnHighlightedBlocks(blocks),
@@ -1798,20 +1922,23 @@ async function promptRenameEntry(node) {
     return;
   }
   const isDir = node.is_dir;
+  const isAsset = !isDir && IMAGE_ASSET_EXT_RE.test(node.rel_path);
   const normalizedRel = node.rel_path.replace(/\\/g, "/");
   const lastSlash = normalizedRel.lastIndexOf("/");
   const parentDir = lastSlash >= 0 ? normalizedRel.slice(0, lastSlash) : "";
   const baseSegment = lastSlash >= 0 ? normalizedRel.slice(lastSlash + 1) : normalizedRel;
-  const currentName = isDir ? baseSegment : baseSegment.replace(/\.md$/i, "");
+  const currentName = isDir || isAsset ? baseSegment : baseSegment.replace(/\.md$/i, "");
   const input = await modal.prompt({
-    title: isDir ? "Rename Folder" : "Rename Note",
-    description: "Links across other markdown files update automatically.",
+    title: isDir ? "Rename Folder" : isAsset ? "Rename Asset" : "Rename Note",
+    description: isAsset
+      ? "Updates the filename on disk inside assets/."
+      : "Links across other markdown files update automatically.",
     defaultValue: currentName,
     confirmLabel: "Rename",
   });
   const trimmed = (input || "").trim();
   if (!trimmed) return;
-  const nextName = isDir ? trimmed : trimmed.replace(/\.md$/i, "").trim();
+  const nextName = isDir || isAsset ? trimmed : trimmed.replace(/\.md$/i, "").trim();
   if (!nextName || nextName === currentName) return;
   if (/[\\/]/.test(nextName)) {
     showToast("Name cannot contain / or \\. Drag in the sidebar to move between folders", true);
@@ -1844,6 +1971,17 @@ async function promptRenameEntry(node) {
       sidebar.setActiveFolder(state.currentFolderView);
     }
 
+    if (isAsset) {
+      for (const k of Array.from(imageCache.keys())) {
+        if (k.endsWith(`/${node.name}`) || k.endsWith(`::${node.rel_path}`)) {
+          imageCache.delete(k);
+        }
+      }
+      if (activePreviewRelPath === node.rel_path) {
+        closeAssetPreview();
+      }
+    }
+
     const wasCurrent = state.currentFile === node.rel_path;
     const childPrefix = isDir ? `${normalizedRel}/` : null;
     const renamedActiveChild =
@@ -1855,7 +1993,7 @@ async function promptRenameEntry(node) {
       await openNote(res.new_rel);
     } else if (renamedActiveChild) {
       await openNote(renamedActiveChild);
-    } else if (state.currentFile) {
+    } else if (!isAsset && state.currentFile) {
       await openNote(state.currentFile);
     }
   } catch (err) {
@@ -1932,8 +2070,9 @@ async function handleMoveEntry(node, targetFolder) {
 }
 
 async function promptDeleteEntry(node) {
+  const isAsset = !node.is_dir && IMAGE_ASSET_EXT_RE.test(node.rel_path);
   const confirmed = await modal.confirm({
-    title: `Delete ${node.is_dir ? "Folder" : "Note"}?`,
+    title: `Delete ${node.is_dir ? "Folder" : isAsset ? "Asset" : "Note"}?`,
     description: `This permanently deletes "${node.rel_path}" from disk.`,
     confirmLabel: "Delete",
     danger: true,
@@ -1942,6 +2081,19 @@ async function promptDeleteEntry(node) {
 
   try {
     const snap = await invoke("delete_entry", { relPath: node.rel_path });
+    if (isAsset) {
+      for (const k of Array.from(imageCache.keys())) {
+        if (k.endsWith(`/${node.name}`) || k.endsWith(`::${node.rel_path}`)) {
+          imageCache.delete(k);
+        }
+      }
+      if (activePreviewRelPath === node.rel_path) {
+        closeAssetPreview();
+      }
+    } else if (node.is_dir && node.name.toLowerCase() === "assets") {
+      imageCache.clear();
+      closeAssetPreview();
+    }
     const deletingCurrent =
       state.currentFile === node.rel_path ||
       (node.is_dir && state.currentFile?.startsWith(`${node.rel_path}/`));
@@ -2276,7 +2428,13 @@ document.addEventListener("keydown", (e) => {
     !isTypingField &&
     editor.hasBlockSelection()
   ) {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && el.assetPreviewModal && !el.assetPreviewModal.hidden) {
+    e.preventDefault();
+    closeAssetPreview();
+    return;
+  }
+
+  if (e.key === "Escape") {
       e.preventDefault();
       editor.clearBlockSelection();
       return;
