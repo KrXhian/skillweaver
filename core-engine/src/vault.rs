@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -227,7 +228,8 @@ pub fn normalize_rel_path(rel: &str) -> Result<String, String> {
     Ok(clean_parts.join("/"))
 }
 
-/// Resolves a vault-relative path safely inside `root`, verifying canonical ancestry.
+/// Resolves a vault-relative path safely inside `root`, verifying canonical ancestry
+/// and rejecting symlinks, NTFS junctions, and dangling reparse points that escape `root`.
 pub fn resolve_vault_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let normalized = normalize_rel_path(rel)?;
     let canon_root = fs::canonicalize(root)
@@ -236,6 +238,16 @@ pub fn resolve_vault_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut candidate = canon_root.clone();
     for seg in normalized.split('/') {
         candidate.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                let canon_step = fs::canonicalize(&candidate).map_err(|_| {
+                    "Access denied: dangling symlink or invalid reparse point".to_string()
+                })?;
+                if !canon_step.starts_with(&canon_root) {
+                    return Err("Access denied: symlink escapes vault root".to_string());
+                }
+            }
+        }
     }
 
     if candidate.exists() {
@@ -261,6 +273,64 @@ pub fn resolve_vault_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     }
 
     Ok(candidate)
+}
+
+/// Resolves `rel` inside `root` and returns the canonical vault-relative path (`/`-separated).
+pub fn canonical_rel_path(root: &Path, rel: &str) -> Result<String, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let resolved = resolve_vault_path(&canon_root, rel)?;
+    let stripped = resolved
+        .strip_prefix(&canon_root)
+        .map_err(|_| "Access denied: path escapes vault root".to_string())?;
+    let rel_str = stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_str.is_empty() {
+        return Err("Access denied: path refers to vault root".to_string());
+    }
+    Ok(rel_str)
+}
+
+#[cfg(windows)]
+mod win_handle {
+    use std::ffi::{c_void, OsString};
+    use std::fs::File;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
+
+    const VOLUME_NAME_DOS: u32 = 0x0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    pub fn final_path_of_file(file: &File) -> std::io::Result<PathBuf> {
+        let handle = file.as_raw_handle();
+        // SAFETY: Passing a null buffer with length 0 queries the required UTF-16 buffer length.
+        let needed =
+            unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = vec![0u16; needed as usize];
+        // SAFETY: `buf` is allocated with `needed` UTF-16 code units as returned above.
+        let written =
+            unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), needed, VOLUME_NAME_DOS) };
+        if written == 0 || written as usize >= buf.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+    }
 }
 
 fn build_tree_dir(
@@ -676,18 +746,43 @@ pub fn snapshot_vault(root: &Path, remembered_file: Option<&str>) -> Result<Vaul
 }
 
 pub fn read_note(root: &Path, rel_path: &str) -> crate::error::Result<String> {
-    let full = resolve_vault_path(root, rel_path).map_err(crate::error::Error::InvalidPath)?;
-    if !full.is_file() {
-        if full.exists() {
-            return Err(crate::error::Error::InvalidPath(format!(
-                "Path is not a file: {rel_path}"
-            )));
-        }
-        return Err(crate::error::Error::NotFound(format!(
-            "Note does not exist: {rel_path}"
+    let canon_root = fs::canonicalize(root).map_err(crate::error::Error::from)?;
+    let full =
+        resolve_vault_path(&canon_root, rel_path).map_err(crate::error::Error::InvalidPath)?;
+    if full.is_dir() {
+        return Err(crate::error::Error::InvalidPath(format!(
+            "Path is not a file: {rel_path}"
         )));
     }
-    fs::read_to_string(&full).map_err(crate::error::Error::from)
+    let mut file = match fs::File::open(&full) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(crate::error::Error::NotFound(format!(
+                "Note does not exist: {rel_path}"
+            )));
+        }
+        Err(err) => return Err(crate::error::Error::from(err)),
+    };
+    let meta = file.metadata().map_err(crate::error::Error::from)?;
+    if !meta.is_file() {
+        return Err(crate::error::Error::InvalidPath(format!(
+            "Path is not a file: {rel_path}"
+        )));
+    }
+    #[cfg(windows)]
+    {
+        let final_path =
+            win_handle::final_path_of_file(&file).map_err(crate::error::Error::from)?;
+        if !final_path.starts_with(&canon_root) {
+            return Err(crate::error::Error::InvalidPath(
+                "Access denied: file handle escapes vault root".to_string(),
+            ));
+        }
+    }
+    let mut out = String::new();
+    file.read_to_string(&mut out)
+        .map_err(crate::error::Error::from)?;
+    Ok(out)
 }
 
 /// Computes a fast deterministic 64-bit FNV-1a hex hash of file contents.
@@ -721,9 +816,22 @@ pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
     if full.exists() {
         return Err(format!("Note already exists: {normalized}"));
     }
-    crate::fs_util::write_atomic(&full, b"")
-        .map_err(|e| format!("Failed to create {normalized}: {e}"))?;
-    Ok(normalized)
+    if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent folder for {normalized}: {e}"))?;
+    }
+    let rechecked = resolve_vault_path(root, &normalized)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&rechecked)
+    {
+        Ok(_) => Ok(normalized),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("Note already exists: {normalized}"))
+        }
+        Err(err) => Err(format!("Failed to create {normalized}: {err}")),
+    }
 }
 
 pub fn create_folder(root: &Path, rel_path: &str) -> Result<String, String> {
@@ -1751,7 +1859,12 @@ pub fn resolve_block_reference(
 
     let target_rel = if page_part.is_empty() {
         match current_rel.and_then(|r| normalize_rel_path(r).ok()) {
-            Some(rel) => rel,
+            Some(rel) => {
+                if rel.split('/').any(is_ignored_name) || !is_markdown_file(Path::new(&rel)) {
+                    return Err(format!("Access denied for protected path: {rel}"));
+                }
+                rel
+            }
             None => return Ok(None),
         }
     } else {
@@ -2714,5 +2827,44 @@ mod tests {
         assert!(root.join(".skillweaver").join("frontmatter.yml").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_vault_path_rejects_external_junctions_and_create_note_refuses_overwrite() {
+        let root = temp_vault("adv_vault");
+        let outside = temp_vault("adv_vault_out");
+
+        create_note(&root, "keep").unwrap();
+        write_note(&root, "keep.md", "Original content").unwrap();
+        assert!(create_note(&root, "keep").is_err());
+        assert_eq!(read_note(&root, "keep.md").unwrap(), "Original content");
+
+        fs::write(outside.join("secret.md"), "Outside secret").unwrap();
+
+        #[cfg(windows)]
+        {
+            let junc_out = root.join("junc_out");
+            let junc_ok = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junc_out.to_str().unwrap(),
+                    outside.to_str().unwrap(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+            if junc_ok {
+                assert!(resolve_vault_path(&root, "junc_out/secret.md").is_err());
+                assert!(resolve_vault_path(&root, "junc_out/nonexistent/new.md").is_err());
+                assert!(read_note(&root, "junc_out/secret.md").is_err());
+                let _ = fs::remove_dir(&junc_out);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

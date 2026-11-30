@@ -7,10 +7,11 @@ Skillweaver is a local-first desktop application that handles sensitive artifact
 ## 1. BYOK API Key Storage (Windows DPAPI)
 
 - **At-rest encryption**: API keys for all provider profiles are stored in `%USERPROFILE%\.skillweaver\ai.prefs` and encrypted individually at rest using Win32 Data Protection API (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`, implemented in [`core-engine/src/ai/prefs.rs`](core-engine/src/ai/prefs.rs)). Legacy plaintext keys are automatically migrated to `dpapi:` entries on load.
-- **Memory & log hygiene**: `Debug` implementations on `AiPrefs`, `AiProviderProfile`, and `AiListModelsRequest` mask non-empty API keys as `[REDACTED]`, and preferences are written via atomic temp-file swap (`write_atomic` in [`core-engine/src/fs_util.rs`](core-engine/src/fs_util.rs)).
+- **Memory & log hygiene**: `Debug` implementations on `AiPrefs`, `AiProviderProfile`, and `AiListModelsRequest` mask non-empty API keys as `[REDACTED]`, error strings returned from HTTP/SSE clients scrub active API keys and URL credentials/query parameters (`sanitize_error_text` in [`core-engine/src/ai/http.rs`](core-engine/src/ai/http.rs)), and preferences are written via atomic temp-file swap (`write_atomic` in [`core-engine/src/fs_util.rs`](core-engine/src/fs_util.rs)).
 - **Threat-model boundary**:
   - Windows DPAPI protects stored keys against offline disk inspection and other local OS user accounts on the same machine.
   - Like standard desktop apps (browsers, editors, credential stores), DPAPI does **not** protect secrets against malicious code already running under your own active Windows user session.
+  - Chat transcripts (prompts and AI replies) are stored locally as plaintext JSON under `%USERPROFILE%\.skillweaver\chats\` so session history persists across restarts.
   - Note: To support the Settings visibility ("Eye") toggle in the desktop UI, `get_ai_prefs` currently returns decrypted profile fields to the local Tauri WebView2 frontend (`commands.rs`).
 
 ---
@@ -27,11 +28,12 @@ Skillweaver is a local-first desktop application that handles sensitive artifact
 
 Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio JSON-RPC 2.0 server ([`core-engine/src/mcp.rs`](core-engine/src/mcp.rs)). Every path passed to MCP tools passes through `normalize_rel_path` and `validate_mcp_rel_path`:
 
-- **Traversal & prefix rejection**: Rejects `..`, drive letters, UNC paths, and null bytes.
-- **Protected directory & dotfile exclusion**: Blocks all dot-prefixed files and folders (`.git`, `.env`, `.skillweaver`, `.hidden.md`) as well as `node_modules` and `target`.
+- **Traversal & symlink/junction rejection**: Rejects `..`, drive letters, UNC paths, null bytes, dangling symlinks, and symbolic links or NTFS directory junctions (both escaping the vault root and intra-vault links into protected folders), and verifies opened file handles via `GetFinalPathNameByHandleW` on Windows.
+- **Protected directory & dotfile exclusion**: Blocks all dot-prefixed files and folders (`.git`, `.env`, `.skillweaver`, `.hidden.md`) as well as `node_modules` and `target` across all MCP tools including `read_note`, `resolve_block`, `create_note`, and `append_to_note`.
 - **Markdown-only scope**: Restricts MCP reads and writes strictly to `.md` files (note titles resolve only to indexed Markdown notes).
-- **Limited write surface**: `create_note` refuses to overwrite existing files, and the MCP server exposes **no delete, rename, or full-file overwrite tools**.
+- **Atomic create & limited write surface**: `create_note` uses OS-level `create_new(true)` (`CREATE_NEW`) to prevent concurrent overwrite races, and the MCP server exposes **no delete, rename, or full-file overwrite tools**.
 - **Read-only mode (`--read-only`)**: Pass `--read-only` (e.g., `skillweaver.exe --mcp --read-only "C:\path\to\vault"`) to omit `create_note` and `append_to_note` from `tools/list` and enforce server-side rejection on write calls.
+- **Prompt-injection boundary**: Untrusted third-party Markdown served via `--mcp` is returned verbatim to the connected client agent; use `--read-only` when inspecting untrusted vaults and keep approval gates enabled in your client agent. Built-in Skillweaver AI wraps context data cleanly and requires explicit user clicks before applying `skillweaver-edits` or `skillweaver-skill` proposals.
 
 > **Recommendation**: Keep your vault tracked in Git (or backed up) before giving external agents write access via `--mcp`.
 
@@ -39,7 +41,7 @@ Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio 
 
 ## 4. Release Build Verification
 
-Portable Windows x64 and ARM64 executables (`skillweaver-windows-x64.exe` and `skillweaver-windows-arm64.exe`) attached to [GitHub Releases](https://github.com/KrXhian/skillweaver/releases) are compiled directly on GitHub Actions runners ([`.github/workflows/release.yml`](.github/workflows/release.yml)), never manually uploaded, and include:
+Portable Windows x64 and ARM64 executables (`skillweaver-windows-x64.exe` and `skillweaver-windows-arm64.exe`) attached to [GitHub Releases](https://github.com/KrXhian/skillweaver/releases) are compiled directly on GitHub Actions runners with `cargo build --release --locked` ([`.github/workflows/release.yml`](.github/workflows/release.yml)), never manually uploaded, and include:
 
 1. **SHA-256 checksums** (`SHA256SUMS.txt`) generated during the CI build jobs.
 2. **GitHub Build Provenance Attestations** (`actions/attest-build-provenance`), verifiable locally with the GitHub CLI:
