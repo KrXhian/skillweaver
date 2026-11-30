@@ -76,6 +76,8 @@ pub fn run() {
             commands::save_ui_prefs,
             commands::set_window_zoom,
             commands::save_pasted_image,
+            commands::trash_unused_asset,
+            commands::restore_trashed_asset,
             commands::read_image_data_url,
             commands::terminal_start,
             commands::terminal_run,
@@ -107,6 +109,16 @@ pub fn run() {
             commands::delete_folder_template,
             commands::create_note_from_template,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Skillweaver");
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                commands::purge_active_vault_trash(window.app_handle());
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while running Skillweaver")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                commands::purge_active_vault_trash(app_handle);
+            }
+        });
 }

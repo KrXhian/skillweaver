@@ -14,6 +14,19 @@
 
 import { escapeHtml } from "./inline.js";
 
+const IMAGE_ASSET_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+
+function isImageRelPath(relPath) {
+  return IMAGE_ASSET_RE.test(String(relPath || ""));
+}
+
+function isAssetsDir(node) {
+  if (!node?.is_dir) return false;
+  return String(node.rel_path || "")
+    .split("/")
+    .some((s) => s.toLowerCase() === "assets");
+}
+
 /**
  * Custom lightweight modal dialog (replaces native prompt/confirm in WebView2).
  */
@@ -112,6 +125,8 @@ export class SidebarController {
     { treeEl, contextMenuEl, sidebarEl, resizerEl, vaultHeaderEl },
     {
       onOpenFile,
+      onOpenAsset,
+      onCopyAssetMarkdown,
       onOpenFolder,
       onNewNote,
       onNewFolder,
@@ -128,6 +143,8 @@ export class SidebarController {
     this.vaultHeaderEl = vaultHeaderEl;
 
     this.onOpenFile = onOpenFile;
+    this.onOpenAsset = onOpenAsset;
+    this.onCopyAssetMarkdown = onCopyAssetMarkdown;
     this.onOpenFolder = onOpenFolder;
     this.onNewNote = onNewNote;
     this.onNewFolder = onNewFolder;
@@ -241,13 +258,22 @@ export class SidebarController {
 
   openContextMenu(x, y, node) {
     const items = [];
-    if (node.is_dir) {
+    const isImage = !node.is_dir && isImageRelPath(node.rel_path);
+    const inAssets = isAssetsDir(node);
+    if (node.is_dir && !inAssets) {
       items.push({
         label: "Open Folder View",
         action: () => this.onOpenFolder?.(node.rel_path),
       });
       items.push({ label: "New Note Here", action: () => this.onNewNote(node.rel_path) });
       items.push({ label: "New Subfolder", action: () => this.onNewFolder(node.rel_path) });
+      items.push({ divider: true });
+    } else if (isImage) {
+      items.push({ label: "Preview Image", action: () => this.onOpenAsset?.(node.rel_path) });
+      items.push({
+        label: "Copy Markdown Link",
+        action: () => this.onCopyAssetMarkdown?.(node.rel_path),
+      });
       items.push({ divider: true });
     }
     items.push({ label: "Rename", action: () => this.onRename(node) });
@@ -292,6 +318,8 @@ export class SidebarController {
   renderNodes(nodes, depth, container) {
     for (const node of nodes) {
       const row = document.createElement("div");
+      const isImage = !node.is_dir && isImageRelPath(node.rel_path);
+      const inAssets = isAssetsDir(node);
       const isActive = node.is_dir
         ? this.activeFolder === node.rel_path
         : this.activeFile === node.rel_path;
@@ -321,19 +349,21 @@ export class SidebarController {
 
         const icon = document.createElement("span");
         icon.className = "tree-icon";
-        icon.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3.5 2h6l3 3v9h-9z"/><path d="M9.5 2v3h3"/></svg>`;
+        icon.innerHTML = isImage
+          ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.5" cy="6" r="1.1"/><path d="M2.5 11.5l3.2-3.2 2.4 2.3 2.1-2.1 3.3 3"/></svg>`
+          : `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3.5 2h6l3 3v9h-9z"/><path d="M9.5 2v3h3"/></svg>`;
         row.appendChild(icon);
       }
 
       const label = document.createElement("span");
       label.className = "tree-label";
-      label.textContent = node.is_dir ? node.name : node.name.replace(/\.md$/i, "");
+      label.textContent = node.is_dir || isImage ? node.name : node.name.replace(/\.md$/i, "");
       row.appendChild(label);
 
       const actions = document.createElement("div");
       actions.className = "tree-row-actions";
 
-      if (node.is_dir) {
+      if (node.is_dir && !inAssets) {
         const addBtn = document.createElement("button");
         addBtn.className = "tree-mini-btn";
         addBtn.title = "New Note in Folder";
@@ -359,7 +389,7 @@ export class SidebarController {
       row.appendChild(actions);
 
       row.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0 || e.target.closest(".tree-mini-btn")) return;
+        if (e.button !== 0 || isImage || e.target.closest(".tree-mini-btn")) return;
         this.cleanupTreeDrag();
         this.treeDrag = {
           node,
@@ -380,7 +410,7 @@ export class SidebarController {
           return;
         }
         if (node.is_dir) {
-          if (e.target.closest(".tree-chevron") || !this.onOpenFolder) {
+          if (inAssets || e.target.closest(".tree-chevron") || !this.onOpenFolder) {
             if (this.expandedDirs.has(node.rel_path)) {
               this.expandedDirs.delete(node.rel_path);
             } else {
@@ -391,6 +421,8 @@ export class SidebarController {
             this.expandedDirs.add(node.rel_path);
             this.onOpenFolder(node.rel_path);
           }
+        } else if (isImage) {
+          this.onOpenAsset?.(node.rel_path);
         } else {
           this.onOpenFile(node.rel_path);
         }

@@ -52,12 +52,14 @@ pub struct BacklinkEntry {
 }
 
 /// Vault-wide search hit returned for AI context retrieval.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VaultSearchHit {
     pub rel_path: String,
     pub title: String,
     pub score: u32,
     pub excerpt: String,
+    #[serde(default)]
+    pub pagerank: f64,
 }
 
 /// Resolved page, heading section, or `^block-id` block excerpt.
@@ -70,7 +72,7 @@ pub struct ResolvedBlockRef {
 }
 
 /// Node in the vault knowledge graph.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GraphNode {
     pub id: String,
     pub rel_path: Option<String>,
@@ -88,6 +90,8 @@ pub struct GraphNode {
     pub out_degree: usize,
     #[serde(default)]
     pub est_tokens: usize,
+    #[serde(default)]
+    pub pagerank: f64,
 }
 
 fn default_edge_weight() -> usize {
@@ -104,7 +108,7 @@ pub struct GraphEdge {
 }
 
 /// Complete link graph for all `.md` files and unresolved wikilinks in a vault.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VaultGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
@@ -153,6 +157,25 @@ fn is_markdown_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false)
+}
+
+fn is_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn is_in_assets_dir(rel_path: &str) -> bool {
+    rel_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').any(|s| s.eq_ignore_ascii_case("assets")))
         .unwrap_or(false)
 }
 
@@ -299,7 +322,10 @@ fn build_tree_dir(
                 is_dir: true,
                 children,
             });
-        } else if entry_path.is_file() && is_markdown_file(&entry_path) {
+        } else if entry_path.is_file()
+            && (is_markdown_file(&entry_path)
+                || (is_in_assets_dir(&rel_path) && is_image_file(&entry_path)))
+        {
             files.push(FileTreeNode {
                 name: file_name,
                 rel_path,
@@ -571,6 +597,13 @@ fn scan_vault_dir(
                 is_dir: false,
                 children: Vec::new(),
             });
+        } else if file_type.is_file() && is_in_assets_dir(&rel_path) && is_image_file(&path) {
+            nodes.push(FileTreeNode {
+                name,
+                rel_path,
+                is_dir: false,
+                children: Vec::new(),
+            });
         }
     }
 
@@ -763,7 +796,8 @@ pub fn rename_entry_tracked(
     }
 
     let is_dir = old_full.is_dir();
-    let new_norm = if is_dir {
+    let is_md = !is_dir && is_markdown_file(&old_full);
+    let new_norm = if is_dir || !is_md {
         normalize_rel_path(new_rel)?
     } else {
         ensure_md_ext(&normalize_rel_path(new_rel)?)
@@ -800,6 +834,13 @@ pub fn rename_entry_tracked(
 
     fs::rename(&old_full, &new_full)
         .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
+
+    if !is_dir && !is_md {
+        return Ok(RenameOutcome {
+            new_rel_path: new_norm,
+            rewritten_notes: Vec::new(),
+        });
+    }
 
     let mut specs = Vec::new();
     if !is_dir && is_markdown_file(&new_full) {
@@ -1217,6 +1258,197 @@ pub fn read_image_data_url(
     ))
 }
 
+fn resolve_asset_rel(current_rel: Option<&str>, src: &str) -> Option<String> {
+    let trimmed = decode_percent_spaces(src.trim()).replace('\\', "/");
+    let clean = trimmed
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if clean.is_empty() || clean.contains('\0') || clean.contains(':') {
+        return None;
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let current_dir_segments: Vec<String> = current_rel
+        .and_then(|r| normalize_rel_path(r).ok())
+        .and_then(|r| r.rsplit_once('/').map(|(d, _)| d.to_string()))
+        .map(|d| d.split('/').map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+
+    if !clean.starts_with('/') && !current_dir_segments.is_empty() {
+        let refs: Vec<&str> = current_dir_segments.iter().map(String::as_str).collect();
+        if let Ok(rel_joined) = resolve_relative_stack(&refs, clean) {
+            candidates.push(rel_joined);
+        }
+    }
+
+    let root_trimmed = clean.trim_start_matches('/');
+    if let Ok(root_norm) = resolve_relative_stack(&[], root_trimmed) {
+        if !candidates.iter().any(|c| c == &root_norm) {
+            candidates.push(root_norm.clone());
+        }
+        if !root_norm.contains('/') {
+            candidates.push(format!("assets/{root_norm}"));
+        }
+    }
+
+    let stripped_up = root_trimmed.trim_start_matches("../");
+    if stripped_up != root_trimmed {
+        if let Ok(up_norm) = resolve_relative_stack(&[], stripped_up) {
+            if !candidates.iter().any(|c| c == &up_norm) {
+                candidates.push(up_norm.clone());
+            }
+            if !up_norm.contains('/') {
+                candidates.push(format!("assets/{up_norm}"));
+            }
+        }
+    }
+
+    for cand in candidates {
+        if let Ok(norm) = normalize_rel_path(&cand) {
+            if norm.len() > 7
+                && norm[..7].eq_ignore_ascii_case("assets/")
+                && is_image_file(Path::new(&norm))
+            {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn is_asset_referenced_in_other_notes(
+    canon_root: &Path,
+    exclude_rel: Option<&str>,
+    rel_asset: &str,
+) -> bool {
+    let exclude_norm = exclude_rel.and_then(|r| normalize_rel_path(r).ok());
+    let file_name = Path::new(rel_asset)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_asset);
+    let needle_lower = file_name.to_ascii_lowercase();
+
+    let Ok(pages) = list_pages(canon_root) else {
+        return true;
+    };
+
+    for page in pages {
+        if let Some(ref ex) = exclude_norm {
+            if page.rel_path.eq_ignore_ascii_case(ex) {
+                continue;
+            }
+        }
+
+        let Ok(content) = fs::read_to_string(canon_root.join(&page.rel_path)) else {
+            continue;
+        };
+        if !content.to_ascii_lowercase().contains(&needle_lower) {
+            continue;
+        }
+
+        for block in markdown::parse_markdown(&content) {
+            if let Block::Image { src, .. } = block {
+                if let Some(resolved) = resolve_asset_rel(Some(&page.rel_path), &src) {
+                    if resolved.eq_ignore_ascii_case(rel_asset) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        for link in markdown::extract_links(&content) {
+            let base = link.target.split('#').next().unwrap_or(&link.target).trim();
+            if let Some(resolved) = resolve_asset_rel(Some(&page.rel_path), base) {
+                if resolved.eq_ignore_ascii_case(rel_asset) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn move_file_across(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map_err(|e| format!("Failed to copy asset: {e}"))?;
+    fs::remove_file(src).map_err(|e| format!("Failed to remove source asset: {e}"))?;
+    Ok(())
+}
+
+/// Moves an unreferenced local asset inside `assets/` into `.skillweaver/.trash/` for session undo.
+pub fn trash_unused_asset(
+    root: &Path,
+    current_rel: Option<&str>,
+    src: &str,
+) -> Result<bool, String> {
+    let Some(rel_asset) = resolve_asset_rel(current_rel, src) else {
+        return Ok(false);
+    };
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let src_path = resolve_vault_path(&canon_root, &rel_asset)?;
+    if !src_path.is_file() {
+        return Ok(false);
+    }
+    if is_asset_referenced_in_other_notes(&canon_root, current_rel, &rel_asset) {
+        return Ok(false);
+    }
+    let sub = &rel_asset[7..];
+    let trash_rel = format!(".skillweaver/.trash/{sub}");
+    let trash_path = resolve_vault_path(&canon_root, &trash_rel)?;
+    move_file_across(&src_path, &trash_path)?;
+    Ok(true)
+}
+
+/// Restores a session-trashed asset from `.skillweaver/.trash/` back into `assets/` on undo.
+pub fn restore_trashed_asset(
+    root: &Path,
+    current_rel: Option<&str>,
+    src: &str,
+) -> Result<bool, String> {
+    let Some(rel_asset) = resolve_asset_rel(current_rel, src) else {
+        return Ok(false);
+    };
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let sub = &rel_asset[7..];
+    let trash_rel = format!(".skillweaver/.trash/{sub}");
+    let trash_path = resolve_vault_path(&canon_root, &trash_rel)?;
+    if !trash_path.is_file() {
+        return Ok(false);
+    }
+    let dest_path = resolve_vault_path(&canon_root, &rel_asset)?;
+    if dest_path.exists() {
+        return Ok(false);
+    }
+    move_file_across(&trash_path, &dest_path)?;
+    Ok(true)
+}
+
+/// Permanently deletes `.skillweaver/.trash/` for a vault, removing `.skillweaver/` if empty.
+pub fn purge_asset_trash(root: &Path) {
+    let sw_dir = root.join(".skillweaver");
+    let trash_dir = sw_dir.join(".trash");
+    if trash_dir.exists() {
+        let _ = fs::remove_dir_all(&trash_dir);
+    }
+    if sw_dir.is_dir() {
+        let _ = fs::remove_dir(&sw_dir);
+    }
+}
+
 fn is_stopword(term: &str) -> bool {
     matches!(
         term,
@@ -1267,6 +1499,67 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn compute_weighted_pagerank(
+    node_count: usize,
+    directed_edges: &[(usize, usize, usize)],
+) -> Vec<f64> {
+    if node_count == 0 {
+        return Vec::new();
+    }
+    const DAMPING: f64 = 0.85;
+    const MAX_ITERS: usize = 40;
+    const EPSILON: f64 = 1e-7;
+
+    let n = node_count as f64;
+    let mut out_weight_sum = vec![0.0_f64; node_count];
+    let mut valid_edges = Vec::with_capacity(directed_edges.len());
+
+    for &(src, dst, weight) in directed_edges {
+        if src >= node_count || dst >= node_count || src == dst || weight == 0 {
+            continue;
+        }
+        let w = weight as f64;
+        out_weight_sum[src] += w;
+        valid_edges.push((src, dst, w));
+    }
+
+    let mut ranks = vec![1.0 / n; node_count];
+    let mut next = vec![0.0_f64; node_count];
+
+    for _ in 0..MAX_ITERS {
+        let mut dangling_sum = 0.0_f64;
+        for i in 0..node_count {
+            if out_weight_sum[i] <= 0.0 {
+                dangling_sum += ranks[i];
+            }
+        }
+
+        let base = (1.0 - DAMPING) / n + DAMPING * dangling_sum / n;
+        next.fill(base);
+
+        for &(src, dst, w) in &valid_edges {
+            let total_out = out_weight_sum[src];
+            if total_out > 0.0 {
+                next[dst] += DAMPING * ranks[src] * (w / total_out);
+            }
+        }
+
+        let mut diff = 0.0_f64;
+        for i in 0..node_count {
+            diff += (next[i] - ranks[i]).abs();
+        }
+        std::mem::swap(&mut ranks, &mut next);
+        if diff < EPSILON {
+            break;
+        }
+    }
+
+    for r in &mut ranks {
+        *r = (*r * 1_000_000.0).round() / 1_000_000.0;
+    }
+    ranks
+}
+
 /// Searches all `.md` files in the vault and returns top matching excerpts for AI context.
 pub fn search_vault(
     root: &Path,
@@ -1280,19 +1573,46 @@ pub fn search_vault(
     }
 
     let exclude_norm = exclude_rel.and_then(|r| normalize_rel_path(r).ok());
-    let pages = list_pages(root)?;
-    let mut hits = Vec::new();
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let pages = list_pages(&canon_root)?;
+    let index = PageIndex::new(&pages);
+    let mut index_by_rel: HashMap<String, usize> = HashMap::with_capacity(pages.len());
+    for (idx, page) in pages.iter().enumerate() {
+        index_by_rel.insert(page.rel_path.clone(), idx);
+    }
 
-    for page in pages {
+    let mut pr_edges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut raw_hits: Vec<(usize, VaultSearchHit)> = Vec::new();
+
+    for (src_idx, page) in pages.iter().enumerate() {
+        let Ok(content) = fs::read_to_string(canon_root.join(&page.rel_path)) else {
+            continue;
+        };
+
+        let mut out_weights: HashMap<usize, usize> = HashMap::new();
+        for link in markdown::extract_links(&content) {
+            let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
+            if base_target.is_empty() || is_external_or_asset_target(base_target) {
+                continue;
+            }
+            if let Some(target_rel) = index.resolve(Some(&page.rel_path), base_target) {
+                if let Some(&dst_idx) = index_by_rel.get(&target_rel) {
+                    if dst_idx != src_idx {
+                        *out_weights.entry(dst_idx).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for (dst_idx, weight) in out_weights {
+            pr_edges.push((src_idx, dst_idx, weight));
+        }
+
         if let Some(ref ex) = exclude_norm {
             if page.rel_path.eq_ignore_ascii_case(ex) {
                 continue;
             }
         }
-
-        let Ok(content) = read_note(root, &page.rel_path) else {
-            continue;
-        };
 
         let mut score = 0u32;
         let title_lower = page.title.to_ascii_lowercase();
@@ -1350,17 +1670,45 @@ pub fn search_vault(
             truncate_chars(&excerpt_lines.join("\n"), 1200)
         };
 
-        hits.push(VaultSearchHit {
-            rel_path: page.rel_path,
-            title: page.title,
-            score,
-            excerpt,
-        });
+        raw_hits.push((
+            src_idx,
+            VaultSearchHit {
+                rel_path: page.rel_path.clone(),
+                title: page.title.clone(),
+                score,
+                excerpt,
+                pagerank: 0.0,
+            },
+        ));
     }
+
+    if raw_hits.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ranks = compute_weighted_pagerank(pages.len(), &pr_edges);
+    let n_f64 = pages.len() as f64;
+    let mut hits: Vec<VaultSearchHit> = raw_hits
+        .into_iter()
+        .map(|(page_idx, mut hit)| {
+            let pr = ranks.get(page_idx).copied().unwrap_or(0.0);
+            hit.pagerank = pr;
+            let pr_ratio = pr * n_f64;
+            if pr_ratio > 1.0 {
+                hit.score += ((pr_ratio - 1.0).sqrt() * 2.5).round().min(6.0) as u32;
+            }
+            hit
+        })
+        .collect();
 
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
+            .then_with(|| {
+                b.pagerank
+                    .partial_cmp(&a.pagerank)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
     hits.truncate(max_files);
@@ -1581,6 +1929,7 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
             in_degree: 0,
             out_degree: 0,
             est_tokens: 0,
+            pagerank: 0.0,
         });
     }
 
@@ -1636,6 +1985,7 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
                         in_degree: 0,
                         out_degree: 0,
                         est_tokens: 0,
+                        pagerank: 0.0,
                     });
                 }
                 ghost_id
@@ -1665,6 +2015,19 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
                 });
             }
         }
+    }
+
+    let pr_edges: Vec<(usize, usize, usize)> = edges
+        .iter()
+        .filter_map(|e| {
+            let &src = index_by_id.get(&e.source)?;
+            let &dst = index_by_id.get(&e.target)?;
+            Some((src, dst, e.weight))
+        })
+        .collect();
+    let ranks = compute_weighted_pagerank(nodes.len(), &pr_edges);
+    for (node, rank) in nodes.iter_mut().zip(ranks) {
+        node.pagerank = rank;
     }
 
     Ok(VaultGraph { nodes, edges })
@@ -1796,9 +2159,17 @@ mod tests {
         // Traversal outside vault must fail
         assert!(read_image_data_url(&root, Some("notes/sub.md"), "../../secret.png").is_err());
 
-        // Empty-of-markdown assets/ folder should be omitted from sidebar tree
+        // Populated assets/ folder appears in sidebar tree with its image files (but not as .md pages)
         let tree = build_tree(&root).unwrap();
-        assert!(!tree.iter().any(|n| n.name.eq_ignore_ascii_case("assets")));
+        let assets_dir = tree
+            .iter()
+            .find(|n| n.is_dir && n.name.eq_ignore_ascii_case("assets"))
+            .expect("populated assets/ should appear in sidebar tree");
+        assert_eq!(assets_dir.children.len(), 2);
+        assert!(list_pages(&root)
+            .unwrap()
+            .iter()
+            .all(|p| !p.rel_path.starts_with("assets/")));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1891,16 +2262,34 @@ mod tests {
         fs::write(root.join("notes/Spec.md"), "# Spec\n").unwrap();
 
         let scan = snapshot_vault_with_known(&root, None).unwrap();
-        assert!(!scan.snapshot.tree.iter().any(|n| n.name == "assets"));
+        let assets_dir = scan
+            .snapshot
+            .tree
+            .iter()
+            .find(|n| n.name == "assets")
+            .expect("populated assets/ should be visible in tree");
+        assert_eq!(assets_dir.children.len(), 1);
+        assert_eq!(assets_dir.children[0].rel_path, "assets/img.png");
         assert!(scan.snapshot.tree.iter().any(|n| n.name == "notes"));
         assert!(!scan.known_dirs.contains("assets"));
         assert!(scan.known_dirs.contains("notes"));
+        assert!(!scan
+            .snapshot
+            .pages
+            .iter()
+            .any(|p| p.rel_path.starts_with("assets/")));
         assert_eq!(
             scan.known_pages.get("notes/spec.md").map(String::as_str),
             Some("notes/Spec.md")
         );
 
+        let empty_assets = temp_vault("empty_assets");
+        fs::create_dir_all(empty_assets.join("assets")).unwrap();
+        let empty_scan = snapshot_vault_with_known(&empty_assets, None).unwrap();
+        assert!(!empty_scan.snapshot.tree.iter().any(|n| n.name == "assets"));
+
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty_assets);
     }
 
     #[test]
@@ -2181,5 +2570,149 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn build_vault_graph_computes_citation_weighted_pagerank() {
+        let root = temp_vault("graph_pagerank");
+        for name in [
+            "feeder1",
+            "feeder2",
+            "important_hub",
+            "endorsed_by_hub",
+            "leaf_endorser",
+            "endorsed_by_leaf",
+            "weighted_source",
+            "heavy_target",
+            "light_target",
+        ] {
+            create_note(&root, name).unwrap();
+        }
+
+        write_note(&root, "feeder1.md", "Points to [[important_hub]].\n").unwrap();
+        write_note(&root, "feeder2.md", "Also points to [[important_hub]].\n").unwrap();
+        write_note(&root, "important_hub.md", "Endorses [[endorsed_by_hub]].\n").unwrap();
+        write_note(
+            &root,
+            "leaf_endorser.md",
+            "Endorses [[endorsed_by_leaf]].\n",
+        )
+        .unwrap();
+        write_note(
+            &root,
+            "weighted_source.md",
+            "Cites [[heavy_target]] [[heavy_target]] [[heavy_target]] [[heavy_target]] [[heavy_target]] and [[light_target]].\n",
+        )
+        .unwrap();
+
+        let graph = build_vault_graph(&root).unwrap();
+        let rank_of = |id: &str| graph.nodes.iter().find(|n| n.id == id).unwrap().pagerank;
+
+        let total_rank: f64 = graph.nodes.iter().map(|n| n.pagerank).sum();
+        assert!((total_rank - 1.0).abs() < 1e-4);
+
+        assert!(rank_of("important_hub.md") > rank_of("feeder1.md"));
+        assert!(rank_of("heavy_target.md") > rank_of("light_target.md"));
+        assert!(rank_of("endorsed_by_hub.md") > rank_of("endorsed_by_leaf.md"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_vault_boosts_high_pagerank_hub_on_equal_matches() {
+        let root = temp_vault("search_pagerank");
+        for name in ["alpha-hub", "alpha-leaf", "ref1", "ref2", "ref3"] {
+            create_note(&root, name).unwrap();
+        }
+
+        let shared_body = "# Overview\n\nProtocol pipeline notes.\n";
+        write_note(&root, "alpha-hub.md", shared_body).unwrap();
+        write_note(&root, "alpha-leaf.md", shared_body).unwrap();
+        write_note(&root, "ref1.md", "See [[alpha-hub]].\n").unwrap();
+        write_note(&root, "ref2.md", "See [[alpha-hub]].\n").unwrap();
+        write_note(&root, "ref3.md", "See [[alpha-hub]].\n").unwrap();
+
+        let hits = search_vault(&root, "Protocol pipeline", None, 4).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].rel_path, "alpha-hub.md");
+        assert_eq!(hits[1].rel_path, "alpha-leaf.md");
+        assert!(hits[0].pagerank > hits[1].pagerank);
+        assert!(hits[0].score > hits[1].score);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asset_trash_restore_respects_other_notes_and_purge_preserves_dot_skillweaver() {
+        let root = temp_vault("asset_trash");
+        create_note(&root, "hero").unwrap();
+        create_note(&root, "notes/other").unwrap();
+        fs::create_dir_all(root.join(".skillweaver")).unwrap();
+        fs::write(
+            root.join(".skillweaver").join("frontmatter.yml"),
+            "title: Test\n",
+        )
+        .unwrap();
+
+        let png_bytes = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6];
+        let input_url = format!(
+            "data:image/png;base64,{}",
+            crate::base64::encode(&png_bytes)
+        );
+        let saved_unused = save_pasted_image(&root, Some("hero.md"), &input_url).unwrap();
+        let saved_shared = save_pasted_image(&root, Some("hero.md"), &input_url).unwrap();
+        write_note(
+            &root,
+            "notes/other.md",
+            &format!("# Other\n\n![shared](../{})\n", saved_shared.markdown_src),
+        )
+        .unwrap();
+
+        // Shared asset referenced in another note must NOT be trashed
+        assert!(!trash_unused_asset(&root, Some("hero.md"), &saved_shared.markdown_src).unwrap());
+        assert!(root.join(&saved_shared.markdown_src).is_file());
+
+        // Unreferenced asset moves into .skillweaver/.trash/ and vanishes from tree
+        assert!(trash_unused_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
+        assert!(!root.join(&saved_unused.markdown_src).exists());
+        let trash_sub = saved_unused.markdown_src.strip_prefix("assets/").unwrap();
+        assert!(root
+            .join(".skillweaver")
+            .join(".trash")
+            .join(trash_sub)
+            .is_file());
+        let tree_after_trash = build_tree(&root).unwrap();
+        let assets_after_trash = tree_after_trash
+            .iter()
+            .find(|n| n.name == "assets")
+            .unwrap();
+        assert_eq!(assets_after_trash.children.len(), 1);
+        assert_eq!(
+            assets_after_trash.children[0].rel_path,
+            saved_shared.markdown_src
+        );
+
+        // Undo restores the trashed asset back into assets/ and tree
+        assert!(restore_trashed_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
+        assert!(root.join(&saved_unused.markdown_src).is_file());
+        assert!(!root
+            .join(".skillweaver")
+            .join(".trash")
+            .join(trash_sub)
+            .exists());
+        let tree_after_restore = build_tree(&root).unwrap();
+        let assets_after_restore = tree_after_restore
+            .iter()
+            .find(|n| n.name == "assets")
+            .unwrap();
+        assert_eq!(assets_after_restore.children.len(), 2);
+
+        // Trash again, then purge: removes .skillweaver/.trash/ while keeping frontmatter.yml
+        assert!(trash_unused_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
+        purge_asset_trash(&root);
+        assert!(!root.join(".skillweaver").join(".trash").exists());
+        assert!(root.join(".skillweaver").join("frontmatter.yml").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

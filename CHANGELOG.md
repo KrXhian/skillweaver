@@ -10,6 +10,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.0.0] - 2026-11-30
+
+### Added
+- **Citation-Weighted PageRank (`core-engine/src/vault.rs`, `core-engine/src/mcp.rs`, `ui/graph.js`)**:
+  - Computed global citation-weighted PageRank (`compute_weighted_pagerank`, damping `0.85`) across `build_vault_graph` and `search_vault`, exposing `pagerank` on graph nodes and search hits (plus bounded authority boosting in `search_vault`) and updating `get_vault_graph` / `search_vault` MCP schemas.
+  - Scaled Knowledge Graph node sizes by PageRank hubs alongside visible degree, added `PR` percentages in the side footer and node inspector, prioritized AI cluster neighbors by citation weight and PageRank, and broke label collision ties in favor of global hubs.
+- **One-Time Code Block Language Detection & Instant ```` ``` ```` Engulfing (`ui/editor.js`, `ui/inline.js`)**:
+  - Typing ```` ``` ```` at the start of a paragraph immediately converts it into a code block and engulfs any trailing text on the line, while ```` ```lang ```` + Space opens an empty block with the selected language.
+  - Added fast linear-time language detection (`detectCodeLanguage`) that runs at most once per new code block and never overrides manual dropdown choices or pre-existing saved code blocks.
+- **Visible `assets/` Sidebar Folder & Undo-Safe Session Asset Trash (`core-engine/src/vault.rs`, `core-engine/src/commands.rs`, `core-engine/src/lib.rs`, `ui/sidebar.js`, `ui/index.html`, `ui/styles.css`, `ui/editor.js`, `ui/app.js`)**:
+  - Exposed populated `assets/` folders and image files in the sidebar tree with image icons, click-to-preview modal (`#asset-preview-modal`), copy Markdown link, rename, and delete actions.
+  - Deleting an unreferenced image block moves it into `.skillweaver/.trash/` so `Ctrl+Z` restores it seamlessly, while folder switches, startup recovery, and app exit purge `.skillweaver/.trash/`.
+- **Dedicated `skillweaver.ai/download/` Page & Theme Slider (`docs/`)**:
+  - Added [`docs/download/index.html`](docs/download/index.html) with Windows ARM64 detection, latest release tag display, and direct `x64` / `ARM64` / `SHA256SUMS.txt` links, updated [`docs/sitemap.xml`](docs/sitemap.xml), replaced the `Blue Hour` pill with a light/dark mode slider, and extracted shared [`docs/styles.css`](docs/styles.css) and [`docs/site.js`](docs/site.js).
+
+### Fixed
+- **Inline Backtick Pill & Trigger Prefix Leakage (`ui/inline.js`, `ui/editor.js`)**:
+  - Prevented consecutive backticks from rendering empty `<code class="inline-code"></code>` pills, guarded `blur` handlers during `BlockEditor.render()` DOM rebuilds so `#`, `-`, and ```` ``` ```` no longer leak into converted blocks, and stripped Markdown trigger prefixes in `turnBlockInto`.
+
+---
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

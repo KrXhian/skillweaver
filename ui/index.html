@@ -538,6 +538,27 @@
     </div>
   </div>
 
+  <!-- Asset Image Preview Modal -->
+  <div id="asset-preview-modal" class="modal-backdrop" hidden>
+    <div class="modal-panel asset-preview-panel" role="dialog" aria-modal="true" aria-labelledby="asset-preview-title">
+      <div class="asset-preview-header">
+        <span id="asset-preview-title" class="asset-preview-title"></span>
+        <button id="asset-preview-close" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close Preview">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="asset-preview-body">
+        <img id="asset-preview-img" class="asset-preview-img" alt="" />
+      </div>
+      <div class="asset-preview-footer">
+        <button id="asset-preview-copy" class="secondary-btn" type="button">Copy Markdown</button>
+        <button id="asset-preview-done" class="primary-btn" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Disk Conflict Diff Modal -->
   <div id="diff-modal" class="modal-backdrop diff-modal-backdrop" hidden>
     <div class="modal-panel diff-modal-panel" role="dialog" aria-modal="true" aria-labelledby="diff-modal-title">

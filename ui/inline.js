@@ -143,12 +143,21 @@ function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = fal
       continue;
     }
 
-    // Inline code: `...`
+    // Inline code: `...` (never turn consecutive backticks like `` or ``` into empty <code> pills)
     if (ch === "`") {
+      if (text[i + 1] === "`") {
+        let tickEnd = i + 2;
+        while (tickEnd < text.length && text[tickEnd] === "`") {
+          tickEnd += 1;
+        }
+        out += escapeHtml(text.slice(i, tickEnd));
+        i = tickEnd;
+        continue;
+      }
       const close = text.indexOf("`", i + 1);
       if (close !== -1) {
         const codeContent = text.slice(i + 1, close);
-        if (!codeContent.includes("\n")) {
+        if (codeContent.length > 0 && !codeContent.includes("\n")) {
           out += `<code class="inline-code" spellcheck="false">${escapeHtml(codeContent)}</code>`;
           i = close + 1;
           continue;
@@ -439,34 +448,37 @@ export function tryAutoFormatInline(el) {
   const before = full.slice(0, offset);
   const after = full.slice(offset);
 
-  // Match newly closed `inline code`
+  // Match newly closed `inline code` (skip consecutive opening backticks such as `` or ```)
   const codeMatch = before.match(/`([^`\n]+)`$/);
   if (codeMatch) {
     const inside = codeMatch[1];
     const startIdx = before.length - codeMatch[0].length;
-    const prefix = before.slice(0, startIdx);
+    const prevChar = startIdx > 0 ? before[startIdx - 1] : "";
+    if (prevChar !== "`") {
+      const prefix = before.slice(0, startIdx);
 
-    const codeEl = document.createElement("code");
-    codeEl.className = "inline-code";
-    codeEl.spellcheck = false;
-    codeEl.setAttribute("spellcheck", "false");
-    codeEl.textContent = inside;
+      const codeEl = document.createElement("code");
+      codeEl.className = "inline-code";
+      codeEl.spellcheck = false;
+      codeEl.setAttribute("spellcheck", "false");
+      codeEl.textContent = inside;
 
-    const parent = textNode.parentNode;
-    if (prefix) {
-      parent.insertBefore(document.createTextNode(prefix), textNode);
+      const parent = textNode.parentNode;
+      if (prefix) {
+        parent.insertBefore(document.createTextNode(prefix), textNode);
+      }
+      parent.insertBefore(codeEl, textNode);
+      const trailing = document.createTextNode(after.length > 0 ? after : "\u200B");
+      parent.insertBefore(trailing, textNode);
+      parent.removeChild(textNode);
+
+      const nextRange = document.createRange();
+      nextRange.setStart(trailing, after.length > 0 ? 0 : 1);
+      nextRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+      return true;
     }
-    parent.insertBefore(codeEl, textNode);
-    const trailing = document.createTextNode(after.length > 0 ? after : "\u200B");
-    parent.insertBefore(trailing, textNode);
-    parent.removeChild(textNode);
-
-    const nextRange = document.createRange();
-    nextRange.setStart(trailing, after.length > 0 ? 0 : 1);
-    nextRange.collapse(true);
-    sel.removeAllRanges();
-    sel.addRange(nextRange);
-    return true;
   }
 
   // Match newly closed **bold** (skip if already inside <strong>)
