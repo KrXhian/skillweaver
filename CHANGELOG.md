@@ -10,6 +10,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.0.1] - 2026-11-30
+
+### Security
+- **MCP `resolve_block` & Reparse-Point Hardening (`core-engine/src/mcp.rs`, `core-engine/src/vault.rs`)**:
+  - Enforced `validate_mcp_rel_path` and canonical path verification across `resolve_block` (`current_rel`, `target_ref`, and resolved paths), eliminating dotfile/non-Markdown bypasses when using `#` anchor references.
+  - Blocked intra-vault symlinks, NTFS directory junctions, and dangling reparse points across MCP tools and `resolve_vault_path`, removed the redundant double read in MCP `read_note`, verified opened file handles on Windows via `GetFinalPathNameByHandleW`, and switched `create_note` to atomic `create_new(true)`.
+- **AI Error Redaction & Prompt-Injection Hardening (`core-engine/src/ai/http.rs`, `stream.rs`, `models.rs`, `ui/ai/context.js`)**:
+  - Added `sanitize_error_text` to scrub active API keys, URL credentials, and query strings from upstream HTTP/SSE and `reqwest` errors before UI emission.
+  - Added prompt-injection boundary rules to `STATIC_SYSTEM_PROMPT` and escaped `<context>` delimiters inside dynamic note payloads (`escapeContextDelimiters`).
+- **Locked CI & Release Builds (`.github/workflows/release.yml`, `.github/workflows/ci.yml`, `SECURITY.md`)**:
+  - Added `--locked` to Cargo build, check, clippy, and test steps and documented plaintext local chat storage and MCP symlink/prompt-injection boundaries in [`SECURITY.md`](SECURITY.md).
+
+---
+
 ## [1.0.0] - 2026-11-30
 
 ### Added

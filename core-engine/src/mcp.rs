@@ -14,6 +14,7 @@
 
 use crate::vault;
 use serde_json::{json, Value};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -100,6 +101,36 @@ fn validate_mcp_rel_path(rel: &str, require_md_or_title: bool) -> Result<String,
         }
     }
     Ok(norm)
+}
+
+/// Verifies lexical path rules, rejects symlinks/junctions along every segment,
+/// and re-validates the resolved canonical relative path inside `vault_root`.
+fn verify_mcp_canonical_path(vault_root: &Path, rel: &str, require_md: bool) -> Result<(), String> {
+    let norm = validate_mcp_rel_path(rel, require_md)?;
+    let canon_root = fs::canonicalize(vault_root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", vault_root.display()))?;
+
+    let mut probe = canon_root;
+    for seg in norm.split('/') {
+        probe.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&probe) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Access denied for symbolic link or junction: {rel}"
+                ));
+            }
+        }
+    }
+
+    let canon_rel = vault::canonical_rel_path(vault_root, &norm)?;
+    validate_mcp_rel_path(&canon_rel, require_md)?;
+    if require_md {
+        let target_path = vault::resolve_vault_path(vault_root, &canon_rel)?;
+        if target_path.is_file() && !canon_rel.to_ascii_lowercase().ends_with(".md") {
+            return Err(format!("Only Markdown (.md) notes can be accessed: {rel}"));
+        }
+    }
+    Ok(())
 }
 
 fn tools_definitions(read_only: bool) -> Value {
@@ -253,34 +284,46 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 Err(e) => return tool_err_text(&e),
             };
 
-            let resolved_rel = if norm.to_ascii_lowercase().ends_with(".md") {
+            let (resolved_rel, raw_md) = if norm.to_ascii_lowercase().ends_with(".md") {
+                if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+                    return tool_err_text(&e);
+                }
                 match vault::read_note(vault_root, &norm) {
-                    Ok(_) => norm,
+                    Ok(content) => (norm, content),
                     Err(err) if err.is_not_found() => {
-                        match vault::resolve_link(vault_root, None, &norm) {
+                        let found = match vault::resolve_link(vault_root, None, &norm) {
                             Ok(Some(found)) => found,
                             Ok(None) => return tool_err_text(&format!("Note not found: {rel}")),
                             Err(e) => return tool_err_text(&e),
+                        };
+                        if let Err(e) = verify_mcp_canonical_path(vault_root, &found, true) {
+                            return tool_err_text(&e);
+                        }
+                        match vault::read_note(vault_root, &found) {
+                            Ok(content) => (found, content),
+                            Err(e) => return tool_err_text(&e.to_string()),
                         }
                     }
                     Err(err) => return tool_err_text(&err.to_string()),
                 }
             } else {
-                match vault::resolve_link(vault_root, None, &norm) {
+                if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+                    return tool_err_text(&e);
+                }
+                let found = match vault::resolve_link(vault_root, None, &norm) {
                     Ok(Some(found)) => found,
                     Ok(None) => return tool_err_text(&format!("Note not found: {rel}")),
                     Err(e) => return tool_err_text(&e),
+                };
+                if let Err(e) = verify_mcp_canonical_path(vault_root, &found, true) {
+                    return tool_err_text(&e);
+                }
+                match vault::read_note(vault_root, &found) {
+                    Ok(content) => (found, content),
+                    Err(e) => return tool_err_text(&e.to_string()),
                 }
             };
 
-            if let Err(e) = validate_mcp_rel_path(&resolved_rel, true) {
-                return tool_err_text(&e);
-            }
-
-            let raw_md = match vault::read_note(vault_root, &resolved_rel) {
-                Ok(content) => content,
-                Err(e) => return tool_err_text(&e.to_string()),
-            };
             let backlinks = if include_backlinks {
                 vault::find_backlinks(vault_root, &resolved_rel).unwrap_or_default()
             } else {
@@ -311,8 +354,42 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 return tool_err_text("Missing required string argument: target_ref");
             };
             let current_rel = args.get("current_rel").and_then(Value::as_str);
+            if let Some(cr) = current_rel {
+                if !cr.trim().is_empty() {
+                    if let Err(e) = verify_mcp_canonical_path(vault_root, cr, true) {
+                        return tool_err_text(&e);
+                    }
+                    match vault::normalize_rel_path(cr) {
+                        Ok(norm_cr) if norm_cr.to_ascii_lowercase().ends_with(".md") => {}
+                        Ok(_) => {
+                            return tool_err_text(&format!(
+                                "Only Markdown (.md) notes can be accessed: {cr}"
+                            ));
+                        }
+                        Err(e) => return tool_err_text(&e),
+                    }
+                }
+            }
+            let page_part = target_ref.split('#').next().unwrap_or("").trim();
+            if !page_part.is_empty() {
+                if let Err(e) = verify_mcp_canonical_path(vault_root, page_part, true) {
+                    return tool_err_text(&e);
+                }
+            }
             match vault::resolve_block_reference(vault_root, current_rel, target_ref) {
-                Ok(Some(resolved)) => tool_ok_json(&json!(resolved)),
+                Ok(Some(resolved)) => {
+                    if let Err(e) = verify_mcp_canonical_path(vault_root, &resolved.rel_path, true)
+                    {
+                        return tool_err_text(&e);
+                    }
+                    if !resolved.rel_path.to_ascii_lowercase().ends_with(".md") {
+                        return tool_err_text(&format!(
+                            "Only Markdown (.md) notes can be accessed: {}",
+                            resolved.rel_path
+                        ));
+                    }
+                    tool_ok_json(&json!(resolved))
+                }
                 Ok(None) => tool_err_text(&format!("Reference not found: {target_ref}")),
                 Err(e) => tool_err_text(&e),
             }
@@ -329,6 +406,9 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 Ok(n) => n,
                 Err(e) => return tool_err_text(&e),
             };
+            if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+                return tool_err_text(&e);
+            }
             let content = args.get("content").and_then(Value::as_str).unwrap_or("");
             match vault::create_note(vault_root, &norm) {
                 Ok(created) => {
@@ -360,6 +440,9 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 return tool_err_text(&format!(
                     "Only Markdown (.md) notes can be modified via MCP: {rel}"
                 ));
+            }
+            if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+                return tool_err_text(&e);
             }
             let existing = match vault::read_note(vault_root, &norm) {
                 Ok(txt) => txt,
@@ -814,5 +897,135 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_adversarial_resolve_block_and_reparse_point_guards() {
+        let root = temp_vault("adv_mcp");
+        let outside = temp_vault("adv_outside");
+
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git").join("config"), "git-secret").unwrap();
+        fs::write(root.join(".git").join("secret.md"), "# Secret Git\n").unwrap();
+        fs::write(root.join(".env"), "API_KEY=supersecret\n").unwrap();
+        fs::write(root.join("secrets.json"), "{\"secret\":true}\n").unwrap();
+        fs::write(outside.join("outside.md"), "# Outside\n\nSensitive\n").unwrap();
+
+        let call_tool_json = |name: &str, args: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 777,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            });
+            serde_json::from_str(&handle_jsonrpc_line(&root, &req.to_string()).unwrap()).unwrap()
+        };
+
+        for bad_curr in [".env", ".git/config", "secrets.json", "../outside.md"] {
+            let resp = call_tool_json(
+                "resolve_block",
+                json!({ "target_ref": "#", "current_rel": bad_curr }),
+            );
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "resolve_block(#, current_rel={bad_curr}) must fail"
+            );
+        }
+
+        let env_ref = call_tool_json("resolve_block", json!({ "target_ref": ".env#Top" }));
+        assert_eq!(env_ref["result"]["isError"], true);
+
+        #[cfg(windows)]
+        {
+            let junc_out = root.join("junc_out");
+            let junc_git = root.join("junc_git");
+
+            let out_ok = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junc_out.to_str().unwrap(),
+                    outside.to_str().unwrap(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let git_ok = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junc_git.to_str().unwrap(),
+                    root.join(".git").to_str().unwrap(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+            if out_ok {
+                for (tool, args) in [
+                    ("read_note", json!({ "rel_path": "junc_out/outside.md" })),
+                    (
+                        "resolve_block",
+                        json!({ "target_ref": "junc_out/outside#Outside" }),
+                    ),
+                    (
+                        "create_note",
+                        json!({ "rel_path": "junc_out/pwned.md", "content": "x" }),
+                    ),
+                    (
+                        "append_to_note",
+                        json!({ "rel_path": "junc_out/outside.md", "content": "x" }),
+                    ),
+                ] {
+                    let resp = call_tool_json(tool, args);
+                    assert_eq!(
+                        resp["result"]["isError"], true,
+                        "expected {tool} through external junction to be blocked"
+                    );
+                }
+                assert!(!outside.join("pwned.md").exists());
+            }
+
+            if git_ok {
+                for (tool, args) in [
+                    ("read_note", json!({ "rel_path": "junc_git/secret.md" })),
+                    (
+                        "resolve_block",
+                        json!({ "target_ref": "junc_git/secret#Secret Git" }),
+                    ),
+                    (
+                        "create_note",
+                        json!({ "rel_path": "junc_git/pwn.md", "content": "x" }),
+                    ),
+                    (
+                        "append_to_note",
+                        json!({ "rel_path": "junc_git/secret.md", "content": "x" }),
+                    ),
+                ] {
+                    let resp = call_tool_json(tool, args);
+                    assert_eq!(
+                        resp["result"]["isError"], true,
+                        "expected {tool} through intra-vault .git junction to be blocked"
+                    );
+                }
+            }
+
+            let symlink_path = root.join("innocent.md");
+            if std::os::windows::fs::symlink_file(root.join(".env"), &symlink_path).is_ok() {
+                let r1 = call_tool_json("read_note", json!({ "rel_path": "innocent.md" }));
+                assert_eq!(r1["result"]["isError"], true);
+                let r2 = call_tool_json("resolve_block", json!({ "target_ref": "innocent#Top" }));
+                assert_eq!(r2["result"]["isError"], true);
+                let _ = fs::remove_file(&symlink_path);
+            }
+
+            let _ = fs::remove_dir(&junc_out);
+            let _ = fs::remove_dir(&junc_git);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

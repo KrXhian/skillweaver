@@ -21,7 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::http::{apply_headers, build_http_client, extract_http_error_message};
+use super::http::{
+    apply_headers, build_http_client, extract_http_error_message, sanitize_error_text,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiModelInfo {
@@ -664,22 +666,27 @@ pub fn parse_models_response(provider: &str, body: &str) -> Result<Vec<AiModelIn
 pub async fn list_models(req: &AiListModelsRequest) -> Result<CachedModelList, String> {
     let http_req = build_list_models_request(req)?;
     let client = build_http_client(Duration::from_secs(12), Duration::from_secs(25))?;
-    let req_builder = apply_headers(client.get(&http_req.url), &http_req.headers)?;
-    let resp = req_builder
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch models: {e}"))?;
+    let req_builder = apply_headers(client.get(&http_req.url), &http_req.headers)
+        .map_err(|e| sanitize_error_text(&e, &req.api_key))?;
+    let resp = req_builder.send().await.map_err(|e| {
+        format!(
+            "Failed to fetch models: {}",
+            sanitize_error_text(&e.to_string(), &req.api_key)
+        )
+    })?;
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed reading models response: {e}"))?;
+    let body = resp.text().await.map_err(|e| {
+        format!(
+            "Failed reading models response: {}",
+            sanitize_error_text(&e.to_string(), &req.api_key)
+        )
+    })?;
 
     if !status.is_success() {
         return Err(format!(
             "HTTP {}: {}",
             status.as_u16(),
-            extract_http_error_message(&body)
+            sanitize_error_text(&extract_http_error_message(&body), &req.api_key)
         ));
     }
 

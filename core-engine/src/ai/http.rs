@@ -69,6 +69,90 @@ pub fn extract_http_error_message(body: &str) -> String {
     }
 }
 
+fn redact_single_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let scheme_prefix = &url[..scheme_end + 3];
+    let rest = &url[scheme_end + 3..];
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let after_auth = &rest[auth_end..];
+
+    let mut out = String::with_capacity(url.len() + 16);
+    out.push_str(scheme_prefix);
+    if let Some(at_idx) = authority.rfind('@') {
+        out.push_str("[REDACTED]@");
+        out.push_str(&authority[at_idx + 1..]);
+    } else {
+        out.push_str(authority);
+    }
+
+    if let Some(q_idx) = after_auth.find('?') {
+        out.push_str(&after_auth[..q_idx]);
+        out.push_str("?[REDACTED]");
+        if let Some(hash_idx) = after_auth[q_idx..].find('#') {
+            out.push_str(&after_auth[q_idx + hash_idx..]);
+        }
+    } else {
+        out.push_str(after_auth);
+    }
+    out
+}
+
+/// Scrubs any active API key and URL credentials or query strings from error messages.
+#[must_use]
+pub fn sanitize_error_text(raw: &str, api_key: &str) -> String {
+    let mut scrubbed = raw.to_string();
+    let trimmed_key = api_key.trim();
+    if trimmed_key.len() >= 4 {
+        scrubbed = scrubbed.replace(trimmed_key, "[REDACTED]");
+    }
+
+    let mut out = String::with_capacity(scrubbed.len());
+    let mut cursor = 0usize;
+    while cursor < scrubbed.len() {
+        let rest = &scrubbed[cursor..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel_pos = match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let Some(pos) = rel_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+
+        let url_start = cursor + pos;
+        let url_tail = &scrubbed[url_start..];
+        let raw_end = url_tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ','
+                    )
+            })
+            .unwrap_or(url_tail.len());
+        let mut url_slice = &url_tail[..raw_end];
+        while let Some(last) = url_slice.chars().last() {
+            if matches!(last, '.' | ';' | ':') {
+                url_slice = &url_slice[..url_slice.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        out.push_str(&redact_single_url(url_slice));
+        cursor = url_start + url_slice.len();
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +202,24 @@ mod tests {
             extract_http_error_message("   "),
             "Request failed with no response body"
         );
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_api_keys_and_url_secrets() {
+        let key = "sk-secret-abc123456";
+        let echoed = format!("Invalid API key provided: {key}");
+        let scrubbed_echo = sanitize_error_text(&echoed, key);
+        assert!(!scrubbed_echo.contains(key));
+        assert!(scrubbed_echo.contains("[REDACTED]"));
+
+        let reqwest_err = "error sending request for url (https://alice:topsecret@custom.local/v1/chat?key=AIzaSecret&foo=1): connection refused";
+        let scrubbed_url = sanitize_error_text(reqwest_err, key);
+        assert!(!scrubbed_url.contains("alice"));
+        assert!(!scrubbed_url.contains("topsecret"));
+        assert!(!scrubbed_url.contains("AIzaSecret"));
+        assert!(scrubbed_url.contains("https://[REDACTED]@custom.local/v1/chat?[REDACTED]"));
+
+        let clean_url = "POST https://api.openai.com/v1/chat/completions failed";
+        assert_eq!(sanitize_error_text(clean_url, key), clean_url);
     }
 }
