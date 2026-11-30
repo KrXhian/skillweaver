@@ -20,7 +20,9 @@ use std::time::Duration;
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter};
 
-use super::http::{apply_headers, build_http_client, extract_http_error_message};
+use super::http::{
+    apply_headers, build_http_client, extract_http_error_message, sanitize_error_text,
+};
 use super::prefs::{load_ai_prefs, AiPrefs};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -469,13 +471,15 @@ pub fn start_chat_stream(
     cancel_stream(ai_state);
 
     let prefs = load_ai_prefs();
+    let api_key = prefs.api_key.clone();
     let http_req = build_provider_http_request(&prefs, req)?;
     let provider = prefs.provider.clone();
     let request_id = req.request_id.clone();
 
     let client = build_http_client(Duration::from_secs(20), Duration::from_secs(180))?;
-    let req_builder =
-        apply_headers(client.post(&http_req.url), &http_req.headers)?.body(http_req.body_json);
+    let req_builder = apply_headers(client.post(&http_req.url), &http_req.headers)
+        .map_err(|e| sanitize_error_text(&e, &api_key))?
+        .body(http_req.body_json);
 
     let stream_id = ai_state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -509,7 +513,7 @@ pub fn start_chat_stream(
                         AiStreamEvent {
                             request_id,
                             kind: "error".to_string(),
-                            text: err.to_string(),
+                            text: sanitize_error_text(&err.to_string(), &api_key),
                             finish_reason: None,
                         },
                     );
@@ -521,7 +525,7 @@ pub fn start_chat_stream(
         let status = resp.status().as_u16();
         if status >= 400 {
             let err_body = resp.text().await.unwrap_or_default();
-            let msg = extract_http_error_message(&err_body);
+            let msg = sanitize_error_text(&extract_http_error_message(&err_body), &api_key);
             completion_guard.finished = true;
             let _ = app.emit(
                 "ai-stream",
@@ -564,7 +568,7 @@ pub fn start_chat_stream(
                             AiStreamEvent {
                                 request_id,
                                 kind: "error".to_string(),
-                                text: err.to_string(),
+                                text: sanitize_error_text(&err.to_string(), &api_key),
                                 finish_reason: None,
                             },
                         );
