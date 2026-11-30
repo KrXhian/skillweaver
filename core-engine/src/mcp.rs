@@ -134,7 +134,7 @@ fn tools_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "search_vault",
-            "description": "Search across all notes in the Skillweaver vault by keyword/phrase, returning scored matches and context snippets.",
+            "description": "Search across all notes in the Skillweaver vault by keyword/phrase with citation-weighted PageRank authority boosting, returning scored matches and context snippets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -174,7 +174,7 @@ fn tools_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "get_vault_graph",
-            "description": "Return the vault link graph including node kind ('note' | 'skill' | 'ghost'), skill_slug, folder, in_degree, out_degree, est_tokens, and edge citation weight so LLMs can inspect relationship strengths, hubs, and cluster token budgets in one call.",
+            "description": "Return the vault link graph including node kind ('note' | 'skill' | 'ghost'), skill_slug, folder, in_degree, out_degree, est_tokens, pagerank (citation-weighted PageRank centrality), and edge citation weight so LLMs can inspect relationship strengths, hubs, and cluster token budgets in one call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -682,6 +682,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("notes/spec.md"));
+        assert!(graph_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pagerank"));
 
         let escape_req = json!({
             "jsonrpc": "2.0",
