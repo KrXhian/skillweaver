@@ -33,3 +33,9 @@ jobs:
 
       - name: Run unit tests
         run: cargo test --locked --manifest-path core-engine/Cargo.toml
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Run cargo audit
+        run: cargo audit --file core-engine/Cargo.lock
