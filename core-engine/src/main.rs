@@ -31,14 +31,20 @@ where
 {
     let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut mcp_mode = false;
-    let mut read_only = false;
+    let mut read_only = true;
+    let mut explicit_read_only = false;
     let mut folder_arg: Option<String> = None;
     let mut i = 0usize;
 
     while i < args.len() {
         let arg = &args[i];
         if arg == "--read-only" {
+            explicit_read_only = true;
             read_only = true;
+        } else if arg == "--allow-writes" {
+            if !explicit_read_only {
+                read_only = false;
+            }
         } else if arg == "--mcp" {
             mcp_mode = true;
             if i + 1 < args.len() && !args[i + 1].starts_with('-') && folder_arg.is_none() {
@@ -92,24 +98,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_cli_parses_read_only_and_folder_in_any_order() {
+    fn mcp_cli_parses_allow_writes_read_only_and_folder_in_any_order() {
         assert_eq!(parse_mcp_cli_args(["--help"]), None);
         assert_eq!(
             parse_mcp_cli_args(["--mcp"]),
-            Some(McpCliArgs {
-                folder: None,
-                read_only: false
-            })
-        );
-        assert_eq!(
-            parse_mcp_cli_args(["--mcp", "--read-only"]),
             Some(McpCliArgs {
                 folder: None,
                 read_only: true
             })
         );
         assert_eq!(
+            parse_mcp_cli_args(["--mcp", "--allow-writes"]),
+            Some(McpCliArgs {
+                folder: None,
+                read_only: false
+            })
+        );
+        assert_eq!(
+            parse_mcp_cli_args(["--allow-writes", "--mcp", "C:\\vault"]),
+            Some(McpCliArgs {
+                folder: Some("C:\\vault".to_string()),
+                read_only: false
+            })
+        );
+        assert_eq!(
             parse_mcp_cli_args(["--mcp", "--read-only", "C:\\vault"]),
+            Some(McpCliArgs {
+                folder: Some("C:\\vault".to_string()),
+                read_only: true
+            })
+        );
+        assert_eq!(
+            parse_mcp_cli_args(["--mcp", "--allow-writes", "--read-only", "C:\\vault"]),
             Some(McpCliArgs {
                 folder: Some("C:\\vault".to_string()),
                 read_only: true
@@ -123,10 +143,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_mcp_cli_args(["--mcp=C:\\vault", "--read-only"]),
+            parse_mcp_cli_args(["--mcp=C:\\vault", "--allow-writes"]),
             Some(McpCliArgs {
                 folder: Some("C:\\vault".to_string()),
-                read_only: true
+                read_only: false
             })
         );
     }

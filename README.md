@@ -149,7 +149,7 @@ GitHub Actions in [`.github/workflows/`](.github/workflows) enforces `cargo fmt 
 
 ## MCP Server Mode (External AI Agents)
 
-Connect Claude Code, Cursor, Codex, OpenCode, or Antigravity directly to any Skillweaver Markdown vault:
+Connect Claude Code, Cursor, Codex, OpenCode, or Antigravity directly to any Skillweaver Markdown vault (**read-only by default**):
 
 ```json
 {
@@ -162,13 +162,13 @@ Connect Claude Code, Cursor, Codex, OpenCode, or Antigravity directly to any Ski
 }
 ```
 
-Pass `--read-only` to disable `create_note` and `append_to_note` while keeping read, search, block-resolve, and graph inspection active:
+By default, `--mcp` exposes `list_notes`, `read_note`, `search_vault`, `resolve_block`, and `get_vault_graph`. Pass `--allow-writes` only when you want an external agent to create or append notes (`create_note` and `append_to_note` with `expected_hash` optimistic concurrency):
 
 ```json
-"args": ["--mcp", "--read-only", "C:\\path\\to\\your-markdown-folder"]
+"args": ["--mcp", "--allow-writes", "C:\\path\\to\\your-markdown-folder"]
 ```
 
-Omit the folder path (`["--mcp"]` or `["--mcp", "--read-only"]`) to automatically attach external agents to whichever vault folder was last opened in the desktop app. The MCP server blocks path traversal, dotfiles (`.git`, `.env`, `.skillweaver`), `node_modules`/`target`, and non-`.md` files, refuses overwrites, and exposes no delete tools. Back up your vault with Git when granting write access. See [`SECURITY.md`](SECURITY.md) for the full threat model.
+Omit the folder path (`["--mcp"]` or `["--mcp", "--allow-writes"]`) to automatically attach external agents to whichever vault folder was last opened in the desktop app (`--read-only` remains accepted as a backward-compatible override). The MCP server blocks path traversal, dotfiles (`.git`, `.env`, `.skillweaver`), Windows reserved device names, symlinks/junctions, `node_modules`/`target`, and non-`.md` files, caps RPC lines at 2 MiB, refuses overwrites, and exposes no delete tools. Back up your vault with Git when passing `--allow-writes`. See [`SECURITY.md`](SECURITY.md) for the full threat model.
 
 ---
 
@@ -186,7 +186,7 @@ Omit the folder path (`["--mcp"]` or `["--mcp", "--read-only"]`) to automaticall
 Obsidian excels at deep customization through a broad third-party plugin ecosystem. Skillweaver takes an opinionated, batteries-included approach, shipping structured block editing, citation-weighted graphs, multi-key BYOK AI, `SKILL.md` workflows, a terminal, and `--mcp` support natively in a single Rust + Tauri binary over plain `.md` files with minimal setup.
 
 **Can AI tools like Claude Code or Cursor read and edit my Skillweaver vault directly?**
-Yes. Launch `skillweaver.exe --mcp "<vault>"` (or `--mcp --read-only "<vault>"` for read-only exploration) in your MCP client config. External edits are detected automatically by Skillweaver's file watcher and hot-reloaded safely without overwriting unsaved typing.
+Yes. Launch `skillweaver.exe --mcp "<vault>"` for read-only inspection (including PageRank search, block resolution, and weighted graph telemetry), or pass `--mcp --allow-writes "<vault>"` to enable `create_note` and `append_to_note`. External edits are detected automatically by Skillweaver's file watcher and hot-reloaded safely without overwriting unsaved typing.
 
 **How is Skillweaver's knowledge graph different from an unweighted global graph?**
 In unweighted full-vault graphs, a single passing mention looks identical to a core dependency. Skillweaver models your vault as a **citation-weighted local relationship network**: repeated `[[wikilinks]]` increase edge weight (`×N`) to pull tightly coupled pages closer, mutual links collapse into single bidirectional `<--->` or one-way `--->` arrows color-coded by relationship strength (emerald green, blue, slate), the active note stands out inside a double blue ring while distant hops calmly mute, and `Ask AI (Cluster)` loads a note's 1-hop neighborhood straight into BYOK AI.

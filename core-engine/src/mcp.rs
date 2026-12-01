@@ -19,11 +19,19 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Maximum accepted byte length for a single incoming JSON-RPC request line (2 MiB).
+pub const MAX_JSONRPC_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Runtime options for the Skillweaver stdio MCP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpOptions {
     pub read_only: bool,
+}
+
+impl Default for McpOptions {
+    fn default() -> Self {
+        Self { read_only: true }
+    }
 }
 
 fn jsonrpc_result(id: &Value, result: &Value) -> String {
@@ -247,6 +255,10 @@ fn tools_definitions(read_only: bool) -> Value {
                     "content": {
                         "type": "string",
                         "description": "Markdown text to append."
+                    },
+                    "expected_hash": {
+                        "type": "string",
+                        "description": "Optional FNV-1a content_hash from read_note; rejects append if the note changed on disk."
                     }
                 },
                 "required": ["rel_path", "content"],
@@ -261,7 +273,7 @@ fn tools_definitions(read_only: bool) -> Value {
 fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -> Value {
     if options.read_only && matches!(name, "create_note" | "append_to_note") {
         return tool_err_text(
-            "Write tools are disabled because Skillweaver MCP is running in --read-only mode.",
+            "Write tools are disabled because Skillweaver MCP runs in read-only mode by default. Restart with --allow-writes to enable create_note and append_to_note.",
         );
     }
 
@@ -329,9 +341,11 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
             } else {
                 Vec::new()
             };
+            let content_hash = vault::content_hash(&raw_md);
             tool_ok_json(&json!({
                 "rel_path": resolved_rel,
                 "content": raw_md,
+                "content_hash": content_hash,
                 "backlinks": backlinks,
             }))
         }
@@ -420,6 +434,7 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                     tool_ok_json(&json!({
                         "created": created,
                         "bytes": content.len(),
+                        "content_hash": vault::content_hash(content),
                     }))
                 }
                 Err(e) => tool_err_text(&e),
@@ -432,6 +447,11 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
             let Some(addition) = args.get("content").and_then(Value::as_str) else {
                 return tool_err_text("Missing required string argument: content");
             };
+            let expected_hash = args
+                .get("expected_hash")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let norm = match validate_mcp_rel_path(rel, true) {
                 Ok(n) => n,
                 Err(e) => return tool_err_text(&e),
@@ -448,6 +468,14 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 Ok(txt) => txt,
                 Err(e) => return tool_err_text(&e.to_string()),
             };
+            if let Some(expected) = expected_hash {
+                let actual_hash = vault::content_hash(&existing);
+                if actual_hash != expected {
+                    return tool_err_text(
+                        "Conflict: note was modified on disk since expected_hash was read. Re-read the note and retry.",
+                    );
+                }
+            }
             let trimmed_addition = addition.trim_start_matches(['\r', '\n']);
             let next_content = if existing.trim().is_empty() {
                 trimmed_addition.to_string()
@@ -462,12 +490,69 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 Ok(()) => tool_ok_json(&json!({
                     "rel_path": norm,
                     "bytes": next_content.len(),
+                    "content_hash": vault::content_hash(&next_content),
                 })),
                 Err(e) => tool_err_text(&e),
             }
         }
         _ => tool_err_text(&format!("Unknown tool: {name}")),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut bytes = Vec::new();
+    let mut too_large = false;
+
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if bytes.is_empty() && !too_large {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = &buf[..nl_pos];
+            if !too_large {
+                if bytes.len() + take.len() > max_bytes {
+                    too_large = true;
+                } else {
+                    bytes.extend_from_slice(take);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            let chunk_len = buf.len();
+            if !too_large {
+                if bytes.len() + chunk_len > max_bytes {
+                    too_large = true;
+                    bytes.clear();
+                } else {
+                    bytes.extend_from_slice(buf);
+                }
+            }
+            reader.consume(chunk_len);
+        }
+    }
+
+    if too_large {
+        return Ok(BoundedLine::TooLarge);
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    Ok(BoundedLine::Line(
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
 }
 
 /// Processes a single JSON-RPC 2.0 request/notification line with configurable server options.
@@ -477,6 +562,14 @@ pub fn handle_jsonrpc_line_with_options(
     line: &str,
     options: McpOptions,
 ) -> Option<String> {
+    if line.len() > MAX_JSONRPC_LINE_BYTES {
+        return Some(jsonrpc_error(
+            &Value::Null,
+            -32600,
+            "Invalid Request: payload exceeds 2 MiB limit",
+        ));
+    }
+
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -533,9 +626,9 @@ pub fn handle_jsonrpc_line_with_options(
                 MCP_PROTOCOL_VERSION
             };
             let instructions = if options.read_only {
-                "Skillweaver local-first Markdown vault MCP server (read-only mode). Read, search, resolve block anchors (#^block-id), and inspect the wikilink graph."
+                "Skillweaver local-first Markdown vault MCP server (read-only default). Read, search, resolve block anchors (#^block-id), and inspect the weighted knowledge graph. Pass --allow-writes to enable note creation and appends."
             } else {
-                "Skillweaver local-first Markdown vault MCP server. Read, search, resolve block anchors (#^block-id), inspect the wikilink graph, and create or append notes."
+                "Skillweaver local-first Markdown vault MCP server (--allow-writes enabled). Read, search, resolve block anchors (#^block-id), inspect the weighted knowledge graph, and create or append notes."
             };
             jsonrpc_result(
                 &id,
@@ -596,14 +689,31 @@ pub fn run_stdio_with_options(vault_root: &Path, options: McpOptions) -> Result<
 
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("Failed reading stdin: {e}"))?;
-        if let Some(reply) = handle_jsonrpc_line_with_options(vault_root, &line, options) {
-            writeln!(out, "{reply}").map_err(|e| format!("Failed writing stdout: {e}"))?;
-            out.flush()
-                .map_err(|e| format!("Failed flushing stdout: {e}"))?;
+    loop {
+        match read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES)
+            .map_err(|e| format!("Failed reading stdin: {e}"))?
+        {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLarge => {
+                let err = jsonrpc_error(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request: payload exceeds 2 MiB limit",
+                );
+                writeln!(out, "{err}").map_err(|e| format!("Failed writing stdout: {e}"))?;
+                out.flush()
+                    .map_err(|e| format!("Failed flushing stdout: {e}"))?;
+            }
+            BoundedLine::Line(line) => {
+                if let Some(reply) = handle_jsonrpc_line_with_options(vault_root, &line, options) {
+                    writeln!(out, "{reply}").map_err(|e| format!("Failed writing stdout: {e}"))?;
+                    out.flush()
+                        .map_err(|e| format!("Failed flushing stdout: {e}"))?;
+                }
+            }
         }
     }
 
@@ -655,10 +765,13 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tools_list_exposes_all_seven_tools() {
+    fn mcp_tools_list_exposes_all_seven_tools_when_writes_allowed() {
         let root = temp_vault("list");
+        let opts = McpOptions { read_only: false };
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-        let resp: Value = serde_json::from_str(&handle_jsonrpc_line(&root, req).unwrap()).unwrap();
+        let resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line_with_options(&root, req, opts).unwrap())
+                .unwrap();
         let names: Vec<&str> = resp["result"]["tools"]
             .as_array()
             .unwrap()
@@ -683,6 +796,7 @@ mod tests {
     #[test]
     fn mcp_tools_end_to_end_and_path_traversal_guard() {
         let root = temp_vault("e2e");
+        let opts = McpOptions { read_only: false };
 
         let create_req = json!({
             "jsonrpc": "2.0",
@@ -696,9 +810,10 @@ mod tests {
                 }
             }
         });
-        let create_resp: Value =
-            serde_json::from_str(&handle_jsonrpc_line(&root, &create_req.to_string()).unwrap())
-                .unwrap();
+        let create_resp: Value = serde_json::from_str(
+            &handle_jsonrpc_line_with_options(&root, &create_req.to_string(), opts).unwrap(),
+        )
+        .unwrap();
         assert_eq!(create_resp["result"]["isError"], false);
 
         let append_req = json!({
@@ -713,9 +828,10 @@ mod tests {
                 }
             }
         });
-        let append_resp: Value =
-            serde_json::from_str(&handle_jsonrpc_line(&root, &append_req.to_string()).unwrap())
-                .unwrap();
+        let append_resp: Value = serde_json::from_str(
+            &handle_jsonrpc_line_with_options(&root, &append_req.to_string(), opts).unwrap(),
+        )
+        .unwrap();
         assert_eq!(append_resp["result"]["isError"], false);
 
         let read_req = json!({
@@ -730,10 +846,9 @@ mod tests {
         let read_resp: Value =
             serde_json::from_str(&handle_jsonrpc_line(&root, &read_req.to_string()).unwrap())
                 .unwrap();
-        assert!(read_resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Added monitoring"));
+        let read_text = read_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(read_text.contains("Added monitoring"));
+        assert!(read_text.contains("content_hash"));
 
         let resolve_req = json!({
             "jsonrpc": "2.0",
@@ -790,6 +905,7 @@ mod tests {
     #[test]
     fn mcp_blocks_dot_files_git_and_non_markdown_paths() {
         let root = temp_vault("sec_guard");
+        let opts = McpOptions { read_only: false };
         fs::create_dir_all(root.join(".git")).unwrap();
         fs::write(root.join(".git").join("config"), "secret").unwrap();
         fs::write(root.join(".env"), "TOKEN=abc").unwrap();
@@ -817,9 +933,10 @@ mod tests {
                     }
                 }
             });
-            let resp: Value =
-                serde_json::from_str(&handle_jsonrpc_line(&root, &req.to_string()).unwrap())
-                    .unwrap();
+            let resp: Value = serde_json::from_str(
+                &handle_jsonrpc_line_with_options(&root, &req.to_string(), opts).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 resp["result"]["isError"], true,
                 "expected error for {tool}({rel})"
@@ -830,16 +947,15 @@ mod tests {
     }
 
     #[test]
-    fn mcp_read_only_mode_hides_and_blocks_write_tools() {
+    fn mcp_defaults_to_read_only_and_blocks_write_tools() {
         let root = temp_vault("readonly");
         vault::create_note(&root, "existing").unwrap();
         vault::write_note(&root, "existing.md", "Original").unwrap();
-        let opts = McpOptions { read_only: true };
+        assert!(McpOptions::default().read_only);
 
         let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
         let init_resp: Value =
-            serde_json::from_str(&handle_jsonrpc_line_with_options(&root, init_req, opts).unwrap())
-                .unwrap();
+            serde_json::from_str(&handle_jsonrpc_line(&root, init_req).unwrap()).unwrap();
         assert!(init_resp["result"]["instructions"]
             .as_str()
             .unwrap()
@@ -847,8 +963,7 @@ mod tests {
 
         let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let list_resp: Value =
-            serde_json::from_str(&handle_jsonrpc_line_with_options(&root, list_req, opts).unwrap())
-                .unwrap();
+            serde_json::from_str(&handle_jsonrpc_line(&root, list_req).unwrap()).unwrap();
         let names: Vec<&str> = list_resp["result"]["tools"]
             .as_array()
             .unwrap()
@@ -879,15 +994,14 @@ mod tests {
                     "arguments": { "rel_path": rel, "content": "should not write" }
                 }
             });
-            let resp: Value = serde_json::from_str(
-                &handle_jsonrpc_line_with_options(&root, &req.to_string(), opts).unwrap(),
-            )
-            .unwrap();
+            let resp: Value =
+                serde_json::from_str(&handle_jsonrpc_line(&root, &req.to_string()).unwrap())
+                    .unwrap();
             assert_eq!(resp["result"]["isError"], true);
             assert!(resp["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("--read-only"));
+                .contains("--allow-writes"));
         }
 
         assert!(!root.join("blocked.md").exists());
@@ -900,8 +1014,119 @@ mod tests {
     }
 
     #[test]
+    fn mcp_append_to_note_enforces_expected_hash_concurrency() {
+        let root = temp_vault("optimistic");
+        let opts = McpOptions { read_only: false };
+        vault::create_note(&root, "shared").unwrap();
+        vault::write_note(&root, "shared.md", "Base content").unwrap();
+        let h0 = vault::content_hash("Base content");
+
+        // Stale hash is rejected without mutating disk
+        let stale_req = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "append_to_note",
+                "arguments": {
+                    "rel_path": "shared.md",
+                    "content": "Appended",
+                    "expected_hash": "0000000000000000"
+                }
+            }
+        });
+        let stale_resp: Value = serde_json::from_str(
+            &handle_jsonrpc_line_with_options(&root, &stale_req.to_string(), opts).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stale_resp["result"]["isError"], true);
+        assert!(stale_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Conflict"));
+        assert_eq!(
+            fs::read_to_string(root.join("shared.md")).unwrap(),
+            "Base content"
+        );
+
+        // Matching hash succeeds and returns updated content_hash
+        let ok_req = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "append_to_note",
+                "arguments": {
+                    "rel_path": "shared.md",
+                    "content": "Safe addition",
+                    "expected_hash": h0
+                }
+            }
+        });
+        let ok_resp: Value = serde_json::from_str(
+            &handle_jsonrpc_line_with_options(&root, &ok_req.to_string(), opts).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+        let next_disk = fs::read_to_string(root.join("shared.md")).unwrap();
+        assert!(next_disk.contains("Safe addition"));
+        assert!(ok_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&vault::content_hash(&next_disk)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_jsonrpc_fuzz_malformed_and_bounded_lines() {
+        let root = temp_vault("fuzz");
+
+        // Malformed JSON, non-object, empty method, unknown method
+        for (bad_line, expected_code) in [
+            ("{not valid json", -32700),
+            ("[1, 2, 3]", -32600),
+            (r#"{"jsonrpc":"2.0","id":1}"#, -32600),
+            (r#"{"jsonrpc":"2.0","id":2,"method":"unknown/op"}"#, -32601),
+        ] {
+            let resp: Value =
+                serde_json::from_str(&handle_jsonrpc_line(&root, bad_line).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], expected_code);
+        }
+
+        // Oversized payload triggers clean -32600 error without panicking
+        let huge = "x".repeat(MAX_JSONRPC_LINE_BYTES + 64);
+        let huge_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&root, &huge).unwrap()).unwrap();
+        assert_eq!(huge_resp["error"]["code"], -32600);
+
+        // Bounded reader rejects oversized line and resumes cleanly on next valid line
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[b'a'; 128]);
+        stream.push(b'\n');
+        stream.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        stream.push(b'\n');
+        let mut cursor = io::BufReader::new(stream.as_slice());
+        assert_eq!(
+            read_bounded_line(&mut cursor, 64).unwrap(),
+            BoundedLine::TooLarge
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 64).unwrap(),
+            BoundedLine::Line(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#.to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 64).unwrap(),
+            BoundedLine::Eof
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn mcp_adversarial_resolve_block_and_reparse_point_guards() {
         let root = temp_vault("adv_mcp");
+        let opts = McpOptions { read_only: false };
         let outside = temp_vault("adv_outside");
 
         fs::create_dir_all(root.join(".git")).unwrap();
@@ -918,7 +1143,10 @@ mod tests {
                 "method": "tools/call",
                 "params": { "name": name, "arguments": args }
             });
-            serde_json::from_str(&handle_jsonrpc_line(&root, &req.to_string()).unwrap()).unwrap()
+            serde_json::from_str(
+                &handle_jsonrpc_line_with_options(&root, &req.to_string(), opts).unwrap(),
+            )
+            .unwrap()
         };
 
         for bad_curr in [".env", ".git/config", "secrets.json", "../outside.md"] {

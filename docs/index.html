@@ -102,7 +102,7 @@
             "name": "Can external AI agents connect to Skillweaver vaults via MCP?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server exposing list_notes, read_note, search_vault, resolve_block, get_vault_graph (with node metadata and edge citation weights), create_note, and append_to_note (plus --read-only to omit write tools). File changes made by agents hot-reload live into open notes with safe conflict detection."
+              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server in read-only mode by default (exposing list_notes, read_note, search_vault, resolve_block, and get_vault_graph with PageRank and edge citation weights). Pass --allow-writes to opt into create_note and append_to_note with optimistic expected_hash concurrency. Agent changes hot-reload live into open notes with safe conflict detection."
             }
           },
           {
@@ -135,7 +135,7 @@
           <a href="#comparison">Comparison</a>
           <a href="#mcp">MCP Server</a>
           <a href="#security">Security</a>
-          <a href="#faq">FAQ</a>
+          <a href="./releases/">Releases</a>
           <a href="./download/">Download</a>
           <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
         </nav>
@@ -203,8 +203,8 @@
           </article>
           <article class="card">
             <span class="pillar-num">02 / GRAPH</span>
-            <h3>Side &amp; Fullscreen Weighted Knowledge Graph</h3>
-            <p>Explore relationships side-docked (<code>Ctrl+G</code>) or fullscreen (<code>Ctrl+Shift+G</code>): repeated citations increase edge weights (<code>&times;N</code>), collapse reciprocal ties into single <code>&lt;---&gt;</code> or <code>---&gt;</code> strength-colored arrows, mute distant hops, load 1-hop AI clusters, and reset via <code>R</code>.</p>
+            <h3>10k-Note PageRank Knowledge Graph</h3>
+            <p>Explore relationships side-docked (<code>Ctrl+G</code>) or fullscreen (<code>Ctrl+Shift+G</code>): citation-weighted global PageRank hubs, <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows, O(N log N) Barnes-Hut layout &amp; viewport culling, incremental vault caching, 1-hop AI cluster loading, and instant reset via <code>R</code>.</p>
           </article>
           <article class="card">
             <span class="pillar-num">03 / BYOK AI</span>
@@ -317,7 +317,7 @@
   }
 }</code></pre>
           <p class="mcp-note">
-            Want read-only inspection first? Pass <code>["--mcp", "--read-only", "C:\\path\\to\\your-markdown-folder"]</code> to omit write tools (<code>create_note</code> and <code>append_to_note</code>) while keeping search, block resolution, and weighted graph inspection active.
+            <code>--mcp</code> runs <strong>read-only by default</strong> (<code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, and <code>get_vault_graph</code>). Need agent note creation or appends? Opt in explicitly with <code>["--mcp", "--allow-writes", "C:\\path\\to\\your-markdown-folder"]</code>. See all features and release notes in <a href="./releases/">Releases</a>.
           </p>
         </div>
       </div>
@@ -345,9 +345,9 @@
           </article>
           <article class="card">
             <span class="pillar-num">MCP SANDBOX</span>
-            <h3>Scoped Agent Access (<code>--mcp</code>)</h3>
+            <h3>Read-Only Default Agent Access (<code>--mcp</code>)</h3>
             <p>
-              External agents only see Markdown notes inside the folder you choose, with hidden and system files blocked, no delete tools, and an optional <code>--read-only</code> mode.
+              External agents run read-only by default, restricted strictly to <code>.md</code> notes inside the chosen vault. Hidden folders, symlinks/junctions, reserved device names, and deletes are blocked; opt into guarded writes with <code>--allow-writes</code>.
             </p>
           </article>
           <article class="card">
@@ -384,7 +384,7 @@
           </article>
           <article class="card">
             <h3>Can external AI agents connect to Skillweaver vaults via MCP?</h3>
-            <p>Yes. Running <code>skillweaver.exe --mcp</code> starts a zero-dependency stdio MCP server exposing <code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, <code>get_vault_graph</code> (with node metadata and edge citation weights), <code>create_note</code>, and <code>append_to_note</code> (plus <code>--read-only</code>). Agent changes hot-reload live into open notes with safe conflict detection.</p>
+            <p>Yes. Running <code>skillweaver.exe --mcp</code> starts a zero-dependency stdio MCP server in read-only mode by default (exposing <code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, and PageRank-powered <code>get_vault_graph</code>). Pass <code>--allow-writes</code> to opt into <code>create_note</code> and <code>append_to_note</code>. Agent changes hot-reload live into open notes with safe conflict detection.</p>
           </article>
           <article class="card">
             <h3>How does Skillweaver's citation-weighted knowledge graph work?</h3>

@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Skillweaver Features &amp; Releases (v1.1.0 Changelog &amp; 10k-Note Benchmarks)</title>
+  <meta
+    name="description"
+    content="Complete feature catalog, 10,000-note PageRank & Barnes-Hut benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
+  />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://skillweaver.ai/releases/" />
+  <link rel="icon" href="../assets/skillweaver-logo.png" type="image/png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Skillweaver" />
+  <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
+  <meta
+    property="og:description"
+    content="Every shipped Skillweaver capability: citation-weighted PageRank (0.52 ms on 10k notes), Barnes-Hut knowledge graph, read-only-default --mcp, BYOK AI, and v1.1.0 release notes."
+  />
+  <meta property="og:url" content="https://skillweaver.ai/releases/" />
+  <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
+
+  <script>
+    try {
+      var savedTheme = localStorage.getItem("skillweaver-site-theme");
+      if (savedTheme === "dark" || savedTheme === "light") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
+      }
+    } catch (_) {}
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="../styles.css" />
+  <script src="../site.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand-lockup-nav" href="../">
+        <img src="../assets/skillweaver-logo.png" alt="Skillweaver app icon" />
+        <span>Skillweaver</span>
+      </a>
+      <div class="nav-right">
+        <nav class="nav-links" aria-label="Primary">
+          <a href="../#features">Features</a>
+          <a href="../#comparison">Comparison</a>
+          <a href="../#mcp">MCP Server</a>
+          <a href="../#security">Security</a>
+          <a href="./" class="is-active" aria-current="page">Releases</a>
+          <a href="../download/">Download</a>
+          <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
+        </nav>
+        <button
+          type="button"
+          role="switch"
+          id="theme-toggle"
+          class="theme-switch"
+          aria-checked="false"
+          aria-label="Toggle dark mode"
+          title="Toggle Light / Dark Mode"
+        >
+          <span class="theme-switch-thumb" aria-hidden="true"></span>
+          <svg class="theme-switch-icon theme-switch-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <circle cx="8" cy="8" r="3.2"/>
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
+          </svg>
+          <svg class="theme-switch-icon theme-switch-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="releases-hero">
+      <div class="container">
+        <span class="section-kicker">Features &amp; Release History</span>
+        <h1>Everything Shipped in Skillweaver</h1>
+        <p class="releases-hero-lead">
+          Full capability reference, 10,000-note PageRank &amp; graph benchmarks, MCP security architecture, and release notes from v0.1.0 through v1.1.0.
+        </p>
+        <div class="releases-pill-row">
+          <span class="releases-pill">Latest: v1.1.0 (2026-11-30)</span>
+          <span class="releases-pill">Rust + Tauri v2 (Zero Node.js)</span>
+          <span class="releases-pill">Windows x64 &amp; ARM64</span>
+          <span class="releases-pill">Apache-2.0 Open Source</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">01 / 10,000-Note Scalability</span>
+            <h2>Measured 10k-Note Vault Benchmarks</h2>
+          </div>
+          <p class="section-sub">
+            Reproducible Windows release build benchmark (<code>bench_10k_vault_disk_and_cache</code>) on 10,000 interconnected Markdown notes and 49,975 directed wikilink edges.
+          </p>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-stat">
+            <div class="bench-stat-value">0.52 ms</div>
+            <div class="bench-stat-label">PageRank Solver</div>
+            <div class="bench-stat-sub">10,000 nodes &middot; 49,975 edges in Rust</div>
+          </div>
+          <div class="bench-stat">
+            <div class="bench-stat-value">376.22 ms</div>
+            <div class="bench-stat-label">Warm Cached Graph</div>
+            <div class="bench-stat-sub">mtime + size index cache, zero re-reads</div>
+          </div>
+          <div class="bench-stat">
+            <div class="bench-stat-value">350.72 ms</div>
+            <div class="bench-stat-label">1-Edit Incremental Refresh</div>
+            <div class="bench-stat-sub">Re-parses only the modified note</div>
+          </div>
+          <div class="bench-stat">
+            <div class="bench-stat-value">335.44 ms</div>
+            <div class="bench-stat-label">Warm PageRank Search</div>
+            <div class="bench-stat-sub">Content scan + PageRank authority boost</div>
+          </div>
+          <div class="bench-stat">
+            <div class="bench-stat-value">1,079.70 ms</div>
+            <div class="bench-stat-label">Cold 10k-File Scan</div>
+            <div class="bench-stat-sub">Initial Windows NTFS traversal &amp; parse</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="feature-matrix" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">02 / Complete Capabilities</span>
+            <h2>Full Feature Matrix</h2>
+          </div>
+          <p class="section-sub">
+            Every feature below is built into the single portable desktop executable with zero plugins required.
+          </p>
+        </div>
+
+        <div class="feature-matrix-grid">
+          <article class="card">
+            <span class="pillar-num">BLOCK EDITOR</span>
+            <h3>Structured Markdown &amp; Round-Tripping</h3>
+            <ul class="feature-list">
+              <li>Instant block editing for headings (<code>#</code> to <code>###</code> foldables), lists, checklists, quotes, dividers, GFM tables, images, and code blocks.</li>
+              <li><code>Ctrl+Shift+M</code> instant toggle between structured blocks and raw <code>.md</code>.</li>
+              <li><code>Shift+Tab</code> outdenting, 9 semantic colors (<code>Ctrl+Shift+H</code>), instant <code>```</code> code engulfing, and one-time heuristic language detection.</li>
+              <li>Visible <code>assets/</code> sidebar preview with undo-safe session trash (<code>.skillweaver/.trash/</code> purged on exit).</li>
+              <li>Automated lossless round-trip and 15-case idempotency test suite.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="pillar-num">KNOWLEDGE GRAPH</span>
+            <h3>Citation-Weighted PageRank &amp; Barnes-Hut Layout</h3>
+            <ul class="feature-list">
+              <li>Side-docked (<code>Ctrl+G</code>) and fullscreen (<code>Ctrl+Shift+G</code>) Canvas graph views with instant reset (<code>R</code>).</li>
+              <li>Global citation-weighted PageRank (damping 0.85) sizing hub nodes, breaking label collisions, ranking AI cluster neighbors, and boosting <code>search_vault</code> authority.</li>
+              <li>Adaptive authority badges (<code>PR 4.2&times;</code> vs vault average on large vaults) instead of collapsing to <code>0.0%</code>.</li>
+              <li><code>O(N log N)</code> Barnes-Hut quadtree repulsion, viewport frustum culling, and batched Canvas edge drawing for multi-thousand-note vaults.</li>
+              <li>Single <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored edges (emerald, blue, slate) with <code>&times;N</code> citation badges.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="pillar-num">BYOK AI &amp; SKILLS</span>
+            <h3>Multi-Key DPAPI AI &amp; <code>SKILL.md</code> Workflows</h3>
+            <ul class="feature-list">
+              <li>Unlimited named profiles for OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Ollama, and custom endpoints.</li>
+              <li>Windows DPAPI (<code>CryptProtectData</code>) per-key encryption at rest, in-process <code>reqwest</code> + Windows Schannel TLS, and scrubbed error reporting.</li>
+              <li>Reusable <code>SKILL.md</code> instructions invoked via <code>@skill</code> or pinned in chat, plus <code>@@page</code> and 1-hop graph cluster attachments.</li>
+              <li>Reviewable <code>skillweaver-edits</code> block diffs with one-click Accept / Reject and <code>Ctrl+Z</code> undo.</li>
+              <li>Prompt-injection context delimiters and BPE-aware token budgeting.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="pillar-num">MCP &amp; CONCURRENCY</span>
+            <h3>Read-Only Default <code>--mcp</code> &amp; Conflict Guards</h3>
+            <ul class="feature-list">
+              <li><code>skillweaver.exe --mcp &lt;vault&gt;</code> runs <strong>read-only by default</strong> (exposing <code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, <code>get_vault_graph</code>).</li>
+              <li>Opt into agent writes explicitly via <code>--allow-writes</code> (enabling <code>create_note</code> with OS <code>create_new(true)</code> and <code>append_to_note</code> with <code>expected_hash</code> optimistic concurrency).</li>
+              <li>2 MiB bounded stdin JSON-RPC line reader, no delete/rename tools, strict <code>.md</code> scoping.</li>
+              <li>Desktop watcher hot-reloads clean notes live and opens a side-by-side diff resolver on concurrent dirty edits.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="pillar-num">WORKSPACE &amp; TERMINAL</span>
+            <h3>Folder Explorer, Outline &amp; Integrated Shell</h3>
+            <ul class="feature-list">
+              <li>Interactive Folder Hubs with <code>.skillweaver/frontmatter.yml</code> properties and reusable <code>.skillweaver/templates/*.md</code> templates.</li>
+              <li>Two-way synced Left Document Outline (<code>Ctrl+Shift+O</code>) with heading folding and live word/token/read-time metrics.</li>
+              <li>Integrated PowerShell terminal (<code>Ctrl+~</code>) with UTF-8 / CP1252 support, Unicode <code>tree</code> output, and path Tab completion.</li>
+              <li>Direct Git branch status badge without spawning external <code>git.exe</code> processes.</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <span class="pillar-num">SECURITY &amp; SUPPLY CHAIN</span>
+            <h3>Sandboxed Paths, Strict CSP &amp; Verifiable Builds</h3>
+            <ul class="feature-list">
+              <li>Rejects traversal (<code>..</code>), drive letters, UNC paths, alternate data streams, Windows reserved device names (<code>CON</code>, <code>NUL</code>, <code>COM1</code>-<code>LPT9</code>), trailing dots/spaces, and internal/external symlinks or NTFS junctions.</li>
+              <li>Verifies opened read handles via Win32 <code>GetFinalPathNameByHandleW</code>.</li>
+              <li>Strict WebView2 CSP (<code>default-src 'self'; script-src 'self'</code>) with HTML-escaped rendering across notes, AI output, and terminal ANSI output.</li>
+              <li>CI enforces <code>cargo fmt</code>, <code>cargo clippy -D warnings</code>, <code>--locked</code> tests, <code>cargo audit</code>, SHA-256 checksums, and GitHub build provenance attestations.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="changelog" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">03 / Release History</span>
+            <h2>Version Changelog</h2>
+          </div>
+          <p class="section-sub">
+            Portable Windows x64 &amp; ARM64 executables built automatically in GitHub Actions with SHA-256 verification.
+          </p>
+        </div>
+
+        <div class="release-stack">
+          <article class="release-entry" id="v1-1-0">
+            <div class="release-entry-head">
+              <div class="release-tag-row">
+                <span class="release-tag">v1.1.0</span>
+                <span class="release-date">2026-11-30</span>
+                <h3>10,000-Note Scalability, Read-Only MCP Default &amp; Data Integrity</h3>
+              </div>
+              <div class="release-links">
+                <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.1.0">GitHub Release</a>
+                <a href="../download/">Download Latest</a>
+              </div>
+            </div>
+            <ul class="release-changes">
+              <li><strong>10k-Note Scalability:</strong> Added an incremental <code>mtime</code>+size Rust <code>VaultIndexCache</code> (<code>376.22 ms</code> warm 10k-note graph rebuild, <code>0.52 ms</code> PageRank solver over 49,975 edges), <code>O(N log N)</code> Barnes-Hut quadtree repulsion, Canvas viewport culling, batched background edge drawing, and relative <code>PR 4.2&times;</code> authority badges.</li>
+              <li><strong>Read-Only MCP by Default:</strong> <code>--mcp</code> now starts read-only unless <code>--allow-writes</code> is passed explicitly; added 2 MiB bounded stdin JSON-RPC framing, <code>expected_hash</code> optimistic concurrency on <code>append_to_note</code>, and JSON-RPC fuzz tests.</li>
+              <li><strong>Windows Path &amp; Supply-Chain Hardening:</strong> Rejected Windows reserved device names (<code>CON</code>, <code>PRN</code>, <code>AUX</code>, <code>NUL</code>, <code>COM1</code>-<code>COM9</code>, <code>LPT1</code>-<code>LPT9</code>) and trailing dots/spaces, audited UI <code>innerHTML</code> escaping, and added <code>cargo audit</code> to CI.</li>
+              <li><strong>Markdown Corpus Suite &amp; Website Tab:</strong> Added rich round-trip and 15-case idempotency tests in Rust plus this dedicated <code>/releases/</code> page and <code>/llms.txt</code>.</li>
+            </ul>
+          </article>
+
+          <article class="release-entry" id="v1-0-1">
+            <div class="release-entry-head">
+              <div class="release-tag-row">
+                <span class="release-tag">v1.0.1</span>
+                <span class="release-date">2026-11-30</span>
+                <h3>MCP, Reparse-Point, Key Redaction &amp; Locked Build Hardening</h3>
+              </div>
+              <div class="release-links">
+                <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.0.1">GitHub Release</a>
+              </div>
+            </div>
+            <ul class="release-changes">
+              <li>Closed <code>resolve_block</code> protected-path bypasses, blocked intra-vault symlinks and NTFS junctions, verified opened file handles on Windows via <code>GetFinalPathNameByHandleW</code>, and switched <code>create_note</code> to atomic <code>create_new(true)</code>.</li>
+              <li>Added <code>sanitize_error_text</code> to strip API keys and URL query secrets from upstream AI HTTP/SSE errors and added prompt-injection delimiters for AI context payloads.</li>
+              <li>Locked CI and Release Cargo builds with <code>--locked</code> and expanded adversarial Rust tests.</li>
+            </ul>
+          </article>
+
+          <article class="release-entry" id="v1-0-0">
+            <div class="release-entry-head">
+              <div class="release-tag-row">
+                <span class="release-tag">v1.0.0</span>
+                <span class="release-date">2026-11-30</span>
+                <h3>Citation-Weighted PageRank, Instant Code Blocks &amp; Visible Assets</h3>
+              </div>
+              <div class="release-links">
+                <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.0.0">GitHub Release</a>
+              </div>
+            </div>
+            <ul class="release-changes">
+              <li>Added global citation-weighted PageRank across <code>build_vault_graph</code>, <code>search_vault</code>, Graph hub sizing, and AI cluster sorting.</li>
+              <li>Added instant <code>```</code> code block conversion with trailing-text engulfing and one-time heuristic language detection.</li>
+              <li>Exposed populated <code>assets/</code> image folders in the sidebar with modal preview and undo-safe session trash (<code>.skillweaver/.trash/</code>).</li>
+              <li>Launched the dedicated <code>/download/</code> page with Windows ARM64 detection and light/dark theme toggle.</li>
+            </ul>
+          </article>
+
+          <article class="release-entry" id="v0-1-0">
+            <div class="release-entry-head">
+              <div class="release-tag-row">
+                <span class="release-tag">v0.1.0</span>
+                <span class="release-date">2026-11-29</span>
+                <h3>Foundation Release: Weighted Graph, Folder Hubs, Outline &amp; MCP</h3>
+              </div>
+              <div class="release-links">
+                <a href="https://github.com/KrXhian/skillweaver/releases/tag/v0.1.0">GitHub Release</a>
+              </div>
+            </div>
+            <ul class="release-changes">
+              <li>Shipped side-docked and fullscreen citation-weighted knowledge graph with strength-coded <code>&lt;---&gt;</code> / <code>---&gt;</code> arrows and hop muting.</li>
+              <li>Added Left Document Outline, interactive Folder Explorer &amp; templates, multi-key DPAPI BYOK AI, <code>SKILL.md</code> workflows, integrated PowerShell terminal, and built-in stdio <code>--mcp</code> server for Windows x64 &amp; ARM64.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <div class="footer-brand">
+      <img src="../assets/frobbly-logo.png" alt="Frobbly Foundation mark" />
+      <span>Skillweaver &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0 License</span>
+    </div>
+    <div class="footer-links">
+      <a href="../">Home</a>
+      <a href="../download/">Download</a>
+      <a href="https://github.com/KrXhian/skillweaver">GitHub Repository</a>
+      <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">CHANGELOG.md</a>
+      <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
+    </div>
+  </footer>
+</body>
+</html>
