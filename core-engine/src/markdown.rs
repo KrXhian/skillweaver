@@ -313,7 +313,7 @@ fn is_valid_block_id(s: &str) -> bool {
     (4..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn strip_trailing_block_id(text: &str) -> (&str, Option<String>) {
+pub(crate) fn strip_trailing_block_id(text: &str) -> (&str, Option<String>) {
     let trimmed = text.trim_end();
     let Some(caret_pos) = trimmed.rfind('^') else {
         return (text, None);
