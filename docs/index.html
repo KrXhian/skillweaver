@@ -36,20 +36,25 @@
   <meta name="twitter:image" content="https://skillweaver.ai/og-card.svg" />
 
   <script>
-    try {
-      var savedTheme = localStorage.getItem("skillweaver-site-theme");
-      if (savedTheme === "dark" || savedTheme === "light") {
-        document.documentElement.setAttribute("data-theme", savedTheme);
-      }
-    } catch (_) {}
+    (function () {
+      try {
+        var s = localStorage.getItem("skillweaver-site-theme");
+        var t = (s === "dark" || s === "light")
+          ? s
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", t);
+      } catch (_) {}
+    })();
   </script>
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
     rel="stylesheet"
   />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./site.js" defer></script>
 
   <script type="application/ld+json">
   {
@@ -59,6 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
+        "softwareVersion": "1.2.0",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -102,7 +108,7 @@
             "name": "Can external AI agents connect to Skillweaver vaults via MCP?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server in read-only mode by default (exposing list_notes, read_note, search_vault, resolve_block, and get_vault_graph with PageRank and edge citation weights). Pass --allow-writes to opt into create_note and append_to_note with optimistic expected_hash concurrency. Agent changes hot-reload live into open notes with safe conflict detection."
+              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server in read-only mode by default (exposing list_notes, read_note, get_note_outline, search_vault, resolve_block, graph_neighborhood, and hub-capped get_vault_graph with link-authority and edge citation weights). Pass --allow-writes to opt into create_note and append_to_note with optimistic expected_hash concurrency. Agent changes hot-reload live into open notes with safe conflict detection."
             }
           },
           {
@@ -118,22 +124,19 @@
     ]
   }
   </script>
-
-  <link rel="stylesheet" href="./styles.css" />
-  <script src="./site.js" defer></script>
 </head>
 <body>
   <header class="topbar">
-    <div class="container topbar-inner">
-      <a class="brand-lockup-nav" href="#top">
+    <div class="wrap topbar-inner">
+      <a class="brand-lockup-nav" href="./">
         <img src="./assets/skillweaver-logo.png" alt="Skillweaver app icon" />
         <span>Skillweaver</span>
       </a>
       <div class="nav-right">
-        <nav class="nav-links" aria-label="Primary">
-          <a href="#features">Features</a>
-          <a href="#comparison">Comparison</a>
-          <a href="#mcp">MCP Server</a>
+        <nav id="primary-nav" class="nav-links" aria-label="Primary">
+          <a href="#graph">Graph</a>
+          <a href="#blocks">Blocks</a>
+          <a href="#mcp">AI &amp; MCP</a>
           <a href="#security">Security</a>
           <a href="./releases/">Releases</a>
           <a href="./download/">Download</a>
@@ -141,271 +144,270 @@
         </nav>
         <button
           type="button"
-          role="switch"
           id="theme-toggle"
-          class="theme-switch"
-          aria-checked="false"
-          aria-label="Toggle dark mode"
-          title="Toggle Light / Dark Mode"
+          class="btn-icon"
+          aria-pressed="false"
+          aria-label="Switch to dark theme"
+          title="Toggle light or dark theme"
         >
-          <span class="theme-switch-thumb" aria-hidden="true"></span>
-          <svg class="theme-switch-icon theme-switch-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-            <circle cx="8" cy="8" r="3.2"/>
-            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
+          <svg class="theme-icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z" />
           </svg>
-          <svg class="theme-switch-icon theme-switch-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z"/>
+          <svg class="theme-icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="3.1" />
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          id="nav-menu-toggle"
+          class="btn-icon nav-menu-btn"
+          aria-expanded="false"
+          aria-controls="primary-nav"
+          aria-label="Toggle navigation menu"
+          title="Menu"
+        >
+          <svg class="nav-menu-open" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" />
+          </svg>
+          <svg class="nav-menu-close" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l10 10M14 4L4 14" />
           </svg>
         </button>
       </div>
     </div>
   </header>
 
-  <main id="top">
+  <main class="wrap">
     <section class="hero">
-      <div class="canvas-easel">
-        <div class="hero-eyebrow">Rust + Tauri v2 &middot; Plain .md &middot; Windows x64 &amp; ARM64 &middot; Apache-2.0</div>
-        <div class="hero-icon-wrap">
-          <img src="./assets/skillweaver-logo.png" alt="Skillweaver blue squircle icon" />
-        </div>
-        <h1>Local-First Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</h1>
-        <p class="hero-lead">
-          "Structured Notion-like blocks and Obsidian-grade <code>[[wikilinks]]</code> directly over ordinary folders of Markdown files, with citation-weighted knowledge graphs, multi-key BYOK AI, reusable <code>SKILL.md</code> workflows, and a built-in stdio MCP server."
-        </p>
+      <h1>Native Markdown workspace with citation-weighted graphs.</h1>
+      <p class="hero-lead">
+        Edit plain <code>.md</code> folders with draggable Notion-style blocks, explore 10,000-note graphs powered by citation-weighted Barnes-Hut physics, and walk vaults with external agents inside strict token budgets over a read-only-default MCP server.
+      </p>
+      <div class="hero-actions">
         <div class="cta-row">
-          <a class="btn-primary" href="./download/">Download Windows x64 / ARM64</a>
-          <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View Source on GitHub</a>
+          <a class="btn-primary" href="./download/">Download Windows .exe</a>
+          <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="frobbly-strip">
-          <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation emblem" />
-          <span>An open-source project by Frobbly Foundation, maintained by @KrXhian</span>
-        </div>
+        <div class="hero-meta">v1.2.0 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+      </div>
+
+      <figure class="shot-frame shot-hero">
+        <button
+          type="button"
+          class="shot-trigger"
+          data-zoom-src="./assets/shot-workspace.webp"
+          data-zoom-caption="Three-pane workspace: folder explorer, structured block editor with [[wikilinks]] &amp; ^block-id anchors, and live side-docked link-authority graph"
+        >
+          <img
+            src="./assets/shot-workspace.webp"
+            alt="Skillweaver three-pane workspace showing folder explorer on the left, structured block editor with wikilink chips and lazy block anchors in the center, and side-docked citation-weighted graph showing PR 6.3%"
+            width="1440"
+            height="840"
+          />
+        </button>
+        <figcaption class="shot-caption">
+          <span>Three-pane workspace: folder explorer, structured block editor with <code>[[wikilinks]]</code> &amp; <code>^block-id</code> anchors, and live side-docked citation graph.</span>
+          <span class="shot-zoom-hint">Click to zoom</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="strip" aria-label="Measured 10,000-note benchmarks and runtime highlights">
+      <div class="strip-item">
+        <strong>0.42 ms</strong>
+        <span>Citation-authority solver across 10,000 notes and 49,975 links</span>
+      </div>
+      <div class="strip-item">
+        <strong>227.63 ms</strong>
+        <span>2-hop token-budgeted neighborhood walk at 10,000-note scale</span>
+      </div>
+      <div class="strip-item">
+        <strong>0 MB Node.js</strong>
+        <span>Single native Rust binary over OS WebView2</span>
+      </div>
+      <div class="strip-item">
+        <strong>Read-Only MCP</strong>
+        <span>Default-safe stdio server; 7 traversal tools + <code>--allow-writes</code></span>
       </div>
     </section>
 
-    <section id="features" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker">01 / Core Features</span>
-            <h2>Built for Humans &amp; LLMs Alike</h2>
+    <section id="graph" class="spotlight">
+      <div class="spotlight-copy">
+        <h2>Citation weights &amp; Barnes-Hut physics at 10,000-note scale</h2>
+        <p>
+          Repeated <code>[[wikilinks]]</code> increase each edge's citation weight, pulling closely cited topics tighter together and coloring reciprocal links emerald green (<code>&lt;---&gt;</code>) versus one-way mentions.
+        </p>
+        <ul>
+          <li>Relative authority badges (<code>PR 4.2x</code>) stay legible even across massive vaults.</li>
+          <li>Global link-authority breaks label collisions and ranks 1-hop neighbors first.</li>
+          <li>First-class <code>@skill</code> nodes let you filter reusable <code>SKILL.md</code> prompts right on the graph.</li>
+        </ul>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span>bench_10k_vault_disk_and_cache (release --locked)</span>
+            <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
           </div>
-          <p class="section-sub">
-            One self-contained desktop binary over standard <code>.md</code> files on your filesystem, with zero bundler or cloud database.
-          </p>
+          <pre id="bench-code" class="code-box">pagerank_only_ms        =   0.42 ms  # 10,000 nodes / 49,975 edges
+neighborhood_2hop_ms    = 227.63 ms  # depth=2, max_tokens=2000
+center_folder_search_ms = 234.80 ms  # folder + center-seeded authority
+warm_graph_ms           = 277.91 ms  # mtime+size VaultIndexCache
+cold_graph_ms           = 636.94 ms  # initial NTFS vault scan</pre>
         </div>
+      </div>
 
-        <div class="grid-3">
-          <article class="card">
-            <span class="pillar-num">01 / EDITOR</span>
-            <h3>Structured Block Editor + Raw Mode</h3>
-            <p>Collapsible <code>#</code> to <code>###</code> sections, <code>Shift+Tab</code> outdenting, 9 semantic colors, Prism code blocks, resizable GFM tables, pasted images, and instant toggle to raw <code>.md</code>.</p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">02 / GRAPH</span>
-            <h3>10k-Note PageRank Knowledge Graph</h3>
-            <p>Explore relationships side-docked (<code>Ctrl+G</code>) or fullscreen (<code>Ctrl+Shift+G</code>): citation-weighted global PageRank hubs, <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows, O(N log N) Barnes-Hut layout &amp; viewport culling, incremental vault caching, 1-hop AI cluster loading, and instant reset via <code>R</code>.</p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">03 / BYOK AI</span>
-            <h3>Multi-Key BYOK AI &amp; <code>SKILL.md</code> Bank</h3>
-            <p>Save multiple keys across OpenAI, Google Gemini, Anthropic, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI. Switch keys and models in one click and reuse portable <code>@skill</code> prompts.</p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">04 / HOT-RELOAD</span>
-            <h3>Live Hot-Reload &amp; Conflict Diff</h3>
-            <p>Debounced Rust filesystem watcher syncs changes made by external agents or Git into open notes smoothly, and guards unsaved edits with a non-blocking diff resolver.</p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">05 / WORKSPACE</span>
-            <h3>Folder Explorer &amp; Templates</h3>
-            <p>Browse folders as structured overviews with <code>.skillweaver/frontmatter.yml</code> metadata and reusable templates supporting <code>{{title}}</code> and <code>{{date}}</code> placeholders.</p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">06 / OUTLINE</span>
-            <h3>Collapsible Left Outline &amp; Token Bar</h3>
-            <p>Navigate headings two-way from a distraction-free left outline drawer (<code>Ctrl+Shift+O</code>) while monitoring live words, characters, and BPE-aware LLM <code>~tokens</code>.</p>
-          </article>
-        </div>
+      <figure class="shot-frame">
+        <button
+          type="button"
+          class="shot-trigger"
+          data-zoom-src="./assets/shot-graph.webp"
+          data-zoom-caption="Fullscreen citation-weighted graph with @docs-reviewer skill node, reciprocal emerald edges, and folder color legend"
+        >
+          <img
+            src="./assets/shot-graph.webp"
+            alt="Skillweaver fullscreen knowledge graph highlighting reciprocal citation-weighted emerald arrows, folder color legend, and @docs-reviewer skill node"
+            width="1440"
+            height="840"
+            loading="lazy"
+            decoding="async"
+          />
+        </button>
+        <figcaption class="shot-caption">
+          <span>Fullscreen canvas (<code>Ctrl+Shift+G</code>): strength-coded arrows, 1-hop fading, and folder color legend.</span>
+          <span class="shot-zoom-hint">Click to zoom</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section id="blocks" class="spotlight spotlight-flip">
+      <figure class="shot-frame">
+        <button
+          type="button"
+          class="shot-trigger"
+          data-zoom-src="./assets/shot-blocks.webp"
+          data-zoom-caption="Draggable block handle (+ and 6-dot menu) with Ask AI, Color, Copy link to block, Duplicate, Turn Into, and resizable GFM tables"
+        >
+          <img
+            src="./assets/shot-blocks.webp"
+            alt="Skillweaver block editor showing the draggable handle menu with Ask AI, Color, Copy link to block, Duplicate, Turn Into actions, and a resizable GitHub Flavored Markdown table"
+            width="1440"
+            height="840"
+            loading="lazy"
+            decoding="async"
+          />
+        </button>
+        <figcaption class="shot-caption">
+          <span>Block handle menu &amp; resizable GFM tables; press <code>Ctrl+Shift+M</code> anytime to edit raw <code>.md</code>.</span>
+          <span class="shot-zoom-hint">Click to zoom</span>
+        </figcaption>
+      </figure>
+
+      <div class="spotlight-copy">
+        <h2>Draggable blocks &amp; resilient <code>^block-id</code> references</h2>
+        <p>
+          Every note remains a clean, readable <code>.md</code> file on disk, enhanced with Notion-style drag-and-drop handles, multi-block selection, heading folds, and resizable tables.
+        </p>
+        <ul>
+          <li><strong>Lazy block anchors:</strong> Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only on blocks you explicitly link, keeping 99% of your Markdown clean.</li>
+          <li><strong>Safe to reorder:</strong> Dragging blocks, folding sections, or using <code>Turn Into</code> keeps <code>[[page#^block-id]]</code> links intact; <code>Ctrl+D</code> strips IDs on duplicates so links never collide.</li>
+          <li><strong>Vault-wide link rewrites:</strong> Renaming or moving a note rewrites incoming <code>[[wikilinks]]</code> and block anchors automatically.</li>
+        </ul>
       </div>
     </section>
 
-    <section id="comparison" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker">02 / Comparison</span>
-            <h2>Skillweaver vs. Obsidian, Notion &amp; Logseq</h2>
+    <section id="mcp" class="spotlight">
+      <div class="spotlight-copy">
+        <h2>Multi-key BYOK AI &amp; read-only-default <code>--mcp</code></h2>
+        <p>
+          Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), and connect Claude Code, Cursor, or Antigravity directly over stdio.
+        </p>
+        <ul>
+          <li>Fetch provider model lists live and pin context chips (<code>Page</code>, <code>Search Folder</code>, <code>+ Skills</code>) per prompt.</li>
+          <li>Walk huge vaults cheaply via <code>search_vault</code> (returns <code>target_ref</code>), <code>get_note_outline</code>, token-budgeted <code>graph_neighborhood</code> (1-2 hops with <code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs by default.</li>
+          <li>External agents start read-only; pass <code>--allow-writes</code> for atomic creates/appends with live diff detection on dirty buffers.</li>
+        </ul>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span>mcpServers config (read-only by default)</span>
+            <button type="button" class="copy-btn" data-copy-target="mcp-code">Copy</button>
           </div>
-          <p class="section-sub">
-            Different tools shine for different workflows. Here is where Skillweaver focuses.
-          </p>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Capability</th>
-                <th>Skillweaver</th>
-                <th>Obsidian</th>
-                <th>Notion</th>
-                <th>Logseq</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Plain <code>.md</code> Folders on Disk</td>
-                <td>Yes (100% local folders)</td>
-                <td>Yes (local Markdown)</td>
-                <td>No (cloud database)</td>
-                <td>Partial (outliner)</td>
-              </tr>
-              <tr>
-                <td>Built-In Core Workflow (No Plugins Required)</td>
-                <td>Yes</td>
-                <td>Via community plugins</td>
-                <td>Integrated cloud workspace</td>
-                <td>Via plugins</td>
-              </tr>
-              <tr>
-                <td>Citation-Weighted Knowledge Graph</td>
-                <td>Yes (<code>&lt;---&gt;</code>/<code>---&gt;</code> strength &amp; <code>&times;N</code>)</td>
-                <td>Unweighted</td>
-                <td>No</td>
-                <td>Unweighted</td>
-              </tr>
-              <tr>
-                <td>Multi-Key BYOK AI (Local DPAPI)</td>
-                <td>Yes</td>
-                <td>Via plugins</td>
-                <td>Paid add-on</td>
-                <td>Via plugins</td>
-              </tr>
-              <tr>
-                <td>Built-In Stdio MCP Server (<code>--mcp</code>)</td>
-                <td>Yes (native binary)</td>
-                <td>External bridges</td>
-                <td>Hosted API</td>
-                <td>No</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="mcp" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker">03 / Agent Integration</span>
-            <h2>Zero-Dependency MCP Server</h2>
-          </div>
-          <p class="section-sub">
-            Point Claude Code, Cursor, Codex, or Antigravity directly at the desktop binary with zero Node.js runtime.
-          </p>
-        </div>
-
-        <div class="mcp-card">
-          <pre><code>{
+          <pre id="mcp-code" class="code-box">{
   "mcpServers": {
     "skillweaver": {
       "command": "C:\\path\\to\\skillweaver.exe",
-      "args": ["--mcp", "C:\\path\\to\\your-markdown-folder"]
+      "args": ["--mcp", "C:\\path\\to\\vault"]
     }
   }
-}</code></pre>
-          <p class="mcp-note">
-            <code>--mcp</code> runs <strong>read-only by default</strong> (<code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, and <code>get_vault_graph</code>). Need agent note creation or appends? Opt in explicitly with <code>["--mcp", "--allow-writes", "C:\\path\\to\\your-markdown-folder"]</code>. See all features and release notes in <a href="./releases/">Releases</a>.
-          </p>
+}</pre>
         </div>
+      </div>
+
+      <figure class="shot-frame">
+        <button
+          type="button"
+          class="shot-trigger"
+          data-zoom-src="./assets/shot-ai.webp"
+          data-zoom-caption="AI Assistant pane showing synced Google Gemini key model switcher and Page, Search Folder, and + Skills context chips"
+        >
+          <img
+            src="./assets/shot-ai.webp"
+            alt="Skillweaver AI Assistant sidebar displaying a synced Google Gemini key switcher alongside Page, Search Folder, and Skills context chips"
+            width="1440"
+            height="840"
+            loading="lazy"
+            decoding="async"
+          />
+        </button>
+        <figcaption class="shot-caption">
+          <span>Built-in AI sidebar: live-synced model switcher, DPAPI key profiles, and scoped context chips.</span>
+          <span class="shot-zoom-hint">Click to zoom</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section id="security" class="two-col">
+      <div>
+        <h2>Security &amp; NTFS path isolation</h2>
+        <ul>
+          <li><strong>Read-only default:</strong> External MCP clients only see read, search, block-resolve, and graph tools unless <code>--allow-writes</code> is explicitly configured.</li>
+          <li><strong>Path &amp; handle hardening:</strong> Rejects traversal (<code>..</code>), dotfiles (<code>.git</code>, <code>.env</code>), symlinks, NTFS junctions, Windows reserved device names (<code>CON</code>-<code>LPT9</code>), and verifies opened handles via <code>GetFinalPathNameByHandleW</code>.</li>
+          <li><strong>Verified supply chain:</strong> <code>--locked</code> release builds, <code>cargo audit</code> in CI, SHA-256 checksums, and GitHub build provenance attestations.</li>
+        </ul>
+      </div>
+      <div>
+        <h2>Honest tradeoffs</h2>
+        <ul>
+          <li><strong>Windows-first:</strong> Native x64 and ARM64 executables ship today; macOS and Linux builds are not packaged yet.</li>
+          <li><strong>Built-in workflow over plugin soup:</strong> Structured blocks, weighted graphs, PowerShell terminal, and BYOK AI are compiled in instead of hosting a third-party JS plugin marketplace.</li>
+          <li><strong>Active-session threat model:</strong> DPAPI protects keys from other OS accounts and offline disk reads, not malware running inside your active Windows session.</li>
+        </ul>
       </div>
     </section>
 
-    <section id="security" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker">04 / Privacy, Security &amp; Scope</span>
-            <h2>Plain Files, Local Keys &amp; Verifiable Builds</h2>
-          </div>
-          <p class="section-sub">
-            Clear guarantees on how your notes, API keys, and release binaries are handled.
-          </p>
-        </div>
-
-        <div class="grid-3">
-          <article class="card">
-            <span class="pillar-num">LOCAL-FIRST</span>
-            <h3>Private &amp; Local-First</h3>
-            <p>
-              Notes stay on your disk as plain <code>.md</code> files and never touch a proprietary cloud. API keys are encrypted locally with Windows DPAPI and sent straight to your chosen AI provider over native Windows TLS.
-            </p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">MCP SANDBOX</span>
-            <h3>Read-Only Default Agent Access (<code>--mcp</code>)</h3>
-            <p>
-              External agents run read-only by default, restricted strictly to <code>.md</code> notes inside the chosen vault. Hidden folders, symlinks/junctions, reserved device names, and deletes are blocked; opt into guarded writes with <code>--allow-writes</code>.
-            </p>
-          </article>
-          <article class="card">
-            <span class="pillar-num">TRANSPARENCY</span>
-            <h3>Open Source &amp; Verifiable Builds</h3>
-            <p>
-              Built for Windows 10/11 (x64 &amp; ARM64). Every release is compiled publicly in GitHub Actions with SHA-256 checksums and build provenance attestations. See <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a> for the full threat model and tradeoffs.
-            </p>
-          </article>
-        </div>
+    <section class="cta-band">
+      <div>
+        <h2>Inspect the code or grab v1.2.0</h2>
+        <p>Portable single Windows executable, Apache-2.0 licensed, over your own local Markdown folder.</p>
+      </div>
+      <div class="cta-row">
+        <a class="btn-primary" href="./download/">Download Windows .exe</a>
+        <a class="btn-secondary" href="./releases/">10k Benchmarks &amp; Changelog</a>
       </div>
     </section>
 
-    <section id="faq" class="section">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker">05 / FAQ</span>
-            <h2>Frequently Asked Questions</h2>
-          </div>
-          <p class="section-sub">
-            Common questions on format portability, AI agents, and graph weighting.
-          </p>
-        </div>
-
-        <div class="faq-grid">
-          <article class="card">
-            <h3>What is Skillweaver desktop Markdown editor?</h3>
-            <p>Skillweaver is a local-first Windows desktop Markdown editor built with Rust and Tauri v2 by Frobbly Foundation (maintained by @KrXhian). It stores notes purely as plain <code>.md</code> files inside regular folders while providing structured block editing, weighted knowledge graphs, multi-key BYOK AI, reusable <code>SKILL.md</code> workflows, an integrated terminal, and a zero-dependency stdio MCP server.</p>
-          </article>
-          <article class="card">
-            <h3>How is Skillweaver different from Obsidian and Notion?</h3>
-            <p>Unlike Notion, all Skillweaver notes live locally in plain Markdown folders without a proprietary cloud database. Unlike Obsidian's plugin-driven model, Skillweaver includes structured blocks, outdenting, a citation-weighted local relationship graph with strength-coded bidirectional arrows, multi-provider BYOK AI, live token telemetry, portable <code>SKILL.md</code> workflows, and an MCP server natively out of the box.</p>
-          </article>
-          <article class="card">
-            <h3>Can external AI agents connect to Skillweaver vaults via MCP?</h3>
-            <p>Yes. Running <code>skillweaver.exe --mcp</code> starts a zero-dependency stdio MCP server in read-only mode by default (exposing <code>list_notes</code>, <code>read_note</code>, <code>search_vault</code>, <code>resolve_block</code>, and PageRank-powered <code>get_vault_graph</code>). Pass <code>--allow-writes</code> to opt into <code>create_note</code> and <code>append_to_note</code>. Agent changes hot-reload live into open notes with safe conflict detection.</p>
-          </article>
-          <article class="card">
-            <h3>How does Skillweaver's citation-weighted knowledge graph work?</h3>
-            <p>Repeated <code>[[wikilink]]</code> citations between notes increase each edge's citation weight, pulling closely cited topics tighter together and boosting 1-hop relevance. Reciprocal links collapse into a single bidirectional arrow (<code>&lt;---&gt;</code>) while one-way links stay single arrows (<code>---&gt;</code>), color-coded emerald green for strong ties, blue for medium ties, and slate for passing mentions, with hop-based calm fading and instant reset via <code>R</code>.</p>
-          </article>
-        </div>
+    <footer class="site-footer">
+      <div class="footer-brand">
+        <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
+        <span>Skillweaver v1.2.0 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
       </div>
-    </section>
+      <div class="footer-links">
+        <a href="./releases/">Releases</a>
+        <a href="./download/">Download</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
+        <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
+      </div>
+    </footer>
   </main>
-
-  <footer class="container">
-    <div class="footer-brand">
-      <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" />
-      <span>Skillweaver &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0 License</span>
-    </div>
-    <div class="footer-links">
-      <a href="https://github.com/KrXhian/skillweaver">GitHub Repository</a>
-      <a href="https://github.com/KrXhian/skillweaver/releases">Releases</a>
-      <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">Security</a>
-    </div>
-  </footer>
 </body>
 </html>
