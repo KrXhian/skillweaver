@@ -81,6 +81,15 @@ function formatTokens(n) {
   return `~${val}`;
 }
 
+function formatPageRankBadge(pagerank, totalNodes) {
+  if (typeof pagerank !== "number" || pagerank <= 0) return "";
+  if ((totalNodes || 0) >= 100) {
+    const mult = pagerank * totalNodes;
+    return `PR ${mult >= 10 ? mult.toFixed(0) : mult.toFixed(1)}×`;
+  }
+  return `PR ${(pagerank * 100).toFixed(1)}%`;
+}
+
 function parseColorRgb(color) {
   const s = String(color || "").trim();
   if (s.startsWith("#")) {
@@ -124,6 +133,103 @@ function blendColors(baseColor, tintColor, weight) {
   const g = Math.round(a.g + (b.g - a.g) * t);
   const bl = Math.round(a.b + (b.b - a.b) * t);
   return `rgb(${r}, ${g}, ${bl})`;
+}
+
+const MAX_QT_DEPTH = 24;
+
+/**
+ * Spatial quadtree for O(N log N) Barnes-Hut force-directed repulsion on large vaults.
+ */
+class QuadTreeNode {
+  constructor(x, y, size, depth = 0) {
+    this.x = x;
+    this.y = y;
+    this.size = size;
+    this.depth = depth;
+    this.mass = 0;
+    this.comX = 0;
+    this.comY = 0;
+    this.body = null;
+    this.children = null;
+  }
+
+  insert(node) {
+    if (this.mass === 0) {
+      this.body = node;
+      this.mass = 1;
+      this.comX = node.x;
+      this.comY = node.y;
+      return;
+    }
+
+    if (this.depth >= MAX_QT_DEPTH) {
+      const nextMass = this.mass + 1;
+      this.comX = (this.comX * this.mass + node.x) / nextMass;
+      this.comY = (this.comY * this.mass + node.y) / nextMass;
+      this.mass = nextMass;
+      this.body = null;
+      return;
+    }
+
+    if (!this.children) {
+      const half = this.size * 0.5;
+      const d = this.depth + 1;
+      this.children = [
+        new QuadTreeNode(this.x, this.y, half, d),
+        new QuadTreeNode(this.x + half, this.y, half, d),
+        new QuadTreeNode(this.x, this.y + half, half, d),
+        new QuadTreeNode(this.x + half, this.y + half, half, d),
+      ];
+      if (this.body) {
+        const prev = this.body;
+        this.body = null;
+        this.insertIntoChild(prev);
+      }
+    }
+
+    const nextMass = this.mass + 1;
+    this.comX = (this.comX * this.mass + node.x) / nextMass;
+    this.comY = (this.comY * this.mass + node.y) / nextMass;
+    this.mass = nextMass;
+    this.insertIntoChild(node);
+  }
+
+  insertIntoChild(node) {
+    const midX = this.x + this.size * 0.5;
+    const midY = this.y + this.size * 0.5;
+    const idx = (node.x >= midX ? 1 : 0) + (node.y >= midY ? 2 : 0);
+    this.children[idx].insert(node);
+  }
+
+  applyRepulsion(node, repulsionStrength, minDist, alpha, thetaSq = 0.5625) {
+    if (this.mass === 0 || this.body === node) return;
+
+    let dx = this.comX - node.x;
+    let dy = this.comY - node.y;
+    let distSq = dx * dx + dy * dy;
+
+    if (!this.children || this.size * this.size < thetaSq * distSq) {
+      if (distSq < 1) {
+        dx = 0.6;
+        dy = 0.6;
+        distSq = 0.72;
+      }
+      if (distSq > 1400000) return;
+
+      const dist = Math.sqrt(distSq);
+      let force = ((repulsionStrength * this.mass) / distSq) * alpha;
+      if (dist < minDist) {
+        force += (minDist - dist) * 0.22 * this.mass * alpha;
+      }
+      node.vx -= (dx / dist) * force;
+      node.vy -= (dy / dist) * force;
+      return;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      this.children[i].applyRepulsion(node, repulsionStrength, minDist, alpha, thetaSq);
+    }
+  }
 }
 
 /**
@@ -932,15 +1038,16 @@ export class GraphView {
     // Synchronous warm-start only on reset or initial graph layout; incremental updates keep camera steady
     const needsWarmup = resetPositions || prevPositions.size === 0;
     if (needsWarmup && this.nodes.length > 0) {
+      const warmupSteps = count > 2000 ? 18 : count > 500 ? 40 : 130;
       this.energy = 1.0;
-      for (let step = 0; step < 130; step++) {
-        this.stepPhysics(Math.max(0.18, 1 - step / 150));
+      for (let step = 0; step < warmupSteps; step++) {
+        this.stepPhysics(Math.max(0.18, 1 - step / Math.max(24, warmupSteps + 20)));
       }
-      this.energy = 0.16;
+      this.energy = count > 500 ? 0.42 : 0.16;
       this.fitToView(false);
     }
 
-    this.wakeSimulation(needsWarmup ? 0.16 : 0.32);
+    this.wakeSimulation(needsWarmup ? this.energy : 0.32);
   }
 
   resizeCanvas() {
@@ -1046,42 +1153,90 @@ export class GraphView {
       node.vy -= node.y * gravityY * alpha;
     }
 
-    for (let i = 0; i < nLen; i++) {
-      const a = nodes[i];
-      for (let j = i + 1; j < nLen; j++) {
-        const b = nodes[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let distSq = dx * dx + dy * dy;
-        if (distSq < 1) {
-          dx = 0.6;
-          dy = 0.6;
-          distSq = 0.72;
+    if (nLen > 150) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      const folderCentroids = new Map();
+      for (let i = 0; i < nLen; i++) {
+        const node = nodes[i];
+        if (node.x < minX) minX = node.x;
+        if (node.x > maxX) maxX = node.x;
+        if (node.y < minY) minY = node.y;
+        if (node.y > maxY) maxY = node.y;
+        if (node.groupKey && node.groupKey !== "__ghost__") {
+          let c = folderCentroids.get(node.groupKey);
+          if (!c) {
+            c = { sx: 0, sy: 0, n: 0 };
+            folderCentroids.set(node.groupKey, c);
+          }
+          c.sx += node.x;
+          c.sy += node.y;
+          c.n += 1;
         }
-        if (distSq > 1400000) continue;
+      }
 
-        const dist = Math.sqrt(distSq);
-        const nx = dx / dist;
-        const ny = dy / dist;
+      const span = Math.max(64, maxX - minX, maxY - minY) + 16;
+      const qt = new QuadTreeNode(minX - 8, minY - 8, span);
+      for (let i = 0; i < nLen; i++) {
+        qt.insert(nodes[i]);
+      }
 
-        let force = (repulsionStrength / distSq) * alpha;
-        if (dist < minDist) {
-          force += (minDist - dist) * 0.22 * alpha;
+      for (let i = 0; i < nLen; i++) {
+        const a = nodes[i];
+        if (a === this.draggedNode) continue;
+        qt.applyRepulsion(a, repulsionStrength, minDist, alpha, 0.5625);
+        const c = a.groupKey !== "__ghost__" ? folderCentroids.get(a.groupKey) : null;
+        if (c && c.n > 1) {
+          const dx = c.sx / c.n - a.x;
+          const dy = c.sy / c.n - a.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 140) {
+            const pull = (dist - 140) * clusterPull * 4.0 * alpha;
+            a.vx += (dx / dist) * pull;
+            a.vy += (dy / dist) * pull;
+          }
         }
+      }
+    } else {
+      for (let i = 0; i < nLen; i++) {
+        const a = nodes[i];
+        for (let j = i + 1; j < nLen; j++) {
+          const b = nodes[j];
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let distSq = dx * dx + dy * dy;
+          if (distSq < 1) {
+            dx = 0.6;
+            dy = 0.6;
+            distSq = 0.72;
+          }
+          if (distSq > 1400000) continue;
 
-        if (a.groupKey === b.groupKey && a.groupKey !== "__ghost__" && dist > 140) {
-          force -= (dist - 140) * clusterPull * alpha;
-        }
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const ny = dy / dist;
 
-        const fx = nx * force;
-        const fy = ny * force;
-        if (a !== this.draggedNode) {
-          a.vx -= fx;
-          a.vy -= fy;
-        }
-        if (b !== this.draggedNode) {
-          b.vx += fx;
-          b.vy += fy;
+          let force = (repulsionStrength / distSq) * alpha;
+          if (dist < minDist) {
+            force += (minDist - dist) * 0.22 * alpha;
+          }
+
+          if (a.groupKey === b.groupKey && a.groupKey !== "__ghost__" && dist > 140) {
+            force -= (dist - 140) * clusterPull * alpha;
+          }
+
+          const fx = nx * force;
+          const fy = ny * force;
+          if (a !== this.draggedNode) {
+            a.vx -= fx;
+            a.vy -= fy;
+          }
+          if (b !== this.draggedNode) {
+            b.vx += fx;
+            b.vy += fy;
+          }
         }
       }
     }
@@ -1291,7 +1446,7 @@ export class GraphView {
             type="button"
             class="graph-legend-item${isActive ? " active" : ""}"
             data-group-key="${escapeHtml(k)}"
-            title="${isActive ? "Click to show all groups" : `Filter graph to ${label}`}"
+            title="${isActive ? "Click to show all groups" : `Filter graph to ${escapeHtml(label)}`}"
           >
             <span class="graph-legend-dot" style="background:${dotColor}"></span>
             <span>${escapeHtml(label)}</span>
@@ -1342,10 +1497,8 @@ export class GraphView {
     const dotColor = isCurrent ? colors.accent : this.nodeColor(node, colors);
     const inCount = node.in_degree ?? (this.inAdjMap.get(node.id)?.size || 0);
     const outCount = node.out_degree ?? (this.outAdjMap.get(node.id)?.size || 0);
-    const prBadge =
-      node.exists && typeof node.pagerank === "number" && node.pagerank > 0
-        ? ` &middot; PR ${(node.pagerank * 100).toFixed(1)}%`
-        : "";
+    const prBadgeText = node.exists ? formatPageRankBadge(node.pagerank, this.rawNodes.length) : "";
+    const prBadge = prBadgeText ? ` &middot; ${escapeHtml(prBadgeText)}` : "";
     const metaText = node.exists
       ? `&larr;${inCount} &rarr;${outCount} &middot; ${formatTokens(node.est_tokens)}${prBadge}`
       : `&larr;${inCount} unresolved`;
@@ -1472,10 +1625,8 @@ export class GraphView {
         })
         .join("");
 
-    const prHtml =
-      node.exists && typeof node.pagerank === "number" && node.pagerank > 0
-        ? `<span>&middot;</span><span>PR ${(node.pagerank * 100).toFixed(1)}%</span>`
-        : "";
+    const prBadgeText = node.exists ? formatPageRankBadge(node.pagerank, this.rawNodes.length) : "";
+    const prHtml = prBadgeText ? `<span>&middot;</span><span>${escapeHtml(prBadgeText)}</span>` : "";
     const metricsHtml = node.exists
       ? `
         <span>&larr; ${node.in_degree ?? inNodes.length} in</span>
@@ -1660,12 +1811,33 @@ export class GraphView {
     const baseLineWidth = 1.05 / Math.max(0.55, this.camera.zoom);
     const arrowSize = Math.min(8.2, Math.max(5.0, 6.4 / Math.pow(this.camera.zoom, 0.45)));
     const weightBadges = [];
+    const viewMargin = 80 / Math.max(0.18, this.camera.zoom);
+    const viewHalfW = (this.width * 0.5) / this.camera.zoom + viewMargin;
+    const viewHalfH = (this.height * 0.5) / this.camera.zoom + viewMargin;
+    const viewCenterX = -this.camera.x;
+    const viewCenterY = -this.camera.y;
+    const viewMinX = viewCenterX - viewHalfW;
+    const viewMaxX = viewCenterX + viewHalfW;
+    const viewMinY = viewCenterY - viewHalfH;
+    const viewMaxY = viewCenterY + viewHalfH;
+    const largeGraph = this.nodes.length > 500;
+    const bgDimBatch = largeGraph ? [] : null;
+    const bgWeakBatch = largeGraph ? [] : null;
 
     for (let i = 0; i < this.displayEdges.length; i++) {
       const dEdge = this.displayEdges[i];
       const src = this.nodeMap.get(dEdge.source);
       const dst = this.nodeMap.get(dEdge.target);
       if (!src || !dst) continue;
+
+      if (
+        (src.x < viewMinX && dst.x < viewMinX) ||
+        (src.x > viewMaxX && dst.x > viewMaxX) ||
+        (src.y < viewMinY && dst.y < viewMinY) ||
+        (src.y > viewMaxY && dst.y > viewMaxY)
+      ) {
+        continue;
+      }
 
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
@@ -1762,12 +1934,33 @@ export class GraphView {
           dEdge.strength === "strong" ? 0.58 : dEdge.strength === "medium" ? 0.44 : 0.38;
       }
 
-      const drawArrow = this.showArrows && (alpha >= 0.20 || touchesFocus);
+      const drawArrow =
+        this.showArrows &&
+        (alpha >= 0.20 || touchesFocus) &&
+        (!largeGraph || touchesFocus || touchesCurrent || this.camera.zoom >= 0.35);
       const arrowInset = drawArrow ? arrowSize * 0.65 : 0;
       const lineStartX = dEdge.bidirectional ? startTipX + ux * arrowInset : startTipX;
       const lineStartY = dEdge.bidirectional ? startTipY + uy * arrowInset : startTipY;
       const lineEndX = endTipX - ux * arrowInset;
       const lineEndY = endTipY - uy * arrowInset;
+
+      if (
+        largeGraph &&
+        !touchesFocus &&
+        !touchesCurrent &&
+        !isFolderEdge &&
+        !drawArrow &&
+        strokeColor === colors.edgeBase
+      ) {
+        if (alpha <= 0.14) {
+          bgDimBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
+          continue;
+        }
+        if (dEdge.totalWeight === 1) {
+          bgWeakBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
+          continue;
+        }
+      }
 
       ctx.save();
       ctx.globalAlpha = alpha;
@@ -1798,8 +1991,50 @@ export class GraphView {
       }
     }
 
-    // 2. Draw nodes (sorted so hovered / selected / current open note paint cleanly on top)
-    const drawOrder = this.nodes.slice().sort((a, b) => {
+    if (bgDimBatch && bgDimBatch.length > 0) {
+      ctx.save();
+      ctx.globalAlpha = focusId ? 0.07 : folderHover ? 0.12 : 0.06;
+      ctx.strokeStyle = colors.edgeBase;
+      ctx.lineWidth = baseLineWidth * 0.9;
+      ctx.beginPath();
+      for (let i = 0; i < bgDimBatch.length; i += 4) {
+        ctx.moveTo(bgDimBatch[i], bgDimBatch[i + 1]);
+        ctx.lineTo(bgDimBatch[i + 2], bgDimBatch[i + 3]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (bgWeakBatch && bgWeakBatch.length > 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.36;
+      ctx.strokeStyle = colors.edgeBase;
+      ctx.lineWidth = baseLineWidth;
+      ctx.beginPath();
+      for (let i = 0; i < bgWeakBatch.length; i += 4) {
+        ctx.moveTo(bgWeakBatch[i], bgWeakBatch[i + 1]);
+        ctx.lineTo(bgWeakBatch[i + 2], bgWeakBatch[i + 3]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2. Draw visible nodes in viewport (sorted so hovered / selected / current paint on top)
+    const visibleNodes = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node = this.nodes[i];
+      if (
+        node.x + 28 < viewMinX ||
+        node.x - 28 > viewMaxX ||
+        node.y + 28 < viewMinY ||
+        node.y - 28 > viewMaxY
+      ) {
+        continue;
+      }
+      visibleNodes.push(node);
+    }
+
+    const drawOrder = visibleNodes.sort((a, b) => {
       const rank = (n) =>
         n.id === this.hoveredNodeId
           ? 5
@@ -1977,27 +2212,39 @@ export class GraphView {
     const pillHeight = fontSize + 8;
 
     const nodeCount = Math.max(1, this.rawNodes.length);
-    const labelCandidates = this.nodes.slice().sort((a, b) => {
-      const prTie = (n) => Math.round((n.pagerank || 0) * nodeCount * 120);
-      const score = (n) => {
-        if (n.id === this.hoveredNodeId) return 10000;
-        if (n.id === activeCurrentId) return 9500;
-        if (this.displayMode === "fullscreen" && n.id === this.selectedNodeId) return 9000;
-        const tie = prTie(n);
-        if (focusNeighbors && focusNeighbors.has(n.id)) return 6000 + (n.visDegree || 0) + Math.min(450, tie);
-        if (folderHover && n.groupKey === folderHover) return 4000 + (n.visDegree || 0) + Math.min(450, tie);
-        if (hasActiveRest) {
-          const relItem = this.relevanceMap?.get(n.id);
-          if (relItem?.hop === 1) return 3000 + Math.round(relItem.score * 1000) + Math.min(450, tie);
-          if (relItem?.hop === 2) return 1200 + Math.round(relItem.score * 500) + Math.min(450, tie);
-        }
-        if (n.kind === "skill") return 1500 + (n.visDegree || 0) + Math.min(450, tie);
-        return (n.visDegree || 0) * 10 + tie + (n.exists ? 1 : 0);
-      };
-      return score(b) - score(a);
-    });
+    const labelCandidates = visibleNodes
+      .filter((node) => {
+        const isPriority =
+          node.id === this.hoveredNodeId ||
+          node.id === activeCurrentId ||
+          (this.displayMode === "fullscreen" && node.id === this.selectedNodeId);
+        if (isPriority) return true;
+        const isNeighbor = Boolean(focusNeighbors && focusNeighbors.has(node.id));
+        if (isNeighbor) return true;
+        return this.camera.zoom >= 0.45 || (this.nodes.length <= 28 && this.camera.zoom >= 0.28);
+      })
+      .sort((a, b) => {
+        const prTie = (n) => Math.round((n.pagerank || 0) * nodeCount * 120);
+        const score = (n) => {
+          if (n.id === this.hoveredNodeId) return 10000;
+          if (n.id === activeCurrentId) return 9500;
+          if (this.displayMode === "fullscreen" && n.id === this.selectedNodeId) return 9000;
+          const tie = prTie(n);
+          if (focusNeighbors && focusNeighbors.has(n.id)) return 6000 + (n.visDegree || 0) + Math.min(450, tie);
+          if (folderHover && n.groupKey === folderHover) return 4000 + (n.visDegree || 0) + Math.min(450, tie);
+          if (hasActiveRest) {
+            const relItem = this.relevanceMap?.get(n.id);
+            if (relItem?.hop === 1) return 3000 + Math.round(relItem.score * 1000) + Math.min(450, tie);
+            if (relItem?.hop === 2) return 1200 + Math.round(relItem.score * 500) + Math.min(450, tie);
+          }
+          if (n.kind === "skill") return 1500 + (n.visDegree || 0) + Math.min(450, tie);
+          return (n.visDegree || 0) * 10 + tie + (n.exists ? 1 : 0);
+        };
+        return score(b) - score(a);
+      });
+    const maxLabelsToTest = Math.min(labelCandidates.length, 240);
 
-    for (let i = 0; i < labelCandidates.length; i++) {
+    for (let i = 0; i < maxLabelsToTest; i++) {
       const node = labelCandidates[i];
       const isHovered = node.id === this.hoveredNodeId;
       const isSelected = this.displayMode === "fullscreen" && node.id === this.selectedNodeId;

@@ -20,11 +20,191 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::{DirEntry, WalkDir};
 
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_CACHED_TEXT_BYTES: usize = 96 * 1024 * 1024;
 static IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct CachedNoteEntry {
+    mtime_nanos: u128,
+    byte_len: u64,
+    est_tokens: usize,
+    skill_slug: Option<String>,
+    raw_links: Vec<String>,
+    content: Option<Arc<String>>,
+}
+
+#[derive(Default)]
+struct VaultIndexCache {
+    entries: HashMap<String, Arc<CachedNoteEntry>>,
+    cached_text_bytes: usize,
+}
+
+static VAULT_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, VaultIndexCache>>> = OnceLock::new();
+
+fn vault_cache_map() -> &'static Mutex<HashMap<PathBuf, VaultIndexCache>> {
+    VAULT_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_file_stamp(full_path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(full_path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_nanos, meta.len()))
+}
+
+/// Invalidates a single cached note entry for `root` after a write, create, or delete.
+pub fn invalidate_vault_cache_entry(root: &Path, rel_path: &str) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    let norm = normalize_rel_path(rel_path).unwrap_or_else(|_| rel_path.to_string());
+    if let Ok(mut map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get_mut(&canon_root) {
+            if let Some(prev) = cache.entries.remove(&norm) {
+                if let Some(ref txt) = prev.content {
+                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+                }
+            }
+        }
+    }
+}
+
+/// Clears all cached note entries for `root` (used after multi-file renames or folder deletes).
+pub fn invalidate_vault_cache(root: &Path) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    if let Ok(mut map) = vault_cache_map().lock() {
+        map.remove(&canon_root);
+    }
+}
+
+fn collect_cached_notes(
+    canon_root: &Path,
+    pages: &[PageEntry],
+    need_content: bool,
+) -> Vec<Option<Arc<CachedNoteEntry>>> {
+    let snapshots: Vec<Option<Arc<CachedNoteEntry>>> = {
+        if let Ok(map) = vault_cache_map().lock() {
+            if let Some(cache) = map.get(canon_root) {
+                pages
+                    .iter()
+                    .map(|p| cache.entries.get(&p.rel_path).cloned())
+                    .collect()
+            } else {
+                vec![None; pages.len()]
+            }
+        } else {
+            vec![None; pages.len()]
+        }
+    };
+
+    let mut results: Vec<Option<Arc<CachedNoteEntry>>> = Vec::with_capacity(pages.len());
+    let mut updates: Vec<(String, Arc<CachedNoteEntry>)> = Vec::new();
+    let mut missing_paths: Vec<String> = Vec::new();
+
+    for (page, cached_opt) in pages.iter().zip(snapshots) {
+        let full_path = canon_root.join(&page.rel_path);
+        let Some((mtime_nanos, byte_len)) = note_file_stamp(&full_path) else {
+            missing_paths.push(page.rel_path.clone());
+            results.push(None);
+            continue;
+        };
+
+        if let Some(ref cached) = cached_opt {
+            if cached.mtime_nanos == mtime_nanos
+                && cached.byte_len == byte_len
+                && (!need_content || cached.content.is_some())
+            {
+                results.push(Some(Arc::clone(cached)));
+                continue;
+            }
+        }
+
+        let Ok(raw_md) = fs::read_to_string(&full_path) else {
+            missing_paths.push(page.rel_path.clone());
+            results.push(None);
+            continue;
+        };
+
+        let est_tokens = estimate_tokens_fast(&raw_md);
+        let skill_slug = detect_vault_skill_slug(&page.rel_path, &raw_md);
+        let raw_links: Vec<String> = markdown::extract_links(&raw_md)
+            .into_iter()
+            .filter_map(|link| {
+                let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
+                if base_target.is_empty() || is_external_or_asset_target(base_target) {
+                    None
+                } else {
+                    Some(base_target.to_string())
+                }
+            })
+            .collect();
+
+        let entry = Arc::new(CachedNoteEntry {
+            mtime_nanos,
+            byte_len,
+            est_tokens,
+            skill_slug,
+            raw_links,
+            content: Some(Arc::new(raw_md)),
+        });
+        updates.push((page.rel_path.clone(), Arc::clone(&entry)));
+        results.push(Some(entry));
+    }
+
+    if let Ok(mut map) = vault_cache_map().lock() {
+        let cache = map.entry(canon_root.to_path_buf()).or_default();
+        let active_set: HashSet<&str> = pages.iter().map(|p| p.rel_path.as_str()).collect();
+        cache.entries.retain(|k, v| {
+            let keep = active_set.contains(k.as_str());
+            if !keep {
+                if let Some(ref txt) = v.content {
+                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+                }
+            }
+            keep
+        });
+        for missing in missing_paths {
+            if let Some(prev) = cache.entries.remove(&missing) {
+                if let Some(ref txt) = prev.content {
+                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+                }
+            }
+        }
+        for (rel, mut entry) in updates {
+            if let Some(prev) = cache.entries.remove(&rel) {
+                if let Some(ref txt) = prev.content {
+                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+                }
+            }
+            let text_len = entry.content.as_ref().map(|c| c.len()).unwrap_or(0);
+            if cache.cached_text_bytes + text_len <= MAX_CACHED_TEXT_BYTES {
+                cache.cached_text_bytes += text_len;
+            } else {
+                entry = Arc::new(CachedNoteEntry {
+                    mtime_nanos: entry.mtime_nanos,
+                    byte_len: entry.byte_len,
+                    est_tokens: entry.est_tokens,
+                    skill_slug: entry.skill_slug.clone(),
+                    raw_links: entry.raw_links.clone(),
+                    content: None,
+                });
+            }
+            cache.entries.insert(rel, entry);
+        }
+    }
+
+    results
+}
 
 /// Node in the sidebar file tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -196,12 +376,48 @@ fn ensure_md_ext(rel_path: &str) -> String {
     }
 }
 
-/// Normalizes a vault-relative path, rejecting traversal (`..`), drive prefixes, and null bytes.
+fn is_windows_reserved_segment(seg: &str) -> bool {
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return true;
+    }
+    let stem = seg.split('.').next().unwrap_or(seg);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Normalizes a vault-relative path, rejecting traversal (`..`), drive prefixes, null bytes,
+/// Windows reserved device names, and trailing dots/spaces.
 pub fn normalize_rel_path(rel: &str) -> Result<String, String> {
     if rel.contains('\0') {
         return Err("Invalid path: null byte not allowed".to_string());
     }
     let replaced = rel.replace('\\', "/");
+    if replaced.starts_with("//") {
+        return Err("Invalid path: UNC paths are not allowed".to_string());
+    }
     let trimmed = replaced
         .trim()
         .trim_start_matches('/')
@@ -219,6 +435,11 @@ pub fn normalize_rel_path(rel: &str) -> Result<String, String> {
         }
         if seg.contains(':') {
             return Err("Invalid path: drive prefixes are not allowed".to_string());
+        }
+        if is_windows_reserved_segment(seg) {
+            return Err(format!(
+                "Invalid path: reserved or malformed filename '{seg}'"
+            ));
         }
         clean_parts.push(seg);
     }
@@ -807,7 +1028,9 @@ pub fn read_note_mtime_ms(root: &Path, rel_path: &str) -> Option<u64> {
 pub fn write_note(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
     let full = resolve_vault_path(root, rel_path)?;
     crate::fs_util::write_atomic(&full, content.as_bytes())
-        .map_err(|e| format!("Failed to save {rel_path}: {e}"))
+        .map_err(|e| format!("Failed to save {rel_path}: {e}"))?;
+    invalidate_vault_cache_entry(root, rel_path);
+    Ok(())
 }
 
 pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
@@ -826,7 +1049,10 @@ pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
         .create_new(true)
         .open(&rechecked)
     {
-        Ok(_) => Ok(normalized),
+        Ok(_) => {
+            invalidate_vault_cache_entry(root, &normalized);
+            Ok(normalized)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(format!("Note already exists: {normalized}"))
         }
@@ -996,6 +1222,7 @@ pub fn rename_entry_tracked(
     }
 
     let rewritten_notes = rewrite_links_across_vault_batch(root, &specs)?;
+    invalidate_vault_cache(root);
     Ok(RenameOutcome {
         new_rel_path: new_norm,
         rewritten_notes,
@@ -1019,10 +1246,13 @@ pub fn delete_entry(root: &Path, rel_path: &str) -> Result<(), String> {
         return Err(format!("Path does not exist: {norm}"));
     }
     if full.is_dir() {
-        fs::remove_dir_all(&full).map_err(|e| format!("Failed to delete folder {norm}: {e}"))
+        fs::remove_dir_all(&full).map_err(|e| format!("Failed to delete folder {norm}: {e}"))?;
+        invalidate_vault_cache(root);
     } else {
-        fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))
+        fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
+        invalidate_vault_cache_entry(root, &norm);
     }
+    Ok(())
 }
 
 fn clean_link_target(raw_target: &str) -> String {
@@ -1690,20 +1920,17 @@ pub fn search_vault(
         index_by_rel.insert(page.rel_path.clone(), idx);
     }
 
+    let cached_notes = collect_cached_notes(&canon_root, &pages, true);
     let mut pr_edges: Vec<(usize, usize, usize)> = Vec::new();
     let mut raw_hits: Vec<(usize, VaultSearchHit)> = Vec::new();
 
-    for (src_idx, page) in pages.iter().enumerate() {
-        let Ok(content) = fs::read_to_string(canon_root.join(&page.rel_path)) else {
+    for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
+        let Some(cached) = cached_opt else {
             continue;
         };
 
         let mut out_weights: HashMap<usize, usize> = HashMap::new();
-        for link in markdown::extract_links(&content) {
-            let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
-            if base_target.is_empty() || is_external_or_asset_target(base_target) {
-                continue;
-            }
+        for base_target in &cached.raw_links {
             if let Some(target_rel) = index.resolve(Some(&page.rel_path), base_target) {
                 if let Some(&dst_idx) = index_by_rel.get(&target_rel) {
                     if dst_idx != src_idx {
@@ -1721,6 +1948,16 @@ pub fn search_vault(
                 continue;
             }
         }
+
+        let owned_content;
+        let content: &str = if let Some(ref c) = cached.content {
+            c.as_str()
+        } else if let Ok(txt) = fs::read_to_string(canon_root.join(&page.rel_path)) {
+            owned_content = txt;
+            owned_content.as_str()
+        } else {
+            continue;
+        };
 
         let mut score = 0u32;
         let title_lower = page.title.to_ascii_lowercase();
@@ -2046,30 +2283,25 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
         });
     }
 
+    let cached_notes = collect_cached_notes(&canon_root, &pages, false);
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut edge_index: HashMap<(String, String), usize> = HashMap::new();
 
-    for page in &pages {
-        let Ok(raw_md) = fs::read_to_string(canon_root.join(&page.rel_path)) else {
+    for (page, cached_opt) in pages.iter().zip(cached_notes.iter()) {
+        let Some(cached) = cached_opt else {
             continue;
         };
         if let Some(&src_idx) = index_by_id.get(&page.rel_path) {
-            nodes[src_idx].est_tokens = estimate_tokens_fast(&raw_md);
-            if let Some(slug) = detect_vault_skill_slug(&page.rel_path, &raw_md) {
+            nodes[src_idx].est_tokens = cached.est_tokens;
+            if let Some(ref slug) = cached.skill_slug {
                 nodes[src_idx].kind = "skill".to_string();
                 nodes[src_idx].label = format!("@{slug}");
-                nodes[src_idx].skill_slug = Some(slug);
+                nodes[src_idx].skill_slug = Some(slug.clone());
                 nodes[src_idx].folder = "skills".to_string();
             }
         }
 
-        let links = markdown::extract_links(&raw_md);
-        for link in links {
-            let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
-            if base_target.is_empty() || is_external_or_asset_target(base_target) {
-                continue;
-            }
-
+        for base_target in &cached.raw_links {
             let resolved = index.resolve(Some(&page.rel_path), base_target);
             let target_id = if let Some(target_rel) = resolved {
                 target_rel
@@ -2866,5 +3098,178 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn normalize_rel_path_rejects_windows_reserved_names_trailing_dots_and_unc() {
+        for bad in [
+            "CON",
+            "con.md",
+            "notes/NUL.md",
+            "prn.txt",
+            "aux",
+            "COM1",
+            "com9.md",
+            "LPT1.md",
+            "notes/lpt9",
+            "note.md.",
+            "notes/bad .",
+            "folder /note.md",
+            "folder./note.md",
+            "note.md:stream",
+            "\\\\server\\share\\note.md",
+            "//server/share/note.md",
+        ] {
+            assert!(
+                normalize_rel_path(bad).is_err(),
+                "expected normalize_rel_path({bad:?}) to fail"
+            );
+        }
+        assert_eq!(normalize_rel_path("note.md ").unwrap(), "note.md");
+
+        for ok in [
+            "console.md",
+            "community/notes.md",
+            "nullify.md",
+            "my-com10.md",
+        ] {
+            assert!(
+                normalize_rel_path(ok).is_ok(),
+                "expected normalize_rel_path({ok:?}) to succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn pagerank_scales_to_10k_nodes_and_50k_edges() {
+        let node_count = 10_000usize;
+        let hub_count = 50usize;
+        let mut edges = Vec::with_capacity(node_count * 5);
+
+        for src in 0..node_count {
+            // Two heavy hub links + three local cluster links per note (~50,000 directed edges)
+            let hub_a = (src * 7) % hub_count;
+            let hub_b = (src * 13 + 3) % hub_count;
+            if src != hub_a {
+                edges.push((src, hub_a, 2));
+            }
+            if src != hub_b && hub_b != hub_a {
+                edges.push((src, hub_b, 1));
+            }
+            for offset in [1usize, 7, 31] {
+                let dst = (src + offset) % node_count;
+                if dst != src && dst != hub_a && dst != hub_b {
+                    edges.push((src, dst, 1));
+                }
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let ranks = compute_weighted_pagerank(node_count, &edges);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(ranks.len(), node_count);
+        let sum: f64 = ranks.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 0.02,
+            "expected rank sum ~1.0, got {sum}"
+        );
+        let top_hub_rank = ranks[..hub_count].iter().copied().fold(0.0_f64, f64::max);
+        let leaf_rank = ranks[9500];
+        assert!(
+            top_hub_rank > leaf_rank * 5.0,
+            "hub ({top_hub_rank}) should dwarf leaf ({leaf_rank})"
+        );
+        eprintln!(
+            "BENCH pagerank_in_memory: {node_count} nodes, {} edges -> {:.2} ms",
+            edges.len(),
+            elapsed_ms
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_10k_vault_disk_and_cache() {
+        let root = temp_vault("bench_10k");
+        let node_count = 10_000usize;
+        let folders = 20usize;
+        for f in 0..folders {
+            fs::create_dir_all(root.join(format!("topic-{f:02}"))).unwrap();
+        }
+
+        for i in 0..node_count {
+            let folder = i % folders;
+            let hub = i % 25;
+            let hub_folder = hub % folders;
+            let next1 = (i + 1) % node_count;
+            let next1_folder = next1 % folders;
+            let next7 = (i + 7) % node_count;
+            let next7_folder = next7 % folders;
+            let next31 = (i + 31) % node_count;
+            let next31_folder = next31 % folders;
+            let next97 = (i + 97) % node_count;
+            let next97_folder = next97 % folders;
+            let body = format!(
+                "# Note {i:05}\n\nArchitecture protocol benchmark note in topic {folder}.\n\nLinks: [[topic-{hub_folder:02}/note-{hub:05}]], [[topic-{hub_folder:02}/note-{hub:05}|Primary Hub]], [[topic-{next1_folder:02}/note-{next1:05}]], [[topic-{next7_folder:02}/note-{next7:05}]], [[topic-{next31_folder:02}/note-{next31:05}]], [[topic-{next97_folder:02}/note-{next97:05}]].\n"
+            );
+            fs::write(root.join(format!("topic-{folder:02}/note-{i:05}.md")), body).unwrap();
+        }
+
+        invalidate_vault_cache(&root);
+
+        let t_cold = std::time::Instant::now();
+        let cold_graph = build_vault_graph(&root).unwrap();
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm = std::time::Instant::now();
+        let warm_graph = build_vault_graph(&root).unwrap();
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(cold_graph.nodes.len(), node_count);
+        assert_eq!(warm_graph.nodes.len(), node_count);
+        assert_eq!(cold_graph.edges.len(), warm_graph.edges.len());
+        assert_eq!(cold_graph.nodes[0].pagerank, warm_graph.nodes[0].pagerank);
+
+        // Modify 1 note and verify incremental graph refresh
+        let edited_rel = "topic-05/note-05005.md";
+        write_note(
+            &root,
+            edited_rel,
+            "# Note 05005\n\nUpdated architecture protocol benchmark note.\n\nLinks: [[topic-00/note-00000]].\n",
+        )
+        .unwrap();
+        let t_inc = std::time::Instant::now();
+        let inc_graph = build_vault_graph(&root).unwrap();
+        let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(inc_graph.nodes.len(), node_count);
+
+        let t_search = std::time::Instant::now();
+        let hits = search_vault(&root, "protocol benchmark", None, 10).unwrap();
+        let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits.len(), 10);
+
+        let pr_edges: Vec<(usize, usize, usize)> = warm_graph
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i % node_count, (i * 7 + 1) % node_count, e.weight))
+            .collect();
+        let t_pr = std::time::Instant::now();
+        let _ranks = compute_weighted_pagerank(node_count, &pr_edges);
+        let pr_ms = t_pr.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} pagerank_only_ms={:.2}",
+            warm_graph.nodes.len(),
+            warm_graph.edges.len(),
+            cold_ms,
+            warm_ms,
+            inc_ms,
+            search_ms,
+            pr_ms
+        );
+
+        invalidate_vault_cache(&root);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2353,4 +2353,136 @@ Plain uncolored block
 
         assert_eq!(serialize_markdown(&blocks), md);
     }
+
+    #[test]
+    fn corpus_rich_document_round_trips_losslessly() {
+        let md = "\
+<!-- style:bg=blue -->
+# Top Heading H1 ^hd1a
+
+## Section Two **Bold** `code` ==mark== [[target|Alias]] ^hd2b
+
+### Subsection H3
+
+#### Detail H4
+
+##### Minor H5
+
+###### Deep H6
+
+Paragraph with **bold**, *italic*, `inline code`, <span data-color=\"green\" data-bg=\"yellow\">colored</span>, and [[notes/spec#Section|Spec Link]].
+Second line of same paragraph with math 2^10 and foo^bar_baz intact. ^par1a
+
+<!-- outdent:1 -->
+<!-- style:color=purple -->
+Outdented colored callout paragraph.
+
+- Alpha bullet with [[page#^anc1]]
+- Beta bullet with `x = 1` ^bul9c
+
+1. First ordered item
+2. Second ordered item with ==highlight== ^num2d
+
+- [ ] Open action item
+- [x] Completed action item ^tod3e
+
+> Quote first line
+>
+> Quote third line with **emphasis** ^quo8f
+
+---
+^div1g
+
+![Diagram \\[v2\\]](<assets/my diagram.png>)
+^img4h
+
+````rust
+fn demo() {
+    println!(\"nested ```ticks``` inside code\");
+}
+````
+^cod5i
+
+<!-- outdent:1 -->
+<!-- style:color=blue -->
+<!-- col-widths:160,240,180,140 -->
+| Left | Center | Right | Default |
+| :--- | :---: | ---: | --- |
+| [[hero]] | **strong** | a \\| b | line 1<br>line 2 |
+| `code` | *em* | 42 | ==ok== |
+^tbl6j
+";
+
+        let blocks = parse_markdown(md);
+        let serialized = serialize_markdown(&blocks);
+        assert_eq!(serialized, md);
+        // Second round-trip must produce the exact same blocks and Markdown
+        let reparsed = parse_markdown(&serialized);
+        assert_eq!(serialize_markdown(&reparsed), md);
+    }
+
+    #[test]
+    fn corpus_idempotency_and_edge_cases_never_drift() {
+        let samples = [
+            "",
+            "   \n\n  \r\n",
+            "---\ntitle: Frontmatter Note\ntags: [rust, graph]\n---\n\n# Body\n\nContent here.\n",
+            "Line one\r\nLine two\r\n\r\n- Item A\r\n- Item B\r\n",
+            "~~~python\ndef hello():\n    return 'tilde fence'\n~~~\n",
+            "- Outer item\n  - Indented bullet\n    1. Nested numbered\n",
+            "<!-- custom user comment -->\n\nParagraph after comment.\n",
+            "> Quote with code lookalike\n> ```not a fence```\n\n```\nactual fence\n```\n",
+            "Prose with exponents 2^10, foo^bar, and short ^ab, plus real anchor ^real99\n",
+            "First ^dup1a\n\nSecond ^dup1a\n",
+            "| Col A | Col B |\n| --- | --- |\n| 1 |\n| 2 | 3 | extra |\n",
+            "- [ ] Unchecked\n- [X] Uppercase X\n- [x] Lowercase x\n",
+            "Not a heading#no-space\n\n# Valid Heading ### \n",
+            "1. First\n5. Fifth\n9. Ninth\n",
+            "![Wiki embed|Caption](assets/pic.png)\n\nPlain after image.\n",
+        ];
+
+        for (idx, sample) in samples.iter().enumerate() {
+            let b1 = parse_markdown(sample);
+            let s1 = serialize_markdown(&b1);
+            let b2 = parse_markdown(&s1);
+            let s2 = serialize_markdown(&b2);
+            assert_eq!(s2, s1, "round-trip drifted at corpus sample #{idx}");
+
+            // Every semantic block count/type/content stabilizes after first canonical parse
+            let canonical1: Vec<(&str, Option<&str>)> = b1
+                .iter()
+                .map(|b| match b {
+                    Block::Heading { content, .. } => ("h", Some(content.as_str())),
+                    Block::Paragraph { content, .. } => ("p", Some(content.as_str())),
+                    Block::BulletList { content, .. } => ("ul", Some(content.as_str())),
+                    Block::NumberedList { content, .. } => ("ol", Some(content.as_str())),
+                    Block::Todo { content, .. } => ("todo", Some(content.as_str())),
+                    Block::Quote { content, .. } => ("q", Some(content.as_str())),
+                    Block::Divider { .. } => ("hr", None),
+                    Block::Code { content, .. } => ("code", Some(content.as_str())),
+                    Block::Image { src, .. } => ("img", Some(src.as_str())),
+                    Block::Table { .. } => ("tbl", None),
+                })
+                .collect();
+            let canonical2: Vec<(&str, Option<&str>)> = b2
+                .iter()
+                .map(|b| match b {
+                    Block::Heading { content, .. } => ("h", Some(content.as_str())),
+                    Block::Paragraph { content, .. } => ("p", Some(content.as_str())),
+                    Block::BulletList { content, .. } => ("ul", Some(content.as_str())),
+                    Block::NumberedList { content, .. } => ("ol", Some(content.as_str())),
+                    Block::Todo { content, .. } => ("todo", Some(content.as_str())),
+                    Block::Quote { content, .. } => ("q", Some(content.as_str())),
+                    Block::Divider { .. } => ("hr", None),
+                    Block::Code { content, .. } => ("code", Some(content.as_str())),
+                    Block::Image { src, .. } => ("img", Some(src.as_str())),
+                    Block::Table { .. } => ("tbl", None),
+                })
+                .collect();
+            assert_eq!(
+                canonical2, canonical1,
+                "block AST drifted after first round-trip at corpus sample #{idx}"
+            );
+        }
+    }
 }

@@ -1,0 +1,29 @@
+# Skillweaver
+
+> Local-first Windows desktop Markdown editor, 10k-note citation-weighted PageRank knowledge graph, multi-key BYOK AI workspace, and read-only-default stdio MCP server built with Rust and Tauri v2 (zero Node.js). Apache-2.0 open source by Frobbly Foundation (maintained by @KrXhian).
+
+- Website: https://skillweaver.ai/
+- Full Features & Release Notes: https://skillweaver.ai/releases/
+- Windows x64 & ARM64 Downloads: https://skillweaver.ai/download/
+- Source Repository: https://github.com/KrXhian/skillweaver
+- Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
+- Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
+
+## Latest Release: v1.1.0 (2026-11-30)
+
+- **10,000-Note Knowledge Graph & Search Scalability**:
+  - Incremental `(mtime_nanos, byte_len)` Rust `VaultIndexCache` with automatic write/create/delete/rename invalidation.
+  - Frontend `O(N log N)` Barnes-Hut quadtree force layout (`QuadTreeNode`), Canvas viewport culling, batched background edge rendering, and adaptive `PR 4.2x` relative PageRank authority badges.
+  - Measured Windows `--release` benchmark (`10,000` Markdown notes, `49,975` wikilink edges):
+    - PageRank solver (`compute_weighted_pagerank`): `0.52 ms`
+    - Warm cached graph build (`build_vault_graph`): `376.22 ms`
+    - Incremental 1-note edit refresh: `350.72 ms`
+    - Warm PageRank-boosted vault search (`search_vault`): `335.44 ms`
+    - Initial cold 10k-file NTFS scan: `1,079.70 ms`
+- **Read-Only Default MCP Server (`--mcp`)**:
+  - `skillweaver.exe --mcp "<vault>"` starts read-only by default (`list_notes`, `read_note`, `search_vault`, `resolve_block`, `get_vault_graph`).
+  - Pass `--allow-writes` explicitly to enable `create_note` (atomic `create_new(true)`) and `append_to_note` (with optional `expected_hash` FNV-1a optimistic concurrency). `--read-only` remains accepted as a strict override.
+  - Bounded stdin JSON-RPC framing (`MAX_JSONRPC_LINE_BYTES = 2 MiB`), dotfile/hidden-dir exclusion, symlink/NTFS junction blocking, Win32 `GetFinalPathNameByHandleW` handle verification, and rejection of Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) and trailing dots/spaces.
+- **Data Integrity & Supply Chain**:
+  - Lossless Markdown round-trip and 15-case idempotency/edge-case test suite (headings, YAML frontmatter, GFM tables, nested lists, code fences, `^block-id` anchors).
+  - Strict WebView2 CSP (`default-src 'self'; script-src 'self'`), full HTML escaping across notes/AI/terminal, Windows DPAPI key encryption with scrubbed upstream error messages, `cargo audit` in CI, and GitHub Release build provenance attestations.

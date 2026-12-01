@@ -10,6 +10,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.1.0] - 2026-11-30
+
+### Security
+- **MCP Read-Only by Default & Bounded RPC (`core-engine/src/mcp.rs`, `core-engine/src/main.rs`)**:
+  - Switched `--mcp` to read-only by default (`list_notes`, `read_note`, `search_vault`, `resolve_block`, `get_vault_graph`); pass `--allow-writes` explicitly to opt into `create_note` and `append_to_note` (`--read-only` remains accepted as a strict override).
+  - Added bounded stdio framing (`MAX_JSONRPC_LINE_BYTES = 2 MiB`, `read_bounded_line`) so oversized stdin lines fail cleanly with JSON-RPC `-32600` instead of risking OOM, plus malformed-JSON and truncation fuzz tests.
+  - Added `content_hash` to `read_note` / `create_note` / `append_to_note` outputs and optional `expected_hash` optimistic concurrency checks on `append_to_note` to detect concurrent edits between the GUI, `--mcp`, and Git.
+- **Windows Path & Supply-Chain Hardening (`core-engine/src/vault.rs`, `.github/workflows/ci.yml`, `ui/graph.js`)**:
+  - Rejected Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), trailing dots/spaces, and UNC prefixes inside `normalize_rel_path`.
+  - Audited `innerHTML` surfaces across `ui/` (escaping group legend tooltips in `ui/graph.js`) and added `cargo audit --file core-engine/Cargo.lock` to CI.
+
+### Performance & Scalability
+- **10,000-Note Graph & Search Scalability (`core-engine/src/vault.rs`, `ui/graph.js`)**:
+  - Added an incremental `(mtime_nanos, byte_len)`-keyed in-memory `VaultIndexCache` (`collect_cached_notes`) with automatic invalidation on write, create, delete, and rename so unchanged notes skip disk reads and Markdown parsing during `build_vault_graph` and `search_vault`.
+  - Replaced $O(N^2)$ pairwise repulsion in `ui/graph.js` with an $O(N \log N)$ **Barnes-Hut quadtree** (`QuadTreeNode`) for vaults above 150 nodes, scaled initial synchronous warmup steps, added Canvas viewport culling, batched background edge drawing, and formatted `PR` authority as relative vault multiples (`PR 4.2×`) on large vaults.
+  - Verified on a synthetic **10,000-note, 49,975-edge** Windows release benchmark (`bench_10k_vault_disk_and_cache`): PageRank convergence in `0.52 ms`, warm cached graph rebuild in `376.22 ms`, 1-note incremental refresh in `350.72 ms`, warm PageRank search in `335.44 ms`, and cold disk scan in `1,079.70 ms`.
+
+### Added
+- **Markdown Round-Trip Corpus & `skillweaver.ai/releases/` Tab (`core-engine/src/markdown.rs`, `docs/releases/index.html`, `docs/llms.txt`)**:
+  - Added rich Markdown round-trip and 15-case idempotency/edge-case corpus tests covering headings H1-H6, YAML frontmatter, CRLF normalization, GFM tables with escaped pipes and alignments, nested lists, code fences inside quotes, block styles, outdents, and `^block-id` anchors.
+  - Added a dedicated top-navigation **Releases** page (`https://skillweaver.ai/releases/`) and `https://skillweaver.ai/llms.txt` documenting every shipped feature, benchmark, security boundary, and release changelog directly in static HTML.
+
+---
+
 ## [1.0.1] - 2026-11-30
 
 ### Security
