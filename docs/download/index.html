@@ -23,18 +23,21 @@
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
 
   <script>
-    try {
-      var savedTheme = localStorage.getItem("skillweaver-site-theme");
-      if (savedTheme === "dark" || savedTheme === "light") {
-        document.documentElement.setAttribute("data-theme", savedTheme);
-      }
-    } catch (_) {}
+    (function () {
+      try {
+        var s = localStorage.getItem("skillweaver-site-theme");
+        var t = (s === "dark" || s === "light")
+          ? s
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", t);
+      } catch (_) {}
+    })();
   </script>
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
     rel="stylesheet"
   />
   <link rel="stylesheet" href="../styles.css" />
@@ -42,16 +45,16 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="container topbar-inner">
+    <div class="wrap topbar-inner">
       <a class="brand-lockup-nav" href="../">
         <img src="../assets/skillweaver-logo.png" alt="Skillweaver app icon" />
         <span>Skillweaver</span>
       </a>
       <div class="nav-right">
-        <nav class="nav-links" aria-label="Primary">
-          <a href="../#features">Features</a>
-          <a href="../#comparison">Comparison</a>
-          <a href="../#mcp">MCP Server</a>
+        <nav id="primary-nav" class="nav-links" aria-label="Primary">
+          <a href="../#graph">Graph</a>
+          <a href="../#blocks">Blocks</a>
+          <a href="../#mcp">AI &amp; MCP</a>
           <a href="../#security">Security</a>
           <a href="../releases/">Releases</a>
           <a href="./" class="is-active" aria-current="page">Download</a>
@@ -59,59 +62,66 @@
         </nav>
         <button
           type="button"
-          role="switch"
           id="theme-toggle"
-          class="theme-switch"
-          aria-checked="false"
-          aria-label="Toggle dark mode"
-          title="Toggle Light / Dark Mode"
+          class="btn-icon"
+          aria-pressed="false"
+          aria-label="Switch to dark theme"
+          title="Toggle light or dark theme"
         >
-          <span class="theme-switch-thumb" aria-hidden="true"></span>
-          <svg class="theme-switch-icon theme-switch-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-            <circle cx="8" cy="8" r="3.2"/>
-            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
+          <svg class="theme-icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z" />
           </svg>
-          <svg class="theme-switch-icon theme-switch-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z"/>
+          <svg class="theme-icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="3.1" />
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          id="nav-menu-toggle"
+          class="btn-icon nav-menu-btn"
+          aria-expanded="false"
+          aria-controls="primary-nav"
+          aria-label="Toggle navigation menu"
+          title="Menu"
+        >
+          <svg class="nav-menu-open" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" />
+          </svg>
+          <svg class="nav-menu-close" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l10 10M14 4L4 14" />
           </svg>
         </button>
       </div>
     </div>
   </header>
 
-  <main class="download-main">
-    <div class="download-shell">
-      <div class="download-icon-wrap">
-        <img src="../assets/skillweaver-logo.png" alt="Skillweaver blue squircle icon" />
-      </div>
-      <h1>Download Skillweaver</h1>
-      <p class="download-subtitle">
-        Plain .md folders, citation-weighted knowledge graph, multi-key BYOK AI, and built-in MCP.
-      </p>
-      <div class="version-pill" id="release-version" hidden></div>
+  <main class="wrap">
+    <section class="download-main">
+      <div class="download-shell">
+        <div class="download-lockup">
+          <img src="../assets/skillweaver-logo.png" alt="Skillweaver app icon" />
+          <div class="version-pill" id="release-version" hidden></div>
+        </div>
+        <h1>Download Skillweaver for Windows</h1>
+        <p class="download-subtitle">
+          Plain <code>.md</code> folders, citation-weighted knowledge graph, multi-key BYOK AI, and a read-only-default <code>--mcp</code> server in one native binary.
+        </p>
 
-      <div class="primary-cta-wrap">
-        <a
-          id="primary-download-btn"
-          class="btn-download-primary"
-          href="https://github.com/KrXhian/skillweaver/releases/latest/download/skillweaver-windows-x64.exe"
-        >
-          <span id="primary-download-label">Download for Windows (x64)</span>
-          <span class="btn-download-icon" aria-hidden="true">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M8 2.5v8"/>
-              <path d="M4.8 7.5L8 10.8l3.2-3.3"/>
-              <path d="M3 13.5h10"/>
-            </svg>
-          </span>
-        </a>
-      </div>
+        <div class="cta-row">
+          <a
+            id="primary-download-btn"
+            class="btn-primary"
+            href="https://github.com/KrXhian/skillweaver/releases/latest/download/skillweaver-windows-x64.exe"
+          >
+            <span id="primary-download-label">Download for Windows (x64)</span>
+          </a>
+          <a class="btn-secondary" href="../releases/">View 10k Benchmarks &amp; Changelog</a>
+        </div>
 
-      <section class="all-builds" aria-labelledby="all-builds-heading">
-        <p id="all-builds-heading" class="all-builds-kicker">All Builds</p>
-        <div class="builds-grid">
+        <div class="builds-grid" aria-label="All builds and verification">
           <div class="build-col">
-            <h2>Windows</h2>
+            <h2>Windows Builds</h2>
             <ul class="build-list">
               <li>
                 <a href="https://github.com/KrXhian/skillweaver/releases/latest/download/skillweaver-windows-x64.exe">Windows x64 (.exe)</a>
@@ -131,33 +141,41 @@
                 <a href="https://github.com/KrXhian/skillweaver/releases">All Releases &amp; Notes</a>
               </li>
               <li>
-                <a href="https://github.com/KrXhian/skillweaver">Build from Source</a>
+                <a href="https://github.com/KrXhian/skillweaver">Build from Source (Rust)</a>
               </li>
             </ul>
           </div>
         </div>
-      </section>
 
-      <p class="download-note">
-        Portable single native binary for Windows 10/11 (WebView2 built in), zero external runtime, includes the built-in <code>--mcp</code> stdio server.
-      </p>
-    </div>
-  </main>
+        <div class="verify-wrap">
+          <div class="code-card">
+            <div class="code-card-head">
+              <span>Verify download integrity in PowerShell</span>
+              <button type="button" class="copy-btn" data-copy-target="sha-cmd">Copy</button>
+            </div>
+            <pre id="sha-cmd" class="code-box">Get-FileHash .\skillweaver-windows-x64.exe -Algorithm SHA256</pre>
+          </div>
+        </div>
 
-  <footer class="download-footer">
-    <div class="footer-inner">
+        <p class="download-note">
+          Requires Windows 10/11 (WebView2 Runtime is built in). Same binary runs the desktop UI or headless <code>--mcp &lt;vault&gt;</code> server.
+        </p>
+      </div>
+    </section>
+
+    <footer class="site-footer">
       <div class="footer-brand">
-        <img src="../assets/frobbly-logo.png" alt="Frobbly Foundation mark" />
+        <img src="../assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
         <span>Skillweaver &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0 License</span>
       </div>
       <div class="footer-links">
         <a href="../">Home</a>
-        <a href="https://github.com/KrXhian/skillweaver">GitHub Repository</a>
-        <a href="https://github.com/KrXhian/skillweaver/releases">Releases</a>
-        <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">Security</a>
+        <a href="../releases/">Releases</a>
+        <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
+        <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">CHANGELOG.md</a>
+        <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
       </div>
-    </div>
-  </footer>
+    </footer>
+  </main>
 </body>
 </html>

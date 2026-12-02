@@ -1,6 +1,6 @@
 # Skillweaver
 
-> Local-first Windows desktop Markdown editor, 10k-note citation-weighted PageRank knowledge graph, multi-key BYOK AI workspace, and read-only-default stdio MCP server built with Rust and Tauri v2 (zero Node.js). Apache-2.0 open source by Frobbly Foundation (maintained by @KrXhian).
+> Local-first Windows desktop Markdown editor, 10k-note citation-weighted knowledge graph, multi-key BYOK AI workspace, and token-budgeted read-only-default stdio MCP server built with Rust and Tauri v2 (zero Node.js). Apache-2.0 open source by Frobbly Foundation (maintained by @KrXhian).
 
 - Website: https://skillweaver.ai/
 - Full Features & Release Notes: https://skillweaver.ai/releases/
@@ -9,21 +9,28 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.1.0 (2026-11-30)
+## Latest Release: v1.2.0 (2026-12-02)
 
-- **10,000-Note Knowledge Graph & Search Scalability**:
-  - Incremental `(mtime_nanos, byte_len)` Rust `VaultIndexCache` with automatic write/create/delete/rename invalidation.
-  - Frontend `O(N log N)` Barnes-Hut quadtree force layout (`QuadTreeNode`), Canvas viewport culling, batched background edge rendering, and adaptive `PR 4.2x` relative PageRank authority badges.
-  - Measured Windows `--release` benchmark (`10,000` Markdown notes, `49,975` wikilink edges):
-    - PageRank solver (`compute_weighted_pagerank`): `0.52 ms`
-    - Warm cached graph build (`build_vault_graph`): `376.22 ms`
-    - Incremental 1-note edit refresh: `350.72 ms`
-    - Warm PageRank-boosted vault search (`search_vault`): `335.44 ms`
-    - Initial cold 10k-file NTFS scan: `1,079.70 ms`
-- **Read-Only Default MCP Server (`--mcp`)**:
-  - `skillweaver.exe --mcp "<vault>"` starts read-only by default (`list_notes`, `read_note`, `search_vault`, `resolve_block`, `get_vault_graph`).
+- **Progressive-Disclosure MCP Graph Traversal (`--mcp`)**:
+  - `skillweaver.exe --mcp "<vault>"` starts read-only by default with 7 tools:
+    - `list_notes(folder?, limit?, cursor?)`: paginated summaries with `est_tokens`, `in_degree`, and `out_degree`.
+    - `get_note_outline(rel_path)`: headings with section token estimates and anchored `^block-id` pointers without reading full files.
+    - `search_vault(query, max_files?, folder?, center?)`: keyword + heading + wikilink scoring with `target_ref` (`resolve_block` pointer), `est_tokens`, optional `folder` filter, and `center`-seeded local authority ranking.
+    - `graph_neighborhood(center, depth?, max_tokens?, max_nodes?)`: 1-2 hop walk ordered by hop, edge citation weight, and center-seeded authority inside a hard token cap, including `#Heading` / `^block-id` citation anchors.
+    - `resolve_block(target_ref, current_rel?)`: exact Markdown section or `^block-id` resolution.
+    - `get_vault_graph(max_nodes?)`: hub-capped overview (default top 200 nodes) so LLMs never pull million-token full-vault graphs accidentally.
+    - `read_note(rel_path, include_backlinks?)`: full note content + `content_hash` + `est_tokens` (`include_backlinks` defaults to `false`).
   - Pass `--allow-writes` explicitly to enable `create_note` (atomic `create_new(true)`) and `append_to_note` (with optional `expected_hash` FNV-1a optimistic concurrency). `--read-only` remains accepted as a strict override.
-  - Bounded stdin JSON-RPC framing (`MAX_JSONRPC_LINE_BYTES = 2 MiB`), dotfile/hidden-dir exclusion, symlink/NTFS junction blocking, Win32 `GetFinalPathNameByHandleW` handle verification, and rejection of Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) and trailing dots/spaces.
-- **Data Integrity & Supply Chain**:
-  - Lossless Markdown round-trip and 15-case idempotency/edge-case test suite (headings, YAML frontmatter, GFM tables, nested lists, code fences, `^block-id` anchors).
-  - Strict WebView2 CSP (`default-src 'self'; script-src 'self'`), full HTML escaping across notes/AI/terminal, Windows DPAPI key encryption with scrubbed upstream error messages, `cargo audit` in CI, and GitHub Release build provenance attestations.
+- **10,000-Note Graph & Traversal Speed (Windows `--release --locked` `bench_10k_vault_disk_and_cache`)**:
+  - `pagerank_only_ms`: `0.42 ms` (10,000 nodes, 49,975 edges)
+  - `list_paginated_ms`: `224.34 ms`
+  - `neighborhood_2hop_ms`: `227.63 ms` (`depth=2`, `max_tokens=2000`)
+  - `center_folder_search_ms`: `234.80 ms` (`folder` + `center`-seeded search)
+  - `warm_search_ms`: `242.74 ms`
+  - `incremental_1edit_ms`: `265.01 ms`
+  - `warm_graph_ms`: `277.91 ms` (incremental `mtime`+size `VaultIndexCache`)
+  - `cold_graph_ms`: `636.94 ms`
+  - Reproduce via: `cargo test --manifest-path core-engine/Cargo.toml --release --locked -- --ignored bench_10k_vault_disk_and_cache --nocapture`
+- **Security & Data Integrity**:
+  - Bounded stdin JSON-RPC framing (`MAX_JSONRPC_LINE_BYTES = 2 MiB`), dotfile/hidden-dir exclusion, symlink/NTFS junction blocking, Win32 `GetFinalPathNameByHandleW` handle verification, and rejection of Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) and trailing dots/spaces across all MCP tools.
+  - Lossless Markdown round-trip and 15-case idempotency test suite, `block_id` preservation across `turnBlockInto`, strict WebView2 CSP, Windows DPAPI key encryption, `cargo audit` in CI, and GitHub Release build provenance attestations.
