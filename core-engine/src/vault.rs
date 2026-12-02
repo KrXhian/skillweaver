@@ -241,6 +241,133 @@ pub struct VaultSearchHit {
     pub excerpt: String,
     #[serde(default)]
     pub pagerank: f64,
+    #[serde(default)]
+    pub est_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+}
+
+/// Optional scoping and graph-seeding parameters for [`search_vault_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchVaultOptions<'a> {
+    pub exclude_rel: Option<&'a str>,
+    pub folder: Option<&'a str>,
+    pub center: Option<&'a str>,
+    pub max_files: usize,
+}
+
+/// Paginated note summary returned by [`list_notes_paginated`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteSummary {
+    pub rel_path: String,
+    pub title: String,
+    pub link_target: String,
+    pub folder: String,
+    pub est_tokens: usize,
+    pub in_degree: usize,
+    pub out_degree: usize,
+}
+
+/// Page of notes with total match count and next offset cursor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteListPage {
+    pub notes: Vec<NoteSummary>,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Heading entry returned by [`get_note_outline`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub text: String,
+    pub target_ref: String,
+    pub est_tokens: usize,
+}
+
+/// Anchored `^block-id` block summary returned by [`get_note_outline`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutlineAnchor {
+    pub block_id: String,
+    pub block_type: String,
+    pub preview: String,
+    pub target_ref: String,
+}
+
+/// Structural outline of a Markdown note (headings and anchored blocks without full body text).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteOutline {
+    pub rel_path: String,
+    pub title: String,
+    pub est_tokens: usize,
+    pub headings: Vec<OutlineHeading>,
+    pub anchored_blocks: Vec<OutlineAnchor>,
+}
+
+/// Citation location connecting two notes inside a local graph neighborhood.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkAnchorRef {
+    pub source_rel_path: String,
+    pub target_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+}
+
+/// Center node metadata returned by [`build_graph_neighborhood`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NeighborhoodCenter {
+    pub rel_path: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_slug: Option<String>,
+    pub folder: String,
+    pub est_tokens: usize,
+    pub in_degree: usize,
+    pub out_degree: usize,
+    pub authority: f64,
+}
+
+/// Ranked 1-hop or 2-hop neighbor returned by [`build_graph_neighborhood`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NeighborhoodNode {
+    pub rel_path: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_slug: Option<String>,
+    pub folder: String,
+    pub hop: u8,
+    pub direction: String,
+    pub edge_weight: usize,
+    pub est_tokens: usize,
+    pub authority: f64,
+    pub link_anchors: Vec<LinkAnchorRef>,
+}
+
+/// Token-budgeted local subgraph slice centered on a single note.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GraphNeighborhood {
+    pub center: NeighborhoodCenter,
+    pub depth: u8,
+    pub budget_max_tokens: usize,
+    pub budget_used_tokens: usize,
+    pub total_candidates: usize,
+    pub truncated_count: usize,
+    pub neighbors: Vec<NeighborhoodNode>,
+}
+
+/// Hub-capped graph payload safe for LLM inspection on large vaults.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CappedVaultGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub truncated: bool,
 }
 
 /// Resolved page, heading section, or `^block-id` block excerpt.
@@ -1837,9 +1964,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn compute_weighted_pagerank(
+fn compute_weighted_authority(
     node_count: usize,
     directed_edges: &[(usize, usize, usize)],
+    center_seed: Option<usize>,
 ) -> Vec<f64> {
     if node_count == 0 {
         return Vec::new();
@@ -1849,6 +1977,7 @@ fn compute_weighted_pagerank(
     const EPSILON: f64 = 1e-7;
 
     let n = node_count as f64;
+    let seed = center_seed.filter(|&s| s < node_count);
     let mut out_weight_sum = vec![0.0_f64; node_count];
     let mut valid_edges = Vec::with_capacity(directed_edges.len());
 
@@ -1872,8 +2001,13 @@ fn compute_weighted_pagerank(
             }
         }
 
-        let base = (1.0 - DAMPING) / n + DAMPING * dangling_sum / n;
+        let restart_mass = (1.0 - DAMPING) + DAMPING * dangling_sum;
+        let uniform_share = if seed.is_some() { 0.25 } else { 1.0 };
+        let base = (restart_mass * uniform_share) / n;
         next.fill(base);
+        if let Some(s) = seed {
+            next[s] += restart_mass * 0.75;
+        }
 
         for &(src, dst, w) in &valid_edges {
             let total_out = out_weight_sum[src];
@@ -1898,51 +2032,252 @@ fn compute_weighted_pagerank(
     ranks
 }
 
-/// Searches all `.md` files in the vault and returns top matching excerpts for AI context.
-pub fn search_vault(
-    root: &Path,
-    query: &str,
-    exclude_rel: Option<&str>,
-    max_files: usize,
-) -> Result<Vec<VaultSearchHit>, String> {
-    let terms = tokenize_search_query(query);
-    if terms.is_empty() || max_files == 0 {
-        return Ok(Vec::new());
+fn compute_weighted_pagerank(
+    node_count: usize,
+    directed_edges: &[(usize, usize, usize)],
+) -> Vec<f64> {
+    compute_weighted_authority(node_count, directed_edges, None)
+}
+
+/// Validates and normalizes an optional relative folder filter, rejecting hidden or unsafe segments.
+pub fn normalize_folder_filter(folder: &str) -> Result<Option<String>, String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return Ok(None);
+    }
+    let clean = normalize_rel_path(trimmed)?;
+    if clean.split('/').any(is_ignored_name) {
+        return Err(format!("Access denied for protected folder: {folder}"));
+    }
+    Ok(Some(clean))
+}
+
+fn folder_matches_filter(note_folder: &str, filter_lower: &str) -> bool {
+    let f = note_folder.to_ascii_lowercase();
+    if f == filter_lower {
+        return true;
+    }
+    f.strip_prefix(filter_lower)
+        .map(|rest| rest.starts_with('/'))
+        .unwrap_or(false)
+}
+
+fn collect_note_weighted_edges(
+    pages: &[PageEntry],
+    cached_notes: &[Option<Arc<CachedNoteEntry>>],
+    index: &PageIndex<'_>,
+    index_by_rel: &HashMap<&str, usize>,
+) -> Vec<(usize, usize, usize)> {
+    let mut pr_edges = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+
+    for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
+        let Some(cached) = cached_opt else {
+            continue;
+        };
+        targets.clear();
+        for base_target in &cached.raw_links {
+            if let Some(target_rel) = index.resolve(Some(&page.rel_path), base_target) {
+                if let Some(&dst_idx) = index_by_rel.get(target_rel.as_str()) {
+                    if dst_idx != src_idx {
+                        targets.push(dst_idx);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        targets.sort_unstable();
+        let mut i = 0usize;
+        while i < targets.len() {
+            let dst = targets[i];
+            let mut j = i + 1;
+            while j < targets.len() && targets[j] == dst {
+                j += 1;
+            }
+            pr_edges.push((src_idx, dst, j - i));
+            i = j;
+        }
     }
 
-    let exclude_norm = exclude_rel.and_then(|r| normalize_rel_path(r).ok());
+    pr_edges
+}
+
+/// Parses an `#Heading` header line outside fenced code blocks.
+fn parse_heading_line_text(trimmed_start: &str) -> Option<(u8, &str)> {
+    let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed_start[hashes..];
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let clean = rest.trim();
+    (!clean.is_empty()).then_some((hashes as u8, clean))
+}
+
+fn update_fence_state(trimmed_start: &str, in_fence: &mut Option<(char, usize)>) -> bool {
+    let first = trimmed_start.chars().next();
+    if let Some((fc, flen)) = *in_fence {
+        let count = trimmed_start.chars().take_while(|&c| c == fc).count();
+        if count >= flen && trimmed_start[count * fc.len_utf8()..].trim().is_empty() {
+            *in_fence = None;
+        }
+        return true;
+    }
+    if matches!(first, Some('`') | Some('~')) {
+        let fc = first.unwrap_or('`');
+        let count = trimmed_start.chars().take_while(|&c| c == fc).count();
+        if count >= 3 {
+            *in_fence = Some((fc, count));
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns paginated `.md` notes with estimated token counts and unique in/out link degrees.
+pub fn list_notes_paginated(
+    root: &Path,
+    folder: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<NoteListPage, String> {
+    let folder_filter = match folder {
+        Some(raw) => normalize_folder_filter(raw)?.map(|f| f.to_ascii_lowercase()),
+        None => None,
+    };
+    let offset = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid cursor '{raw}': expected non-negative integer offset"))?,
+        None => 0,
+    };
+    let page_limit = limit.clamp(1, 500);
+
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let pages = list_pages(&canon_root)?;
     let index = PageIndex::new(&pages);
-    let mut index_by_rel: HashMap<String, usize> = HashMap::with_capacity(pages.len());
-    for (idx, page) in pages.iter().enumerate() {
-        index_by_rel.insert(page.rel_path.clone(), idx);
+    let mut index_by_rel: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
+    for (idx, p) in pages.iter().enumerate() {
+        index_by_rel.insert(p.rel_path.as_str(), idx);
     }
 
+    let cached_notes = collect_cached_notes(&canon_root, &pages, false);
+    let edges = collect_note_weighted_edges(&pages, &cached_notes, &index, &index_by_rel);
+    let mut in_deg = vec![0usize; pages.len()];
+    let mut out_deg = vec![0usize; pages.len()];
+    for &(src, dst, _) in &edges {
+        out_deg[src] += 1;
+        in_deg[dst] += 1;
+    }
+
+    let matching_indices: Vec<usize> = pages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            if let Some(ref f_low) = folder_filter {
+                if !folder_matches_filter(&p.folder, f_low) {
+                    return None;
+                }
+            }
+            Some(idx)
+        })
+        .collect();
+
+    let total = matching_indices.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(page_limit).min(total);
+    let next_cursor = (end < total).then(|| end.to_string());
+
+    let notes = matching_indices[start..end]
+        .iter()
+        .map(|&idx| {
+            let p = &pages[idx];
+            let est_tokens = cached_notes[idx]
+                .as_ref()
+                .map(|c| c.est_tokens)
+                .unwrap_or(0);
+            NoteSummary {
+                rel_path: p.rel_path.clone(),
+                title: p.title.clone(),
+                link_target: p.link_target.clone(),
+                folder: p.folder.clone(),
+                est_tokens,
+                in_degree: in_deg[idx],
+                out_degree: out_deg[idx],
+            }
+        })
+        .collect();
+
+    Ok(NoteListPage {
+        notes,
+        total,
+        next_cursor,
+    })
+}
+
+/// Searches matching `.md` notes with structured scoring, optional folder scope, and center authority.
+pub fn search_vault_with_options(
+    root: &Path,
+    query: &str,
+    options: SearchVaultOptions<'_>,
+) -> Result<Vec<VaultSearchHit>, String> {
+    let terms = tokenize_search_query(query);
+    if terms.is_empty() || options.max_files == 0 {
+        return Ok(Vec::new());
+    }
+
+    let folder_filter = match options.folder {
+        Some(raw) => normalize_folder_filter(raw)?.map(|f| f.to_ascii_lowercase()),
+        None => None,
+    };
+    let exclude_norm = options.exclude_rel.and_then(|r| normalize_rel_path(r).ok());
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let pages = list_pages(&canon_root)?;
+    let index = PageIndex::new(&pages);
+    let mut index_by_rel: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
+    for (idx, page) in pages.iter().enumerate() {
+        index_by_rel.insert(page.rel_path.as_str(), idx);
+    }
+
+    let center_idx = options.center.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(norm) = normalize_rel_path(trimmed) {
+            if let Some(pos) = pages
+                .iter()
+                .position(|p| p.rel_path.eq_ignore_ascii_case(&norm))
+            {
+                return Some(pos);
+            }
+        }
+        index
+            .resolve(None, trimmed)
+            .and_then(|rel| index_by_rel.get(rel.as_str()).copied())
+    });
+
     let cached_notes = collect_cached_notes(&canon_root, &pages, true);
-    let mut pr_edges: Vec<(usize, usize, usize)> = Vec::new();
+    let pr_edges = collect_note_weighted_edges(&pages, &cached_notes, &index, &index_by_rel);
     let mut raw_hits: Vec<(usize, VaultSearchHit)> = Vec::new();
+    let mut links_buf = String::new();
 
     for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
         let Some(cached) = cached_opt else {
             continue;
         };
 
-        let mut out_weights: HashMap<usize, usize> = HashMap::new();
-        for base_target in &cached.raw_links {
-            if let Some(target_rel) = index.resolve(Some(&page.rel_path), base_target) {
-                if let Some(&dst_idx) = index_by_rel.get(&target_rel) {
-                    if dst_idx != src_idx {
-                        *out_weights.entry(dst_idx).or_insert(0) += 1;
-                    }
-                }
+        if let Some(ref f_low) = folder_filter {
+            if !folder_matches_filter(&page.folder, f_low) {
+                continue;
             }
         }
-        for (dst_idx, weight) in out_weights {
-            pr_edges.push((src_idx, dst_idx, weight));
-        }
-
         if let Some(ref ex) = exclude_norm {
             if page.rel_path.eq_ignore_ascii_case(ex) {
                 continue;
@@ -1962,17 +2297,47 @@ pub fn search_vault(
         let mut score = 0u32;
         let title_lower = page.title.to_ascii_lowercase();
         let path_lower = page.rel_path.to_ascii_lowercase();
+        links_buf.clear();
+        for link in &cached.raw_links {
+            links_buf.push_str(link);
+            links_buf.push('\n');
+        }
+        let links_lower = links_buf.to_ascii_lowercase();
+
         for term in &terms {
             if title_lower.contains(term) {
                 score += 6;
             } else if path_lower.contains(term) {
                 score += 4;
             }
+            if !links_lower.is_empty() && links_lower.contains(term) {
+                score += 3;
+            }
         }
 
         let lines: Vec<&str> = content.lines().collect();
         let mut matched_indices = HashSet::new();
+        let mut in_fence: Option<(char, usize)> = None;
+        let mut current_heading: Option<String> = None;
+        let mut best_line_score = 0u32;
+        let mut best_heading: Option<String> = None;
+        let mut best_block_id: Option<String> = None;
+
         for (idx, line) in lines.iter().enumerate() {
+            let trimmed_start = line.trim_start();
+            let is_fence_line = update_fence_state(trimmed_start, &mut in_fence);
+            let mut is_heading_line = false;
+            if in_fence.is_none() && !is_fence_line {
+                if let Some((_lvl, htxt)) = parse_heading_line_text(trimmed_start) {
+                    let (clean_h, _) = markdown::strip_trailing_block_id(htxt);
+                    let heading_clean = clean_h.trim();
+                    if !heading_clean.is_empty() {
+                        current_heading = Some(heading_clean.to_string());
+                        is_heading_line = true;
+                    }
+                }
+            }
+
             let lower = line.to_ascii_lowercase();
             let mut line_hits = 0u32;
             for term in &terms {
@@ -1981,7 +2346,14 @@ pub fn search_vault(
                 }
             }
             if line_hits > 0 {
-                score += line_hits * 2;
+                let pts = line_hits * if is_heading_line { 5 } else { 2 };
+                score += pts;
+                if pts > best_line_score {
+                    best_line_score = pts;
+                    best_heading = current_heading.clone();
+                    let (_, bid) = markdown::strip_trailing_block_id(line);
+                    best_block_id = bid;
+                }
                 matched_indices.insert(idx);
                 if idx + 1 < lines.len() && !lines[idx + 1].trim().is_empty() {
                     matched_indices.insert(idx + 1);
@@ -2015,6 +2387,14 @@ pub fn search_vault(
             truncate_chars(&excerpt_lines.join("\n"), 1200)
         };
 
+        let target_ref = if let Some(ref bid) = best_block_id {
+            Some(format!("{}#^{bid}", page.link_target))
+        } else if let Some(ref heading) = best_heading {
+            Some(format!("{}#{heading}", page.link_target))
+        } else {
+            Some(page.link_target.clone())
+        };
+
         raw_hits.push((
             src_idx,
             VaultSearchHit {
@@ -2023,6 +2403,8 @@ pub fn search_vault(
                 score,
                 excerpt,
                 pagerank: 0.0,
+                est_tokens: cached.est_tokens,
+                target_ref,
             },
         ));
     }
@@ -2031,7 +2413,7 @@ pub fn search_vault(
         return Ok(Vec::new());
     }
 
-    let ranks = compute_weighted_pagerank(pages.len(), &pr_edges);
+    let ranks = compute_weighted_authority(pages.len(), &pr_edges, center_idx);
     let n_f64 = pages.len() as f64;
     let mut hits: Vec<VaultSearchHit> = raw_hits
         .into_iter()
@@ -2056,8 +2438,27 @@ pub fn search_vault(
             })
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
-    hits.truncate(max_files);
+    hits.truncate(options.max_files);
     Ok(hits)
+}
+
+/// Searches all `.md` files in the vault and returns top matching excerpts for AI context.
+pub fn search_vault(
+    root: &Path,
+    query: &str,
+    exclude_rel: Option<&str>,
+    max_files: usize,
+) -> Result<Vec<VaultSearchHit>, String> {
+    search_vault_with_options(
+        root,
+        query,
+        SearchVaultOptions {
+            exclude_rel,
+            folder: None,
+            center: None,
+            max_files,
+        },
+    )
 }
 
 fn block_ref_id(block: &Block) -> Option<&str> {
@@ -2376,6 +2777,564 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
     }
 
     Ok(VaultGraph { nodes, edges })
+}
+
+/// Caps a full [`VaultGraph`] to the top `max_nodes` hubs by centrality and degree.
+pub fn cap_vault_graph(mut graph: VaultGraph, max_nodes: usize) -> CappedVaultGraph {
+    let total_nodes = graph.nodes.len();
+    let total_edges = graph.edges.len();
+    let cap = max_nodes.clamp(1, 2000);
+    if total_nodes <= cap {
+        return CappedVaultGraph {
+            nodes: graph.nodes,
+            edges: graph.edges,
+            total_nodes,
+            total_edges,
+            truncated: false,
+        };
+    }
+
+    graph.nodes.sort_by(|a, b| {
+        b.pagerank
+            .partial_cmp(&a.pagerank)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.degree.cmp(&a.degree))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    graph.nodes.truncate(cap);
+    let kept_ids: HashSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
+    graph
+        .edges
+        .retain(|e| kept_ids.contains(&e.source) && kept_ids.contains(&e.target));
+
+    CappedVaultGraph {
+        nodes: graph.nodes,
+        edges: graph.edges,
+        total_nodes,
+        total_edges,
+        truncated: true,
+    }
+}
+
+fn block_est_tokens(block: &Block) -> usize {
+    match block {
+        Block::Heading { content, .. }
+        | Block::Paragraph { content, .. }
+        | Block::BulletList { content, .. }
+        | Block::NumberedList { content, .. }
+        | Block::Todo { content, .. }
+        | Block::Quote { content, .. }
+        | Block::Code { content, .. } => estimate_tokens_fast(content),
+        Block::Image { alt, src, .. } => estimate_tokens_fast(alt) + estimate_tokens_fast(src),
+        Block::Table { rows, .. } => rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(|c| estimate_tokens_fast(c))
+            .sum(),
+        Block::Divider { .. } => 1,
+    }
+}
+
+fn block_type_and_preview(block: &Block) -> (&'static str, String) {
+    let (kind, raw) = match block {
+        Block::Heading { content, .. } => ("heading", content.as_str()),
+        Block::Paragraph { content, .. } => ("paragraph", content.as_str()),
+        Block::BulletList { content, .. } => ("bullet_list", content.as_str()),
+        Block::NumberedList { content, .. } => ("numbered_list", content.as_str()),
+        Block::Todo { content, .. } => ("todo", content.as_str()),
+        Block::Quote { content, .. } => ("quote", content.as_str()),
+        Block::Divider { .. } => ("divider", "---"),
+        Block::Code { content, .. } => ("code", content.as_str()),
+        Block::Image { alt, src, .. } => {
+            if alt.trim().is_empty() {
+                ("image", src.as_str())
+            } else {
+                ("image", alt.as_str())
+            }
+        }
+        Block::Table { rows, .. } => {
+            let first_row = rows.first().map(|r| r.join(" | ")).unwrap_or_default();
+            return ("table", truncate_chars(first_row.trim(), 120));
+        }
+    };
+    let single_line = raw.lines().next().unwrap_or("").trim();
+    (kind, truncate_chars(single_line, 120))
+}
+
+fn resolve_note_ref_safe(canon_root: &Path, raw_ref: &str) -> Result<Option<String>, String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let norm = normalize_rel_path(trimmed)?;
+    if norm.split('/').any(is_ignored_name) {
+        return Err(format!("Access denied for protected path: {raw_ref}"));
+    }
+    if norm.to_ascii_lowercase().ends_with(".md") {
+        let resolved = resolve_vault_path(canon_root, &norm)?;
+        if resolved.is_file() {
+            return Ok(Some(norm));
+        }
+    }
+    let Some(found) = resolve_link(canon_root, None, trimmed)? else {
+        return Ok(None);
+    };
+    if found.split('/').any(is_ignored_name) || !is_markdown_file(Path::new(&found)) {
+        return Err(format!("Access denied for protected path: {found}"));
+    }
+    Ok(Some(found))
+}
+
+/// Returns headings (with section token estimates) and `^block-id` anchors for one note.
+pub fn get_note_outline(root: &Path, raw_ref: &str) -> Result<Option<NoteOutline>, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let Some(rel_path) = resolve_note_ref_safe(&canon_root, raw_ref)? else {
+        return Ok(None);
+    };
+    let raw_md = read_note(&canon_root, &rel_path).map_err(|e| e.to_string())?;
+    let est_tokens = estimate_tokens_fast(&raw_md);
+    let link_target = strip_md_ext(&rel_path);
+    let title = Path::new(&rel_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| link_target.clone());
+
+    let blocks = markdown::parse_markdown(&raw_md);
+    let mut headings: Vec<OutlineHeading> = Vec::new();
+    let mut anchored_blocks: Vec<OutlineAnchor> = Vec::new();
+    let mut active_stack: Vec<(u8, usize)> = Vec::new();
+
+    for block in &blocks {
+        let tok = block_est_tokens(block);
+        if let Block::Heading { level, content, .. } = block {
+            while let Some(&(top_lvl, _)) = active_stack.last() {
+                if top_lvl >= *level {
+                    active_stack.pop();
+                } else {
+                    break;
+                }
+            }
+            for &(_, ancestor_idx) in &active_stack {
+                headings[ancestor_idx].est_tokens += tok;
+            }
+            let text = content.trim().to_string();
+            let heading_idx = headings.len();
+            headings.push(OutlineHeading {
+                level: *level,
+                target_ref: if text.is_empty() {
+                    link_target.clone()
+                } else {
+                    format!("{link_target}#{text}")
+                },
+                text,
+                est_tokens: tok,
+            });
+            active_stack.push((*level, heading_idx));
+        } else {
+            for &(_, ancestor_idx) in &active_stack {
+                headings[ancestor_idx].est_tokens += tok;
+            }
+        }
+
+        if let Some(bid) = block_ref_id(block) {
+            let (block_type, preview) = block_type_and_preview(block);
+            anchored_blocks.push(OutlineAnchor {
+                block_id: bid.to_string(),
+                block_type: block_type.to_string(),
+                preview,
+                target_ref: format!("{link_target}#^{bid}"),
+            });
+        }
+    }
+
+    Ok(Some(NoteOutline {
+        rel_path,
+        title,
+        est_tokens,
+        headings,
+        anchored_blocks,
+    }))
+}
+
+fn note_node_kind_and_label(
+    page: &PageEntry,
+    cached: Option<&Arc<CachedNoteEntry>>,
+) -> (String, Option<String>, String, String) {
+    if let Some(slug) = cached.and_then(|c| c.skill_slug.as_ref()) {
+        return (
+            "skill".to_string(),
+            Some(slug.clone()),
+            format!("@{slug}"),
+            "skills".to_string(),
+        );
+    }
+    (
+        "note".to_string(),
+        None,
+        page.title.clone(),
+        page.folder.clone(),
+    )
+}
+
+fn extract_link_anchors_between(
+    source_page: &PageEntry,
+    target_rel: &str,
+    source_text: &str,
+    index: &PageIndex<'_>,
+    max_anchors: usize,
+) -> Vec<LinkAnchorRef> {
+    let mut anchors = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut current_heading: Option<String> = None;
+
+    for line in source_text.lines() {
+        let trimmed_start = line.trim_start();
+        let is_fence = update_fence_state(trimmed_start, &mut in_fence);
+        if in_fence.is_some() || is_fence {
+            continue;
+        }
+        if let Some((_lvl, htxt)) = parse_heading_line_text(trimmed_start) {
+            let (clean_h, _) = markdown::strip_trailing_block_id(htxt);
+            let h_clean = clean_h.trim();
+            if !h_clean.is_empty() {
+                current_heading = Some(h_clean.to_string());
+            }
+        }
+        if !line.contains("[[") {
+            continue;
+        }
+        let mut matched_line = false;
+        for link in markdown::extract_links(line) {
+            let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
+            if base_target.is_empty() || is_external_or_asset_target(base_target) {
+                continue;
+            }
+            if index
+                .resolve(Some(&source_page.rel_path), base_target)
+                .as_deref()
+                == Some(target_rel)
+            {
+                matched_line = true;
+                break;
+            }
+        }
+        if !matched_line {
+            continue;
+        }
+
+        let (_, block_id) = markdown::strip_trailing_block_id(line);
+        let heading = current_heading.clone();
+        let target_ref = if let Some(ref bid) = block_id {
+            format!("{}#^{bid}", source_page.link_target)
+        } else if let Some(ref h) = heading {
+            format!("{}#{h}", source_page.link_target)
+        } else {
+            source_page.link_target.clone()
+        };
+
+        if !anchors
+            .iter()
+            .any(|a: &LinkAnchorRef| a.target_ref == target_ref)
+        {
+            anchors.push(LinkAnchorRef {
+                source_rel_path: source_page.rel_path.clone(),
+                target_ref,
+                heading,
+                block_id,
+            });
+            if anchors.len() >= max_anchors {
+                break;
+            }
+        }
+    }
+
+    anchors
+}
+
+/// Walks 1-2 hops from `center_raw`, ranking neighbors by citation weight and seeded authority inside a token budget.
+pub fn build_graph_neighborhood(
+    root: &Path,
+    center_raw: &str,
+    depth: u8,
+    max_tokens: usize,
+    max_nodes: usize,
+) -> Result<Option<GraphNeighborhood>, String> {
+    let walk_depth = depth.clamp(1, 2);
+    let budget_max_tokens = max_tokens.clamp(100, 32_000);
+    let node_cap = max_nodes.clamp(1, 100);
+
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let pages = list_pages(&canon_root)?;
+    if pages.is_empty() {
+        return Ok(None);
+    }
+
+    let index = PageIndex::new(&pages);
+    let mut index_by_rel: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
+    for (idx, p) in pages.iter().enumerate() {
+        index_by_rel.insert(p.rel_path.as_str(), idx);
+    }
+
+    let trimmed = center_raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let center_rel = if let Ok(norm) = normalize_rel_path(trimmed) {
+        if norm.split('/').any(is_ignored_name) {
+            return Err(format!("Access denied for protected path: {center_raw}"));
+        }
+        pages
+            .iter()
+            .find(|p| p.rel_path.eq_ignore_ascii_case(&norm))
+            .map(|p| p.rel_path.clone())
+            .or_else(|| index.resolve(None, trimmed))
+    } else {
+        let _ = normalize_rel_path(trimmed)?;
+        None
+    };
+
+    let Some(center_rel) = center_rel else {
+        return Ok(None);
+    };
+    let Some(&center_idx) = index_by_rel.get(center_rel.as_str()) else {
+        return Ok(None);
+    };
+
+    let cached_notes = collect_cached_notes(&canon_root, &pages, false);
+    let pr_edges = collect_note_weighted_edges(&pages, &cached_notes, &index, &index_by_rel);
+    let authorities = compute_weighted_authority(pages.len(), &pr_edges, Some(center_idx));
+
+    let mut out_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pages.len()];
+    let mut in_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pages.len()];
+    for &(src, dst, w) in &pr_edges {
+        out_adj[src].push((dst, w));
+        in_adj[dst].push((src, w));
+    }
+
+    #[derive(Clone)]
+    struct Cand {
+        idx: usize,
+        hop: u8,
+        out_w: usize,
+        in_w: usize,
+        bridge_idx: usize,
+    }
+
+    let mut cand_map: HashMap<usize, Cand> = HashMap::new();
+    for &(dst, w) in &out_adj[center_idx] {
+        if dst == center_idx {
+            continue;
+        }
+        cand_map
+            .entry(dst)
+            .and_modify(|c| c.out_w += w)
+            .or_insert(Cand {
+                idx: dst,
+                hop: 1,
+                out_w: w,
+                in_w: 0,
+                bridge_idx: center_idx,
+            });
+    }
+    for &(src, w) in &in_adj[center_idx] {
+        if src == center_idx {
+            continue;
+        }
+        cand_map
+            .entry(src)
+            .and_modify(|c| c.in_w += w)
+            .or_insert(Cand {
+                idx: src,
+                hop: 1,
+                out_w: 0,
+                in_w: w,
+                bridge_idx: center_idx,
+            });
+    }
+
+    if walk_depth >= 2 {
+        let hop1_indices: Vec<usize> = cand_map.keys().copied().collect();
+        for u in hop1_indices {
+            for &(v, w) in &out_adj[u] {
+                if v == center_idx || cand_map.get(&v).is_some_and(|c| c.hop == 1) {
+                    continue;
+                }
+                cand_map
+                    .entry(v)
+                    .and_modify(|c| {
+                        if c.bridge_idx == u {
+                            c.out_w += w;
+                        } else if w > (c.out_w + c.in_w) {
+                            c.out_w = w;
+                            c.in_w = 0;
+                            c.bridge_idx = u;
+                        }
+                    })
+                    .or_insert(Cand {
+                        idx: v,
+                        hop: 2,
+                        out_w: w,
+                        in_w: 0,
+                        bridge_idx: u,
+                    });
+            }
+            for &(v, w) in &in_adj[u] {
+                if v == center_idx || cand_map.get(&v).is_some_and(|c| c.hop == 1) {
+                    continue;
+                }
+                cand_map
+                    .entry(v)
+                    .and_modify(|c| {
+                        if c.bridge_idx == u {
+                            c.in_w += w;
+                        } else if w > (c.out_w + c.in_w) {
+                            c.out_w = 0;
+                            c.in_w = w;
+                            c.bridge_idx = u;
+                        }
+                    })
+                    .or_insert(Cand {
+                        idx: v,
+                        hop: 2,
+                        out_w: 0,
+                        in_w: w,
+                        bridge_idx: u,
+                    });
+            }
+        }
+    }
+
+    let mut candidates: Vec<Cand> = cand_map.into_values().collect();
+    candidates.sort_by(|a, b| {
+        let aw = a.out_w + a.in_w;
+        let bw = b.out_w + b.in_w;
+        let aa = authorities.get(a.idx).copied().unwrap_or(0.0);
+        let ba = authorities.get(b.idx).copied().unwrap_or(0.0);
+        a.hop
+            .cmp(&b.hop)
+            .then_with(|| bw.cmp(&aw))
+            .then_with(|| ba.partial_cmp(&aa).unwrap_or(Ordering::Equal))
+            .then_with(|| pages[a.idx].rel_path.cmp(&pages[b.idx].rel_path))
+    });
+
+    let center_tokens = cached_notes[center_idx]
+        .as_ref()
+        .map(|c| c.est_tokens)
+        .unwrap_or(0);
+    let mut budget_used_tokens = center_tokens;
+    let total_candidates = candidates.len();
+    let mut selected: Vec<Cand> = Vec::new();
+    let mut truncated_count = 0usize;
+
+    for cand in candidates {
+        let cand_tokens = cached_notes[cand.idx]
+            .as_ref()
+            .map(|c| c.est_tokens)
+            .unwrap_or(0);
+        if selected.len() < node_cap
+            && budget_used_tokens.saturating_add(cand_tokens) <= budget_max_tokens
+        {
+            budget_used_tokens = budget_used_tokens.saturating_add(cand_tokens);
+            selected.push(cand);
+        } else {
+            truncated_count += 1;
+        }
+    }
+
+    let mut text_cache: HashMap<usize, String> = HashMap::new();
+    let load_note_text = |idx: usize, cache: &mut HashMap<usize, String>| -> Option<String> {
+        if let Some(txt) = cache.get(&idx) {
+            return Some(txt.clone());
+        }
+        if let Some(cached) = cached_notes.get(idx).and_then(|c| c.as_ref()) {
+            if let Some(ref txt) = cached.content {
+                cache.insert(idx, txt.as_ref().clone());
+                return Some(txt.as_ref().clone());
+            }
+        }
+        let full = canon_root.join(&pages[idx].rel_path);
+        let txt = fs::read_to_string(full).ok()?;
+        cache.insert(idx, txt.clone());
+        Some(txt)
+    };
+
+    let mut neighbors = Vec::with_capacity(selected.len());
+    for cand in selected {
+        let page = &pages[cand.idx];
+        let cached = cached_notes[cand.idx].as_ref();
+        let (kind, skill_slug, title, folder) = note_node_kind_and_label(page, cached);
+        let direction = if cand.out_w > 0 && cand.in_w > 0 {
+            "bidirectional"
+        } else if cand.out_w > 0 {
+            "outgoing"
+        } else {
+            "incoming"
+        };
+        let mut link_anchors = Vec::new();
+        if cand.out_w > 0 {
+            if let Some(src_txt) = load_note_text(cand.bridge_idx, &mut text_cache) {
+                link_anchors.extend(extract_link_anchors_between(
+                    &pages[cand.bridge_idx],
+                    &page.rel_path,
+                    &src_txt,
+                    &index,
+                    3,
+                ));
+            }
+        }
+        if link_anchors.len() < 3 && cand.in_w > 0 {
+            if let Some(src_txt) = load_note_text(cand.idx, &mut text_cache) {
+                let remaining = 3 - link_anchors.len();
+                link_anchors.extend(extract_link_anchors_between(
+                    page,
+                    &pages[cand.bridge_idx].rel_path,
+                    &src_txt,
+                    &index,
+                    remaining,
+                ));
+            }
+        }
+
+        neighbors.push(NeighborhoodNode {
+            rel_path: page.rel_path.clone(),
+            title,
+            kind,
+            skill_slug,
+            folder,
+            hop: cand.hop,
+            direction: direction.to_string(),
+            edge_weight: cand.out_w + cand.in_w,
+            est_tokens: cached.map(|c| c.est_tokens).unwrap_or(0),
+            authority: authorities.get(cand.idx).copied().unwrap_or(0.0),
+            link_anchors,
+        });
+    }
+
+    let center_page = &pages[center_idx];
+    let (center_kind, center_slug, center_title, center_folder) =
+        note_node_kind_and_label(center_page, cached_notes[center_idx].as_ref());
+
+    Ok(Some(GraphNeighborhood {
+        center: NeighborhoodCenter {
+            rel_path: center_page.rel_path.clone(),
+            title: center_title,
+            kind: center_kind,
+            skill_slug: center_slug,
+            folder: center_folder,
+            est_tokens: center_tokens,
+            in_degree: in_adj[center_idx].len(),
+            out_degree: out_adj[center_idx].len(),
+            authority: authorities.get(center_idx).copied().unwrap_or(0.0),
+        },
+        depth: walk_depth,
+        budget_max_tokens,
+        budget_used_tokens,
+        total_candidates,
+        truncated_count,
+        neighbors,
+    }))
 }
 
 #[cfg(test)]
@@ -3248,6 +4207,36 @@ mod tests {
         let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(hits.len(), 10);
 
+        let t_center_search = std::time::Instant::now();
+        let center_hits = search_vault_with_options(
+            &root,
+            "protocol benchmark",
+            SearchVaultOptions {
+                exclude_rel: None,
+                folder: Some("topic-05"),
+                center: Some("topic-05/note-05005.md"),
+                max_files: 10,
+            },
+        )
+        .unwrap();
+        let center_search_ms = t_center_search.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(center_hits.len(), 10);
+
+        let t_list = std::time::Instant::now();
+        let page = list_notes_paginated(&root, None, 100, None).unwrap();
+        let list_ms = t_list.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(page.total, node_count);
+        assert_eq!(page.notes.len(), 100);
+        assert_eq!(page.next_cursor.as_deref(), Some("100"));
+
+        let t_nbr = std::time::Instant::now();
+        let nbr = build_graph_neighborhood(&root, "topic-05/note-05005.md", 2, 2000, 24)
+            .unwrap()
+            .unwrap();
+        let nbr_ms = t_nbr.elapsed().as_secs_f64() * 1000.0;
+        assert!(nbr.budget_used_tokens <= 2000);
+        assert!(!nbr.neighbors.is_empty());
+
         let pr_edges: Vec<(usize, usize, usize)> = warm_graph
             .edges
             .iter()
@@ -3259,17 +4248,239 @@ mod tests {
         let pr_ms = t_pr.elapsed().as_secs_f64() * 1000.0;
 
         eprintln!(
-            "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} pagerank_only_ms={:.2}",
+            "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} center_folder_search_ms={:.2} list_paginated_ms={:.2} neighborhood_2hop_ms={:.2} pagerank_only_ms={:.2}",
             warm_graph.nodes.len(),
             warm_graph.edges.len(),
             cold_ms,
             warm_ms,
             inc_ms,
             search_ms,
+            center_search_ms,
+            list_ms,
+            nbr_ms,
             pr_ms
         );
 
         invalidate_vault_cache(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_outline_returns_section_tokens_and_block_anchors() {
+        let root = temp_vault("outline");
+        create_note(&root, "notes/design").unwrap();
+        write_note(
+            &root,
+            "notes/design.md",
+            "\
+# Architecture ^arch1
+Introductory note on core design.
+
+## Storage Layer
+Plain Markdown files on disk with atomic writes. ^store1
+
+# Roadmap
+Future ideas here.
+",
+        )
+        .unwrap();
+
+        let outline = get_note_outline(&root, "design").unwrap().unwrap();
+        assert_eq!(outline.rel_path, "notes/design.md");
+        assert_eq!(outline.headings.len(), 3);
+        assert_eq!(outline.headings[0].text, "Architecture");
+        assert_eq!(outline.headings[0].target_ref, "notes/design#Architecture");
+        assert_eq!(outline.headings[1].text, "Storage Layer");
+        assert_eq!(outline.headings[1].target_ref, "notes/design#Storage Layer");
+        assert!(outline.headings[0].est_tokens > outline.headings[1].est_tokens);
+        assert_eq!(outline.anchored_blocks.len(), 2);
+        assert_eq!(outline.anchored_blocks[0].target_ref, "notes/design#^arch1");
+        assert_eq!(
+            outline.anchored_blocks[1].target_ref,
+            "notes/design#^store1"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn graph_neighborhood_walks_two_hops_with_weights_anchors_and_token_budget() {
+        let root = temp_vault("neighborhood");
+        create_note(&root, "center").unwrap();
+        create_note(&root, "hop1_heavy").unwrap();
+        create_note(&root, "hop1_light").unwrap();
+        create_note(&root, "hop2_target").unwrap();
+        create_note(&root, "huge_neighbor").unwrap();
+
+        write_note(
+            &root,
+            "center.md",
+            "\
+# Core
+Primary link to [[hop1_heavy]] and again [[hop1_heavy]]. ^c100
+
+Also mentions [[hop1_light]] and [[huge_neighbor]].
+",
+        )
+        .unwrap();
+        write_note(
+            &root,
+            "hop1_heavy.md",
+            "\
+# Heavy
+Reciprocal [[center]].
+
+## Subservice
+Points to [[hop2_target]]. ^h2ref
+",
+        )
+        .unwrap();
+        write_note(&root, "hop1_light.md", "# Light\n\nShort neighbor note.\n").unwrap();
+        write_note(&root, "hop2_target.md", "# Hop Two\n\nSecond hop detail.\n").unwrap();
+        write_note(
+            &root,
+            "huge_neighbor.md",
+            &format!("# Huge\n\n{}\n", "word ".repeat(600)),
+        )
+        .unwrap();
+
+        let res = build_graph_neighborhood(&root, "center", 2, 220, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.center.rel_path, "center.md");
+        assert_eq!(res.depth, 2);
+        assert!(res.budget_used_tokens <= 220);
+        assert!(res.truncated_count >= 1);
+
+        assert_eq!(res.neighbors[0].rel_path, "hop1_heavy.md");
+        assert_eq!(res.neighbors[0].hop, 1);
+        assert_eq!(res.neighbors[0].direction, "bidirectional");
+        assert_eq!(res.neighbors[0].edge_weight, 3);
+        assert!(res.neighbors[0]
+            .link_anchors
+            .iter()
+            .any(|a| a.target_ref == "center#^c100"));
+
+        let hop2 = res
+            .neighbors
+            .iter()
+            .find(|n| n.rel_path == "hop2_target.md")
+            .expect("hop2_target should fit within remaining budget");
+        assert_eq!(hop2.hop, 2);
+        assert!(hop2
+            .link_anchors
+            .iter()
+            .any(|a| a.target_ref == "hop1_heavy#^h2ref"));
+        assert!(!res
+            .neighbors
+            .iter()
+            .any(|n| n.rel_path == "huge_neighbor.md"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_vault_supports_target_ref_folder_and_center_seeding() {
+        let root = temp_vault("search_opts");
+        create_note(&root, "a/global_hub").unwrap();
+        create_note(&root, "b/local_focus").unwrap();
+        create_note(&root, "b/neighbor").unwrap();
+
+        // Give global_hub many incoming links from a/
+        for i in 0..5 {
+            let p = format!("a/caller_{i}");
+            create_note(&root, &p).unwrap();
+            write_note(&root, &format!("{p}.md"), "Ref [[global_hub]].\n").unwrap();
+        }
+        write_note(
+            &root,
+            "a/global_hub.md",
+            "# Global Hub\n\n## Retry Logic\nPipeline details here.\n",
+        )
+        .unwrap();
+        write_note(
+            &root,
+            "b/local_focus.md",
+            "# Focus\n\nClosely cites [[neighbor]] and [[neighbor]].\n",
+        )
+        .unwrap();
+        write_note(
+            &root,
+            "b/neighbor.md",
+            "# Local Target\n\n## Retry Logic\nPipeline details here. ^rtry1\n",
+        )
+        .unwrap();
+
+        // Folder filter restricts results to b/
+        let b_hits = search_vault_with_options(
+            &root,
+            "pipeline",
+            SearchVaultOptions {
+                exclude_rel: None,
+                folder: Some("b"),
+                center: None,
+                max_files: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(b_hits.len(), 1);
+        assert_eq!(b_hits[0].rel_path, "b/neighbor.md");
+        assert_eq!(b_hits[0].target_ref.as_deref(), Some("b/neighbor#^rtry1"));
+        assert!(b_hits[0].est_tokens > 0);
+
+        // Center seeding elevates b/neighbor above unlinked a/global_hub when score would tie
+        let seeded = search_vault_with_options(
+            &root,
+            "pipeline",
+            SearchVaultOptions {
+                exclude_rel: None,
+                folder: None,
+                center: Some("b/local_focus.md"),
+                max_files: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(seeded[0].rel_path, "b/neighbor.md");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_notes_paginated_and_cap_vault_graph_work_cleanly() {
+        let root = temp_vault("paginate_cap");
+        create_note(&root, "one/a").unwrap();
+        create_note(&root, "one/b").unwrap();
+        create_note(&root, "two/c").unwrap();
+        write_note(&root, "one/a.md", "Links [[b]] and [[two/c]].\n").unwrap();
+        write_note(&root, "one/b.md", "Links [[a]].\n").unwrap();
+        write_note(&root, "two/c.md", "Leaf.\n").unwrap();
+
+        let p1 = list_notes_paginated(&root, None, 2, None).unwrap();
+        assert_eq!(p1.total, 3);
+        assert_eq!(p1.notes.len(), 2);
+        assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+        assert_eq!(p1.notes[0].out_degree, 2);
+        assert_eq!(p1.notes[0].in_degree, 1);
+
+        let p2 = list_notes_paginated(&root, None, 2, p1.next_cursor.as_deref()).unwrap();
+        assert_eq!(p2.notes.len(), 1);
+        assert!(p2.next_cursor.is_none());
+
+        let filtered = list_notes_paginated(&root, Some("one"), 10, None).unwrap();
+        assert_eq!(filtered.total, 2);
+        assert!(filtered.notes.iter().all(|n| n.folder == "one"));
+
+        let graph = build_vault_graph(&root).unwrap();
+        let capped = cap_vault_graph(graph, 2);
+        assert_eq!(capped.nodes.len(), 2);
+        assert_eq!(capped.total_nodes, 3);
+        assert!(capped.truncated);
+        assert!(capped
+            .edges
+            .iter()
+            .all(|e| capped.nodes.iter().any(|n| n.id == e.source)
+                && capped.nodes.iter().any(|n| n.id == e.target)));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -5665,6 +5665,7 @@ export class BlockEditor {
     const styleBase = {};
     if (isValidColorName(old.color)) styleBase.color = old.color;
     if (isValidColorName(old.bg)) styleBase.bg = old.bg;
+    if (old.block_id) styleBase.block_id = old.block_id;
     const rawFallback =
       old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
     const fallbackText =

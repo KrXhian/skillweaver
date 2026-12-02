@@ -10,6 +10,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.2.0] - 2026-12-02
+
+### Added
+- **Progressive-Disclosure MCP Graph Traversal & Token Budgets (`core-engine/src/vault.rs`, `core-engine/src/mcp.rs`)**:
+  - Added `graph_neighborhood(center, depth?, max_tokens?, max_nodes?)` to walk 1-2 hops from any note or wikilink target ordered by hop, edge citation weight, and center-seeded link authority, stopping cleanly inside a configurable token budget and returning exact `#Heading` / `^block-id` citation anchors (`resolve_block` `target_ref`s).
+  - Added `get_note_outline(rel_path)` returning headings with per-section token estimates and anchored `^block-id` previews (~50-80 tokens vs reading whole files).
+  - Upgraded `search_vault` (`search_vault_with_options`) with `target_ref` block/heading pointers, `est_tokens`, structured heading and wikilink target scoring, optional `folder` filtering, and `center`-seeded local authority tie-breaking.
+  - Upgraded `list_notes` (`list_notes_paginated`) with `folder` filtering, cursor pagination (`limit`/`cursor`), `est_tokens`, `in_degree`, and `out_degree`; defaulted `read_note` `include_backlinks` to `false` (still opt-in) with `est_tokens` included; and capped `get_vault_graph(max_nodes?)` at top 200 hubs by default with truncation guidance.
+
+### Performance
+- **10,000-Note Fast Path Optimization (`core-engine/src/vault.rs`)**:
+  - Replaced 10,000 per-note `HashMap` allocations during edge collection (`collect_note_weighted_edges`) with a reused, stack-sorted `Vec<usize>` buffer.
+  - Measured `--release --locked` `bench_10k_vault_disk_and_cache` (10,000 notes, 49,975 edges): `pagerank_only_ms = 0.42 ms`, `list_paginated_ms = 224.34 ms`, `neighborhood_2hop_ms = 227.63 ms`, `center_folder_search_ms = 234.80 ms`, `warm_search_ms = 242.74 ms`, `incremental_1edit_ms = 265.01 ms`, `warm_graph_ms = 277.91 ms`, and `cold_graph_ms = 636.94 ms`.
+
+### Fixed & Docs
+- **Block Type Conversion Anchor Preservation (`ui/editor.js`)**: Preserved `block_id` (`^id`) inside `turnBlockInto` so converting a linked paragraph to a heading, quote, or list keeps incoming `[[page#^block-id]]` references intact.
+- **Native Graphite Website & 2x Retina Captures (`docs/`)**: Redesigned `/`, `/releases/`, and `/download/` at 1280px desktop width with OS theme auto-detection (`prefers-color-scheme` + persisted manual toggle), 2x Retina (`2880x1680`) WebP screenshots with click-to-zoom lightbox, trademark-safe citation-weighted copy, and reproducible 10k-note benchmark commands.
+
+---
+
 ## [1.1.0] - 2026-11-30
 
 ### Security
