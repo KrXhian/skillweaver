@@ -141,20 +141,53 @@ fn verify_mcp_canonical_path(vault_root: &Path, rel: &str, require_md: bool) -> 
     Ok(())
 }
 
+fn validate_mcp_folder_arg(vault_root: &Path, folder: &str) -> Result<Option<String>, String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return Ok(None);
+    }
+    verify_mcp_canonical_path(vault_root, trimmed, false)?;
+    vault::normalize_folder_filter(trimmed)
+}
+
+fn validate_mcp_note_ref_arg(vault_root: &Path, raw_ref: &str) -> Result<String, String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return Err("Missing required non-empty note reference".to_string());
+    }
+    verify_mcp_canonical_path(vault_root, trimmed, true)?;
+    Ok(trimmed.to_string())
+}
+
 fn tools_definitions(read_only: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "list_notes",
-            "description": "List all Markdown (.md) notes in the opened Skillweaver vault with their relative paths, titles, and wikilink targets.",
+            "description": "List Markdown (.md) notes in the vault with optional folder scoping, cursor pagination, estimated token counts, and in/out link degrees.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "folder": {
+                        "type": "string",
+                        "description": "Optional vault-relative folder path to filter results (e.g. '02 - Knowledge')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of notes per page (1-500, default 100).",
+                        "minimum": 1,
+                        "maximum": 500
+                    },
+                    "cursor": {
+                        "type": "string",
+                        "description": "Pagination cursor returned as next_cursor by a previous list_notes call."
+                    }
+                },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "read_note",
-            "description": "Read the raw Markdown contents of a note (and optionally its incoming backlinks). Accepts exact relative paths or wikilink targets.",
+            "description": "Read the raw Markdown contents and est_tokens of a note. Accepts exact relative paths or wikilink targets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -164,7 +197,22 @@ fn tools_definitions(read_only: bool) -> Value {
                     },
                     "include_backlinks": {
                         "type": "boolean",
-                        "description": "Include notes linking to this page (default true)."
+                        "description": "Include incoming backlinks (default false; prefer graph_neighborhood for ranked links)."
+                    }
+                },
+                "required": ["rel_path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_note_outline",
+            "description": "Return a note's heading hierarchy (with per-section token estimates and resolve_block target_refs) and anchored ^block-id summaries without loading full body text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "Relative path or note title/link target (e.g. 'notes/spec.md' or 'spec')."
                     }
                 },
                 "required": ["rel_path"],
@@ -173,7 +221,7 @@ fn tools_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "search_vault",
-            "description": "Search across all notes in the Skillweaver vault by keyword/phrase with citation-weighted PageRank authority boosting, returning scored matches and context snippets.",
+            "description": "Search notes by keyword, title, heading, and wikilink target with optional folder scoping and center-seeded authority ranking. Returns scored excerpts, est_tokens, and target_ref pointers for resolve_block.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -186,6 +234,14 @@ fn tools_definitions(read_only: bool) -> Value {
                         "description": "Maximum number of matching notes to return (1-20, default 8).",
                         "minimum": 1,
                         "maximum": 20
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Optional vault-relative folder path to restrict search scope."
+                    },
+                    "center": {
+                        "type": "string",
+                        "description": "Optional center note path or title to bias graph authority ties toward notes near your current working context."
                     }
                 },
                 "required": ["query"],
@@ -212,11 +268,51 @@ fn tools_definitions(read_only: bool) -> Value {
             }
         }),
         json!({
-            "name": "get_vault_graph",
-            "description": "Return the vault link graph including node kind ('note' | 'skill' | 'ghost'), skill_slug, folder, in_degree, out_degree, est_tokens, pagerank (citation-weighted PageRank centrality), and edge citation weight so LLMs can inspect relationship strengths, hubs, and cluster token budgets in one call.",
+            "name": "graph_neighborhood",
+            "description": "Walk 1-2 hops from a center note ordered by hop, edge citation weight, and seeded link authority, stopping cleanly within a token budget and returning resolve_block citation anchors.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "center": {
+                        "type": "string",
+                        "description": "Center note relative path or wikilink target (e.g. 'notes/spec.md' or 'spec')."
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "description": "Traversal depth from center (1-2, default 1).",
+                        "minimum": 1,
+                        "maximum": 2
+                    },
+                    "max_tokens": {
+                        "type": "integer",
+                        "description": "Token budget cap across center and returned neighbors (100-32000, default 2000).",
+                        "minimum": 100,
+                        "maximum": 32000
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "description": "Maximum number of neighbor nodes to include (1-100, default 24).",
+                        "minimum": 1,
+                        "maximum": 100
+                    }
+                },
+                "required": ["center"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_vault_graph",
+            "description": "Return a hub-capped overview of the vault link graph (top nodes by citation-weighted centrality and degree, plus induced edges). Use graph_neighborhood for local token-budgeted traversal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_nodes": {
+                        "type": "integer",
+                        "description": "Maximum number of top hub nodes to return (1-2000, default 200).",
+                        "minimum": 1,
+                        "maximum": 2000
+                    }
+                },
                 "additionalProperties": false
             }
         }),
@@ -278,10 +374,25 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
     }
 
     match name {
-        "list_notes" => match vault::list_pages(vault_root) {
-            Ok(pages) => tool_ok_json(&json!({ "notes": pages })),
-            Err(e) => tool_err_text(&e),
-        },
+        "list_notes" => {
+            let folder = match args.get("folder").and_then(Value::as_str) {
+                Some(raw) => match validate_mcp_folder_arg(vault_root, raw) {
+                    Ok(opt) => opt,
+                    Err(e) => return tool_err_text(&e),
+                },
+                None => None,
+            };
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 500) as usize)
+                .unwrap_or(100);
+            let cursor = args.get("cursor").and_then(Value::as_str);
+            match vault::list_notes_paginated(vault_root, folder.as_deref(), limit, cursor) {
+                Ok(page) => tool_ok_json(&json!(page)),
+                Err(e) => tool_err_text(&e),
+            }
+        }
         "read_note" => {
             let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
                 return tool_err_text("Missing required string argument: rel_path");
@@ -289,7 +400,7 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
             let include_backlinks = args
                 .get("include_backlinks")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(false);
 
             let norm = match validate_mcp_rel_path(rel, true) {
                 Ok(n) => n,
@@ -342,12 +453,34 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 Vec::new()
             };
             let content_hash = vault::content_hash(&raw_md);
+            let est_tokens =
+                (raw_md.chars().count() / 4).max(usize::from(!raw_md.trim().is_empty()));
             tool_ok_json(&json!({
                 "rel_path": resolved_rel,
                 "content": raw_md,
                 "content_hash": content_hash,
+                "est_tokens": est_tokens,
                 "backlinks": backlinks,
             }))
+        }
+        "get_note_outline" => {
+            let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
+                return tool_err_text("Missing required string argument: rel_path");
+            };
+            let safe_ref = match validate_mcp_note_ref_arg(vault_root, rel) {
+                Ok(r) => r,
+                Err(e) => return tool_err_text(&e),
+            };
+            match vault::get_note_outline(vault_root, &safe_ref) {
+                Ok(Some(outline)) => {
+                    if let Err(e) = verify_mcp_canonical_path(vault_root, &outline.rel_path, true) {
+                        return tool_err_text(&e);
+                    }
+                    tool_ok_json(&json!(outline))
+                }
+                Ok(None) => tool_err_text(&format!("Note not found: {rel}")),
+                Err(e) => tool_err_text(&e),
+            }
         }
         "search_vault" => {
             let Some(query) = args.get("query").and_then(Value::as_str) else {
@@ -358,7 +491,32 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 .and_then(Value::as_u64)
                 .map(|n| n.clamp(1, 20) as usize)
                 .unwrap_or(8);
-            match vault::search_vault(vault_root, query, None, max_files) {
+            let folder = match args.get("folder").and_then(Value::as_str) {
+                Some(raw) => match validate_mcp_folder_arg(vault_root, raw) {
+                    Ok(opt) => opt,
+                    Err(e) => return tool_err_text(&e),
+                },
+                None => None,
+            };
+            let center = match args.get("center").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    match validate_mcp_note_ref_arg(vault_root, raw) {
+                        Ok(c) => Some(c),
+                        Err(e) => return tool_err_text(&e),
+                    }
+                }
+                _ => None,
+            };
+            match vault::search_vault_with_options(
+                vault_root,
+                query,
+                vault::SearchVaultOptions {
+                    exclude_rel: None,
+                    folder: folder.as_deref(),
+                    center: center.as_deref(),
+                    max_files,
+                },
+            ) {
                 Ok(hits) => tool_ok_json(&json!({ "hits": hits })),
                 Err(e) => tool_err_text(&e),
             }
@@ -408,10 +566,74 @@ fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -
                 Err(e) => tool_err_text(&e),
             }
         }
-        "get_vault_graph" => match vault::build_vault_graph(vault_root) {
-            Ok(graph) => tool_ok_json(&json!(graph)),
-            Err(e) => tool_err_text(&e),
-        },
+        "graph_neighborhood" => {
+            let Some(center) = args.get("center").and_then(Value::as_str) else {
+                return tool_err_text("Missing required string argument: center");
+            };
+            let safe_center = match validate_mcp_note_ref_arg(vault_root, center) {
+                Ok(c) => c,
+                Err(e) => return tool_err_text(&e),
+            };
+            let depth = args
+                .get("depth")
+                .and_then(Value::as_u64)
+                .map(|d| d.clamp(1, 2) as u8)
+                .unwrap_or(1);
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .map(|t| t.clamp(100, 32_000) as usize)
+                .unwrap_or(2000);
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 100) as usize)
+                .unwrap_or(24);
+            match vault::build_graph_neighborhood(
+                vault_root,
+                &safe_center,
+                depth,
+                max_tokens,
+                max_nodes,
+            ) {
+                Ok(Some(res)) => {
+                    if let Err(e) =
+                        verify_mcp_canonical_path(vault_root, &res.center.rel_path, true)
+                    {
+                        return tool_err_text(&e);
+                    }
+                    tool_ok_json(&json!(res))
+                }
+                Ok(None) => tool_err_text(&format!("Note not found in graph: {center}")),
+                Err(e) => tool_err_text(&e),
+            }
+        }
+        "get_vault_graph" => {
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 2000) as usize)
+                .unwrap_or(200);
+            match vault::build_vault_graph(vault_root) {
+                Ok(graph) => {
+                    let capped = vault::cap_vault_graph(graph, max_nodes);
+                    let mut payload = json!(capped);
+                    if capped.truncated {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert(
+                                "hint".to_string(),
+                                Value::String(
+                                    "Graph truncated to top hubs by centrality and degree. Use graph_neighborhood(center, depth, max_tokens) to walk local clusters inside a token budget."
+                                        .to_string(),
+                                ),
+                            );
+                        }
+                    }
+                    tool_ok_json(&payload)
+                }
+                Err(e) => tool_err_text(&e),
+            }
+        }
         "create_note" => {
             let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
                 return tool_err_text("Missing required string argument: rel_path");
@@ -626,9 +848,9 @@ pub fn handle_jsonrpc_line_with_options(
                 MCP_PROTOCOL_VERSION
             };
             let instructions = if options.read_only {
-                "Skillweaver local-first Markdown vault MCP server (read-only default). Read, search, resolve block anchors (#^block-id), and inspect the weighted knowledge graph. Pass --allow-writes to enable note creation and appends."
+                "Skillweaver local-first Markdown vault MCP server (read-only default). Recommended progressive walk: search_vault or list_notes -> get_note_outline -> graph_neighborhood (token-budgeted 1-2 hops) -> resolve_block (#Heading or #^block-id). Pass --allow-writes to enable create_note and append_to_note."
             } else {
-                "Skillweaver local-first Markdown vault MCP server (--allow-writes enabled). Read, search, resolve block anchors (#^block-id), inspect the weighted knowledge graph, and create or append notes."
+                "Skillweaver local-first Markdown vault MCP server (--allow-writes enabled). Recommended progressive walk: search_vault or list_notes -> get_note_outline -> graph_neighborhood (token-budgeted 1-2 hops) -> resolve_block (#Heading or #^block-id), plus create_note and append_to_note."
             };
             jsonrpc_result(
                 &id,
@@ -765,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tools_list_exposes_all_seven_tools_when_writes_allowed() {
+    fn mcp_tools_list_exposes_all_nine_tools_when_writes_allowed() {
         let root = temp_vault("list");
         let opts = McpOptions { read_only: false };
         let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
@@ -783,8 +1005,10 @@ mod tests {
             vec![
                 "list_notes",
                 "read_note",
+                "get_note_outline",
                 "search_vault",
                 "resolve_block",
+                "graph_neighborhood",
                 "get_vault_graph",
                 "create_note",
                 "append_to_note"
@@ -975,8 +1199,10 @@ mod tests {
             vec![
                 "list_notes",
                 "read_note",
+                "get_note_outline",
                 "search_vault",
                 "resolve_block",
+                "graph_neighborhood",
                 "get_vault_graph"
             ]
         );
@@ -1253,7 +1479,109 @@ mod tests {
             let _ = fs::remove_dir(&junc_git);
         }
 
+        for (tool, args) in [
+            ("get_note_outline", json!({ "rel_path": ".env" })),
+            (
+                "get_note_outline",
+                json!({ "rel_path": "../../etc/passwd" }),
+            ),
+            ("get_note_outline", json!({ "rel_path": "secrets.json" })),
+            ("graph_neighborhood", json!({ "center": ".git/secret.md" })),
+            ("graph_neighborhood", json!({ "center": "../outside.md" })),
+            ("list_notes", json!({ "folder": ".git" })),
+            ("list_notes", json!({ "folder": "CON" })),
+            (
+                "search_vault",
+                json!({ "query": "secret", "folder": ".git" }),
+            ),
+            (
+                "search_vault",
+                json!({ "query": "secret", "center": ".env" }),
+            ),
+        ] {
+            let resp = call_tool_json(tool, args);
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "expected {tool} adversarial input to be blocked"
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn mcp_progressive_traversal_outline_neighborhood_and_defaults() {
+        let root = temp_vault("prog_walk");
+        vault::create_note(&root, "hub").unwrap();
+        vault::create_note(&root, "sub/worker").unwrap();
+        vault::write_note(
+            &root,
+            "hub.md",
+            "# Hub Overview\nMain coordinator.\n\n## Workers\nDelegates to [[sub/worker]]. ^w100\n",
+        )
+        .unwrap();
+        vault::write_note(
+            &root,
+            "sub/worker.md",
+            "# Worker Spec\nRuns pipeline jobs.\n\n## Retries\nExponential backoff. ^ret1\n",
+        )
+        .unwrap();
+
+        let call = |name: &str, args: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 500,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            });
+            let outer: Value =
+                serde_json::from_str(&handle_jsonrpc_line(&root, &req.to_string()).unwrap())
+                    .unwrap();
+            assert_eq!(
+                outer["result"]["isError"], false,
+                "tool {name} failed: {outer}"
+            );
+            serde_json::from_str(outer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. read_note defaults include_backlinks to false and includes est_tokens
+        let read_worker = call("read_note", json!({ "rel_path": "sub/worker.md" }));
+        assert_eq!(read_worker["backlinks"].as_array().unwrap().len(), 0);
+        assert!(read_worker["est_tokens"].as_u64().unwrap() > 0);
+
+        // 2. get_note_outline returns headings + anchored blocks without full body
+        let outline = call("get_note_outline", json!({ "rel_path": "sub/worker" }));
+        assert_eq!(outline["headings"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            outline["anchored_blocks"][0]["target_ref"],
+            "sub/worker#^ret1"
+        );
+
+        // 3. search_vault returns target_ref and supports folder filter
+        let search = call(
+            "search_vault",
+            json!({ "query": "backoff", "folder": "sub", "center": "hub.md" }),
+        );
+        assert_eq!(search["hits"][0]["target_ref"], "sub/worker#^ret1");
+
+        // 4. graph_neighborhood walks within token budget and includes link_anchors
+        let nbr = call(
+            "graph_neighborhood",
+            json!({ "center": "hub.md", "depth": 1, "max_tokens": 1500 }),
+        );
+        assert_eq!(nbr["neighbors"][0]["rel_path"], "sub/worker.md");
+        assert_eq!(
+            nbr["neighbors"][0]["link_anchors"][0]["target_ref"],
+            "hub#^w100"
+        );
+
+        // 5. get_vault_graph caps hubs when max_nodes=1
+        let capped = call("get_vault_graph", json!({ "max_nodes": 1 }));
+        assert_eq!(capped["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(capped["total_nodes"], 2);
+        assert_eq!(capped["truncated"], true);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
