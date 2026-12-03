@@ -203,7 +203,7 @@ fn spawn_session(app: &AppHandle, start_dir: &Path) -> Result<TerminalSession, S
                     let line = decoded.trim_end_matches(['\r', '\n']);
                     if let Some(next_cwd) = parse_prompt_marker(line) {
                         if let Ok(mut guard) = cwd_out.lock() {
-                            *guard = next_cwd.clone();
+                            guard.clone_from(&next_cwd);
                         }
                         running_out.store(false, Ordering::SeqCst);
                         let _ =
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn decode_terminal_bytes_preserves_utf8_and_decodes_cp1252() {
-        let utf8 = "├───01 - Data\n│   test.md\n└───assets\n";
+        let utf8 = "\u{251C}\u{2500}\u{2500}\u{2500}01 - Data\n\u{2502}   test.md\n\u{2514}\u{2500}\u{2500}\u{2500}assets\n";
         assert_eq!(decode_terminal_bytes(utf8.as_bytes()), utf8);
         // Legacy CP1252 bytes (0x80 = Euro, 0x97 = em-dash, 0xA6 = broken bar)
         assert_eq!(

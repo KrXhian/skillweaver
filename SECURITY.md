@@ -12,13 +12,14 @@ Skillweaver is a local-first desktop application that handles sensitive artifact
   - Windows DPAPI protects stored keys against offline disk inspection and other local OS user accounts on the same machine.
   - Like standard desktop apps (browsers, editors, credential stores), DPAPI does **not** protect secrets against malicious code already running under your own active Windows user session.
   - Chat transcripts (prompts and AI replies) are stored locally as plaintext JSON under `%USERPROFILE%\.skillweaver\chats\` so session history persists across restarts.
-  - Note: To support the Settings visibility ("Eye") toggle in the desktop UI, `get_ai_prefs` currently returns decrypted profile fields to the local Tauri WebView2 frontend (`commands.rs`).
+  - Note: To support the Settings visibility ("Eye") toggle in the desktop UI, `get_ai_prefs` currently returns decrypted profile fields to the local Tauri WebView2 frontend ([`core-engine/src/commands/ai.rs`](core-engine/src/commands/ai.rs)).
 
 ---
 
 ## 2. AI Network Transport (Native Rust `reqwest` + Windows Schannel)
 
-- **In-process HTTPS & SSE**: All AI chat streaming and live model-list requests run in-process through `reqwest` (`default-features = false`, `native-tls`, `system-proxy`) in [`core-engine/src/ai/http.rs`](core-engine/src/ai/http.rs), [`models.rs`](core-engine/src/ai/models.rs), and [`stream.rs`](core-engine/src/ai/stream.rs).
+- **In-process HTTPS, SSE & Vault Tools**: All AI chat streaming, live model-list requests, and bounded multi-round Vault Tools loops run in-process through `reqwest` (`default-features = false`, `native-tls`, `system-proxy`) in [`core-engine/src/ai/http.rs`](core-engine/src/ai/http.rs), [`models.rs`](core-engine/src/ai/models.rs), [`stream.rs`](core-engine/src/ai/stream.rs), and [`tools.rs`](core-engine/src/ai/tools.rs).
+- **Read-only in-process Vault Tools boundary**: When `Vault Tools` is enabled in the AI sidebar, [`execute_read_only_tool`](core-engine/src/mcp/tools.rs) enforces `allow_writes = false` with an explicit 7-tool read-only allowlist (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `get_vault_graph`), caps outputs to `32,768` UTF-8 bytes, and wraps results in escaped `<tool_result name="...">...</tool_result>` delimiters.
 - **OS TLS & proxy support**: On Windows, `native-tls` delegates TLS verification and certificate trust directly to Windows **Schannel**, while `system-proxy` respects system/environment HTTP(S) proxy settings.
 - **No external HTTP subprocesses or temp files**: Skillweaver does **not** shell out to external HTTP tools, pass API keys on process command lines, or stage prompt payloads in `%TEMP%`. HTTP headers are strictly validated via `reqwest::header::HeaderName` / `HeaderValue` (rejecting CR/LF injection).
 
@@ -26,7 +27,7 @@ Skillweaver is a local-first desktop application that handles sensitive artifact
 
 ## 3. MCP Server Sandbox (Read-Only Default & `--allow-writes`)
 
-Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio JSON-RPC 2.0 server ([`core-engine/src/mcp.rs`](core-engine/src/mcp.rs)) in **read-only mode by default**. Every path passed to MCP tools passes through `normalize_rel_path` and `validate_mcp_rel_path`:
+Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio JSON-RPC 2.0 server ([`core-engine/src/mcp/`](core-engine/src/mcp/mod.rs)) in **read-only mode by default**. Every path passed to MCP tools passes through `normalize_rel_path` and `validate_mcp_rel_path`:
 
 - **Read-only by default (`--allow-writes` opt-in)**: By default, `skillweaver --mcp` omits `create_note` and `append_to_note` from `tools/list` and rejects write calls server-side. Pass `--allow-writes` (e.g., `skillweaver.exe --mcp --allow-writes "C:\path\to\vault"`) only when you want an external agent to create or append notes. (`--read-only` remains accepted as a backward-compatible override.)
 - **Traversal, device-name & symlink/junction rejection**: Rejects `..`, drive letters, UNC paths, null bytes, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), trailing dots/spaces, dangling symlinks, and symbolic links or NTFS directory junctions (both escaping the vault root and intra-vault links into protected folders), and verifies opened file handles via `GetFinalPathNameByHandleW` on Windows.

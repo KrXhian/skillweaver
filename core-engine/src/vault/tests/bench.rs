@@ -1,0 +1,152 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::super::cache::clear_memory_vault_cache;
+use super::super::community::compute_weighted_leiden;
+use super::super::graph::compute_weighted_pagerank;
+use super::super::*;
+use super::temp_vault;
+use std::fs;
+
+#[test]
+#[ignore]
+fn bench_10k_vault_disk_and_cache() {
+    let root = temp_vault("bench_10k");
+    let node_count = 10_000usize;
+    let folders = 20usize;
+    for f in 0..folders {
+        fs::create_dir_all(root.join(format!("topic-{f:02}"))).unwrap();
+    }
+
+    for i in 0..node_count {
+        let folder = i % folders;
+        let hub = i % 25;
+        let hub_folder = hub % folders;
+        let next1 = (i + 1) % node_count;
+        let next1_folder = next1 % folders;
+        let next7 = (i + 7) % node_count;
+        let next7_folder = next7 % folders;
+        let next31 = (i + 31) % node_count;
+        let next31_folder = next31 % folders;
+        let next97 = (i + 97) % node_count;
+        let next97_folder = next97 % folders;
+        let body = format!(
+            "# Note {i:05}\n\nArchitecture protocol benchmark note in topic {folder}.\n\nLinks: [[topic-{hub_folder:02}/note-{hub:05}]], [[topic-{hub_folder:02}/note-{hub:05}|Primary Hub]], [[topic-{next1_folder:02}/note-{next1:05}]], [[topic-{next7_folder:02}/note-{next7:05}]], [[topic-{next31_folder:02}/note-{next31:05}]], [[topic-{next97_folder:02}/note-{next97:05}]].\n"
+        );
+        fs::write(root.join(format!("topic-{folder:02}/note-{i:05}.md")), body).unwrap();
+    }
+
+    invalidate_vault_cache(&root);
+
+    let t_cold = std::time::Instant::now();
+    let cold_graph = build_vault_graph(&root).unwrap();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let t_warm = std::time::Instant::now();
+    let warm_graph = build_vault_graph(&root).unwrap();
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    clear_memory_vault_cache(&root);
+    let t_restart = std::time::Instant::now();
+    let restart_graph = build_vault_graph(&root).unwrap();
+    let warm_restart_swidx_ms = t_restart.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(cold_graph.nodes.len(), node_count);
+    assert_eq!(warm_graph.nodes.len(), node_count);
+    assert_eq!(restart_graph.nodes.len(), node_count);
+    assert_eq!(cold_graph.edges.len(), warm_graph.edges.len());
+    assert_eq!(cold_graph.edges.len(), restart_graph.edges.len());
+    assert_eq!(cold_graph.nodes[0].pagerank, warm_graph.nodes[0].pagerank);
+
+    // Modify 1 note and verify incremental graph refresh
+    let edited_rel = "topic-05/note-05005.md";
+    write_note(
+        &root,
+        edited_rel,
+        "# Note 05005\n\nUpdated architecture protocol benchmark note.\n\nLinks: [[topic-00/note-00000]].\n",
+    )
+    .unwrap();
+    let t_inc = std::time::Instant::now();
+    let inc_graph = build_vault_graph(&root).unwrap();
+    let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(inc_graph.nodes.len(), node_count);
+
+    let t_search = std::time::Instant::now();
+    let hits = search_vault(&root, "protocol benchmark", None, 10).unwrap();
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hits.len(), 10);
+
+    let t_center_search = std::time::Instant::now();
+    let center_hits = search_vault_with_options(
+        &root,
+        "protocol benchmark",
+        SearchVaultOptions {
+            exclude_rel: None,
+            folder: Some("topic-05"),
+            center: Some("topic-05/note-05005.md"),
+            max_files: 10,
+        },
+    )
+    .unwrap();
+    let center_search_ms = t_center_search.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(center_hits.len(), 10);
+
+    let t_list = std::time::Instant::now();
+    let page = list_notes_paginated(&root, None, 100, None).unwrap();
+    let list_ms = t_list.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(page.total, node_count);
+    assert_eq!(page.notes.len(), 100);
+    assert_eq!(page.next_cursor.as_deref(), Some("100"));
+
+    let t_nbr = std::time::Instant::now();
+    let nbr = build_graph_neighborhood(&root, "topic-05/note-05005.md", 2, 2000, 24)
+        .unwrap()
+        .unwrap();
+    let nbr_ms = t_nbr.elapsed().as_secs_f64() * 1000.0;
+    assert!(nbr.budget_used_tokens <= 2000);
+    assert!(!nbr.neighbors.is_empty());
+
+    let pr_edges: Vec<(usize, usize, usize)> = warm_graph
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i % node_count, (i * 7 + 1) % node_count, e.weight))
+        .collect();
+    let t_pr = std::time::Instant::now();
+    let _ranks = compute_weighted_pagerank(node_count, &pr_edges);
+    let pr_ms = t_pr.elapsed().as_secs_f64() * 1000.0;
+
+    let t_ld = std::time::Instant::now();
+    let _comms = compute_weighted_leiden(node_count, &pr_edges);
+    let leiden_ms = t_ld.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} warm_restart_swidx_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} center_folder_search_ms={:.2} list_paginated_ms={:.2} neighborhood_2hop_ms={:.2} pagerank_only_ms={:.2} leiden_only_ms={:.2}",
+        warm_graph.nodes.len(),
+        warm_graph.edges.len(),
+        cold_ms,
+        warm_ms,
+        warm_restart_swidx_ms,
+        inc_ms,
+        search_ms,
+        center_search_ms,
+        list_ms,
+        nbr_ms,
+        pr_ms,
+        leiden_ms
+    );
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -166,6 +166,15 @@ export class AiPanel {
 
     this.includeCurrentPage = true;
     this.searchFolder = true;
+    this.enableVaultTools = true;
+    try {
+      const storedToolsPref = localStorage.getItem("skillweaver.ai.vaultTools");
+      if (storedToolsPref === "0" || storedToolsPref === "false") {
+        this.enableVaultTools = false;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
     this.pinnedAttachments = []; // { id, kind: "block"|"selection", label, blockId, anchorId, text }
     this.liveSelectedBlocks = [];
     this.skills = [];
@@ -538,6 +547,49 @@ export class AiPanel {
 
       if (payload.kind === "delta") {
         msg.content += payload.text;
+        this.scheduleStreamRender(msg.id);
+      } else if (payload.kind === "tool_call") {
+        if (!Array.isArray(msg.toolCalls)) msg.toolCalls = [];
+        msg.toolCalls.push({
+          id: payload.tool_call_id || `tc-${msg.toolCalls.length}`,
+          name: payload.tool_name || "tool",
+          args: payload.tool_args || "",
+          status: "running",
+          durationMs: null,
+          error: null,
+          outputPreview: null,
+        });
+        this.scheduleStreamRender(msg.id);
+      } else if (payload.kind === "tool_result") {
+        if (!Array.isArray(msg.toolCalls)) msg.toolCalls = [];
+        const callId = payload.tool_call_id;
+        let target = callId ? msg.toolCalls.find((c) => c.id === callId) : null;
+        if (!target) {
+          for (let i = msg.toolCalls.length - 1; i >= 0; i--) {
+            if (msg.toolCalls[i].status === "running" && msg.toolCalls[i].name === payload.tool_name) {
+              target = msg.toolCalls[i];
+              break;
+            }
+          }
+        }
+        if (target) {
+          target.status = payload.tool_ok === false ? "error" : "done";
+          target.durationMs = payload.duration_ms ?? null;
+          target.outputPreview = payload.output_preview ?? null;
+          if (payload.tool_ok === false && payload.text) {
+            target.error = payload.text;
+          }
+        } else {
+          msg.toolCalls.push({
+            id: callId || `tc-${msg.toolCalls.length}`,
+            name: payload.tool_name || "tool",
+            args: payload.tool_args || "",
+            status: payload.tool_ok === false ? "error" : "done",
+            durationMs: payload.duration_ms ?? null,
+            error: payload.tool_ok === false ? payload.text || "Error" : null,
+            outputPreview: payload.output_preview ?? null,
+          });
+        }
         this.scheduleStreamRender(msg.id);
       } else if (payload.kind === "error") {
         this.cancelPendingStreamRender();
@@ -1032,6 +1084,17 @@ export class AiPanel {
             proposalStates[k] = v;
           }
         }
+        const toolCalls = Array.isArray(m.tool_calls)
+          ? m.tool_calls.map((tc) => ({
+              id: tc.id || "",
+              name: tc.name || "tool",
+              args: tc.args || "",
+              status: tc.ok === false ? "error" : "done",
+              durationMs: tc.duration_ms ?? null,
+              error: tc.error || null,
+              outputPreview: tc.output_preview || null,
+            }))
+          : [];
         return {
           id: m.id,
           role: m.role,
@@ -1040,6 +1103,7 @@ export class AiPanel {
           ...(m.error ? { error: m.error } : {}),
           ...(m.source_file ? { sourceFile: m.source_file } : {}),
           ...(m.finish_reason ? { finishReason: m.finish_reason } : {}),
+          ...(toolCalls.length ? { toolCalls, _toolsCollapsed: true } : {}),
           proposalStates,
         };
       });
@@ -1097,6 +1161,20 @@ export class AiPanel {
           proposal_states,
           source_file: m.sourceFile || null,
           finish_reason: m.finishReason || null,
+          tool_calls: Array.isArray(m.toolCalls)
+            ? m.toolCalls.map((tc) => ({
+                id: String(tc.id || ""),
+                name: String(tc.name || "tool"),
+                args: String(tc.args || ""),
+                ok: tc.status !== "error",
+                duration_ms:
+                  tc.durationMs !== null && tc.durationMs !== undefined
+                    ? Number(tc.durationMs)
+                    : null,
+                error: tc.error || null,
+                output_preview: tc.outputPreview || null,
+              }))
+            : [],
         };
       }),
     };
@@ -1172,11 +1250,16 @@ export class AiPanel {
 
   renderChips() {
     const parts = [];
+    const hasVault = Boolean(this.getCurrentContext?.()?.vaultPath);
+    const toolsActive = hasVault && this.enableVaultTools;
     parts.push(
       `<button class="ai-chip${this.includeCurrentPage ? " active" : ""}" data-chip="page" type="button" title="Toggle sending current page blocks">Page</button>`
     );
     parts.push(
       `<button class="ai-chip${this.searchFolder ? " active" : ""}" data-chip="vault" type="button" title="Toggle searching across all .md files in folder">Search Folder</button>`
+    );
+    parts.push(
+      `<button class="ai-chip ai-tools-chip${toolsActive ? " active" : ""}" data-chip="tools" type="button"${hasVault ? "" : " disabled"} title="${hasVault ? "Toggle read-only in-process Vault & Graph tools (search, outline, resolve_block, neighborhood, graph)" : "Open a folder to enable Vault Tools"}">Vault Tools</button>`
     );
 
     const skillById = new Map(this.skills.map((s) => [s.id, s]));
@@ -1231,6 +1314,15 @@ export class AiPanel {
     });
     this.chipsEl.querySelector('[data-chip="vault"]')?.addEventListener("click", () => {
       this.searchFolder = !this.searchFolder;
+      this.renderChips();
+    });
+    this.chipsEl.querySelector('[data-chip="tools"]')?.addEventListener("click", () => {
+      this.enableVaultTools = !this.enableVaultTools;
+      try {
+        localStorage.setItem("skillweaver.ai.vaultTools", this.enableVaultTools ? "1" : "0");
+      } catch {
+        // Ignore storage access errors
+      }
       this.renderChips();
     });
     this.chipsEl.querySelector('[data-chip="skills"]')?.addEventListener("click", () => {
@@ -1305,6 +1397,7 @@ export class AiPanel {
     }
 
     const currentCtx = this.getCurrentContext?.() || {};
+    const useVaultTools = Boolean(this.enableVaultTools && currentCtx.vaultPath);
     const sourceFile = currentCtx.currentFile || null;
     const nowMs = Date.now();
     this.messages.push({ id: `u-${nowMs}`, role: "user", content: prompt, createdAt: nowMs });
@@ -1315,6 +1408,7 @@ export class AiPanel {
       content: "",
       createdAt: nowMs,
       sourceFile,
+      toolCalls: [],
       proposalStates: {},
     });
 
@@ -1363,6 +1457,7 @@ export class AiPanel {
           system_prompt: ctxPayload.systemPrompt,
           stable_context: ctxPayload.stableContext || null,
           messages: historyMsgs,
+          enable_vault_tools: useVaultTools,
         },
       });
     } catch (err) {
@@ -1391,6 +1486,39 @@ export class AiPanel {
   }
 
   async handleMessagesClick(e) {
+    const toolInspectBtn = e.target.closest("[data-tool-inspect], [data-tool-close]");
+    if (toolInspectBtn) {
+      const msgId = toolInspectBtn.dataset.toolInspect || toolInspectBtn.dataset.toolClose;
+      const idx = Number(toolInspectBtn.dataset.toolIdx);
+      const msg = this.messages.find((m) => m.id === msgId);
+      if (msg && Number.isInteger(idx) && idx >= 0) {
+        if (!msg._expandedTools) msg._expandedTools = {};
+        if (toolInspectBtn.dataset.toolClose !== undefined) {
+          msg._expandedTools[idx] = false;
+        } else {
+          msg._expandedTools[idx] = !msg._expandedTools[idx];
+        }
+        if (this.isStreaming && msg.id === this.activeRequestId) {
+          this.scheduleStreamRender(msg.id);
+        } else {
+          const prevScroll = this.messagesEl.scrollTop;
+          this.renderMessages(false);
+          this.messagesEl.scrollTop = prevScroll;
+        }
+      }
+      return;
+    }
+
+    const toolsSummary = e.target.closest(".ai-tools-summary");
+    if (toolsSummary) {
+      const detailsEl = toolsSummary.closest(".ai-tools-trace");
+      const msg = this.messages.find((m) => m.id === detailsEl?.dataset.toolsMsg);
+      if (msg) {
+        msg._toolsCollapsed = Boolean(detailsEl.open);
+      }
+      return;
+    }
+
     const extLink = e.target.closest(".ai-md-link");
     if (extLink) {
       e.preventDefault();

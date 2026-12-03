@@ -726,7 +726,7 @@ mod tests {
         let gem_req = build_list_models_request(&AiListModelsRequest {
             provider: "gemini".into(),
             api_key: "AIzaSecret".into(),
-            base_url: "".into(),
+            base_url: String::new(),
             profile_id: None,
         })
         .unwrap();
@@ -741,7 +741,7 @@ mod tests {
 
         let ollama_req = build_list_models_request(&AiListModelsRequest {
             provider: "ollama".into(),
-            api_key: "".into(),
+            api_key: String::new(),
             base_url: "http://localhost:11434/v1/chat/completions".into(),
             profile_id: None,
         })
