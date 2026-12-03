@@ -10,6 +10,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.3.0] - 2026-12-03
+
+### Performance & Graph Stability
+- **Calm, Bounded Graph Physics & Instant 1-Frame `Ctrl+G` (`ui/graph.js`, `ui/app.js`, `core-engine/src/vault.rs`, `core-engine/src/commands.rs`)**:
+  - Replaced runaway node-count repulsion scaling (`14500 + nLen * 240`) and cluster-mass overlap impulses with bounded softened inverse-square repulsion and degree-normalized spring weighting (`1 / min(degA, degB)`), eliminating violent oscillation on high-degree hubs and 9,500+ node vaults.
+  - Switched simulation energy to strict monotonic cooling so large graphs settle compactly and drop to 0% idle CPU.
+  - Added instant `Ctrl+G` graph reopening by preserving settled node coordinates and graph maps in memory across close/open cycles and fullscreen-to-side transitions, backed by generation-gated `get_vault_graph(known_generation)` (`VersionedVaultGraph` returns 0 bytes when unchanged), background Rust + idle-slice prewarming, 0 ms blocking warmup on large vaults, and same-tick toggling when clean.
+  - Added **node-safe panning** (`Right-click drag`, `Middle-click drag`, and `Space + Left-drag`) bypassing node hit-testing cleanly with canvas `contextmenu` suppression and selection preservation (clicking empty background on right/middle button never clears selection).
+  - Added compact phyllotaxis folder-grouped placement, expanded min zoom down to `0.04` for multi-thousand-note `Fit` framing, cached theme colors, prebound `srcNode`/`dstNode` pointers, priority-sorted label culling, color/alpha-batched Canvas rendering, and link-signature-gated auto-save graph reloads.
+- **Virtualized Sidebar & Paginated Folder Explorer (`ui/sidebar.js`, `ui/folder.js`, `core-engine/src/folder.rs`)**:
+  - Virtualized `#file-tree` with fixed `27 px` row windowing, cached SVG templates, delegated events, and in-place `.active` row updates so switching notes or expanding 2,900+ file folders mounts only ~30-45 DOM rows instead of 30,000+ nodes.
+  - Paginated `FolderView` in `150`-row chunks with auto-load-on-scroll, delegated row clicks, and pre-normalized lowercase filter keys.
+  - Added a `HUGE_FOLDER_TITLE_THRESHOLD` (`250` files) fast path and parallel 2 KB header title extraction inside `core-engine/src/folder.rs` so opening folders with thousands of files completes in milliseconds.
+- **Zero-Stall Block Editor & Cached Status Metrics (`ui/editor.js`, `ui/app.js`, `ui/links.js`)**:
+  - Eliminated O(B^2) `this.blocks.find(...)` scans in `syncAllEditableFromDom()` via a per-sync `Map`, cached `PageLookup` per vault snapshot, added zero-clone `getBlocksReadOnly()` for status metrics and Outline refreshes, and added frame-budgeted chunked mounting for notes exceeding 400 visible blocks.
+  - Cached document word/char/token metrics in `ui/app.js` so cursor movement (`selectionchange`) never re-scans or deep-clones block arrays.
+  - Pre-indexed lowercase page metadata in `ui/links.js` (`WeakMap`) and replaced `localeCompare` with bucketed ASCII sorting for instant `Ctrl+P` Quick Switcher and `@@` autocomplete.
+- **Persistent Parallel Rust Vault, Backlink & Graph Index (`core-engine/src/vault.rs`, `core-engine/src/watcher.rs`, `core-engine/src/commands.rs`)**:
+  - Added persistent `DerivedVaultIndex` (forward/reverse links, degree counts, global PageRank, cached `VaultGraph`, reverse asset-ref lookup) with generation tracking and `std::thread::scope` parallel cold/warm indexing across CPU cores.
+  - Upgraded `find_backlinks`, `resolve_link`, `build_vault_graph`, `list_notes_paginated`, `search_vault_with_options`, and `build_graph_neighborhood` to serve from the persistent index (measured `--release --locked` `bench_10k_vault_disk_and_cache`: `pagerank_only_ms = 0.62 ms`, `neighborhood_2hop_ms = 137.32 ms`, `list_paginated_ms = 139.93 ms`, `warm_graph_ms = 143.63 ms`, `warm_search_ms = 152.96 ms`, `center_folder_search_ms = 155.75 ms`, `incremental_1edit_ms = 184.93 ms`, `cold_graph_ms = 2700.22 ms`).
+  - Synced `VaultWatcherState` directly with the persistent cache, eliminated triple directory walks on create/rename/delete/refresh (`sync_known_vault_from_scan`), added startup background prewarming for `VaultGraph` and `AssetIndex`, and moved `open_note` `prefs.json` persistence off the hot path.
+
+### Added & Fixed
+- **Classified, Indexed `_assets/` Storage (`core-engine/src/vault.rs`, `core-engine/src/watcher.rs`, `ui/sidebar.js`, `ui/app.js`)**:
+  - Changed the default asset root from `assets/` to collision-safe `_assets/` with automatic media subfolders (`_assets/images/`, `_assets/audio/`, `_assets/video/`, `_assets/files/`), configurable per vault via `assets_dir` or `attachments_dir` in `.skillweaver/config.yml`, while remaining backward-compatible with legacy `assets/` files.
+  - Added an in-memory `AssetIndex` and reverse reference index (`asset_ref_notes_by_name`) inside `VaultIndexCache` for O(1) bare-filename resolution and sub-millisecond unused asset trash checks without scanning the entire vault from disk.
+- **Full Streaming-Safe AI Assistant Markdown Renderer (`ui/ai/edits.js`, `ui/ai/panel.js`, `ui/styles.css`, `core-engine/src/commands.rs`)**:
+  - Replaced plain inline-only chat formatting with a complete streaming-safe, HTML-escaped Markdown renderer supporting `#`-`######` headings, `---` horizontal rules, nested ordered/unordered lists and task checkboxes, fenced code blocks with language headers, blockquotes, GFM tables, `~~strikethrough~~`, `==highlight==`, interactive `[[wikilink]]` chips, and safe external `[label](https://...)` links opened via `open_external_url`.
+
+---
+
 ## [1.2.0] - 2026-12-02
 
 ### Added

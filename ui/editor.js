@@ -868,6 +868,10 @@ export class BlockEditor {
     this._lastSelectionSig = "";
     this.lastUsedColor = loadLastUsedColor();
     this._colorFlyoutTimer = null;
+    this._cachedPagesRef = null;
+    this._cachedPageLookup = null;
+    this._renderChunkRaf = null;
+    this._pendingRenderFlush = null;
 
     this.colorPopoverEl = document.createElement("div");
     this.colorPopoverEl.className = "popover color-popover";
@@ -1217,7 +1221,37 @@ export class BlockEditor {
     );
   }
 
+  cancelPendingRender() {
+    if (this._renderChunkRaf) {
+      cancelAnimationFrame(this._renderChunkRaf);
+      this._renderChunkRaf = null;
+    }
+    this._pendingRenderFlush = null;
+  }
+
+  flushPendingRender() {
+    if (this._renderChunkRaf) {
+      cancelAnimationFrame(this._renderChunkRaf);
+      this._renderChunkRaf = null;
+    }
+    const fn = this._pendingRenderFlush;
+    this._pendingRenderFlush = null;
+    if (fn) {
+      fn();
+    }
+  }
+
+  getPageLookup() {
+    const pages = this.getPages();
+    if (pages !== this._cachedPagesRef || !this._cachedPageLookup) {
+      this._cachedPagesRef = pages;
+      this._cachedPageLookup = buildPageLookup(pages);
+    }
+    return this._cachedPageLookup;
+  }
+
   loadDocument(blocks, collapsedIndices = []) {
+    this.cancelPendingRender();
     this.docGen += 1;
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
@@ -1456,6 +1490,10 @@ export class BlockEditor {
     }
   }
 
+  getBlocksReadOnly() {
+    return this.blocks;
+  }
+
   getBlocks() {
     this.syncAllEditableFromDom();
     return cloneBlocks(this.blocks);
@@ -1472,7 +1510,7 @@ export class BlockEditor {
   }
 
   refreshLinkStyles() {
-    const lookup = buildPageLookup(this.getPages());
+    const lookup = this.getPageLookup();
     this.containerEl.querySelectorAll(".page-link").forEach((span) => {
       const target = span.dataset.target || "";
       span.classList.toggle("page-link-missing", !lookup.has(target));
@@ -1608,10 +1646,17 @@ export class BlockEditor {
 
   syncAllEditableFromDom() {
     if (this.containerEl.dataset.docGen !== String(this.docGen)) return;
+    if (this._pendingRenderFlush) {
+      this.flushPendingRender();
+    }
+    const blockById = new Map();
+    for (let i = 0; i < this.blocks.length; i++) {
+      blockById.set(this.blocks[i].id, this.blocks[i]);
+    }
     this.containerEl.querySelectorAll(".block-editable").forEach((el) => {
       const row = el.closest(".block-row");
       const id = row?.dataset.id;
-      const b = this.blocks.find((item) => item.id === id);
+      const b = blockById.get(id);
       if (b) {
         b.content = domToInlineMarkdown(el);
       }
@@ -1619,7 +1664,7 @@ export class BlockEditor {
     this.containerEl.querySelectorAll(".table-cell-editable").forEach((el) => {
       const row = el.closest(".block-row");
       const id = row?.dataset.id;
-      const b = this.blocks.find((item) => item.id === id);
+      const b = blockById.get(id);
       const r = Number(el.dataset.row);
       const c = Number(el.dataset.col);
       if (b && b.type === "table" && Array.isArray(b.rows?.[r]) && c >= 0 && c < b.rows[r].length) {
@@ -1693,32 +1738,109 @@ export class BlockEditor {
   }
 
   render(focusBlockId = null, caretMode = "end", charOffset = null) {
+    this.cancelPendingRender();
     this.closeTableMenu();
-    const lookup = buildPageLookup(this.getPages());
+    const lookup = this.getPageLookup();
     const { visible, hiddenCounts, depths } = this.computeVisibility();
+
+    const visibleItems = [];
+    let numberedSeq = 0;
+    let focusVisibleIdx = -1;
+    for (let i = 0; i < this.blocks.length; i++) {
+      const block = this.blocks[i];
+      if (block.type === "numbered_list") {
+        numberedSeq += 1;
+      } else {
+        numberedSeq = 0;
+      }
+      if (!visible[i]) continue;
+      if (focusBlockId && block.id === focusBlockId) {
+        focusVisibleIdx = visibleItems.length;
+      }
+      visibleItems.push({
+        block,
+        idx: i,
+        hiddenCount: hiddenCounts[i],
+        depth: depths[i],
+        numberedSeq,
+      });
+    }
+
+    const genSnapshot = this.docGen;
+    const initialCount =
+      visibleItems.length > 400
+        ? Math.min(
+            visibleItems.length,
+            Math.max(160, focusVisibleIdx !== -1 ? focusVisibleIdx + 24 : 160)
+          )
+        : visibleItems.length;
 
     this.isRendering = true;
     try {
       this.containerEl.innerHTML = "";
-      this.containerEl.dataset.docGen = String(this.docGen);
+      this.containerEl.dataset.docGen = String(genSnapshot);
       const frag = document.createDocumentFragment();
-      let numberedSeq = 0;
-
-      for (let i = 0; i < this.blocks.length; i++) {
-        const block = this.blocks[i];
-        if (block.type === "numbered_list") {
-          numberedSeq += 1;
-        } else {
-          numberedSeq = 0;
-        }
-        if (!visible[i]) continue;
-        const row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq);
-        frag.appendChild(row);
+      for (let k = 0; k < initialCount; k++) {
+        const item = visibleItems[k];
+        frag.appendChild(
+          this.createBlockRow(
+            item.block,
+            item.idx,
+            item.hiddenCount,
+            item.depth,
+            lookup,
+            item.numberedSeq
+          )
+        );
       }
-
       this.containerEl.appendChild(frag);
     } finally {
       this.isRendering = false;
+    }
+
+    if (initialCount < visibleItems.length) {
+      let cursor = initialCount;
+      const mountBatch = (limit) => {
+        if (this.docGen !== genSnapshot) return;
+        this.isRendering = true;
+        try {
+          const frag = document.createDocumentFragment();
+          const stop = limit === Infinity ? visibleItems.length : Math.min(visibleItems.length, cursor + limit);
+          for (; cursor < stop; cursor++) {
+            const item = visibleItems[cursor];
+            frag.appendChild(
+              this.createBlockRow(
+                item.block,
+                item.idx,
+                item.hiddenCount,
+                item.depth,
+                lookup,
+                item.numberedSeq
+              )
+            );
+          }
+          this.containerEl.appendChild(frag);
+        } finally {
+          this.isRendering = false;
+        }
+      };
+
+      this._pendingRenderFlush = () => mountBatch(Infinity);
+
+      const pumpChunks = () => {
+        this._renderChunkRaf = null;
+        if (this.docGen !== genSnapshot) {
+          this._pendingRenderFlush = null;
+          return;
+        }
+        mountBatch(200);
+        if (cursor < visibleItems.length) {
+          this._renderChunkRaf = requestAnimationFrame(pumpChunks);
+        } else {
+          this._pendingRenderFlush = null;
+        }
+      };
+      this._renderChunkRaf = requestAnimationFrame(pumpChunks);
     }
 
     if (focusBlockId) {
@@ -1727,6 +1849,7 @@ export class BlockEditor {
   }
 
   focusTableCell(blockId, rowIdx, colIdx, atEnd = false) {
+    this.flushPendingRender();
     const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
     if (!row) return;
     const cellEl = row.querySelector(
@@ -1738,6 +1861,7 @@ export class BlockEditor {
   }
 
   focusBlock(blockId, caretMode = "end", charOffset = null) {
+    this.flushPendingRender();
     const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
     if (!row) return;
     const block = this.blocks.find((b) => b.id === blockId);
@@ -3280,7 +3404,7 @@ export class BlockEditor {
       }
 
       this.pushUndoSnapshot();
-      insertPastedInlineMarkdown(cellEl, plain, buildPageLookup(this.getPages()));
+      insertPastedInlineMarkdown(cellEl, plain, this.getPageLookup());
       cellEl.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
@@ -3313,7 +3437,7 @@ export class BlockEditor {
       if (idx === -1 || this.blocks[idx]?.type !== "table") return;
       const rawMd = domToInlineMarkdown(cellEl);
       this.syncEditableElToBlock(cellEl, idx);
-      cellEl.innerHTML = inlineMarkdownToHtml(rawMd, buildPageLookup(this.getPages()));
+      cellEl.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
     });
 
     cellEl.addEventListener("keydown", (e) => {
@@ -3556,7 +3680,7 @@ export class BlockEditor {
       }
 
       this.pushUndoSnapshot();
-      insertPastedInlineMarkdown(editable, plain, buildPageLookup(this.getPages()));
+      insertPastedInlineMarkdown(editable, plain, this.getPageLookup());
       editable.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
@@ -3731,7 +3855,7 @@ export class BlockEditor {
       }
       const rawMd = domToInlineMarkdown(editable);
       cur.content = rawMd;
-      editable.innerHTML = inlineMarkdownToHtml(rawMd, buildPageLookup(this.getPages()));
+      editable.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
     });
 
     editable.addEventListener("keydown", (e) => {
@@ -5338,6 +5462,7 @@ export class BlockEditor {
       this.render();
       this.onCollapseChange(this.getCollapsedIndices());
     }
+    this.flushPendingRender();
 
     const targetId = this.blocks[targetIdx].id;
     const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(targetId)}"]`);
@@ -5379,6 +5504,7 @@ export class BlockEditor {
       this.render();
       this.onCollapseChange(this.getCollapsedIndices());
     }
+    this.flushPendingRender();
 
     const targetId = this.blocks[targetIdx].id;
     const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(targetId)}"]`);

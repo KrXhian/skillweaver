@@ -313,26 +313,295 @@ export function renderUserMessageHtml(text, knownSkillSlugs = null) {
   return out;
 }
 
+function applyInlineDecorations(escaped) {
+  return escaped
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\s\n](?:[^*\n]*[^*\s\n])?)\*(?!\*)/g, "$1<em>$2</em>")
+    .replace(/(^|[^\w])_([^_\s\n](?:[^_\n]*[^_\s\n])?)_(?!\w)/g, "$1<em>$2</em>")
+    .replace(/~~([^~\n]+)~~/g, '<del class="ai-md-del">$1</del>')
+    .replace(/==([^=\n]+)==/g, '<mark class="ai-md-mark">$1</mark>');
+}
+
 export function renderInlineFormattedText(text) {
   const tokens = [];
-  const withTokens = String(text || "").replace(
-    /\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g,
-    (full, rawTarget, rawLabel) => {
-      const target = rawTarget.trim();
-      const label = (rawLabel || "").trim();
-      if (!target) return full;
-      const idx = tokens.length;
-      tokens.push(renderInlineLinkButtonHtml(target, label));
-      return `\uE000SWLINK${idx}\uE001`;
-    }
+  const pushToken = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\uE000SWTOK${idx}\uE001`;
+  };
+
+  // Extract inline code first so wikilinks, links, and asterisks inside code stay literal.
+  let staged = String(text || "").replace(/`([^`\n]+)`/g, (_, code) =>
+    pushToken(`<code class="inline-code">${escapeHtml(code)}</code>`)
   );
-  // Render clickable [[wikilinks]], inline code, bold, and italic cleanly inside assistant bubbles
-  const formatted = escapeHtml(withTokens)
-    .replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>')
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*])\*([^*\s\n](?:[^*\n]*[^*\s\n])?)\*(?!\*)/g, "$1<em>$2</em>")
-    .replace(/\n/g, "<br>");
-  return formatted.replace(/\uE000SWLINK(\d+)\uE001/g, (_, i) => tokens[Number(i)] || "");
+
+  // Extract [[wikilinks]] before HTML escaping.
+  staged = staged.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (full, rawTarget, rawLabel) => {
+    const target = rawTarget.trim();
+    const label = (rawLabel || "").trim();
+    if (!target) return full;
+    return pushToken(renderInlineLinkButtonHtml(target, label));
+  });
+
+  // Extract safe http(s) Markdown links [label](url).
+  staged = staged.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)<>"]+)\)/gi, (_, rawLabel, rawUrl) => {
+    const safeUrl = escapeHtml(rawUrl.trim());
+    const labelHtml = applyInlineDecorations(escapeHtml(rawLabel)).replace(
+      /\uE000SWTOK(\d+)\uE001/g,
+      (__, i) => tokens[Number(i)] || ""
+    );
+    return pushToken(
+      `<a class="ai-md-link" href="${safeUrl}" data-external-url="${safeUrl}" rel="noopener noreferrer">${labelHtml}</a>`
+    );
+  });
+
+  const formatted = applyInlineDecorations(escapeHtml(staged)).replace(/\n/g, "<br>");
+  return formatted.replace(/\uE000SWTOK(\d+)\uE001/g, (_, i) => tokens[Number(i)] || "");
+}
+
+function isHorizontalRuleLine(line) {
+  return /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line);
+}
+
+function parseAtxHeading(line) {
+  const m = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+  if (!m) return null;
+  return { level: m[1].length, text: m[2] };
+}
+
+function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function parseTableAlignRow(line) {
+  if (!line || !line.includes("-")) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0) return null;
+  const aligns = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(":") && cell.endsWith(":")) {
+      aligns.push("center");
+    } else if (cell.endsWith(":")) {
+      aligns.push("right");
+    } else {
+      aligns.push("left");
+    }
+  }
+  return aligns;
+}
+
+function parseListLine(line) {
+  const m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+  if (!m) return null;
+  const indent = m[1].replace(/\t/g, "  ").length;
+  const ordered = /^\d/.test(m[2]);
+  return { indent, ordered, text: m[3] };
+}
+
+function renderListBlock(items) {
+  if (!items.length) return "";
+  const buildLevel = (startIdx, baseIndent, isOrdered) => {
+    const tag = isOrdered ? "ol" : "ul";
+    const out = [`<${tag} class="ai-md-list">`];
+    let i = startIdx;
+    while (i < items.length) {
+      const item = items[i];
+      if (item.indent < baseIndent) break;
+      if (item.indent === baseIndent && item.ordered !== isOrdered) break;
+      if (item.indent > baseIndent) {
+        const sub = buildLevel(i, item.indent, item.ordered);
+        if (out.length > 1) {
+          out[out.length - 1] = out[out.length - 1].replace(/<\/li>$/, `${sub.html}</li>`);
+        } else {
+          out.push(`<li>${sub.html}</li>`);
+        }
+        i = sub.nextIdx;
+        continue;
+      }
+
+      let bodyHtml;
+      const checkMatch = item.text.match(/^\[([ xX])\]\s*(.*)$/);
+      if (checkMatch) {
+        const checked = checkMatch[1].toLowerCase() === "x";
+        bodyHtml = `<span class="ai-md-check${checked ? " checked" : ""}" aria-hidden="true">${checked ? "✓" : ""}</span>${renderInlineFormattedText(checkMatch[2])}`;
+      } else {
+        bodyHtml = renderInlineFormattedText(item.text);
+      }
+      out.push(`<li>${bodyHtml}</li>`);
+      i += 1;
+    }
+    out.push(`</${tag}>`);
+    return { html: out.join(""), nextIdx: i };
+  };
+
+  let html = "";
+  let idx = 0;
+  while (idx < items.length) {
+    const res = buildLevel(idx, items[idx].indent, items[idx].ordered);
+    html += res.html;
+    idx = res.nextIdx;
+  }
+  return html;
+}
+
+export function renderAssistantMarkdown(text) {
+  const normalized = String(text || "").replace(/\r\n?/g, "\n");
+  if (!normalized.trim()) return "";
+  const lines = normalized.split("\n");
+  const blocks = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // 1. Fenced code block (streaming-safe if unclosed at EOF)
+    const fenceStart = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceStart) {
+      const fenceChar = fenceStart[1][0];
+      const fenceLen = fenceStart[1].length;
+      const lang = fenceStart[2].trim().split(/\s+/)[0] || "";
+      const closeRe = new RegExp(`^\\s{0,3}${fenceChar}{${fenceLen},}\\s*$`);
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length && closeRe.test(lines[i])) {
+        i += 1;
+      }
+      const headHtml = lang ? `<div class="ai-md-code-head">${escapeHtml(lang)}</div>` : "";
+      blocks.push(
+        `<div class="ai-md-codeblock">${headHtml}<pre class="ai-md-pre"><code>${escapeHtml(codeLines.join("\n"))}</code></pre></div>`
+      );
+      continue;
+    }
+
+    // 2. Horizontal rule
+    if (isHorizontalRuleLine(line)) {
+      blocks.push('<hr class="ai-md-hr" />');
+      i += 1;
+      continue;
+    }
+
+    // 3. ATX Heading (# to ######)
+    const heading = parseAtxHeading(line);
+    if (heading) {
+      blocks.push(
+        `<h${heading.level} class="ai-md-h ai-md-h${heading.level}">${renderInlineFormattedText(heading.text)}</h${heading.level}>`
+      );
+      i += 1;
+      continue;
+    }
+
+    // 4. Blockquote
+    if (/^\s{0,3}>\s?/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        i += 1;
+      }
+      blocks.push(
+        `<blockquote class="ai-md-quote">${renderAssistantMarkdown(quoteLines.join("\n"))}</blockquote>`
+      );
+      continue;
+    }
+
+    // 5. GFM Table
+    const aligns = i + 1 < lines.length && line.includes("|") ? parseTableAlignRow(lines[i + 1]) : null;
+    if (aligns) {
+      const headers = splitTableRow(line);
+      const colCount = Math.max(headers.length, aligns.length);
+      const theadCells = Array.from({ length: colCount }, (_, cIdx) => {
+        const align = aligns[cIdx] || "left";
+        return `<th style="text-align:${align}">${renderInlineFormattedText(headers[cIdx] || "")}</th>`;
+      }).join("");
+      i += 2;
+      const bodyRows = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        lines[i].includes("|") &&
+        !/^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?)/.test(lines[i])
+      ) {
+        const cells = splitTableRow(lines[i]);
+        const rowHtml = Array.from({ length: colCount }, (_, cIdx) => {
+          const align = aligns[cIdx] || "left";
+          return `<td style="text-align:${align}">${renderInlineFormattedText(cells[cIdx] || "")}</td>`;
+        }).join("");
+        bodyRows.push(`<tr>${rowHtml}</tr>`);
+        i += 1;
+      }
+      blocks.push(
+        `<div class="ai-md-table-wrap"><table class="ai-md-table"><thead><tr>${theadCells}</tr></thead><tbody>${bodyRows.join("")}</tbody></table></div>`
+      );
+      continue;
+    }
+
+    // 6. Ordered or Unordered List (with nested items + wrapped continuation lines)
+    const firstList = parseListLine(line);
+    if (firstList) {
+      const items = [firstList];
+      i += 1;
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (!cur.trim()) {
+          if (i + 1 < lines.length && parseListLine(lines[i + 1])) {
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        const nextItem = parseListLine(cur);
+        if (nextItem) {
+          items.push(nextItem);
+          i += 1;
+          continue;
+        }
+        if (
+          /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?)/.test(cur) ||
+          isHorizontalRuleLine(cur) ||
+          (i + 1 < lines.length && cur.includes("|") && parseTableAlignRow(lines[i + 1]))
+        ) {
+          break;
+        }
+        items[items.length - 1].text += `\n${cur.trim()}`;
+        i += 1;
+      }
+      blocks.push(renderListBlock(items));
+      continue;
+    }
+
+    // 7. Paragraph
+    const paraLines = [line];
+    i += 1;
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (
+        !cur.trim() ||
+        /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?)/.test(cur) ||
+        isHorizontalRuleLine(cur) ||
+        parseListLine(cur) ||
+        (i + 1 < lines.length && cur.includes("|") && parseTableAlignRow(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(cur);
+      i += 1;
+    }
+    blocks.push(`<p class="ai-md-p">${renderInlineFormattedText(paraLines.join("\n"))}</p>`);
+  }
+
+  return blocks.join("");
 }
 
 function renderEditProposalCard(ops, msg, pIdx, fileBadgeHtml) {
@@ -432,7 +701,7 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
 
   for (const fence of allFences) {
     if (fence.start > lastIdx) {
-      parts.push(`<div class="ai-text">${renderInlineFormattedText(text.slice(lastIdx, fence.start))}</div>`);
+      parts.push(`<div class="ai-text">${renderAssistantMarkdown(text.slice(lastIdx, fence.start))}</div>`);
     }
 
     if (fence.kind === "edit") {
@@ -460,7 +729,7 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
     if (openMatch) {
       const before = remainder.slice(0, openMatch.index);
       if (before.trim()) {
-        parts.push(`<div class="ai-text">${renderInlineFormattedText(before)}</div>`);
+        parts.push(`<div class="ai-text">${renderAssistantMarkdown(before)}</div>`);
       }
       const isSkill = openMatch[1].toLowerCase() === "skill";
       parts.push(`
@@ -470,7 +739,7 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
           </div>
         `);
     } else {
-      parts.push(`<div class="ai-text">${renderInlineFormattedText(remainder)}</div>`);
+      parts.push(`<div class="ai-text">${renderAssistantMarkdown(remainder)}</div>`);
     }
   }
 

@@ -75,7 +75,7 @@ fn norm_lower_key(rel: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Returns true for paths ignored by the vault watcher (hidden/dot entries, `node_modules`, `target`, `assets`).
+/// Returns true for paths ignored by the vault watcher (hidden/dot entries, `node_modules`, `target`, `_assets`, `assets`).
 pub fn should_ignore_rel_path(rel: &str) -> bool {
     let trimmed = rel.trim_matches('/');
     if trimmed.is_empty() {
@@ -86,6 +86,7 @@ pub fn should_ignore_rel_path(rel: &str) -> bool {
             || seg.starts_with('.')
             || seg.eq_ignore_ascii_case("node_modules")
             || seg.eq_ignore_ascii_case("target")
+            || seg.eq_ignore_ascii_case("_assets")
             || seg.eq_ignore_ascii_case("assets")
         {
             return true;
@@ -428,7 +429,7 @@ impl VaultWatcherState {
             )
         })?;
 
-        let (app_handle, watch_root, suppressed, known_md, known_dirs) = {
+        let (app_handle, watch_root, prev_root, suppressed, known_md, known_dirs) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -440,7 +441,7 @@ impl VaultWatcherState {
 
             // Drop any previous debouncer before initializing the new watcher.
             guard._debouncer = None;
-            guard.active_root = Some(canon_root.clone());
+            let prev_root = guard.active_root.replace(canon_root.clone());
 
             if let Ok(mut s) = guard.suppressed.lock() {
                 s.clear();
@@ -455,11 +456,18 @@ impl VaultWatcherState {
             (
                 app.clone(),
                 canon_root.clone(),
+                prev_root,
                 Arc::clone(&guard.suppressed),
                 Arc::clone(&guard.known_md_files),
                 Arc::clone(&guard.known_dirs),
             )
         };
+
+        if let Some(old_root) = prev_root {
+            if old_root != canon_root {
+                vault::set_vault_watcher_active(&old_root, false);
+            }
+        }
 
         let state_inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
@@ -473,6 +481,24 @@ impl VaultWatcherState {
                     let Ok(events) = res else {
                         return;
                     };
+                    let configured_assets_dir = vault::resolve_vault_assets_dir(&root_for_cb);
+                    let touched_assets_or_config = events.iter().any(|ev| {
+                        let Some(rel) = to_vault_rel_path(&root_for_cb, &ev.path) else {
+                            return false;
+                        };
+                        let lower = norm_lower_key(&rel);
+                        let cfg_prefix = format!("{}/", configured_assets_dir.to_ascii_lowercase());
+                        lower == ".skillweaver/config.yml"
+                            || lower == "_assets"
+                            || lower.starts_with("_assets/")
+                            || lower == "assets"
+                            || lower.starts_with("assets/")
+                            || lower == configured_assets_dir.to_ascii_lowercase()
+                            || lower.starts_with(&cfg_prefix)
+                    });
+                    if touched_assets_or_config {
+                        vault::invalidate_asset_index(&root_for_cb);
+                    }
                     if let Some(payload) = process_debounced_events(
                         &root_for_cb,
                         events,
@@ -480,6 +506,13 @@ impl VaultWatcherState {
                         &known_md_cb,
                         &known_dirs_cb,
                     ) {
+                        let changed_rels: Vec<String> =
+                            payload.changes.iter().map(|c| c.rel_path.clone()).collect();
+                        vault::notify_vault_fs_changes(
+                            &root_for_cb,
+                            payload.tree_changed,
+                            &changed_rels,
+                        );
                         let _ = app_handle.emit("vault:fs-changed", payload);
                     }
                 })
@@ -498,6 +531,7 @@ impl VaultWatcherState {
             if let Ok(mut guard) = state_inner.lock() {
                 if guard.active_root.as_ref() == Some(&watch_root) {
                     guard._debouncer = Some(debouncer);
+                    vault::set_vault_watcher_active(&watch_root, true);
                 }
             }
         });
@@ -536,6 +570,23 @@ impl VaultWatcherState {
                 }
             }
         }
+    }
+
+    /// Updates the watcher's known markdown/directory snapshot from an existing vault scan without re-walking disk.
+    pub fn sync_known_vault_from_scan(
+        &self,
+        known_pages: HashMap<String, String>,
+        known_dirs: HashSet<String>,
+    ) {
+        let Ok(guard) = self.inner.lock() else {
+            return;
+        };
+        if let Ok(mut m) = guard.known_md_files.lock() {
+            *m = known_pages;
+        }
+        if let Ok(mut d) = guard.known_dirs.lock() {
+            *d = known_dirs;
+        };
     }
 
     /// Refreshes the watcher's known markdown/directory snapshot after structural UI operations.
@@ -578,6 +629,7 @@ mod tests {
         assert!(should_ignore_rel_path("sub/.obsidian/workspace.json"));
         assert!(should_ignore_rel_path("node_modules/pkg/readme.md"));
         assert!(should_ignore_rel_path("core-engine/target/debug/out.md"));
+        assert!(should_ignore_rel_path("_assets/images/pasted-1.png"));
         assert!(should_ignore_rel_path("assets/pasted-1.png"));
         assert!(!should_ignore_rel_path("notes/architecture.md"));
         assert!(!should_ignore_rel_path("hero.md"));

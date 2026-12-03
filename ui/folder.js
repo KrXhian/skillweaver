@@ -51,6 +51,8 @@ function serializePropsKey(list = []) {
   return JSON.stringify(normalizePropsList(list));
 }
 
+const SKILL_FOLDER_PAGE_SIZE = 150;
+
 /**
  * Fast native Folder Explorer canvas showing folder properties, templates, and child entries.
  */
@@ -90,6 +92,8 @@ export class FolderView {
     this.filterQuery = "";
     this.newMenuOpen = false;
     this.savingProps = false;
+    this.visibleEntryLimit = SKILL_FOLDER_PAGE_SIZE;
+    this._totalSortedEntries = 0;
 
     this._onDocMouseDown = (e) => {
       if (this.newMenuOpen && !e.target.closest?.(".folder-new-wrap")) {
@@ -97,6 +101,18 @@ export class FolderView {
       }
     };
     document.addEventListener("mousedown", this._onDocMouseDown);
+
+    this.containerEl.addEventListener(
+      "scroll",
+      () => {
+        if (!this.overview || this._totalSortedEntries <= this.visibleEntryLimit) return;
+        const { scrollTop, clientHeight, scrollHeight } = this.containerEl;
+        if (scrollTop + clientHeight >= scrollHeight - 280) {
+          this.loadMoreEntries();
+        }
+      },
+      { passive: true }
+    );
   }
 
   setOverview(overview) {
@@ -109,12 +125,26 @@ export class FolderView {
       return;
     }
 
+    if (Array.isArray(this.overview.entries)) {
+      for (let i = 0; i < this.overview.entries.length; i++) {
+        const e = this.overview.entries[i];
+        const title = e.title || "";
+        const name = e.name || "";
+        const fileName = e.file_name || "";
+        e._titleLower = title.toLowerCase();
+        e._nameLower = name.toLowerCase();
+        e._fileNameLower = fileName.toLowerCase();
+        e._sortLabel = (title || name || fileName).toLowerCase();
+      }
+    }
+
     if (prevFolder !== this.overview.folder_rel) {
       this.templateFormOpen = false;
       this.editingTemplateFile = null;
       this.templateDraft = { name: "", description: "", body: "" };
       this.filterQuery = "";
     }
+    this.visibleEntryLimit = SKILL_FOLDER_PAGE_SIZE;
 
     const clean = normalizePropsList(this.overview.properties || []);
     this.draftProps = clean.map((p) => ({ ...p }));
@@ -132,12 +162,12 @@ export class FolderView {
     const rawEntries = Array.isArray(this.overview?.entries) ? this.overview.entries : [];
     const query = this.filterQuery.trim().toLowerCase();
     const filtered = query
-      ? rawEntries.filter((entry) => {
-          const title = (entry.title || "").toLowerCase();
-          const name = (entry.name || "").toLowerCase();
-          const fileName = (entry.file_name || "").toLowerCase();
-          return title.includes(query) || name.includes(query) || fileName.includes(query);
-        })
+      ? rawEntries.filter(
+          (entry) =>
+            entry._titleLower.includes(query) ||
+            entry._nameLower.includes(query) ||
+            entry._fileNameLower.includes(query)
+        )
       : rawEntries.slice();
 
     const dirMult = this.sortDir === "asc" ? 1 : -1;
@@ -151,12 +181,19 @@ export class FolderView {
       if (this.sortField === "name" && aKindRank !== bKindRank) {
         return aKindRank - bKindRank;
       }
-      const aLabel = (a.title || a.name || a.file_name || "").toLowerCase();
-      const bLabel = (b.title || b.name || b.file_name || "").toLowerCase();
-      return aLabel.localeCompare(bLabel) * dirMult;
+      const al = a._sortLabel;
+      const bl = b._sortLabel;
+      return (al < bl ? -1 : al > bl ? 1 : 0) * dirMult;
     });
 
+    this._totalSortedEntries = filtered.length;
     return filtered;
+  }
+
+  loadMoreEntries() {
+    if (this.visibleEntryLimit >= this._totalSortedEntries) return;
+    this.visibleEntryLimit += SKILL_FOLDER_PAGE_SIZE;
+    this.renderEntriesSectionOnly();
   }
 
   async commitDraftProps({ rerender = true } = {}) {
@@ -194,7 +231,6 @@ export class FolderView {
     const tbody = this.containerEl.querySelector(".folder-entries-list");
     if (tbody) {
       tbody.innerHTML = this.buildEntriesRowsHtml(this.getSortedFilteredEntries());
-      this.bindEntryRowEvents();
     }
     this.syncSortHeaders();
   }
@@ -370,7 +406,10 @@ export class FolderView {
       return `<div class="folder-entries-empty">${escapeHtml(msg)}</div>`;
     }
 
-    return entries
+    const slice = entries.slice(0, this.visibleEntryLimit);
+    const remaining = entries.length - slice.length;
+
+    const rowsHtml = slice
       .map((entry) => {
         const relEsc = escapeHtml(entry.rel_path);
         const modRel = formatRelativeTime(entry.modified_ms);
@@ -416,6 +455,14 @@ export class FolderView {
         `;
       })
       .join("");
+
+    if (remaining > 0) {
+      return (
+        rowsHtml +
+        `<button type="button" class="folder-load-more-btn">Show ${Math.min(SKILL_FOLDER_PAGE_SIZE, remaining)} more (${remaining} remaining)</button>`
+      );
+    }
+    return rowsHtml;
   }
 
   render() {
@@ -584,17 +631,23 @@ export class FolderView {
   }
 
   bindEntryRowEvents() {
-    this.containerEl.querySelectorAll(".folder-entry-row").forEach((row) => {
-      row.addEventListener("click", () => {
-        const kind = row.dataset.kind;
-        const relPath = row.dataset.relPath;
-        if (!relPath) return;
-        if (kind === "dir") {
-          this.onOpenFolder?.(relPath);
-        } else {
-          this.onOpenNote?.(relPath);
-        }
-      });
+    const listEl = this.containerEl.querySelector(".folder-entries-list");
+    if (!listEl) return;
+    listEl.addEventListener("click", (e) => {
+      if (e.target.closest(".folder-load-more-btn")) {
+        this.loadMoreEntries();
+        return;
+      }
+      const row = e.target.closest(".folder-entry-row");
+      if (!row) return;
+      const kind = row.dataset.kind;
+      const relPath = row.dataset.relPath;
+      if (!relPath) return;
+      if (kind === "dir") {
+        this.onOpenFolder?.(relPath);
+      } else {
+        this.onOpenNote?.(relPath);
+      }
     });
   }
 
@@ -716,6 +769,7 @@ export class FolderView {
     const filterInput = this.containerEl.querySelector("#folder-filter-input");
     filterInput?.addEventListener("input", () => {
       this.filterQuery = filterInput.value || "";
+      this.visibleEntryLimit = SKILL_FOLDER_PAGE_SIZE;
       this.renderEntriesSectionOnly();
     });
 
@@ -729,6 +783,7 @@ export class FolderView {
           this.sortField = field;
           this.sortDir = field === "modified" ? "desc" : "asc";
         }
+        this.visibleEntryLimit = SKILL_FOLDER_PAGE_SIZE;
         this.renderEntriesSectionOnly();
       });
     });

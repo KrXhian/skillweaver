@@ -14,39 +14,75 @@
 
 import { createPageLinkElement, escapeHtml } from "./inline.js";
 
+const PAGE_SEARCH_CACHE = new WeakMap();
+
+function getIndexedPages(pages) {
+  const list = Array.isArray(pages) ? pages : [];
+  let cached = PAGE_SEARCH_CACHE.get(list);
+  if (!cached) {
+    const exactTitleOrTarget = new Set();
+    const items = list.map((page) => {
+      const titleLower = page.title.toLowerCase();
+      const relLower = page.rel_path.toLowerCase();
+      const linkTargetLower = (page.link_target || "").toLowerCase();
+      exactTitleOrTarget.add(titleLower);
+      if (linkTargetLower) exactTitleOrTarget.add(linkTargetLower);
+      return { page, titleLower, relLower, linkTargetLower };
+    });
+    cached = { items, exactTitleOrTarget };
+    PAGE_SEARCH_CACHE.set(list, cached);
+  }
+  return cached;
+}
+
+function cmpRelAsc(a, b) {
+  return a.relLower < b.relLower ? -1 : a.relLower > b.relLower ? 1 : 0;
+}
+
 /**
  * Ranks vault pages by relevance to `query` (exact/prefix title > substring title > path).
  */
 export function filterPages(pages, query, limit = 20) {
+  const list = Array.isArray(pages) ? pages : [];
   const q = String(query || "").trim().toLowerCase();
   if (!q) {
-    return Number.isFinite(limit) ? pages.slice(0, limit) : pages.slice();
+    return Number.isFinite(limit) ? list.slice(0, limit) : list.slice();
   }
 
-  const scored = [];
-  for (const page of pages) {
-    const title = page.title.toLowerCase();
-    const rel = page.rel_path.toLowerCase();
-    let score = -1;
+  const { items } = getIndexedPages(list);
+  const b100 = [];
+  const b80 = [];
+  const b60 = [];
+  const b40 = [];
+  const b20 = [];
+  const hasLimit = Number.isFinite(limit);
 
-    if (title === q) score = 100;
-    else if (title.startsWith(q)) score = 80;
-    else if (title.includes(q)) score = 60;
-    else if (rel.includes(q)) score = 40;
-    else if (fuzzyMatch(q, rel)) score = 20;
-
-    if (score >= 0) {
-      scored.push({ page, score });
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i];
+    if (entry.titleLower === q) b100.push(entry);
+    else if (entry.titleLower.startsWith(q)) b80.push(entry);
+    else if (entry.titleLower.includes(q)) b60.push(entry);
+    else if (entry.relLower.includes(q)) b40.push(entry);
+    else if (
+      (!hasLimit || b100.length + b80.length + b60.length + b40.length < limit) &&
+      fuzzyMatch(q, entry.relLower)
+    ) {
+      b20.push(entry);
     }
   }
 
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return a.page.rel_path.localeCompare(b.page.rel_path);
-  });
-
-  const sliced = Number.isFinite(limit) ? scored.slice(0, limit) : scored;
-  return sliced.map((s) => s.page);
+  const out = [];
+  const maxItems = hasLimit ? limit : Infinity;
+  const buckets = [b100, b80, b60, b40, b20];
+  for (let bi = 0; bi < buckets.length && out.length < maxItems; bi++) {
+    const bucket = buckets[bi];
+    if (!bucket.length) continue;
+    bucket.sort(cmpRelAsc);
+    for (let k = 0; k < bucket.length && out.length < maxItems; k++) {
+      out.push(bucket[k].page);
+    }
+  }
+  return out;
 }
 
 function fuzzyMatch(needle, haystack) {
@@ -146,12 +182,8 @@ export class LinkAutocomplete {
 
     const trimmedQuery = query.trim();
     if (trimmedQuery.length > 0) {
-      const exactExists = pages.some(
-        (p) =>
-          p.title.toLowerCase() === trimmedQuery.toLowerCase() ||
-          p.link_target.toLowerCase() === trimmedQuery.toLowerCase()
-      );
-      if (!exactExists) {
+      const { exactTitleOrTarget } = getIndexedPages(pages);
+      if (!exactTitleOrTarget.has(trimmedQuery.toLowerCase())) {
         items.push({
           kind: "create",
           query: trimmedQuery,

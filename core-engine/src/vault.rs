@@ -25,8 +25,54 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::{DirEntry, WalkDir};
 
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
-const MAX_CACHED_TEXT_BYTES: usize = 96 * 1024 * 1024;
+const MAX_CACHED_TEXT_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_ASSETS_DIR: &str = "_assets";
+const LEGACY_ASSETS_DIR: &str = "assets";
+const VAULT_CONFIG_REL: &str = ".skillweaver/config.yml";
 static IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Classified vault asset media categories for structured `<assets_dir>/<subdir>/` storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind {
+    Image,
+    Audio,
+    Video,
+    File,
+}
+
+impl AssetKind {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif" => {
+                Some(Self::Image)
+            }
+            "mp3" | "wav" | "ogg" | "m4a" | "flac" | "aac" | "opus" => Some(Self::Audio),
+            "mp4" | "webm" | "mov" | "mkv" | "avi" => Some(Self::Video),
+            "pdf" | "csv" | "tsv" | "txt" | "json" | "xml" | "yaml" | "yml" | "zip" | "tar"
+            | "gz" | "7z" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "epub" => {
+                Some(Self::File)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn subdir(self) -> &'static str {
+        match self {
+            Self::Image => "images",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::File => "files",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct AssetIndex {
+    assets_dir: String,
+    by_rel_lower: HashMap<String, String>,
+    by_filename_lower: HashMap<String, Vec<String>>,
+}
 
 struct CachedNoteEntry {
     mtime_nanos: u128,
@@ -34,19 +80,277 @@ struct CachedNoteEntry {
     est_tokens: usize,
     skill_slug: Option<String>,
     raw_links: Vec<String>,
+    raw_asset_names: Vec<String>,
     content: Option<Arc<String>>,
+}
+
+#[derive(Clone)]
+struct DerivedVaultIndex {
+    pages: Vec<PageEntry>,
+    by_link_target: HashMap<String, usize>,
+    by_title: HashMap<String, Vec<usize>>,
+    index_by_rel_lower: HashMap<String, usize>,
+    note_edges: Vec<(usize, usize, usize)>,
+    in_deg: Vec<usize>,
+    out_deg: Vec<usize>,
+    reverse_links: Vec<Vec<usize>>,
+    global_pagerank: Vec<f64>,
+    asset_ref_notes_by_name: HashMap<String, Vec<usize>>,
+    full_graph: Option<Arc<VaultGraph>>,
+}
+
+impl DerivedVaultIndex {
+    fn resolve_idx(&self, current_rel: Option<&str>, raw_target: &str) -> Option<usize> {
+        resolve_in_lookup_maps(
+            &self.pages,
+            &self.by_link_target,
+            &self.by_title,
+            current_rel,
+            raw_target,
+        )
+    }
+
+    fn resolve(&self, current_rel: Option<&str>, raw_target: &str) -> Option<&str> {
+        self.resolve_idx(current_rel, raw_target)
+            .map(|idx| self.pages[idx].rel_path.as_str())
+    }
 }
 
 #[derive(Default)]
 struct VaultIndexCache {
+    generation: u64,
+    watcher_active: bool,
+    pages_valid: bool,
+    pages: Vec<PageEntry>,
     entries: HashMap<String, Arc<CachedNoteEntry>>,
+    dirty_entries: HashSet<String>,
     cached_text_bytes: usize,
+    derived: Option<Arc<DerivedVaultIndex>>,
+    asset_index: Option<Arc<AssetIndex>>,
 }
 
 static VAULT_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, VaultIndexCache>>> = OnceLock::new();
 
 fn vault_cache_map() -> &'static Mutex<HashMap<PathBuf, VaultIndexCache>> {
     VAULT_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolves the configured vault assets directory from `.skillweaver/config.yml`, defaulting to `_assets`.
+pub fn resolve_vault_assets_dir(root: &Path) -> String {
+    let config_path = root.join(VAULT_CONFIG_REL);
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return DEFAULT_ASSETS_DIR.to_string();
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key_clean = key.trim();
+        if !key_clean.eq_ignore_ascii_case("assets_dir")
+            && !key_clean.eq_ignore_ascii_case("attachments_dir")
+        {
+            continue;
+        }
+        let unquoted = val
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .replace('\\', "/");
+        let cleaned = unquoted.trim().trim_matches('/');
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case(".skillweaver") {
+            return DEFAULT_ASSETS_DIR.to_string();
+        }
+        if let Ok(norm) = normalize_rel_path(cleaned) {
+            if !norm.split('/').any(|s| s.starts_with('.'))
+                && norm.split('/').count() <= 3
+                && !norm.eq_ignore_ascii_case("node_modules")
+                && !norm.eq_ignore_ascii_case("target")
+            {
+                return norm;
+            }
+        }
+    }
+    DEFAULT_ASSETS_DIR.to_string()
+}
+
+/// Maps an asset filename to its classified vault-relative destination (`<assets_dir>/<subdir>/<file_name>`).
+pub fn classify_asset_rel_path(root: &Path, file_name: &str) -> Result<String, String> {
+    let clean_name = file_name.trim();
+    if clean_name.is_empty()
+        || clean_name.contains('/')
+        || clean_name.contains('\\')
+        || clean_name.starts_with('.')
+    {
+        return Err("Invalid asset file name".to_string());
+    }
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+    let kind = AssetKind::from_path(Path::new(clean_name)).unwrap_or(AssetKind::File);
+    normalize_rel_path(&format!("{assets_dir}/{}/{clean_name}", kind.subdir()))
+}
+
+fn is_under_dir_prefix(rel_path: &str, dir_prefix: &str) -> bool {
+    let r = rel_path.as_bytes();
+    let p = dir_prefix.as_bytes();
+    r.eq_ignore_ascii_case(p)
+        || (r.len() > p.len() && r[p.len()] == b'/' && r[..p.len()].eq_ignore_ascii_case(p))
+}
+
+fn is_under_configured_or_legacy_assets(rel_path: &str, assets_dir: &str) -> bool {
+    is_under_dir_prefix(rel_path, assets_dir)
+        || is_under_dir_prefix(rel_path, LEGACY_ASSETS_DIR)
+        || is_in_assets_dir(rel_path)
+}
+
+fn is_classified_legacy_asset(rel_path: &str, path: &Path) -> bool {
+    if is_image_file(path) {
+        return true;
+    }
+    let Some((dir, _)) = rel_path.rsplit_once('/') else {
+        return false;
+    };
+    let in_typed_subdir = dir.split('/').any(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "images" | "audio" | "video" | "files"
+        )
+    });
+    in_typed_subdir && AssetKind::from_path(path).is_some()
+}
+
+fn should_index_asset_file(rel_path: &str, path: &Path, assets_dir: &str) -> bool {
+    if is_under_dir_prefix(rel_path, assets_dir) {
+        AssetKind::from_path(path).is_some()
+    } else if is_under_dir_prefix(rel_path, LEGACY_ASSETS_DIR) || is_in_assets_dir(rel_path) {
+        is_classified_legacy_asset(rel_path, path)
+    } else {
+        false
+    }
+}
+
+fn build_asset_index_from_paths(assets_dir: String, mut rel_paths: Vec<String>) -> AssetIndex {
+    let primary_prefix = format!("{assets_dir}/");
+    rel_paths.sort_by(|a, b| {
+        let a_primary = is_under_dir_prefix(a, &assets_dir) || a.starts_with(&primary_prefix);
+        let b_primary = is_under_dir_prefix(b, &assets_dir) || b.starts_with(&primary_prefix);
+        b_primary
+            .cmp(&a_primary)
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+
+    let mut by_rel_lower = HashMap::with_capacity(rel_paths.len());
+    let mut by_filename_lower: HashMap<String, Vec<String>> = HashMap::new();
+    for rel in rel_paths {
+        let rel_lower = rel.to_ascii_lowercase();
+        if by_rel_lower.contains_key(&rel_lower) {
+            continue;
+        }
+        if let Some(fname) = Path::new(&rel).file_name().and_then(|n| n.to_str()) {
+            let fname_lower = fname.to_ascii_lowercase();
+            let list = by_filename_lower.entry(fname_lower).or_default();
+            if !list
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&rel))
+            {
+                list.push(rel.clone());
+            }
+        }
+        by_rel_lower.insert(rel_lower, rel);
+    }
+
+    AssetIndex {
+        assets_dir,
+        by_rel_lower,
+        by_filename_lower,
+    }
+}
+
+fn collect_disk_asset_paths(canon_root: &Path, assets_dir: &str) -> Vec<String> {
+    let mut scan_roots: Vec<(String, PathBuf)> = Vec::new();
+    let configured_dir = canon_root.join(assets_dir);
+    if configured_dir.is_dir() {
+        scan_roots.push((assets_dir.to_string(), configured_dir));
+    }
+    if !assets_dir.eq_ignore_ascii_case(LEGACY_ASSETS_DIR) {
+        let legacy_dir = canon_root.join(LEGACY_ASSETS_DIR);
+        if legacy_dir.is_dir() {
+            scan_roots.push((LEGACY_ASSETS_DIR.to_string(), legacy_dir));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    for (_, dir_path) in scan_roots {
+        let walker = WalkDir::new(&dir_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                !name.starts_with('.')
+            });
+        for entry in walker.flatten() {
+            if entry.file_type().is_dir() {
+                if let Ok(cd) = fs::canonicalize(entry.path()) {
+                    if !cd.starts_with(canon_root) || !seen_dirs.insert(cd) {
+                        continue;
+                    }
+                }
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(canon_root) else {
+                continue;
+            };
+            let rel_path = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_path.is_empty() && should_index_asset_file(&rel_path, entry.path(), assets_dir)
+            {
+                out.push(rel_path);
+            }
+        }
+    }
+    out
+}
+
+fn ensure_asset_index(canon_root: &Path) -> Arc<AssetIndex> {
+    let assets_dir = resolve_vault_assets_dir(canon_root);
+    if let Ok(map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get(canon_root) {
+            if let Some(ref existing) = cache.asset_index {
+                if existing.assets_dir.eq_ignore_ascii_case(&assets_dir) {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+    }
+    let paths = collect_disk_asset_paths(canon_root, &assets_dir);
+    let idx = Arc::new(build_asset_index_from_paths(assets_dir, paths));
+    if let Ok(mut map) = vault_cache_map().lock() {
+        let cache = map.entry(canon_root.to_path_buf()).or_default();
+        cache.asset_index = Some(Arc::clone(&idx));
+    }
+    idx
+}
+
+/// Invalidates only the cached asset index for `root` (called on external asset/config changes).
+pub fn invalidate_asset_index(root: &Path) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    if let Ok(mut map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get_mut(&canon_root) {
+            cache.asset_index = None;
+        }
+    }
 }
 
 fn note_file_stamp(full_path: &Path) -> Option<(u128, u64)> {
@@ -60,6 +364,28 @@ fn note_file_stamp(full_path: &Path) -> Option<(u128, u64)> {
     Some((mtime_nanos, meta.len()))
 }
 
+fn remove_cached_entry(cache: &mut VaultIndexCache, rel_path: &str) {
+    if let Some(prev) = cache.entries.remove(rel_path) {
+        if let Some(ref txt) = prev.content {
+            cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+        }
+        return;
+    }
+    let target_lower = rel_path.to_ascii_lowercase();
+    let matched_key = cache
+        .entries
+        .keys()
+        .find(|k| k.to_ascii_lowercase() == target_lower)
+        .cloned();
+    if let Some(key) = matched_key {
+        if let Some(prev) = cache.entries.remove(&key) {
+            if let Some(ref txt) = prev.content {
+                cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+            }
+        }
+    }
+}
+
 /// Invalidates a single cached note entry for `root` after a write, create, or delete.
 pub fn invalidate_vault_cache_entry(root: &Path, rel_path: &str) {
     let Ok(canon_root) = fs::canonicalize(root) else {
@@ -68,13 +394,114 @@ pub fn invalidate_vault_cache_entry(root: &Path, rel_path: &str) {
     let norm = normalize_rel_path(rel_path).unwrap_or_else(|_| rel_path.to_string());
     if let Ok(mut map) = vault_cache_map().lock() {
         if let Some(cache) = map.get_mut(&canon_root) {
-            if let Some(prev) = cache.entries.remove(&norm) {
-                if let Some(ref txt) = prev.content {
-                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+            cache.generation = cache.generation.saturating_add(1);
+            cache.derived = None;
+            cache.dirty_entries.insert(norm.to_ascii_lowercase());
+            remove_cached_entry(cache, &norm);
+        }
+    }
+}
+
+fn invalidate_vault_structure_and_entry(root: &Path, rel_path: &str) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    let norm = normalize_rel_path(rel_path).unwrap_or_else(|_| rel_path.to_string());
+    if let Ok(mut map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get_mut(&canon_root) {
+            cache.generation = cache.generation.saturating_add(1);
+            cache.pages_valid = false;
+            cache.derived = None;
+            cache.dirty_entries.insert(norm.to_ascii_lowercase());
+            remove_cached_entry(cache, &norm);
+        }
+    }
+}
+
+/// Marks whether an active OS filesystem watcher keeps the cached vault list fresh for `root`.
+pub fn set_vault_watcher_active(root: &Path, active: bool) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    if let Ok(mut map) = vault_cache_map().lock() {
+        let cache = map.entry(canon_root).or_default();
+        cache.watcher_active = active;
+        if !active {
+            cache.pages_valid = false;
+            cache.dirty_entries.clear();
+        }
+    }
+}
+
+/// Marks the cached page list for `root` stale so the next access rescans disk cleanly.
+pub fn mark_vault_needs_rescan(root: &Path) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    if let Ok(mut map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get_mut(&canon_root) {
+            cache.generation = cache.generation.saturating_add(1);
+            cache.pages_valid = false;
+            cache.derived = None;
+        }
+    }
+}
+
+/// Updates the persistent cache immediately when the OS watcher detects external filesystem changes.
+pub fn notify_vault_fs_changes(root: &Path, tree_changed: bool, changed_rels: &[String]) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    if let Ok(mut map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get_mut(&canon_root) {
+            cache.generation = cache.generation.saturating_add(1);
+            cache.derived = None;
+            if tree_changed {
+                cache.pages_valid = false;
+            }
+            let cur_assets_dir = cache
+                .asset_index
+                .as_ref()
+                .map(|a| a.assets_dir.clone())
+                .unwrap_or_else(|| DEFAULT_ASSETS_DIR.to_string());
+            for raw in changed_rels {
+                let norm = normalize_rel_path(raw)
+                    .unwrap_or_else(|_| raw.replace('\\', "/").trim_matches('/').to_string());
+                if norm.is_empty() {
+                    continue;
                 }
+                if norm.eq_ignore_ascii_case(VAULT_CONFIG_REL)
+                    || is_under_configured_or_legacy_assets(&norm, &cur_assets_dir)
+                {
+                    cache.asset_index = None;
+                }
+                cache.dirty_entries.insert(norm.to_ascii_lowercase());
+                remove_cached_entry(cache, &norm);
             }
         }
     }
+}
+
+/// Returns cached raw Markdown for `rel_path` if already indexed in memory (zero disk I/O).
+pub fn get_cached_note_content(root: &Path, rel_path: &str) -> Option<Arc<String>> {
+    let canon_root = fs::canonicalize(root).ok()?;
+    let norm = normalize_rel_path(rel_path).ok()?;
+    let map = vault_cache_map().lock().ok()?;
+    let cache = map.get(&canon_root)?;
+    cache
+        .entries
+        .get(&norm)
+        .and_then(|entry| entry.content.as_ref().map(Arc::clone))
+}
+
+/// Pre-warms note contents, link graph, reverse backlinks, PageRank, and AssetIndex in RAM.
+pub fn prewarm_vault_index(root: &Path) {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return;
+    };
+    let _ = ensure_vault_state(&canon_root, true);
+    let _ = build_vault_graph(&canon_root);
+    let _ = ensure_asset_index(&canon_root);
 }
 
 /// Clears all cached note entries for `root` (used after multi-file renames or folder deletes).
@@ -87,123 +514,446 @@ pub fn invalidate_vault_cache(root: &Path) {
     }
 }
 
-fn collect_cached_notes(
+fn push_asset_name_candidate(raw_target: &str, out: &mut Vec<String>) {
+    let trimmed = decode_percent_spaces(raw_target.trim()).replace('\\', "/");
+    let no_frag = trimmed
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if no_frag.is_empty()
+        || no_frag.starts_with("http://")
+        || no_frag.starts_with("https://")
+        || no_frag.starts_with("data:")
+        || no_frag.starts_with("mailto:")
+    {
+        return;
+    }
+    let fname = no_frag.rsplit('/').next().unwrap_or(no_frag).trim();
+    if fname.is_empty() || AssetKind::from_path(Path::new(fname)).is_none() {
+        return;
+    }
+    let lower = fname.to_ascii_lowercase();
+    if !out.contains(&lower) {
+        out.push(lower);
+    }
+}
+
+fn extract_asset_ref_names_fast(raw_md: &str) -> Vec<String> {
+    if !raw_md.contains("](") && !raw_md.contains("[[") {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+
+    let mut rest = raw_md;
+    while let Some(pos) = rest.find("](") {
+        let after = &rest[pos + 2..];
+        let end = after.find([')', '\n']).unwrap_or(after.len());
+        let inside = after[..end].trim();
+        let target = if let Some(inner) = inside.strip_prefix('<') {
+            inner.split('>').next().unwrap_or(inner)
+        } else if let Some((path_only, _)) = inside.split_once(" \"") {
+            path_only
+        } else {
+            inside
+        };
+        push_asset_name_candidate(target, &mut names);
+        rest = &after[end..];
+    }
+
+    let mut wiki_rest = raw_md;
+    while let Some(pos) = wiki_rest.find("[[") {
+        let after = &wiki_rest[pos + 2..];
+        let Some(end) = after.find("]]") else {
+            break;
+        };
+        let inner = &after[..end];
+        if !inner.contains('\n') {
+            let target = inner.split('|').next().unwrap_or(inner);
+            push_asset_name_candidate(target, &mut names);
+        }
+        wiki_rest = &after[end + 2..];
+    }
+
+    names
+}
+
+fn build_cached_note_entry(
+    canon_root: &Path,
+    page: &PageEntry,
+    cached_opt: Option<&Arc<CachedNoteEntry>>,
+    need_content: bool,
+    trust_clean: bool,
+) -> (Option<Arc<CachedNoteEntry>>, bool, bool) {
+    if trust_clean {
+        if let Some(cached) = cached_opt {
+            if !need_content || cached.content.is_some() {
+                return (Some(Arc::clone(cached)), false, false);
+            }
+        }
+    }
+
+    let full_path = canon_root.join(&page.rel_path);
+    let Some((mtime_nanos, byte_len)) = note_file_stamp(&full_path) else {
+        return (None, false, cached_opt.is_some());
+    };
+
+    if let Some(cached) = cached_opt {
+        if cached.mtime_nanos == mtime_nanos
+            && cached.byte_len == byte_len
+            && (!need_content || cached.content.is_some())
+        {
+            return (Some(Arc::clone(cached)), false, false);
+        }
+    }
+
+    let Ok(raw_md) = fs::read_to_string(&full_path) else {
+        return (None, false, cached_opt.is_some());
+    };
+
+    let est_tokens = estimate_tokens_fast(&raw_md);
+    let skill_slug = detect_vault_skill_slug(&page.rel_path, &raw_md);
+    let raw_links: Vec<String> = markdown::extract_links(&raw_md)
+        .into_iter()
+        .filter_map(|link| {
+            let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
+            if base_target.is_empty() || is_external_or_asset_target(base_target) {
+                None
+            } else {
+                Some(base_target.to_string())
+            }
+        })
+        .collect();
+    let raw_asset_names = extract_asset_ref_names_fast(&raw_md);
+
+    let entry = Arc::new(CachedNoteEntry {
+        mtime_nanos,
+        byte_len,
+        est_tokens,
+        skill_slug,
+        raw_links,
+        raw_asset_names,
+        content: Some(Arc::new(raw_md)),
+    });
+    (Some(entry), true, false)
+}
+
+struct CachedChunkOutput {
+    results: Vec<Option<Arc<CachedNoteEntry>>>,
+    updates: Vec<(String, Arc<CachedNoteEntry>)>,
+    missing_paths: Vec<String>,
+    any_changed: bool,
+}
+
+type CachedNotesVec = Vec<Option<Arc<CachedNoteEntry>>>;
+type VaultStateTuple = (Arc<DerivedVaultIndex>, CachedNotesVec, u64);
+
+fn collect_cached_notes_with_change(
     canon_root: &Path,
     pages: &[PageEntry],
     need_content: bool,
-) -> Vec<Option<Arc<CachedNoteEntry>>> {
-    let snapshots: Vec<Option<Arc<CachedNoteEntry>>> = {
+) -> (Vec<Option<Arc<CachedNoteEntry>>>, bool) {
+    let (snapshots, watcher_active, dirty_entries): (
+        Vec<Option<Arc<CachedNoteEntry>>>,
+        bool,
+        HashSet<String>,
+    ) = {
         if let Ok(map) = vault_cache_map().lock() {
             if let Some(cache) = map.get(canon_root) {
-                pages
+                let snaps = pages
                     .iter()
                     .map(|p| cache.entries.get(&p.rel_path).cloned())
-                    .collect()
+                    .collect();
+                (snaps, cache.watcher_active, cache.dirty_entries.clone())
             } else {
-                vec![None; pages.len()]
+                (vec![None; pages.len()], false, HashSet::new())
             }
         } else {
-            vec![None; pages.len()]
+            (vec![None; pages.len()], false, HashSet::new())
         }
     };
+
+    if watcher_active && dirty_entries.is_empty() {
+        let all_valid = snapshots
+            .iter()
+            .all(|opt| matches!(opt, Some(c) if !need_content || c.content.is_some()));
+        if all_valid {
+            return (snapshots, false);
+        }
+    }
 
     let mut results: Vec<Option<Arc<CachedNoteEntry>>> = Vec::with_capacity(pages.len());
     let mut updates: Vec<(String, Arc<CachedNoteEntry>)> = Vec::new();
     let mut missing_paths: Vec<String> = Vec::new();
+    let mut any_changed = false;
 
-    for (page, cached_opt) in pages.iter().zip(snapshots) {
-        let full_path = canon_root.join(&page.rel_path);
-        let Some((mtime_nanos, byte_len)) = note_file_stamp(&full_path) else {
-            missing_paths.push(page.rel_path.clone());
-            results.push(None);
-            continue;
-        };
+    if pages.len() >= 128
+        && (!watcher_active
+            || dirty_entries.len() > 16
+            || snapshots.iter().filter(|s| s.is_none()).count() > 32)
+    {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 12)
+            .min(pages.len());
+        let chunk_size = pages.len().div_ceil(num_threads);
+        let dirty_ref = &dirty_entries;
+        let chunk_outputs: Vec<CachedChunkOutput> = std::thread::scope(|scope| {
+            let handles: Vec<_> = pages
+                .chunks(chunk_size)
+                .zip(snapshots.chunks(chunk_size))
+                .map(|(page_chunk, snap_chunk)| {
+                    scope.spawn(move || {
+                        let mut c_res = Vec::with_capacity(page_chunk.len());
+                        let mut c_upd = Vec::new();
+                        let mut c_miss = Vec::new();
+                        let mut c_changed = false;
+                        for (page, cached_opt) in page_chunk.iter().zip(snap_chunk.iter()) {
+                            let is_dirty = watcher_active
+                                && dirty_ref.contains(&page.rel_path.to_ascii_lowercase());
+                            let trust_clean = watcher_active && !is_dirty;
+                            let (entry_opt, updated, removed) = build_cached_note_entry(
+                                canon_root,
+                                page,
+                                cached_opt.as_ref(),
+                                need_content,
+                                trust_clean,
+                            );
+                            if updated {
+                                if let Some(ref e) = entry_opt {
+                                    c_upd.push((page.rel_path.clone(), Arc::clone(e)));
+                                }
+                                c_changed = true;
+                            } else if removed {
+                                c_miss.push(page.rel_path.clone());
+                                c_changed = true;
+                            }
+                            if entry_opt.is_none() && cached_opt.is_none() {
+                                c_miss.push(page.rel_path.clone());
+                            }
+                            c_res.push(entry_opt);
+                        }
+                        CachedChunkOutput {
+                            results: c_res,
+                            updates: c_upd,
+                            missing_paths: c_miss,
+                            any_changed: c_changed,
+                        }
+                    })
+                })
+                .collect();
 
-        if let Some(ref cached) = cached_opt {
-            if cached.mtime_nanos == mtime_nanos
-                && cached.byte_len == byte_len
-                && (!need_content || cached.content.is_some())
-            {
-                results.push(Some(Arc::clone(cached)));
-                continue;
-            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        for chunk in chunk_outputs {
+            results.extend(chunk.results);
+            updates.extend(chunk.updates);
+            missing_paths.extend(chunk.missing_paths);
+            any_changed = any_changed || chunk.any_changed;
         }
+    } else {
+        for (page, cached_opt) in pages.iter().zip(snapshots.iter()) {
+            let is_dirty =
+                watcher_active && dirty_entries.contains(&page.rel_path.to_ascii_lowercase());
+            let trust_clean = watcher_active && !is_dirty;
+            let (entry_opt, updated, removed) = build_cached_note_entry(
+                canon_root,
+                page,
+                cached_opt.as_ref(),
+                need_content,
+                trust_clean,
+            );
+            if updated {
+                if let Some(ref e) = entry_opt {
+                    updates.push((page.rel_path.clone(), Arc::clone(e)));
+                }
+                any_changed = true;
+            } else if removed {
+                missing_paths.push(page.rel_path.clone());
+                any_changed = true;
+            }
+            if entry_opt.is_none() && cached_opt.is_none() {
+                missing_paths.push(page.rel_path.clone());
+            }
+            results.push(entry_opt);
+        }
+    }
 
-        let Ok(raw_md) = fs::read_to_string(&full_path) else {
-            missing_paths.push(page.rel_path.clone());
-            results.push(None);
-            continue;
-        };
-
-        let est_tokens = estimate_tokens_fast(&raw_md);
-        let skill_slug = detect_vault_skill_slug(&page.rel_path, &raw_md);
-        let raw_links: Vec<String> = markdown::extract_links(&raw_md)
-            .into_iter()
-            .filter_map(|link| {
-                let base_target = link.target.split('#').next().unwrap_or(&link.target).trim();
-                if base_target.is_empty() || is_external_or_asset_target(base_target) {
-                    None
+    if !updates.is_empty() || !missing_paths.is_empty() || !dirty_entries.is_empty() {
+        if let Ok(mut map) = vault_cache_map().lock() {
+            let cache = map.entry(canon_root.to_path_buf()).or_default();
+            let active_set: HashSet<&str> = pages.iter().map(|p| p.rel_path.as_str()).collect();
+            let prev_len = cache.entries.len();
+            cache.entries.retain(|k, v| {
+                let keep = active_set.contains(k.as_str());
+                if !keep {
+                    if let Some(ref txt) = v.content {
+                        cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
+                    }
+                }
+                keep
+            });
+            if cache.entries.len() != prev_len {
+                any_changed = true;
+            }
+            for missing in missing_paths {
+                remove_cached_entry(cache, &missing);
+            }
+            for (rel, mut entry) in updates {
+                remove_cached_entry(cache, &rel);
+                let text_len = entry.content.as_ref().map(|c| c.len()).unwrap_or(0);
+                if cache.cached_text_bytes + text_len <= MAX_CACHED_TEXT_BYTES {
+                    cache.cached_text_bytes += text_len;
                 } else {
-                    Some(base_target.to_string())
+                    entry = Arc::new(CachedNoteEntry {
+                        mtime_nanos: entry.mtime_nanos,
+                        byte_len: entry.byte_len,
+                        est_tokens: entry.est_tokens,
+                        skill_slug: entry.skill_slug.clone(),
+                        raw_links: entry.raw_links.clone(),
+                        raw_asset_names: entry.raw_asset_names.clone(),
+                        content: None,
+                    });
                 }
-            })
-            .collect();
-
-        let entry = Arc::new(CachedNoteEntry {
-            mtime_nanos,
-            byte_len,
-            est_tokens,
-            skill_slug,
-            raw_links,
-            content: Some(Arc::new(raw_md)),
-        });
-        updates.push((page.rel_path.clone(), Arc::clone(&entry)));
-        results.push(Some(entry));
-    }
-
-    if let Ok(mut map) = vault_cache_map().lock() {
-        let cache = map.entry(canon_root.to_path_buf()).or_default();
-        let active_set: HashSet<&str> = pages.iter().map(|p| p.rel_path.as_str()).collect();
-        cache.entries.retain(|k, v| {
-            let keep = active_set.contains(k.as_str());
-            if !keep {
-                if let Some(ref txt) = v.content {
-                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
-                }
+                cache.entries.insert(rel, entry);
             }
-            keep
-        });
-        for missing in missing_paths {
-            if let Some(prev) = cache.entries.remove(&missing) {
-                if let Some(ref txt) = prev.content {
-                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
-                }
+            cache.dirty_entries.clear();
+            if any_changed {
+                cache.derived = None;
             }
         }
-        for (rel, mut entry) in updates {
-            if let Some(prev) = cache.entries.remove(&rel) {
-                if let Some(ref txt) = prev.content {
-                    cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
-                }
+    }
+
+    (results, any_changed)
+}
+
+fn build_derived_index(
+    pages: Vec<PageEntry>,
+    cached_notes: &[Option<Arc<CachedNoteEntry>>],
+) -> DerivedVaultIndex {
+    let mut by_link_target = HashMap::with_capacity(pages.len());
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::with_capacity(pages.len());
+    let mut index_by_rel_lower = HashMap::with_capacity(pages.len());
+    let mut asset_ref_notes_by_name: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (idx, page) in pages.iter().enumerate() {
+        by_link_target
+            .entry(page.link_target.to_ascii_lowercase())
+            .or_insert(idx);
+        by_title
+            .entry(page.title.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+        index_by_rel_lower.insert(page.rel_path.to_ascii_lowercase(), idx);
+        if let Some(cached) = cached_notes[idx].as_ref() {
+            for asset_name in &cached.raw_asset_names {
+                asset_ref_notes_by_name
+                    .entry(asset_name.clone())
+                    .or_default()
+                    .push(idx);
             }
-            let text_len = entry.content.as_ref().map(|c| c.len()).unwrap_or(0);
-            if cache.cached_text_bytes + text_len <= MAX_CACHED_TEXT_BYTES {
-                cache.cached_text_bytes += text_len;
+        }
+    }
+
+    let note_edges =
+        collect_note_weighted_edges_by_maps(&pages, cached_notes, &by_link_target, &by_title);
+    let mut in_deg = vec![0usize; pages.len()];
+    let mut out_deg = vec![0usize; pages.len()];
+    let mut reverse_links = vec![Vec::new(); pages.len()];
+
+    for &(src, dst, _) in &note_edges {
+        out_deg[src] += 1;
+        in_deg[dst] += 1;
+        reverse_links[dst].push(src);
+    }
+
+    let global_pagerank = compute_weighted_pagerank(pages.len(), &note_edges);
+
+    DerivedVaultIndex {
+        pages,
+        by_link_target,
+        by_title,
+        index_by_rel_lower,
+        note_edges,
+        in_deg,
+        out_deg,
+        reverse_links,
+        global_pagerank,
+        asset_ref_notes_by_name,
+        full_graph: None,
+    }
+}
+
+fn ensure_vault_state(canon_root: &Path, need_content: bool) -> Result<VaultStateTuple, String> {
+    let (cached_pages_opt, existing_derived, gen_before): (
+        Option<Vec<PageEntry>>,
+        Option<Arc<DerivedVaultIndex>>,
+        u64,
+    ) = {
+        if let Ok(map) = vault_cache_map().lock() {
+            if let Some(cache) = map.get(canon_root) {
+                let p_opt =
+                    (cache.watcher_active && cache.pages_valid).then(|| cache.pages.clone());
+                (
+                    p_opt,
+                    cache.derived.as_ref().map(Arc::clone),
+                    cache.generation,
+                )
             } else {
-                entry = Arc::new(CachedNoteEntry {
-                    mtime_nanos: entry.mtime_nanos,
-                    byte_len: entry.byte_len,
-                    est_tokens: entry.est_tokens,
-                    skill_slug: entry.skill_slug.clone(),
-                    raw_links: entry.raw_links.clone(),
-                    content: None,
-                });
+                (None, None, 0)
             }
-            cache.entries.insert(rel, entry);
+        } else {
+            (None, None, 0)
+        }
+    };
+
+    let (pages, pages_changed) = match cached_pages_opt {
+        Some(p) => (p, false),
+        None => {
+            let fresh = list_pages(canon_root)?;
+            let changed = existing_derived
+                .as_ref()
+                .map(|d| d.pages != fresh)
+                .unwrap_or(true);
+            (fresh, changed)
+        }
+    };
+
+    let (cached_notes, entries_changed) =
+        collect_cached_notes_with_change(canon_root, &pages, need_content);
+
+    if !pages_changed && !entries_changed {
+        if let Some(derived) = existing_derived {
+            let cur_gen = vault_cache_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(canon_root).map(|c| c.generation))
+                .unwrap_or(gen_before);
+            if cur_gen == gen_before {
+                return Ok((derived, cached_notes, cur_gen));
+            }
         }
     }
 
-    results
+    let derived = Arc::new(build_derived_index(pages.clone(), &cached_notes));
+    let stored_gen = if let Ok(mut map) = vault_cache_map().lock() {
+        let cache = map.entry(canon_root.to_path_buf()).or_default();
+        if cache.generation == gen_before {
+            cache.pages = pages;
+            cache.pages_valid = true;
+            cache.derived = Some(Arc::clone(&derived));
+        }
+        cache.generation
+    } else {
+        gen_before
+    };
+
+    Ok((derived, cached_notes, stored_gen))
 }
 
 /// Node in the sidebar file tree.
@@ -422,6 +1172,17 @@ pub struct VaultGraph {
     pub edges: Vec<GraphEdge>,
 }
 
+/// Generation-aware graph payload returned to the desktop UI to skip duplicate transfers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VersionedVaultGraph {
+    pub generation: u64,
+    pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<GraphNode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<Vec<GraphEdge>>,
+}
+
 /// Note whose incoming wikilinks were rewritten during a rename or move.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RewrittenNote {
@@ -436,7 +1197,7 @@ pub struct RenameOutcome {
     pub rewritten_notes: Vec<RewrittenNote>,
 }
 
-/// Result of saving a pasted image into the vault's `assets/` folder.
+/// Result of saving a pasted image into the vault's configured assets directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedPastedImage {
     pub markdown_src: String,
@@ -453,6 +1214,8 @@ pub struct VaultSnapshot {
     pub initial_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
+    #[serde(default)]
+    pub assets_dir: String,
 }
 
 fn is_ignored_name(name: &str) -> bool {
@@ -469,15 +1232,7 @@ fn is_markdown_file(path: &Path) -> bool {
 }
 
 fn is_image_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
-            )
-        })
-        .unwrap_or(false)
+    matches!(AssetKind::from_path(path), Some(AssetKind::Image))
 }
 
 fn is_in_assets_dir(rel_path: &str) -> bool {
@@ -488,7 +1243,8 @@ fn is_in_assets_dir(rel_path: &str) -> bool {
 }
 
 fn strip_md_ext(rel_path: &str) -> String {
-    if rel_path.len() >= 3 && rel_path[rel_path.len() - 3..].eq_ignore_ascii_case(".md") {
+    let b = rel_path.as_bytes();
+    if b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".md") {
         rel_path[..rel_path.len() - 3].to_string()
     } else {
         rel_path.to_string()
@@ -496,7 +1252,8 @@ fn strip_md_ext(rel_path: &str) -> String {
 }
 
 fn ensure_md_ext(rel_path: &str) -> String {
-    if rel_path.len() >= 3 && rel_path[rel_path.len() - 3..].eq_ignore_ascii_case(".md") {
+    let b = rel_path.as_bytes();
+    if b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".md") {
         rel_path.to_string()
     } else {
         format!("{rel_path}.md")
@@ -685,6 +1442,7 @@ fn build_tree_dir(
     canon_root: &Path,
     dir: &Path,
     rel_prefix: &str,
+    assets_dir: &str,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<Vec<FileTreeNode>, String> {
     let entries = fs::read_dir(dir)
@@ -727,11 +1485,13 @@ fn build_tree_dir(
             if !canon_dir.starts_with(canon_root) || !visited.insert(canon_dir) {
                 continue;
             }
-            let children = build_tree_dir(canon_root, &entry_path, &rel_path, visited)?;
-            if rel_prefix.is_empty()
-                && file_name.eq_ignore_ascii_case("assets")
-                && children.is_empty()
-            {
+            let children = build_tree_dir(canon_root, &entry_path, &rel_path, assets_dir, visited)?;
+            let is_empty_assets_subdir = children.is_empty()
+                && ((rel_prefix.is_empty()
+                    && (file_name.eq_ignore_ascii_case(LEGACY_ASSETS_DIR)
+                        || rel_path.eq_ignore_ascii_case(assets_dir)))
+                    || is_under_dir_prefix(&rel_path, assets_dir));
+            if is_empty_assets_subdir {
                 continue;
             }
             dirs.push(FileTreeNode {
@@ -740,16 +1500,18 @@ fn build_tree_dir(
                 is_dir: true,
                 children,
             });
-        } else if entry_path.is_file()
-            && (is_markdown_file(&entry_path)
-                || (is_in_assets_dir(&rel_path) && is_image_file(&entry_path)))
-        {
-            files.push(FileTreeNode {
-                name: file_name,
-                rel_path,
-                is_dir: false,
-                children: Vec::new(),
-            });
+        } else if entry_path.is_file() {
+            let in_assets = is_under_configured_or_legacy_assets(&rel_path, assets_dir);
+            if (!in_assets && is_markdown_file(&entry_path))
+                || (in_assets && should_index_asset_file(&rel_path, &entry_path, assets_dir))
+            {
+                files.push(FileTreeNode {
+                    name: file_name,
+                    rel_path,
+                    is_dir: false,
+                    children: Vec::new(),
+                });
+            }
         }
     }
 
@@ -772,9 +1534,10 @@ pub fn build_tree(root: &Path) -> Result<Vec<FileTreeNode>, String> {
     }
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
     let mut visited = HashSet::new();
     visited.insert(canon_root.clone());
-    build_tree_dir(&canon_root, &canon_root, "", &mut visited)
+    build_tree_dir(&canon_root, &canon_root, "", &assets_dir, &mut visited)
 }
 
 fn should_visit_entry(entry: &DirEntry, root_depth: usize) -> bool {
@@ -938,12 +1701,19 @@ pub fn read_git_branch(root: &Path) -> Option<String> {
     None
 }
 
+#[derive(Default)]
+struct VaultScanAcc {
+    pages: Vec<PageEntry>,
+    known_pages: HashMap<String, String>,
+    known_dirs: HashSet<String>,
+    asset_paths: Vec<String>,
+}
+
 fn scan_vault_dir(
     dir: &Path,
     rel_prefix: &str,
-    pages: &mut Vec<PageEntry>,
-    known_pages: &mut HashMap<String, String>,
-    known_dirs: &mut HashSet<String>,
+    assets_dir: &str,
+    acc: &mut VaultScanAcc,
 ) -> Result<Vec<FileTreeNode>, String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?;
@@ -969,17 +1739,19 @@ fn scan_vault_dir(
             format!("{rel_prefix}/{name}")
         };
         let path = entry.path();
+        let in_assets = is_under_configured_or_legacy_assets(&rel_path, assets_dir);
 
         if file_type.is_dir() {
-            if !name.eq_ignore_ascii_case("assets")
-                && !rel_path
-                    .split('/')
-                    .any(|s| s.eq_ignore_ascii_case("assets"))
-            {
-                known_dirs.insert(rel_path.to_ascii_lowercase());
+            if !in_assets {
+                acc.known_dirs.insert(rel_path.to_ascii_lowercase());
             }
-            let children = scan_vault_dir(&path, &rel_path, pages, known_pages, known_dirs)?;
-            if rel_prefix.is_empty() && name.eq_ignore_ascii_case("assets") && children.is_empty() {
+            let children = scan_vault_dir(&path, &rel_path, assets_dir, acc)?;
+            let is_empty_assets_subdir = children.is_empty()
+                && ((rel_prefix.is_empty()
+                    && (name.eq_ignore_ascii_case(LEGACY_ASSETS_DIR)
+                        || rel_path.eq_ignore_ascii_case(assets_dir)))
+                    || is_under_dir_prefix(&rel_path, assets_dir));
+            if is_empty_assets_subdir {
                 continue;
             }
             nodes.push(FileTreeNode {
@@ -988,7 +1760,7 @@ fn scan_vault_dir(
                 is_dir: true,
                 children,
             });
-        } else if file_type.is_file() && is_markdown_file(&path) {
+        } else if file_type.is_file() && !in_assets && is_markdown_file(&path) {
             let link_target = strip_md_ext(&rel_path);
             let title = path
                 .file_stem()
@@ -996,14 +1768,10 @@ fn scan_vault_dir(
                 .unwrap_or_else(|| link_target.clone());
             let folder = rel_prefix.to_string();
 
-            if !rel_path
-                .split('/')
-                .any(|s| s.eq_ignore_ascii_case("assets"))
-            {
-                known_pages.insert(rel_path.to_ascii_lowercase(), rel_path.clone());
-            }
+            acc.known_pages
+                .insert(rel_path.to_ascii_lowercase(), rel_path.clone());
 
-            pages.push(PageEntry {
+            acc.pages.push(PageEntry {
                 rel_path: rel_path.clone(),
                 title,
                 link_target,
@@ -1015,7 +1783,11 @@ fn scan_vault_dir(
                 is_dir: false,
                 children: Vec::new(),
             });
-        } else if file_type.is_file() && is_in_assets_dir(&rel_path) && is_image_file(&path) {
+        } else if file_type.is_file()
+            && in_assets
+            && should_index_asset_file(&rel_path, &path, assets_dir)
+        {
+            acc.asset_paths.push(rel_path.clone());
             nodes.push(FileTreeNode {
                 name,
                 rel_path,
@@ -1050,24 +1822,33 @@ pub fn snapshot_vault_with_known(
 ) -> Result<VaultScan, String> {
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Failed to open folder {}: {e}", root.display()))?;
-    let mut pages = Vec::new();
-    let mut known_pages = HashMap::new();
-    let mut known_dirs = HashSet::new();
-    let tree = scan_vault_dir(
-        &canon_root,
-        "",
-        &mut pages,
-        &mut known_pages,
-        &mut known_dirs,
-    )?;
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+    let mut acc = VaultScanAcc::default();
+    let tree = scan_vault_dir(&canon_root, "", &assets_dir, &mut acc)?;
 
-    pages.sort_by(|a, b| {
+    acc.pages.sort_by(|a, b| {
         a.rel_path
             .to_ascii_lowercase()
             .cmp(&b.rel_path.to_ascii_lowercase())
     });
 
-    let initial_file = pick_initial_file(&canon_root, &pages, remembered_file);
+    let asset_index = Arc::new(build_asset_index_from_paths(
+        assets_dir.clone(),
+        acc.asset_paths,
+    ));
+
+    if let Ok(mut map) = vault_cache_map().lock() {
+        let cache = map.entry(canon_root.clone()).or_default();
+        if !cache.pages_valid || cache.pages != acc.pages {
+            cache.generation = cache.generation.saturating_add(1);
+            cache.derived = None;
+            cache.pages = acc.pages.clone();
+            cache.pages_valid = true;
+        }
+        cache.asset_index = Some(asset_index);
+    }
+
+    let initial_file = pick_initial_file(&canon_root, &acc.pages, remembered_file);
     let root_name = canon_root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1079,12 +1860,13 @@ pub fn snapshot_vault_with_known(
             root_path: display_path_string(&canon_root),
             root_name,
             tree,
-            pages,
+            pages: acc.pages,
             initial_file,
             git_branch,
+            assets_dir,
         },
-        known_pages,
-        known_dirs,
+        known_pages: acc.known_pages,
+        known_dirs: acc.known_dirs,
     })
 }
 
@@ -1177,7 +1959,7 @@ pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
         .open(&rechecked)
     {
         Ok(_) => {
-            invalidate_vault_cache_entry(root, &normalized);
+            invalidate_vault_structure_and_entry(root, &normalized);
             Ok(normalized)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1297,6 +2079,7 @@ pub fn rename_entry_tracked(
         .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
 
     if !is_dir && !is_md {
+        invalidate_asset_index(root);
         return Ok(RenameOutcome {
             new_rel_path: new_norm,
             rewritten_notes: Vec::new(),
@@ -1376,8 +2159,13 @@ pub fn delete_entry(root: &Path, rel_path: &str) -> Result<(), String> {
         fs::remove_dir_all(&full).map_err(|e| format!("Failed to delete folder {norm}: {e}"))?;
         invalidate_vault_cache(root);
     } else {
+        let was_md = is_markdown_file(&full);
         fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
-        invalidate_vault_cache_entry(root, &norm);
+        if was_md {
+            invalidate_vault_structure_and_entry(root, &norm);
+        } else {
+            invalidate_asset_index(root);
+        }
     }
     Ok(())
 }
@@ -1389,72 +2177,91 @@ fn clean_link_target(raw_target: &str) -> String {
     strip_md_ext(trimmed)
 }
 
+fn resolve_in_lookup_maps(
+    pages: &[PageEntry],
+    by_link_target: &HashMap<String, usize>,
+    by_title: &HashMap<String, Vec<usize>>,
+    current_rel: Option<&str>,
+    raw_target: &str,
+) -> Option<usize> {
+    let target = clean_link_target(raw_target);
+    if target.is_empty() {
+        return None;
+    }
+    let target_lower = target.to_ascii_lowercase();
+
+    // 1. Exact vault-relative `link_target` match (case-insensitive)
+    if let Some(&idx) = by_link_target.get(&target_lower) {
+        return Some(idx);
+    }
+
+    let current_folder = current_rel
+        .and_then(|r| normalize_rel_path(r).ok())
+        .and_then(|r| r.rsplit_once('/').map(|(dir, _)| dir.to_string()))
+        .unwrap_or_default();
+
+    // 2. Relative to current file's folder
+    if !current_folder.is_empty() {
+        let rel_candidate = format!("{}/{}", current_folder.to_ascii_lowercase(), target_lower);
+        if let Some(&idx) = by_link_target.get(&rel_candidate) {
+            return Some(idx);
+        }
+    }
+
+    // 3. Basename match (prefer same folder, then shortest rel_path)
+    let basename_lower = target_lower.rsplit('/').next().unwrap_or(&target_lower);
+    let matches = by_title.get(basename_lower)?;
+    matches.iter().copied().min_by(|&ai, &bi| {
+        let a = &pages[ai];
+        let b = &pages[bi];
+        let a_same = a.folder.eq_ignore_ascii_case(&current_folder);
+        let b_same = b.folder.eq_ignore_ascii_case(&current_folder);
+        b_same
+            .cmp(&a_same)
+            .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
+            .then_with(|| {
+                a.rel_path
+                    .to_ascii_lowercase()
+                    .cmp(&b.rel_path.to_ascii_lowercase())
+            })
+    })
+}
+
 struct PageIndex<'a> {
-    by_link_target: HashMap<String, &'a PageEntry>,
-    by_title: HashMap<String, Vec<&'a PageEntry>>,
+    pages: &'a [PageEntry],
+    by_link_target: HashMap<String, usize>,
+    by_title: HashMap<String, Vec<usize>>,
 }
 
 impl<'a> PageIndex<'a> {
     fn new(pages: &'a [PageEntry]) -> Self {
         let mut by_link_target = HashMap::with_capacity(pages.len());
-        let mut by_title: HashMap<String, Vec<&'a PageEntry>> = HashMap::new();
-        for page in pages {
+        let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, page) in pages.iter().enumerate() {
             by_link_target
                 .entry(page.link_target.to_ascii_lowercase())
-                .or_insert(page);
+                .or_insert(idx);
             by_title
                 .entry(page.title.to_ascii_lowercase())
                 .or_default()
-                .push(page);
+                .push(idx);
         }
         Self {
+            pages,
             by_link_target,
             by_title,
         }
     }
 
     fn resolve(&self, current_rel: Option<&str>, raw_target: &str) -> Option<String> {
-        let target = clean_link_target(raw_target);
-        if target.is_empty() {
-            return None;
-        }
-        let target_lower = target.to_ascii_lowercase();
-
-        // 1. Exact vault-relative `link_target` match (case-insensitive)
-        if let Some(found) = self.by_link_target.get(&target_lower) {
-            return Some(found.rel_path.clone());
-        }
-
-        let current_folder = current_rel
-            .and_then(|r| normalize_rel_path(r).ok())
-            .and_then(|r| r.rsplit_once('/').map(|(dir, _)| dir.to_string()))
-            .unwrap_or_default();
-
-        // 2. Relative to current file's folder
-        if !current_folder.is_empty() {
-            let rel_candidate = format!("{}/{}", current_folder.to_ascii_lowercase(), target_lower);
-            if let Some(found) = self.by_link_target.get(&rel_candidate) {
-                return Some(found.rel_path.clone());
-            }
-        }
-
-        // 3. Basename match (prefer same folder, then shortest rel_path)
-        let basename_lower = target_lower.rsplit('/').next().unwrap_or(&target_lower);
-        let matches = self.by_title.get(basename_lower)?;
-        let best = matches.iter().copied().min_by(|a, b| {
-            let a_same = a.folder.eq_ignore_ascii_case(&current_folder);
-            let b_same = b.folder.eq_ignore_ascii_case(&current_folder);
-            b_same
-                .cmp(&a_same)
-                .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
-                .then_with(|| {
-                    a.rel_path
-                        .to_ascii_lowercase()
-                        .cmp(&b.rel_path.to_ascii_lowercase())
-                })
-        })?;
-
-        Some(best.rel_path.clone())
+        resolve_in_lookup_maps(
+            self.pages,
+            &self.by_link_target,
+            &self.by_title,
+            current_rel,
+            raw_target,
+        )
+        .map(|idx| self.pages[idx].rel_path.clone())
     }
 }
 
@@ -1467,6 +2274,20 @@ pub fn resolve_link(
     if clean_link_target(raw_target).is_empty() {
         return Ok(None);
     }
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        if let Ok(map) = vault_cache_map().lock() {
+            if let Some(cache) = map.get(&canon_root) {
+                if cache.watcher_active && cache.pages_valid {
+                    if let Some(ref derived) = cache.derived {
+                        return Ok(derived.resolve(current_rel, raw_target).map(str::to_string));
+                    }
+                    let pages = cache.pages.clone();
+                    drop(map);
+                    return Ok(PageIndex::new(&pages).resolve(current_rel, raw_target));
+                }
+            }
+        }
+    }
     let pages = list_pages(root)?;
     Ok(PageIndex::new(&pages).resolve(current_rel, raw_target))
 }
@@ -1477,24 +2298,50 @@ pub fn find_backlinks(root: &Path, target_rel: &str) -> Result<Vec<BacklinkEntry
     let target_no_ext = strip_md_ext(&target_norm);
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let pages = list_pages(&canon_root)?;
-    let index = PageIndex::new(&pages);
+    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, true)?;
+
+    let Some(&target_idx) = derived
+        .index_by_rel_lower
+        .get(&target_norm.to_ascii_lowercase())
+    else {
+        return Ok(Vec::new());
+    };
+    let canonical_target_rel = &derived.pages[target_idx].rel_path;
+
     let mut backlinks = Vec::new();
     let mut seen_sources = HashSet::new();
 
-    for page in &pages {
-        if page.rel_path.eq_ignore_ascii_case(&target_norm) {
+    for &src_idx in &derived.reverse_links[target_idx] {
+        if src_idx == target_idx {
             continue;
         }
-        let Ok(content) = fs::read_to_string(canon_root.join(&page.rel_path)) else {
+        let page = &derived.pages[src_idx];
+        let owned_content;
+        let content: &str = if let Some(cached) = cached_notes[src_idx].as_ref() {
+            if let Some(ref txt) = cached.content {
+                txt.as_str()
+            } else if let Ok(txt) = fs::read_to_string(canon_root.join(&page.rel_path)) {
+                owned_content = txt;
+                owned_content.as_str()
+            } else {
+                continue;
+            }
+        } else if let Ok(txt) = fs::read_to_string(canon_root.join(&page.rel_path)) {
+            owned_content = txt;
+            owned_content.as_str()
+        } else {
             continue;
         };
-        let links = markdown::extract_links(&content);
-        let mut matched_needle: Option<String> = None;
 
+        let links = markdown::extract_links(content);
+        let mut matched_needle: Option<String> = None;
         for link in links {
-            if let Some(resolved) = index.resolve(Some(&page.rel_path), &link.target) {
-                if resolved.eq_ignore_ascii_case(&target_norm) {
+            if let Some(resolved_idx) = derived.resolve_idx(Some(&page.rel_path), &link.target) {
+                if resolved_idx == target_idx
+                    || derived.pages[resolved_idx]
+                        .rel_path
+                        .eq_ignore_ascii_case(canonical_target_rel)
+                {
                     matched_needle = Some(link.target);
                     break;
                 }
@@ -1503,9 +2350,9 @@ pub fn find_backlinks(root: &Path, target_rel: &str) -> Result<Vec<BacklinkEntry
 
         if let Some(needle) = matched_needle {
             if seen_sources.insert(page.rel_path.to_ascii_lowercase()) {
-                let mut snippet = markdown::extract_snippet(&content, &needle);
+                let mut snippet = markdown::extract_snippet(content, &needle);
                 if snippet.is_empty() {
-                    snippet = markdown::extract_snippet(&content, &target_no_ext);
+                    snippet = markdown::extract_snippet(content, &target_no_ext);
                 }
                 backlinks.push(BacklinkEntry {
                     source_rel_path: page.rel_path.clone(),
@@ -1546,11 +2393,29 @@ fn resolve_relative_stack(base_segments: &[&str], rel_src: &str) -> Result<Strin
     Ok(stack.join("/"))
 }
 
-fn resolve_image_path(
-    root: &Path,
+fn push_unique_candidate(candidates: &mut Vec<String>, cand: String) {
+    if !candidates.iter().any(|c| c.eq_ignore_ascii_case(&cand)) {
+        candidates.push(cand);
+    }
+}
+
+fn push_bare_asset_variants(candidates: &mut Vec<String>, norm: &str, assets_dir: &str) {
+    if !norm.contains('/') {
+        let subdir = AssetKind::from_path(Path::new(norm))
+            .map(|k| k.subdir())
+            .unwrap_or("images");
+        push_unique_candidate(candidates, format!("{assets_dir}/{subdir}/{norm}"));
+        push_unique_candidate(candidates, format!("{assets_dir}/{norm}"));
+        push_unique_candidate(candidates, format!("{LEGACY_ASSETS_DIR}/{subdir}/{norm}"));
+        push_unique_candidate(candidates, format!("{LEGACY_ASSETS_DIR}/{norm}"));
+    }
+}
+
+fn collect_asset_candidates(
     current_rel: Option<&str>,
     src: &str,
-) -> Result<PathBuf, String> {
+    assets_dir: &str,
+) -> Option<Vec<String>> {
     let trimmed = decode_percent_spaces(src.trim()).replace('\\', "/");
     let clean = trimmed
         .split('#')
@@ -1561,11 +2426,8 @@ fn resolve_image_path(
         .unwrap_or("")
         .trim();
     if clean.is_empty() || clean.contains('\0') || clean.contains(':') {
-        return Err("Invalid image path".to_string());
+        return None;
     }
-
-    let canon_root = fs::canonicalize(root)
-        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
 
     let mut candidates: Vec<String> = Vec::new();
     let current_dir_segments: Vec<String> = current_rel
@@ -1577,40 +2439,82 @@ fn resolve_image_path(
     if !clean.starts_with('/') && !current_dir_segments.is_empty() {
         let refs: Vec<&str> = current_dir_segments.iter().map(String::as_str).collect();
         if let Ok(rel_joined) = resolve_relative_stack(&refs, clean) {
-            candidates.push(rel_joined);
+            push_unique_candidate(&mut candidates, rel_joined);
         }
     }
 
     let root_trimmed = clean.trim_start_matches('/');
     if let Ok(root_norm) = resolve_relative_stack(&[], root_trimmed) {
-        if !candidates.iter().any(|c| c == &root_norm) {
-            candidates.push(root_norm.clone());
-        }
-        if !root_norm.contains('/') {
-            candidates.push(format!("assets/{root_norm}"));
-        }
+        push_unique_candidate(&mut candidates, root_norm.clone());
+        push_bare_asset_variants(&mut candidates, &root_norm, assets_dir);
     }
 
     let stripped_up = root_trimmed.trim_start_matches("../");
     if stripped_up != root_trimmed {
         if let Ok(up_norm) = resolve_relative_stack(&[], stripped_up) {
-            if !candidates.iter().any(|c| c == &up_norm) {
-                candidates.push(up_norm.clone());
-            }
-            if !up_norm.contains('/') {
-                candidates.push(format!("assets/{up_norm}"));
+            push_unique_candidate(&mut candidates, up_norm.clone());
+            push_bare_asset_variants(&mut candidates, &up_norm, assets_dir);
+        }
+    }
+
+    (!candidates.is_empty()).then_some(candidates)
+}
+
+fn resolve_image_path(
+    root: &Path,
+    current_rel: Option<&str>,
+    src: &str,
+) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+    let Some(candidates) = collect_asset_candidates(current_rel, src, &assets_dir) else {
+        return Err("Invalid image path".to_string());
+    };
+
+    for rel_candidate in &candidates {
+        if let Ok(resolved) = resolve_vault_path(&canon_root, rel_candidate) {
+            if resolved.is_file() {
+                return Ok(resolved);
             }
         }
     }
 
-    if candidates.is_empty() {
-        return Err("Image path escapes vault root".to_string());
+    // Fast O(1) lookup via persistent AssetIndex for moved or bare-filename asset references
+    let clean = decode_percent_spaces(src.trim()).replace('\\', "/");
+    let clean_path = clean
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('/');
+    let asset_index = ensure_asset_index(&canon_root);
+
+    for rel_candidate in &candidates {
+        let key = rel_candidate.to_ascii_lowercase();
+        if let Some(indexed_rel) = asset_index.by_rel_lower.get(&key) {
+            if let Ok(resolved) = resolve_vault_path(&canon_root, indexed_rel) {
+                if resolved.is_file() {
+                    return Ok(resolved);
+                }
+            }
+        }
     }
 
-    for rel_candidate in candidates {
-        if let Ok(resolved) = resolve_vault_path(&canon_root, &rel_candidate) {
-            if resolved.is_file() {
-                return Ok(resolved);
+    if let Some(fname) = Path::new(clean_path).file_name().and_then(|n| n.to_str()) {
+        if let Some(matches) = asset_index
+            .by_filename_lower
+            .get(&fname.to_ascii_lowercase())
+        {
+            for indexed_rel in matches {
+                if let Ok(resolved) = resolve_vault_path(&canon_root, indexed_rel) {
+                    if resolved.is_file() {
+                        return Ok(resolved);
+                    }
+                }
             }
         }
     }
@@ -1642,11 +2546,13 @@ fn mime_from_image_ext(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
         _ => "application/octet-stream",
     }
 }
 
-/// Saves a pasted `data:image/...;base64,...` image into `<vault>/assets/` and returns
+/// Saves a pasted `data:image/...;base64,...` image into `<vault>/<assets_dir>/images/` and returns
 /// `markdown_src` relative to `current_rel` alongside the original `data_url`.
 pub fn save_pasted_image(
     root: &Path,
@@ -1677,16 +2583,21 @@ pub fn save_pasted_image(
         return Err("Image exceeds 25 MB limit".to_string());
     }
 
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+
     let epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let seq = IMAGE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let rel_asset = format!("assets/pasted-{epoch_ms}-{seq}.{ext}");
+    let rel_asset = format!("{assets_dir}/images/pasted-{epoch_ms}-{seq}.{ext}");
 
-    let dest = resolve_vault_path(root, &rel_asset)?;
+    let dest = resolve_vault_path(&canon_root, &rel_asset)?;
     crate::fs_util::write_atomic(&dest, &bytes)
         .map_err(|e| format!("Failed to write image {rel_asset}: {e}"))?;
+    invalidate_asset_index(&canon_root);
 
     let depth = current_rel
         .and_then(|r| normalize_rel_path(r).ok())
@@ -1723,7 +2634,37 @@ pub fn read_image_data_url(
     ))
 }
 
-fn resolve_asset_rel(current_rel: Option<&str>, src: &str) -> Option<String> {
+fn resolve_asset_rel_for_vault(
+    canon_root: &Path,
+    current_rel: Option<&str>,
+    src: &str,
+    assets_dir: &str,
+) -> Option<String> {
+    let candidates = collect_asset_candidates(current_rel, src, assets_dir)?;
+    let valid_norms: Vec<String> = candidates
+        .into_iter()
+        .filter_map(|cand| normalize_rel_path(&cand).ok())
+        .filter(|norm| {
+            is_under_configured_or_legacy_assets(norm, assets_dir)
+                && AssetKind::from_path(Path::new(norm)).is_some()
+        })
+        .collect();
+
+    for norm in &valid_norms {
+        if let Ok(resolved) = resolve_vault_path(canon_root, norm) {
+            if resolved.is_file() {
+                return Some(norm.clone());
+            }
+        }
+    }
+
+    let asset_index = ensure_asset_index(canon_root);
+    for norm in &valid_norms {
+        if let Some(indexed) = asset_index.by_rel_lower.get(&norm.to_ascii_lowercase()) {
+            return Some(indexed.clone());
+        }
+    }
+
     let trimmed = decode_percent_spaces(src.trim()).replace('\\', "/");
     let clean = trimmed
         .split('#')
@@ -1733,63 +2674,65 @@ fn resolve_asset_rel(current_rel: Option<&str>, src: &str) -> Option<String> {
         .next()
         .unwrap_or("")
         .trim();
-    if clean.is_empty() || clean.contains('\0') || clean.contains(':') {
-        return None;
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let current_dir_segments: Vec<String> = current_rel
-        .and_then(|r| normalize_rel_path(r).ok())
-        .and_then(|r| r.rsplit_once('/').map(|(d, _)| d.to_string()))
-        .map(|d| d.split('/').map(|s| s.to_string()).collect())
-        .unwrap_or_default();
-
-    if !clean.starts_with('/') && !current_dir_segments.is_empty() {
-        let refs: Vec<&str> = current_dir_segments.iter().map(String::as_str).collect();
-        if let Ok(rel_joined) = resolve_relative_stack(&refs, clean) {
-            candidates.push(rel_joined);
-        }
-    }
-
-    let root_trimmed = clean.trim_start_matches('/');
-    if let Ok(root_norm) = resolve_relative_stack(&[], root_trimmed) {
-        if !candidates.iter().any(|c| c == &root_norm) {
-            candidates.push(root_norm.clone());
-        }
-        if !root_norm.contains('/') {
-            candidates.push(format!("assets/{root_norm}"));
-        }
-    }
-
-    let stripped_up = root_trimmed.trim_start_matches("../");
-    if stripped_up != root_trimmed {
-        if let Ok(up_norm) = resolve_relative_stack(&[], stripped_up) {
-            if !candidates.iter().any(|c| c == &up_norm) {
-                candidates.push(up_norm.clone());
-            }
-            if !up_norm.contains('/') {
-                candidates.push(format!("assets/{up_norm}"));
+    if !clean.contains('/') {
+        if let Some(matches) = asset_index
+            .by_filename_lower
+            .get(&clean.to_ascii_lowercase())
+        {
+            if let Some(first) = matches.first() {
+                return Some(first.clone());
             }
         }
     }
 
-    for cand in candidates {
-        if let Ok(norm) = normalize_rel_path(&cand) {
-            if norm.len() > 7
-                && norm[..7].eq_ignore_ascii_case("assets/")
-                && is_image_file(Path::new(&norm))
-            {
-                return Some(norm);
+    valid_norms.into_iter().next()
+}
+
+fn note_content_matches_asset(
+    canon_root: &Path,
+    note_rel: &str,
+    content: &str,
+    rel_asset: &str,
+    assets_dir: &str,
+) -> bool {
+    let check_src = |raw_src: &str| -> bool {
+        let Some(cands) = collect_asset_candidates(Some(note_rel), raw_src, assets_dir) else {
+            return false;
+        };
+        if cands
+            .iter()
+            .any(|cand| cand.eq_ignore_ascii_case(rel_asset))
+        {
+            return true;
+        }
+        resolve_asset_rel_for_vault(canon_root, Some(note_rel), raw_src, assets_dir)
+            .map(|resolved| resolved.eq_ignore_ascii_case(rel_asset))
+            .unwrap_or(false)
+    };
+
+    for block in markdown::parse_markdown(content) {
+        if let Block::Image { src, .. } = block {
+            if check_src(&src) {
+                return true;
             }
         }
     }
-    None
+
+    for link in markdown::extract_links(content) {
+        let base = link.target.split('#').next().unwrap_or(&link.target).trim();
+        if check_src(base) {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn is_asset_referenced_in_other_notes(
     canon_root: &Path,
     exclude_rel: Option<&str>,
     rel_asset: &str,
+    assets_dir: &str,
 ) -> bool {
     let exclude_norm = exclude_rel.and_then(|r| normalize_rel_path(r).ok());
     let file_name = Path::new(rel_asset)
@@ -1798,41 +2741,65 @@ fn is_asset_referenced_in_other_notes(
         .unwrap_or(rel_asset);
     let needle_lower = file_name.to_ascii_lowercase();
 
+    if AssetKind::from_path(Path::new(rel_asset)).is_some() {
+        if let Ok((derived, cached_notes, _)) = ensure_vault_state(canon_root, false) {
+            let Some(candidate_idxs) = derived.asset_ref_notes_by_name.get(&needle_lower) else {
+                return false;
+            };
+            for &idx in candidate_idxs {
+                let page = &derived.pages[idx];
+                if let Some(ref ex) = exclude_norm {
+                    if page.rel_path.eq_ignore_ascii_case(ex) {
+                        continue;
+                    }
+                }
+                let owned;
+                let content: &str = if let Some(c) = cached_notes[idx].as_ref() {
+                    if let Some(ref txt) = c.content {
+                        txt.as_str()
+                    } else if let Ok(txt) = fs::read_to_string(canon_root.join(&page.rel_path)) {
+                        owned = txt;
+                        owned.as_str()
+                    } else {
+                        continue;
+                    }
+                } else if let Ok(txt) = fs::read_to_string(canon_root.join(&page.rel_path)) {
+                    owned = txt;
+                    owned.as_str()
+                } else {
+                    continue;
+                };
+                if note_content_matches_asset(
+                    canon_root,
+                    &page.rel_path,
+                    content,
+                    rel_asset,
+                    assets_dir,
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     let Ok(pages) = list_pages(canon_root) else {
         return true;
     };
-
     for page in pages {
         if let Some(ref ex) = exclude_norm {
             if page.rel_path.eq_ignore_ascii_case(ex) {
                 continue;
             }
         }
-
         let Ok(content) = fs::read_to_string(canon_root.join(&page.rel_path)) else {
             continue;
         };
         if !content.to_ascii_lowercase().contains(&needle_lower) {
             continue;
         }
-
-        for block in markdown::parse_markdown(&content) {
-            if let Block::Image { src, .. } = block {
-                if let Some(resolved) = resolve_asset_rel(Some(&page.rel_path), &src) {
-                    if resolved.eq_ignore_ascii_case(rel_asset) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        for link in markdown::extract_links(&content) {
-            let base = link.target.split('#').next().unwrap_or(&link.target).trim();
-            if let Some(resolved) = resolve_asset_rel(Some(&page.rel_path), base) {
-                if resolved.eq_ignore_ascii_case(rel_asset) {
-                    return true;
-                }
-            }
+        if note_content_matches_asset(canon_root, &page.rel_path, &content, rel_asset, assets_dir) {
+            return true;
         }
     }
 
@@ -1852,53 +2819,71 @@ fn move_file_across(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Moves an unreferenced local asset inside `assets/` into `.skillweaver/.trash/` for session undo.
+/// Moves an unreferenced local asset inside `<assets_dir>/` or `assets/` into `.skillweaver/.trash/`.
 pub fn trash_unused_asset(
     root: &Path,
     current_rel: Option<&str>,
     src: &str,
 ) -> Result<bool, String> {
-    let Some(rel_asset) = resolve_asset_rel(current_rel, src) else {
-        return Ok(false);
-    };
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+    let Some(rel_asset) = resolve_asset_rel_for_vault(&canon_root, current_rel, src, &assets_dir)
+    else {
+        return Ok(false);
+    };
     let src_path = resolve_vault_path(&canon_root, &rel_asset)?;
     if !src_path.is_file() {
         return Ok(false);
     }
-    if is_asset_referenced_in_other_notes(&canon_root, current_rel, &rel_asset) {
+    if is_asset_referenced_in_other_notes(&canon_root, current_rel, &rel_asset, &assets_dir) {
         return Ok(false);
     }
-    let sub = &rel_asset[7..];
-    let trash_rel = format!(".skillweaver/.trash/{sub}");
+    let trash_rel = format!(".skillweaver/.trash/{rel_asset}");
     let trash_path = resolve_vault_path(&canon_root, &trash_rel)?;
     move_file_across(&src_path, &trash_path)?;
+    invalidate_asset_index(&canon_root);
     Ok(true)
 }
 
-/// Restores a session-trashed asset from `.skillweaver/.trash/` back into `assets/` on undo.
+/// Restores a session-trashed asset from `.skillweaver/.trash/` back to its original vault asset path.
 pub fn restore_trashed_asset(
     root: &Path,
     current_rel: Option<&str>,
     src: &str,
 ) -> Result<bool, String> {
-    let Some(rel_asset) = resolve_asset_rel(current_rel, src) else {
-        return Ok(false);
-    };
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let sub = &rel_asset[7..];
-    let trash_rel = format!(".skillweaver/.trash/{sub}");
-    let trash_path = resolve_vault_path(&canon_root, &trash_rel)?;
-    if !trash_path.is_file() {
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+    let Some(cands) = collect_asset_candidates(current_rel, src, &assets_dir) else {
         return Ok(false);
+    };
+    let mut matched: Option<(String, PathBuf)> = None;
+    for cand in cands {
+        if let Ok(norm) = normalize_rel_path(&cand) {
+            if !is_under_configured_or_legacy_assets(&norm, &assets_dir)
+                || AssetKind::from_path(Path::new(&norm)).is_none()
+            {
+                continue;
+            }
+            let trash_rel = format!(".skillweaver/.trash/{norm}");
+            if let Ok(trash_path) = resolve_vault_path(&canon_root, &trash_rel) {
+                if trash_path.is_file() {
+                    matched = Some((norm, trash_path));
+                    break;
+                }
+            }
+        }
     }
+    let Some((rel_asset, trash_path)) = matched else {
+        return Ok(false);
+    };
     let dest_path = resolve_vault_path(&canon_root, &rel_asset)?;
     if dest_path.exists() {
         return Ok(false);
     }
     move_file_across(&trash_path, &dest_path)?;
+    invalidate_asset_index(&canon_root);
     Ok(true)
 }
 
@@ -2062,26 +3047,33 @@ fn folder_matches_filter(note_folder: &str, filter_lower: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_note_weighted_edges(
-    pages: &[PageEntry],
-    cached_notes: &[Option<Arc<CachedNoteEntry>>],
-    index: &PageIndex<'_>,
-    index_by_rel: &HashMap<&str, usize>,
+fn collect_edges_for_slice(
+    all_pages: &[PageEntry],
+    cached_slice: &[Option<Arc<CachedNoteEntry>>],
+    start_idx: usize,
+    by_link_target: &HashMap<String, usize>,
+    by_title: &HashMap<String, Vec<usize>>,
 ) -> Vec<(usize, usize, usize)> {
     let mut pr_edges = Vec::new();
     let mut targets: Vec<usize> = Vec::new();
 
-    for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
+    for (local_i, cached_opt) in cached_slice.iter().enumerate() {
+        let src_idx = start_idx + local_i;
         let Some(cached) = cached_opt else {
             continue;
         };
+        let page = &all_pages[src_idx];
         targets.clear();
         for base_target in &cached.raw_links {
-            if let Some(target_rel) = index.resolve(Some(&page.rel_path), base_target) {
-                if let Some(&dst_idx) = index_by_rel.get(target_rel.as_str()) {
-                    if dst_idx != src_idx {
-                        targets.push(dst_idx);
-                    }
+            if let Some(dst_idx) = resolve_in_lookup_maps(
+                all_pages,
+                by_link_target,
+                by_title,
+                Some(&page.rel_path),
+                base_target,
+            ) {
+                if dst_idx != src_idx {
+                    targets.push(dst_idx);
                 }
             }
         }
@@ -2102,6 +3094,45 @@ fn collect_note_weighted_edges(
     }
 
     pr_edges
+}
+
+fn collect_note_weighted_edges_by_maps(
+    pages: &[PageEntry],
+    cached_notes: &[Option<Arc<CachedNoteEntry>>],
+    by_link_target: &HashMap<String, usize>,
+    by_title: &HashMap<String, Vec<usize>>,
+) -> Vec<(usize, usize, usize)> {
+    if pages.len() < 256 {
+        return collect_edges_for_slice(pages, cached_notes, 0, by_link_target, by_title);
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(pages.len());
+    let chunk_size = pages.len().div_ceil(num_threads);
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cached_notes
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, cached_chunk)| {
+                let start = chunk_idx * chunk_size;
+                scope.spawn(move || {
+                    collect_edges_for_slice(pages, cached_chunk, start, by_link_target, by_title)
+                })
+            })
+            .collect();
+
+        let mut merged = Vec::new();
+        for h in handles {
+            if let Ok(chunk_edges) = h.join() {
+                merged.extend(chunk_edges);
+            }
+        }
+        merged
+    })
 }
 
 /// Parses an `#Heading` header line outside fenced code blocks.
@@ -2159,21 +3190,8 @@ pub fn list_notes_paginated(
 
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let pages = list_pages(&canon_root)?;
-    let index = PageIndex::new(&pages);
-    let mut index_by_rel: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
-    for (idx, p) in pages.iter().enumerate() {
-        index_by_rel.insert(p.rel_path.as_str(), idx);
-    }
-
-    let cached_notes = collect_cached_notes(&canon_root, &pages, false);
-    let edges = collect_note_weighted_edges(&pages, &cached_notes, &index, &index_by_rel);
-    let mut in_deg = vec![0usize; pages.len()];
-    let mut out_deg = vec![0usize; pages.len()];
-    for &(src, dst, _) in &edges {
-        out_deg[src] += 1;
-        in_deg[dst] += 1;
-    }
+    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, false)?;
+    let pages = &derived.pages;
 
     let matching_indices: Vec<usize> = pages
         .iter()
@@ -2207,8 +3225,8 @@ pub fn list_notes_paginated(
                 link_target: p.link_target.clone(),
                 folder: p.folder.clone(),
                 est_tokens,
-                in_degree: in_deg[idx],
-                out_degree: out_deg[idx],
+                in_degree: derived.in_deg[idx],
+                out_degree: derived.out_deg[idx],
             }
         })
         .collect();
@@ -2218,6 +3236,160 @@ pub fn list_notes_paginated(
         total,
         next_cursor,
     })
+}
+
+#[derive(Clone, Copy)]
+struct SearchScanContext<'a> {
+    canon_root: &'a Path,
+    terms: &'a [String],
+    folder_filter: Option<&'a str>,
+    exclude_norm: Option<&'a str>,
+}
+
+fn score_search_candidate(
+    ctx: SearchScanContext<'_>,
+    src_idx: usize,
+    page: &PageEntry,
+    cached_opt: Option<&Arc<CachedNoteEntry>>,
+    links_buf: &mut String,
+) -> Option<(usize, VaultSearchHit)> {
+    let cached = cached_opt?;
+    if let Some(f_low) = ctx.folder_filter {
+        if !folder_matches_filter(&page.folder, f_low) {
+            return None;
+        }
+    }
+    if let Some(ex) = ctx.exclude_norm {
+        if page.rel_path.eq_ignore_ascii_case(ex) {
+            return None;
+        }
+    }
+
+    let owned_content;
+    let content: &str = if let Some(ref c) = cached.content {
+        c.as_str()
+    } else if let Ok(txt) = fs::read_to_string(ctx.canon_root.join(&page.rel_path)) {
+        owned_content = txt;
+        owned_content.as_str()
+    } else {
+        return None;
+    };
+
+    let terms = ctx.terms;
+
+    let mut score = 0u32;
+    let title_lower = page.title.to_ascii_lowercase();
+    let path_lower = page.rel_path.to_ascii_lowercase();
+    links_buf.clear();
+    for link in &cached.raw_links {
+        links_buf.push_str(link);
+        links_buf.push('\n');
+    }
+    let links_lower = links_buf.to_ascii_lowercase();
+
+    for term in terms {
+        if title_lower.contains(term) {
+            score += 6;
+        } else if path_lower.contains(term) {
+            score += 4;
+        }
+        if !links_lower.is_empty() && links_lower.contains(term) {
+            score += 3;
+        }
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut matched_indices = HashSet::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut current_heading: Option<String> = None;
+    let mut best_line_score = 0u32;
+    let mut best_heading: Option<String> = None;
+    let mut best_block_id: Option<String> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed_start = line.trim_start();
+        let is_fence_line = update_fence_state(trimmed_start, &mut in_fence);
+        let mut is_heading_line = false;
+        if in_fence.is_none() && !is_fence_line {
+            if let Some((_lvl, htxt)) = parse_heading_line_text(trimmed_start) {
+                let (clean_h, _) = markdown::strip_trailing_block_id(htxt);
+                let heading_clean = clean_h.trim();
+                if !heading_clean.is_empty() {
+                    current_heading = Some(heading_clean.to_string());
+                    is_heading_line = true;
+                }
+            }
+        }
+
+        let lower = line.to_ascii_lowercase();
+        let mut line_hits = 0u32;
+        for term in terms {
+            if lower.contains(term) {
+                line_hits += 1;
+            }
+        }
+        if line_hits > 0 {
+            let pts = line_hits * if is_heading_line { 5 } else { 2 };
+            score += pts;
+            if pts > best_line_score {
+                best_line_score = pts;
+                best_heading = current_heading.clone();
+                let (_, bid) = markdown::strip_trailing_block_id(line);
+                best_block_id = bid;
+            }
+            matched_indices.insert(idx);
+            if idx + 1 < lines.len() && !lines[idx + 1].trim().is_empty() {
+                matched_indices.insert(idx + 1);
+            }
+        }
+    }
+
+    if score == 0 {
+        return None;
+    }
+
+    let mut sorted_idxs: Vec<usize> = matched_indices.into_iter().collect();
+    sorted_idxs.sort_unstable();
+    let mut excerpt_lines = Vec::new();
+    let mut total_len = 0usize;
+    for idx in sorted_idxs {
+        let line = lines[idx].trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if total_len + line.len() > 1100 {
+            break;
+        }
+        total_len += line.len() + 1;
+        excerpt_lines.push(line);
+    }
+
+    let excerpt = if excerpt_lines.is_empty() {
+        truncate_chars(content.trim(), 400)
+    } else {
+        truncate_chars(&excerpt_lines.join("\n"), 1200)
+    };
+
+    let target_ref = if let Some(ref bid) = best_block_id {
+        Some(format!("{}#^{bid}", page.link_target))
+    } else if let Some(ref heading) = best_heading {
+        Some(format!("{}#{heading}", page.link_target))
+    } else {
+        Some(page.link_target.clone())
+    };
+
+    Some((
+        src_idx,
+        VaultSearchHit {
+            rel_path: page.rel_path.clone(),
+            title: page.title.clone(),
+            score,
+            excerpt,
+            pagerank: 0.0,
+            est_tokens: cached.est_tokens,
+            target_ref,
+        },
+    ))
 }
 
 /// Searches matching `.md` notes with structured scoring, optional folder scope, and center authority.
@@ -2238,12 +3410,8 @@ pub fn search_vault_with_options(
     let exclude_norm = options.exclude_rel.and_then(|r| normalize_rel_path(r).ok());
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let pages = list_pages(&canon_root)?;
-    let index = PageIndex::new(&pages);
-    let mut index_by_rel: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
-    for (idx, page) in pages.iter().enumerate() {
-        index_by_rel.insert(page.rel_path.as_str(), idx);
-    }
+    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, true)?;
+    let pages = &derived.pages;
 
     let center_idx = options.center.and_then(|raw| {
         let trimmed = raw.trim();
@@ -2251,169 +3419,87 @@ pub fn search_vault_with_options(
             return None;
         }
         if let Ok(norm) = normalize_rel_path(trimmed) {
-            if let Some(pos) = pages
-                .iter()
-                .position(|p| p.rel_path.eq_ignore_ascii_case(&norm))
-            {
+            if let Some(&pos) = derived.index_by_rel_lower.get(&norm.to_ascii_lowercase()) {
                 return Some(pos);
             }
         }
-        index
-            .resolve(None, trimmed)
-            .and_then(|rel| index_by_rel.get(rel.as_str()).copied())
+        derived.resolve_idx(None, trimmed)
     });
 
-    let cached_notes = collect_cached_notes(&canon_root, &pages, true);
-    let pr_edges = collect_note_weighted_edges(&pages, &cached_notes, &index, &index_by_rel);
-    let mut raw_hits: Vec<(usize, VaultSearchHit)> = Vec::new();
-    let mut links_buf = String::new();
+    let scan_ctx = SearchScanContext {
+        canon_root: &canon_root,
+        terms: &terms,
+        folder_filter: folder_filter.as_deref(),
+        exclude_norm: exclude_norm.as_deref(),
+    };
 
-    for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
-        let Some(cached) = cached_opt else {
-            continue;
-        };
-
-        if let Some(ref f_low) = folder_filter {
-            if !folder_matches_filter(&page.folder, f_low) {
-                continue;
-            }
-        }
-        if let Some(ref ex) = exclude_norm {
-            if page.rel_path.eq_ignore_ascii_case(ex) {
-                continue;
-            }
-        }
-
-        let owned_content;
-        let content: &str = if let Some(ref c) = cached.content {
-            c.as_str()
-        } else if let Ok(txt) = fs::read_to_string(canon_root.join(&page.rel_path)) {
-            owned_content = txt;
-            owned_content.as_str()
-        } else {
-            continue;
-        };
-
-        let mut score = 0u32;
-        let title_lower = page.title.to_ascii_lowercase();
-        let path_lower = page.rel_path.to_ascii_lowercase();
-        links_buf.clear();
-        for link in &cached.raw_links {
-            links_buf.push_str(link);
-            links_buf.push('\n');
-        }
-        let links_lower = links_buf.to_ascii_lowercase();
-
-        for term in &terms {
-            if title_lower.contains(term) {
-                score += 6;
-            } else if path_lower.contains(term) {
-                score += 4;
-            }
-            if !links_lower.is_empty() && links_lower.contains(term) {
-                score += 3;
-            }
-        }
-
-        let lines: Vec<&str> = content.lines().collect();
-        let mut matched_indices = HashSet::new();
-        let mut in_fence: Option<(char, usize)> = None;
-        let mut current_heading: Option<String> = None;
-        let mut best_line_score = 0u32;
-        let mut best_heading: Option<String> = None;
-        let mut best_block_id: Option<String> = None;
-
-        for (idx, line) in lines.iter().enumerate() {
-            let trimmed_start = line.trim_start();
-            let is_fence_line = update_fence_state(trimmed_start, &mut in_fence);
-            let mut is_heading_line = false;
-            if in_fence.is_none() && !is_fence_line {
-                if let Some((_lvl, htxt)) = parse_heading_line_text(trimmed_start) {
-                    let (clean_h, _) = markdown::strip_trailing_block_id(htxt);
-                    let heading_clean = clean_h.trim();
-                    if !heading_clean.is_empty() {
-                        current_heading = Some(heading_clean.to_string());
-                        is_heading_line = true;
-                    }
+    let raw_hits: Vec<(usize, VaultSearchHit)> = if pages.len() >= 512 {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 12)
+            .min(pages.len());
+        let chunk_size = pages.len().div_ceil(num_threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pages
+                .chunks(chunk_size)
+                .zip(cached_notes.chunks(chunk_size))
+                .enumerate()
+                .map(|(chunk_idx, (page_chunk, cached_chunk))| {
+                    let start = chunk_idx * chunk_size;
+                    scope.spawn(move || {
+                        let mut links_buf = String::new();
+                        let mut hits = Vec::new();
+                        for (local_i, (page, cached_opt)) in
+                            page_chunk.iter().zip(cached_chunk.iter()).enumerate()
+                        {
+                            if let Some(hit) = score_search_candidate(
+                                scan_ctx,
+                                start + local_i,
+                                page,
+                                cached_opt.as_ref(),
+                                &mut links_buf,
+                            ) {
+                                hits.push(hit);
+                            }
+                        }
+                        hits
+                    })
+                })
+                .collect();
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(chunk_hits) = h.join() {
+                    merged.extend(chunk_hits);
                 }
             }
-
-            let lower = line.to_ascii_lowercase();
-            let mut line_hits = 0u32;
-            for term in &terms {
-                if lower.contains(term) {
-                    line_hits += 1;
-                }
-            }
-            if line_hits > 0 {
-                let pts = line_hits * if is_heading_line { 5 } else { 2 };
-                score += pts;
-                if pts > best_line_score {
-                    best_line_score = pts;
-                    best_heading = current_heading.clone();
-                    let (_, bid) = markdown::strip_trailing_block_id(line);
-                    best_block_id = bid;
-                }
-                matched_indices.insert(idx);
-                if idx + 1 < lines.len() && !lines[idx + 1].trim().is_empty() {
-                    matched_indices.insert(idx + 1);
-                }
+            merged
+        })
+    } else {
+        let mut raw = Vec::new();
+        let mut links_buf = String::new();
+        for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
+            if let Some(hit) =
+                score_search_candidate(scan_ctx, src_idx, page, cached_opt.as_ref(), &mut links_buf)
+            {
+                raw.push(hit);
             }
         }
-
-        if score == 0 {
-            continue;
-        }
-
-        let mut sorted_idxs: Vec<usize> = matched_indices.into_iter().collect();
-        sorted_idxs.sort_unstable();
-        let mut excerpt_lines = Vec::new();
-        let mut total_len = 0usize;
-        for idx in sorted_idxs {
-            let line = lines[idx].trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            if total_len + line.len() > 1100 {
-                break;
-            }
-            total_len += line.len() + 1;
-            excerpt_lines.push(line);
-        }
-
-        let excerpt = if excerpt_lines.is_empty() {
-            truncate_chars(content.trim(), 400)
-        } else {
-            truncate_chars(&excerpt_lines.join("\n"), 1200)
-        };
-
-        let target_ref = if let Some(ref bid) = best_block_id {
-            Some(format!("{}#^{bid}", page.link_target))
-        } else if let Some(ref heading) = best_heading {
-            Some(format!("{}#{heading}", page.link_target))
-        } else {
-            Some(page.link_target.clone())
-        };
-
-        raw_hits.push((
-            src_idx,
-            VaultSearchHit {
-                rel_path: page.rel_path.clone(),
-                title: page.title.clone(),
-                score,
-                excerpt,
-                pagerank: 0.0,
-                est_tokens: cached.est_tokens,
-                target_ref,
-            },
-        ));
-    }
+        raw
+    };
 
     if raw_hits.is_empty() {
         return Ok(Vec::new());
     }
 
-    let ranks = compute_weighted_authority(pages.len(), &pr_edges, center_idx);
+    let computed_ranks;
+    let ranks: &[f64] = if center_idx.is_some() {
+        computed_ranks = compute_weighted_authority(pages.len(), &derived.note_edges, center_idx);
+        &computed_ranks
+    } else {
+        &derived.global_pagerank
+    };
+
     let n_f64 = pages.len() as f64;
     let mut hits: Vec<VaultSearchHit> = raw_hits
         .into_iter()
@@ -2574,9 +3660,7 @@ fn is_external_or_asset_target(target: &str) -> bool {
     {
         return true;
     }
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    AssetKind::from_path(Path::new(&lower)).is_some()
 }
 
 /// Builds the full note/wikilink graph across all `.md` files in the vault.
@@ -2660,52 +3744,102 @@ fn detect_vault_skill_slug(rel_path: &str, raw_md: &str) -> Option<String> {
 pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let pages = list_pages(&canon_root)?;
-    let index = PageIndex::new(&pages);
-    let mut nodes: Vec<GraphNode> = Vec::with_capacity(pages.len());
-    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let (graph, _) = build_vault_graph_arc_with_gen(&canon_root)?;
+    Ok((*graph).clone())
+}
 
-    for page in &pages {
-        let idx = nodes.len();
-        index_by_id.insert(page.rel_path.clone(), idx);
+/// Returns the vault graph only when `known_generation` differs from the current cached cache generation.
+pub fn build_vault_graph_if_changed(
+    root: &Path,
+    known_generation: Option<u64>,
+) -> Result<VersionedVaultGraph, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+
+    if let Some(known_gen) = known_generation {
+        if let Ok(map) = vault_cache_map().lock() {
+            if let Some(cache) = map.get(&canon_root) {
+                if cache.generation == known_gen
+                    && cache.watcher_active
+                    && cache.pages_valid
+                    && cache.dirty_entries.is_empty()
+                    && cache
+                        .derived
+                        .as_ref()
+                        .and_then(|d| d.full_graph.as_ref())
+                        .is_some()
+                {
+                    return Ok(VersionedVaultGraph {
+                        generation: known_gen,
+                        unchanged: true,
+                        nodes: None,
+                        edges: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let (graph, gen_now) = build_vault_graph_arc_with_gen(&canon_root)?;
+    if known_generation == Some(gen_now) {
+        return Ok(VersionedVaultGraph {
+            generation: gen_now,
+            unchanged: true,
+            nodes: None,
+            edges: None,
+        });
+    }
+
+    Ok(VersionedVaultGraph {
+        generation: gen_now,
+        unchanged: false,
+        nodes: Some(graph.nodes.clone()),
+        edges: Some(graph.edges.clone()),
+    })
+}
+
+fn build_vault_graph_arc_with_gen(canon_root: &Path) -> Result<(Arc<VaultGraph>, u64), String> {
+    let (derived, cached_notes, gen_at_start) = ensure_vault_state(canon_root, false)?;
+    if let Some(ref cached_graph) = derived.full_graph {
+        return Ok((Arc::clone(cached_graph), gen_at_start));
+    }
+
+    let pages = &derived.pages;
+    let mut nodes: Vec<GraphNode> = Vec::with_capacity(pages.len());
+    let mut ghost_index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for (idx, page) in pages.iter().enumerate() {
+        let cached = cached_notes[idx].as_ref();
+        let (kind, skill_slug, label, folder) = note_node_kind_and_label(page, cached);
         nodes.push(GraphNode {
             id: page.rel_path.clone(),
             rel_path: Some(page.rel_path.clone()),
-            label: page.title.clone(),
-            kind: "note".to_string(),
-            skill_slug: None,
-            folder: page.folder.clone(),
+            label,
+            kind,
+            skill_slug,
+            folder,
             exists: true,
             degree: 0,
             in_degree: 0,
             out_degree: 0,
-            est_tokens: 0,
+            est_tokens: cached.map(|c| c.est_tokens).unwrap_or(0),
             pagerank: 0.0,
         });
     }
 
-    let cached_notes = collect_cached_notes(&canon_root, &pages, false);
     let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut edge_index: HashMap<(String, String), usize> = HashMap::new();
+    let mut edge_index: HashMap<(usize, usize), usize> = HashMap::new();
 
-    for (page, cached_opt) in pages.iter().zip(cached_notes.iter()) {
+    for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
         let Some(cached) = cached_opt else {
             continue;
         };
-        if let Some(&src_idx) = index_by_id.get(&page.rel_path) {
-            nodes[src_idx].est_tokens = cached.est_tokens;
-            if let Some(ref slug) = cached.skill_slug {
-                nodes[src_idx].kind = "skill".to_string();
-                nodes[src_idx].label = format!("@{slug}");
-                nodes[src_idx].skill_slug = Some(slug.clone());
-                nodes[src_idx].folder = "skills".to_string();
-            }
-        }
 
         for base_target in &cached.raw_links {
-            let resolved = index.resolve(Some(&page.rel_path), base_target);
-            let target_id = if let Some(target_rel) = resolved {
-                target_rel
+            let (dst_idx, target_id) = if let Some(resolved_idx) =
+                derived.resolve_idx(Some(&page.rel_path), base_target)
+            {
+                (resolved_idx, pages[resolved_idx].rel_path.clone())
             } else {
                 let clean_label = base_target
                     .trim_matches('/')
@@ -2716,9 +3850,11 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
                     continue;
                 }
                 let ghost_id = format!("unresolved:{}", clean_label.to_ascii_lowercase());
-                if !index_by_id.contains_key(&ghost_id) {
-                    let idx = nodes.len();
-                    index_by_id.insert(ghost_id.clone(), idx);
+                let g_idx = if let Some(&existing_idx) = ghost_index_by_id.get(&ghost_id) {
+                    existing_idx
+                } else {
+                    let next_idx = nodes.len();
+                    ghost_index_by_id.insert(ghost_id.clone(), next_idx);
                     nodes.push(GraphNode {
                         id: ghost_id.clone(),
                         rel_path: None,
@@ -2733,27 +3869,23 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
                         est_tokens: 0,
                         pagerank: 0.0,
                     });
-                }
-                ghost_id
+                    next_idx
+                };
+                (g_idx, ghost_id)
             };
 
-            if target_id == page.rel_path {
+            if dst_idx == src_idx {
                 continue;
             }
-            let edge_key = (page.rel_path.clone(), target_id.clone());
-            if let Some(&idx) = edge_index.get(&edge_key) {
-                edges[idx].weight += 1;
+            if let Some(&edge_idx) = edge_index.get(&(src_idx, dst_idx)) {
+                edges[edge_idx].weight += 1;
             } else {
                 let next_idx = edges.len();
-                edge_index.insert(edge_key, next_idx);
-                if let Some(&src_idx) = index_by_id.get(&page.rel_path) {
-                    nodes[src_idx].out_degree += 1;
-                    nodes[src_idx].degree += 1;
-                }
-                if let Some(&dst_idx) = index_by_id.get(&target_id) {
-                    nodes[dst_idx].in_degree += 1;
-                    nodes[dst_idx].degree += 1;
-                }
+                edge_index.insert((src_idx, dst_idx), next_idx);
+                nodes[src_idx].out_degree += 1;
+                nodes[src_idx].degree += 1;
+                nodes[dst_idx].in_degree += 1;
+                nodes[dst_idx].degree += 1;
                 edges.push(GraphEdge {
                     source: page.rel_path.clone(),
                     target: target_id,
@@ -2763,20 +3895,27 @@ pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
         }
     }
 
-    let pr_edges: Vec<(usize, usize, usize)> = edges
-        .iter()
-        .filter_map(|e| {
-            let &src = index_by_id.get(&e.source)?;
-            let &dst = index_by_id.get(&e.target)?;
-            Some((src, dst, e.weight))
-        })
-        .collect();
+    let mut pr_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(edges.len());
+    for ((src, dst), &e_idx) in &edge_index {
+        pr_edges.push((*src, *dst, edges[e_idx].weight));
+    }
     let ranks = compute_weighted_pagerank(nodes.len(), &pr_edges);
     for (node, rank) in nodes.iter_mut().zip(ranks) {
         node.pagerank = rank;
     }
 
-    Ok(VaultGraph { nodes, edges })
+    let arc_graph = Arc::new(VaultGraph { nodes, edges });
+    if let Ok(mut map) = vault_cache_map().lock() {
+        if let Some(cache) = map.get_mut(canon_root) {
+            if cache.generation == gen_at_start {
+                let mut updated = (*derived).clone();
+                updated.full_graph = Some(Arc::clone(&arc_graph));
+                cache.derived = Some(Arc::new(updated));
+            }
+        }
+    }
+
+    Ok((arc_graph, gen_at_start))
 }
 
 /// Caps a full [`VaultGraph`] to the top `max_nodes` hubs by centrality and degree.
@@ -2981,7 +4120,7 @@ fn extract_link_anchors_between(
     source_page: &PageEntry,
     target_rel: &str,
     source_text: &str,
-    index: &PageIndex<'_>,
+    derived: &DerivedVaultIndex,
     max_anchors: usize,
 ) -> Vec<LinkAnchorRef> {
     let mut anchors = Vec::new();
@@ -3010,11 +4149,7 @@ fn extract_link_anchors_between(
             if base_target.is_empty() || is_external_or_asset_target(base_target) {
                 continue;
             }
-            if index
-                .resolve(Some(&source_page.rel_path), base_target)
-                .as_deref()
-                == Some(target_rel)
-            {
+            if derived.resolve(Some(&source_page.rel_path), base_target) == Some(target_rel) {
                 matched_line = true;
                 break;
             }
@@ -3066,49 +4201,41 @@ pub fn build_graph_neighborhood(
 
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let pages = list_pages(&canon_root)?;
-    if pages.is_empty() {
-        return Ok(None);
-    }
-
-    let index = PageIndex::new(&pages);
-    let mut index_by_rel: HashMap<&str, usize> = HashMap::with_capacity(pages.len());
-    for (idx, p) in pages.iter().enumerate() {
-        index_by_rel.insert(p.rel_path.as_str(), idx);
-    }
-
     let trimmed = center_raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let center_rel = if let Ok(norm) = normalize_rel_path(trimmed) {
+
+    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, false)?;
+    let pages = &derived.pages;
+    if pages.is_empty() {
+        return Ok(None);
+    }
+
+    let center_idx = if let Ok(norm) = normalize_rel_path(trimmed) {
         if norm.split('/').any(is_ignored_name) {
             return Err(format!("Access denied for protected path: {center_raw}"));
         }
-        pages
-            .iter()
-            .find(|p| p.rel_path.eq_ignore_ascii_case(&norm))
-            .map(|p| p.rel_path.clone())
-            .or_else(|| index.resolve(None, trimmed))
+        derived
+            .index_by_rel_lower
+            .get(&norm.to_ascii_lowercase())
+            .copied()
+            .or_else(|| derived.resolve_idx(None, trimmed))
     } else {
         let _ = normalize_rel_path(trimmed)?;
         None
     };
 
-    let Some(center_rel) = center_rel else {
-        return Ok(None);
-    };
-    let Some(&center_idx) = index_by_rel.get(center_rel.as_str()) else {
+    let Some(center_idx) = center_idx else {
         return Ok(None);
     };
 
-    let cached_notes = collect_cached_notes(&canon_root, &pages, false);
-    let pr_edges = collect_note_weighted_edges(&pages, &cached_notes, &index, &index_by_rel);
-    let authorities = compute_weighted_authority(pages.len(), &pr_edges, Some(center_idx));
+    let pr_edges = &derived.note_edges;
+    let authorities = compute_weighted_authority(pages.len(), pr_edges, Some(center_idx));
 
     let mut out_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pages.len()];
     let mut in_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pages.len()];
-    for &(src, dst, w) in &pr_edges {
+    for &(src, dst, w) in pr_edges {
         out_adj[src].push((dst, w));
         in_adj[dst].push((src, w));
     }
@@ -3279,7 +4406,7 @@ pub fn build_graph_neighborhood(
                     &pages[cand.bridge_idx],
                     &page.rel_path,
                     &src_txt,
-                    &index,
+                    &derived,
                     3,
                 ));
             }
@@ -3291,7 +4418,7 @@ pub fn build_graph_neighborhood(
                     page,
                     &pages[cand.bridge_idx].rel_path,
                     &src_txt,
-                    &index,
+                    &derived,
                     remaining,
                 ));
             }
@@ -3442,17 +4569,31 @@ mod tests {
 
         let saved_root = save_pasted_image(&root, Some("hero.md"), &input_url).unwrap();
         assert!(
-            saved_root.markdown_src.starts_with("assets/pasted-")
+            saved_root
+                .markdown_src
+                .starts_with("_assets/images/pasted-")
                 && saved_root.markdown_src.ends_with(".png")
         );
         assert_eq!(
             read_image_data_url(&root, Some("hero.md"), &saved_root.markdown_src).unwrap(),
             input_url
         );
+        // Bare filename resolution works via AssetIndex across _assets/images/
+        let bare_name = Path::new(&saved_root.markdown_src)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            read_image_data_url(&root, Some("notes/sub.md"), bare_name).unwrap(),
+            input_url
+        );
 
         let saved_sub = save_pasted_image(&root, Some("notes/sub.md"), &input_url).unwrap();
         assert!(
-            saved_sub.markdown_src.starts_with("../assets/pasted-")
+            saved_sub
+                .markdown_src
+                .starts_with("../_assets/images/pasted-")
                 && saved_sub.markdown_src.ends_with(".png")
         );
         assert_eq!(
@@ -3463,17 +4604,22 @@ mod tests {
         // Traversal outside vault must fail
         assert!(read_image_data_url(&root, Some("notes/sub.md"), "../../secret.png").is_err());
 
-        // Populated assets/ folder appears in sidebar tree with its image files (but not as .md pages)
+        // Populated _assets/images/ folder appears in sidebar tree with its image files (but not as .md pages)
         let tree = build_tree(&root).unwrap();
         let assets_dir = tree
             .iter()
-            .find(|n| n.is_dir && n.name.eq_ignore_ascii_case("assets"))
-            .expect("populated assets/ should appear in sidebar tree");
-        assert_eq!(assets_dir.children.len(), 2);
+            .find(|n| n.is_dir && n.name.eq_ignore_ascii_case("_assets"))
+            .expect("populated _assets/ should appear in sidebar tree");
+        let images_dir = assets_dir
+            .children
+            .iter()
+            .find(|n| n.is_dir && n.name.eq_ignore_ascii_case("images"))
+            .expect("populated _assets/images/ should appear in sidebar tree");
+        assert_eq!(images_dir.children.len(), 2);
         assert!(list_pages(&root)
             .unwrap()
             .iter()
-            .all(|p| !p.rel_path.starts_with("assets/")));
+            .all(|p| !p.rel_path.starts_with("_assets/")));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3976,19 +5122,23 @@ mod tests {
         assert!(!trash_unused_asset(&root, Some("hero.md"), &saved_shared.markdown_src).unwrap());
         assert!(root.join(&saved_shared.markdown_src).is_file());
 
-        // Unreferenced asset moves into .skillweaver/.trash/ and vanishes from tree
+        // Unreferenced asset moves into .skillweaver/.trash/_assets/images/ and vanishes from tree
         assert!(trash_unused_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
         assert!(!root.join(&saved_unused.markdown_src).exists());
-        let trash_sub = saved_unused.markdown_src.strip_prefix("assets/").unwrap();
+        let trash_rel = &saved_unused.markdown_src;
         assert!(root
             .join(".skillweaver")
             .join(".trash")
-            .join(trash_sub)
+            .join(trash_rel)
             .is_file());
         let tree_after_trash = build_tree(&root).unwrap();
         let assets_after_trash = tree_after_trash
             .iter()
-            .find(|n| n.name == "assets")
+            .find(|n| n.name == "_assets")
+            .unwrap()
+            .children
+            .iter()
+            .find(|n| n.name == "images")
             .unwrap();
         assert_eq!(assets_after_trash.children.len(), 1);
         assert_eq!(
@@ -3996,18 +5146,22 @@ mod tests {
             saved_shared.markdown_src
         );
 
-        // Undo restores the trashed asset back into assets/ and tree
+        // Undo restores the trashed asset back into _assets/images/ and tree
         assert!(restore_trashed_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
         assert!(root.join(&saved_unused.markdown_src).is_file());
         assert!(!root
             .join(".skillweaver")
             .join(".trash")
-            .join(trash_sub)
+            .join(trash_rel)
             .exists());
         let tree_after_restore = build_tree(&root).unwrap();
         let assets_after_restore = tree_after_restore
             .iter()
-            .find(|n| n.name == "assets")
+            .find(|n| n.name == "_assets")
+            .unwrap()
+            .children
+            .iter()
+            .find(|n| n.name == "images")
             .unwrap();
         assert_eq!(assets_after_restore.children.len(), 2);
 
@@ -4480,6 +5634,182 @@ Points to [[hop2_target]]. ^h2ref
             .iter()
             .all(|e| capped.nodes.iter().any(|n| n.id == e.source)
                 && capped.nodes.iter().any(|n| n.id == e.target)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_index_serves_backlinks_and_tracks_external_and_watcher_updates() {
+        let root = temp_vault("persistent_backlinks");
+        create_note(&root, "hub").unwrap();
+        create_note(&root, "source_a").unwrap();
+        create_note(&root, "source_b").unwrap();
+        write_note(&root, "hub.md", "# Hub\nMain destination.\n").unwrap();
+        write_note(&root, "source_a.md", "Mentions [[hub]] in alpha.\n").unwrap();
+        write_note(&root, "source_b.md", "No links yet.\n").unwrap();
+
+        let bl1 = find_backlinks(&root, "hub.md").unwrap();
+        assert_eq!(bl1.len(), 1);
+        assert_eq!(bl1[0].source_rel_path, "source_a.md");
+
+        // Warm call from persistent derived index
+        let bl2 = find_backlinks(&root, "hub.md").unwrap();
+        assert_eq!(bl2.len(), 1);
+
+        // External fs::write without watcher active must still invalidate via mtime check
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("source_b.md"), "Added [[hub]] externally.\n").unwrap();
+        let bl3 = find_backlinks(&root, "hub.md").unwrap();
+        assert_eq!(bl3.len(), 2);
+
+        // When watcher mode is active, notify_vault_fs_changes updates index and resolve_link/graph
+        let _ = snapshot_vault_with_known(&root, None).unwrap();
+        set_vault_watcher_active(&root, true);
+        let _ = build_vault_graph(&root).unwrap();
+        assert_eq!(
+            resolve_link(&root, None, "hub").unwrap().as_deref(),
+            Some("hub.md")
+        );
+
+        fs::write(root.join("source_a.md"), "Removed the link.\n").unwrap();
+        notify_vault_fs_changes(&root, false, &["source_a.md".to_string()]);
+        let bl4 = find_backlinks(&root, "hub.md").unwrap();
+        assert_eq!(bl4.len(), 1);
+        assert_eq!(bl4[0].source_rel_path, "source_b.md");
+
+        let g4 = build_vault_graph(&root).unwrap();
+        assert_eq!(g4.edges.len(), 1);
+
+        set_vault_watcher_active(&root, false);
+        invalidate_vault_cache(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classified_assets_config_override_and_legacy_assets_fallback_work() {
+        let root = temp_vault("assets_cfg_legacy");
+        create_note(&root, "hero").unwrap();
+
+        // Invalid dotfolder config falls back safely to _assets
+        fs::create_dir_all(root.join(".skillweaver")).unwrap();
+        fs::write(
+            root.join(".skillweaver/config.yml"),
+            "assets_dir: .assets\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_vault_assets_dir(&root), "_assets");
+        assert_eq!(
+            classify_asset_rel_path(&root, "demo.png").unwrap(),
+            "_assets/images/demo.png"
+        );
+        assert_eq!(
+            classify_asset_rel_path(&root, "clip.mp3").unwrap(),
+            "_assets/audio/clip.mp3"
+        );
+        assert_eq!(
+            classify_asset_rel_path(&root, "walkthrough.mp4").unwrap(),
+            "_assets/video/walkthrough.mp4"
+        );
+        assert_eq!(
+            classify_asset_rel_path(&root, "spec.pdf").unwrap(),
+            "_assets/files/spec.pdf"
+        );
+
+        // Valid per-vault override in config.yml
+        fs::write(
+            root.join(".skillweaver/config.yml"),
+            "assets_dir: \"attachments\"\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_vault_assets_dir(&root), "attachments");
+        let png_bytes = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 4, 3, 2, 1];
+        let input_url = format!(
+            "data:image/png;base64,{}",
+            crate::base64::encode(&png_bytes)
+        );
+        let saved = save_pasted_image(&root, Some("hero.md"), &input_url).unwrap();
+        assert!(saved.markdown_src.starts_with("attachments/images/pasted-"));
+
+        // Legacy flat assets/ file still resolves and can be trashed/restored
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/legacy-diagram.png"), &png_bytes).unwrap();
+        invalidate_asset_index(&root);
+        assert_eq!(
+            read_image_data_url(&root, Some("hero.md"), "legacy-diagram.png").unwrap(),
+            input_url
+        );
+        assert!(trash_unused_asset(&root, Some("hero.md"), "assets/legacy-diagram.png").unwrap());
+        assert!(root
+            .join(".skillweaver/.trash/assets/legacy-diagram.png")
+            .is_file());
+        assert!(
+            restore_trashed_asset(&root, Some("hero.md"), "assets/legacy-diagram.png").unwrap()
+        );
+        assert!(root.join("assets/legacy-diagram.png").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn versioned_vault_graph_skips_unchanged_generation_and_updates_after_edit() {
+        let root = temp_vault("versioned_graph");
+        create_note(&root, "alpha").unwrap();
+        create_note(&root, "beta").unwrap();
+        write_note(&root, "alpha.md", "Links [[beta]].\n").unwrap();
+        write_note(&root, "beta.md", "# Beta\n").unwrap();
+
+        let _ = snapshot_vault_with_known(&root, None).unwrap();
+        set_vault_watcher_active(&root, true);
+
+        let first = build_vault_graph_if_changed(&root, None).unwrap();
+        assert!(!first.unchanged);
+        assert_eq!(first.nodes.as_ref().unwrap().len(), 2);
+        assert_eq!(first.edges.as_ref().unwrap().len(), 1);
+
+        let second = build_vault_graph_if_changed(&root, Some(first.generation)).unwrap();
+        assert!(second.unchanged);
+        assert!(second.nodes.is_none());
+        assert!(second.edges.is_none());
+
+        write_note(&root, "beta.md", "Back to [[alpha]].\n").unwrap();
+        let third = build_vault_graph_if_changed(&root, Some(first.generation)).unwrap();
+        assert!(!third.unchanged);
+        assert_ne!(third.generation, first.generation);
+        assert_eq!(third.edges.as_ref().unwrap().len(), 2);
+
+        set_vault_watcher_active(&root, false);
+        invalidate_vault_cache(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unicode_emoji_filenames_and_wikilinks_never_panic_on_byte_boundaries() {
+        assert!(!is_under_dir_prefix("🗂️ Plugins.md", "assets"));
+        assert!(!is_under_dir_prefix("🗂️ Plugins.md", "_assets"));
+        assert!(is_under_dir_prefix("_assets/🗂️ Diagram.png", "_assets"));
+        assert_eq!(strip_md_ext("📌"), "📌");
+        assert_eq!(strip_md_ext("🗂️ Plugins.md"), "🗂️ Plugins");
+        assert_eq!(ensure_md_ext("Notes 🗂️"), "Notes 🗂️.md");
+
+        let root = temp_vault("emoji_utf8");
+        fs::create_dir_all(root.join("🗂️ Folder")).unwrap();
+        fs::write(root.join("🗂️ Plugins.md"), "# Plugins\nSee [[📌]].\n").unwrap();
+        fs::write(root.join("📌.md"), "# Pin\nSee [[🗂️ Plugins]].\n").unwrap();
+        fs::write(
+            root.join("🗂️ Folder/Notes 🗂️.md"),
+            "# Folder Note\nLinks [[🗂️ Plugins]] and [[📌]].\n",
+        )
+        .unwrap();
+
+        let tree = build_tree(&root).unwrap();
+        assert!(!tree.is_empty());
+
+        let scan = snapshot_vault_with_known(&root, None).unwrap();
+        assert_eq!(scan.snapshot.pages.len(), 3);
+
+        let graph = build_vault_graph(&root).unwrap();
+        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(graph.edges.len(), 4);
 
         let _ = fs::remove_dir_all(&root);
     }
