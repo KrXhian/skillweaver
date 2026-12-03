@@ -771,11 +771,13 @@ const graphView = new GraphView(
   {
     viewEl: document.getElementById("graph-view"),
     canvasWrapEl: document.querySelector("#graph-view .graph-canvas-wrap"),
+    glCanvasEl: document.getElementById("graph-gl-canvas"),
     canvasEl: document.getElementById("graph-canvas"),
     filterInputEl: document.getElementById("graph-filter"),
     localToggleBtn: document.getElementById("graph-local-toggle"),
     clusterToggleBtn: document.getElementById("graph-cluster-toggle"),
     orphansToggleBtn: document.getElementById("graph-orphans-toggle"),
+    ghostsToggleBtn: document.getElementById("graph-ghosts-toggle"),
     arrowsToggleBtn: document.getElementById("graph-arrows-toggle"),
     skillsToggleBtn: document.getElementById("graph-skills-toggle"),
     refreshBtn: document.getElementById("graph-refresh"),
@@ -2607,9 +2609,79 @@ window.addEventListener("beforeunload", () => {
 });
 
 /* Bootstrap */
+const indexProgressPill = document.getElementById("index-progress-pill");
+const indexProgressTitle = document.getElementById("index-progress-title");
+const indexProgressDetail = document.getElementById("index-progress-detail");
+const indexProgressBar = document.getElementById("index-progress-bar");
+let indexShowTimer = null;
+let indexHideTimer = null;
+
+function handleIndexProgress(payload) {
+  if (!indexProgressPill || !payload) return;
+  const phase = String(payload.phase || "");
+  if (phase === "ready") {
+    if (indexShowTimer) {
+      clearTimeout(indexShowTimer);
+      indexShowTimer = null;
+    }
+    if (!indexProgressPill.hidden) {
+      if (indexProgressBar) indexProgressBar.style.width = "100%";
+      if (indexProgressTitle) indexProgressTitle.textContent = "Vault indexed";
+      if (indexProgressDetail) indexProgressDetail.textContent = "";
+      if (indexHideTimer) clearTimeout(indexHideTimer);
+      indexHideTimer = setTimeout(() => {
+        indexProgressPill.hidden = true;
+      }, 350);
+    }
+    return;
+  }
+
+  if (indexHideTimer) {
+    clearTimeout(indexHideTimer);
+    indexHideTimer = null;
+  }
+
+  const updateDom = () => {
+    const done = Number(payload.done) || 0;
+    const total = Math.max(1, Number(payload.total) || 1);
+    let pct = Math.min(98, Math.max(6, Math.round((done / total) * 100)));
+    if (phase === "scanning") pct = 8;
+    else if (phase === "graph") pct = 95;
+
+    if (indexProgressTitle) {
+      indexProgressTitle.textContent =
+        phase === "graph"
+          ? "Clustering graph..."
+          : phase === "scanning"
+            ? "Scanning vault..."
+            : "Indexing vault...";
+    }
+    if (indexProgressDetail) {
+      indexProgressDetail.textContent = payload.detail || "";
+    }
+    if (indexProgressBar) {
+      indexProgressBar.style.width = `${pct}%`;
+    }
+    indexProgressPill.hidden = false;
+  };
+
+  if (!indexProgressPill.hidden) {
+    updateDom();
+  } else if (!indexShowTimer) {
+    indexShowTimer = setTimeout(() => {
+      indexShowTimer = null;
+      updateDom();
+    }, 180);
+  }
+}
+
 async function init() {
   tauriListen("vault:fs-changed", (event) => {
     enqueueFsChangedEvent(event?.payload);
+  });
+
+  tauriListen("vault:index-progress", (event) => {
+    handleIndexProgress(event?.payload);
   });
 
   tauriListen("terminal-prompt", () => {

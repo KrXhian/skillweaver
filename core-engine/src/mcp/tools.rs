@@ -1,0 +1,576 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::McpOptions;
+use crate::vault;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+
+fn tool_ok_text(text: &str) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+            }
+        ],
+        "isError": false,
+    })
+}
+
+fn tool_ok_json(val: &Value) -> Value {
+    let text = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+    tool_ok_text(&text)
+}
+
+fn tool_err_text(err: &str) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": err,
+            }
+        ],
+        "isError": true,
+    })
+}
+
+/// Validates that an MCP relative path avoids dot-entries, build folders, and non-Markdown files.
+fn validate_mcp_rel_path(rel: &str, require_md_or_title: bool) -> Result<String, String> {
+    let norm = vault::normalize_rel_path(rel)?;
+    for seg in norm.split('/') {
+        if seg.starts_with('.')
+            || seg.eq_ignore_ascii_case("node_modules")
+            || seg.eq_ignore_ascii_case("target")
+        {
+            return Err(format!("Access denied for protected path: {rel}"));
+        }
+    }
+    if require_md_or_title {
+        if let Some(ext) = Path::new(&norm).extension().and_then(|e| e.to_str()) {
+            if !ext.eq_ignore_ascii_case("md") {
+                return Err(format!("Only Markdown (.md) notes can be accessed: {rel}"));
+            }
+        }
+    }
+    Ok(norm)
+}
+
+/// Verifies lexical path rules, rejects symlinks/junctions along every segment,
+/// and re-validates the resolved canonical relative path inside `vault_root`.
+fn verify_mcp_canonical_path(vault_root: &Path, rel: &str, require_md: bool) -> Result<(), String> {
+    let norm = validate_mcp_rel_path(rel, require_md)?;
+    let canon_root = fs::canonicalize(vault_root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", vault_root.display()))?;
+
+    let mut probe = canon_root;
+    for seg in norm.split('/') {
+        probe.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&probe) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Access denied for symbolic link or junction: {rel}"
+                ));
+            }
+        }
+    }
+
+    let canon_rel = vault::canonical_rel_path(vault_root, &norm)?;
+    validate_mcp_rel_path(&canon_rel, require_md)?;
+    if require_md {
+        let target_path = vault::resolve_vault_path(vault_root, &canon_rel)?;
+        if target_path.is_file() && !canon_rel.to_ascii_lowercase().ends_with(".md") {
+            return Err(format!("Only Markdown (.md) notes can be accessed: {rel}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_folder_arg(vault_root: &Path, folder: &str) -> Result<Option<String>, String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return Ok(None);
+    }
+    verify_mcp_canonical_path(vault_root, trimmed, false)?;
+    vault::normalize_folder_filter(trimmed)
+}
+
+fn validate_mcp_note_ref_arg(vault_root: &Path, raw_ref: &str) -> Result<String, String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return Err("Missing required non-empty note reference".to_string());
+    }
+    verify_mcp_canonical_path(vault_root, trimmed, true)?;
+    Ok(trimmed.to_string())
+}
+
+fn tool_list_notes(vault_root: &Path, args: &Value) -> Value {
+    let folder = match args.get("folder").and_then(Value::as_str) {
+        Some(raw) => match validate_mcp_folder_arg(vault_root, raw) {
+            Ok(opt) => opt,
+            Err(e) => return tool_err_text(&e),
+        },
+        None => None,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 500) as usize)
+        .unwrap_or(100);
+    let cursor = args.get("cursor").and_then(Value::as_str);
+    match vault::list_notes_paginated(vault_root, folder.as_deref(), limit, cursor) {
+        Ok(page) => tool_ok_json(&json!(page)),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_read_note(vault_root: &Path, args: &Value) -> Value {
+    let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: rel_path");
+    };
+    let include_backlinks = args
+        .get("include_backlinks")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let norm = match validate_mcp_rel_path(rel, true) {
+        Ok(n) => n,
+        Err(e) => return tool_err_text(&e),
+    };
+
+    let (resolved_rel, raw_md) = if norm.to_ascii_lowercase().ends_with(".md") {
+        if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+            return tool_err_text(&e);
+        }
+        match vault::read_note(vault_root, &norm) {
+            Ok(content) => (norm, content),
+            Err(err) if err.is_not_found() => {
+                let found = match vault::resolve_link(vault_root, None, &norm) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => return tool_err_text(&format!("Note not found: {rel}")),
+                    Err(e) => return tool_err_text(&e),
+                };
+                if let Err(e) = verify_mcp_canonical_path(vault_root, &found, true) {
+                    return tool_err_text(&e);
+                }
+                match vault::read_note(vault_root, &found) {
+                    Ok(content) => (found, content),
+                    Err(e) => return tool_err_text(&e.to_string()),
+                }
+            }
+            Err(err) => return tool_err_text(&err.to_string()),
+        }
+    } else {
+        if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+            return tool_err_text(&e);
+        }
+        let found = match vault::resolve_link(vault_root, None, &norm) {
+            Ok(Some(found)) => found,
+            Ok(None) => return tool_err_text(&format!("Note not found: {rel}")),
+            Err(e) => return tool_err_text(&e),
+        };
+        if let Err(e) = verify_mcp_canonical_path(vault_root, &found, true) {
+            return tool_err_text(&e);
+        }
+        match vault::read_note(vault_root, &found) {
+            Ok(content) => (found, content),
+            Err(e) => return tool_err_text(&e.to_string()),
+        }
+    };
+
+    let backlinks = if include_backlinks {
+        vault::find_backlinks(vault_root, &resolved_rel).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let content_hash = vault::content_hash(&raw_md);
+    let est_tokens = (raw_md.chars().count() / 4).max(usize::from(!raw_md.trim().is_empty()));
+    tool_ok_json(&json!({
+        "rel_path": resolved_rel,
+        "content": raw_md,
+        "content_hash": content_hash,
+        "est_tokens": est_tokens,
+        "backlinks": backlinks,
+    }))
+}
+
+fn tool_get_note_outline(vault_root: &Path, args: &Value) -> Value {
+    let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: rel_path");
+    };
+    let safe_ref = match validate_mcp_note_ref_arg(vault_root, rel) {
+        Ok(r) => r,
+        Err(e) => return tool_err_text(&e),
+    };
+    match vault::get_note_outline(vault_root, &safe_ref) {
+        Ok(Some(outline)) => {
+            if let Err(e) = verify_mcp_canonical_path(vault_root, &outline.rel_path, true) {
+                return tool_err_text(&e);
+            }
+            tool_ok_json(&json!(outline))
+        }
+        Ok(None) => tool_err_text(&format!("Note not found: {rel}")),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_search_vault(vault_root: &Path, args: &Value) -> Value {
+    let Some(query) = args.get("query").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: query");
+    };
+    let max_files = args
+        .get("max_files")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 20) as usize)
+        .unwrap_or(8);
+    let folder = match args.get("folder").and_then(Value::as_str) {
+        Some(raw) => match validate_mcp_folder_arg(vault_root, raw) {
+            Ok(opt) => opt,
+            Err(e) => return tool_err_text(&e),
+        },
+        None => None,
+    };
+    let center = match args.get("center").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match validate_mcp_note_ref_arg(vault_root, raw) {
+            Ok(c) => Some(c),
+            Err(e) => return tool_err_text(&e),
+        },
+        _ => None,
+    };
+    match vault::search_vault_with_options(
+        vault_root,
+        query,
+        vault::SearchVaultOptions {
+            exclude_rel: None,
+            folder: folder.as_deref(),
+            center: center.as_deref(),
+            max_files,
+        },
+    ) {
+        Ok(hits) => tool_ok_json(&json!({ "hits": hits })),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_resolve_block(vault_root: &Path, args: &Value) -> Value {
+    let Some(target_ref) = args.get("target_ref").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: target_ref");
+    };
+    let current_rel = args.get("current_rel").and_then(Value::as_str);
+    if let Some(cr) = current_rel {
+        if !cr.trim().is_empty() {
+            if let Err(e) = verify_mcp_canonical_path(vault_root, cr, true) {
+                return tool_err_text(&e);
+            }
+            match vault::normalize_rel_path(cr) {
+                Ok(norm_cr) if norm_cr.to_ascii_lowercase().ends_with(".md") => {}
+                Ok(_) => {
+                    return tool_err_text(&format!(
+                        "Only Markdown (.md) notes can be accessed: {cr}"
+                    ));
+                }
+                Err(e) => return tool_err_text(&e),
+            }
+        }
+    }
+    let page_part = target_ref.split('#').next().unwrap_or("").trim();
+    if !page_part.is_empty() {
+        if let Err(e) = verify_mcp_canonical_path(vault_root, page_part, true) {
+            return tool_err_text(&e);
+        }
+    }
+    match vault::resolve_block_reference(vault_root, current_rel, target_ref) {
+        Ok(Some(resolved)) => {
+            if let Err(e) = verify_mcp_canonical_path(vault_root, &resolved.rel_path, true) {
+                return tool_err_text(&e);
+            }
+            if !resolved.rel_path.to_ascii_lowercase().ends_with(".md") {
+                return tool_err_text(&format!(
+                    "Only Markdown (.md) notes can be accessed: {}",
+                    resolved.rel_path
+                ));
+            }
+            tool_ok_json(&json!(resolved))
+        }
+        Ok(None) => tool_err_text(&format!("Reference not found: {target_ref}")),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_graph_neighborhood(vault_root: &Path, args: &Value) -> Value {
+    let Some(center) = args.get("center").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: center");
+    };
+    let safe_center = match validate_mcp_note_ref_arg(vault_root, center) {
+        Ok(c) => c,
+        Err(e) => return tool_err_text(&e),
+    };
+    let depth = args
+        .get("depth")
+        .and_then(Value::as_u64)
+        .map(|d| d.clamp(1, 2) as u8)
+        .unwrap_or(1);
+    let max_tokens = args
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .map(|t| t.clamp(100, 32_000) as usize)
+        .unwrap_or(2000);
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 100) as usize)
+        .unwrap_or(24);
+    match vault::build_graph_neighborhood(vault_root, &safe_center, depth, max_tokens, max_nodes) {
+        Ok(Some(res)) => {
+            if let Err(e) = verify_mcp_canonical_path(vault_root, &res.center.rel_path, true) {
+                return tool_err_text(&e);
+            }
+            tool_ok_json(&json!(res))
+        }
+        Ok(None) => tool_err_text(&format!("Note not found in graph: {center}")),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_get_vault_graph(vault_root: &Path, args: &Value) -> Value {
+    let max_nodes = args
+        .get("max_nodes")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 2000) as usize)
+        .unwrap_or(200);
+    match vault::build_vault_graph(vault_root) {
+        Ok(graph) => {
+            let capped = vault::cap_vault_graph(graph, max_nodes);
+            let mut payload = json!(capped);
+            if capped.truncated {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "hint".to_string(),
+                        Value::String(
+                            "Graph truncated to top hubs by centrality and degree. Use graph_neighborhood(center, depth, max_tokens) to walk local clusters inside a token budget."
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+            tool_ok_json(&payload)
+        }
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_create_note(vault_root: &Path, args: &Value) -> Value {
+    let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: rel_path");
+    };
+    let norm = match validate_mcp_rel_path(rel, true) {
+        Ok(n) => n,
+        Err(e) => return tool_err_text(&e),
+    };
+    if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+        return tool_err_text(&e);
+    }
+    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+    match vault::create_note(vault_root, &norm) {
+        Ok(created) => {
+            if !content.is_empty() {
+                if let Err(e) = vault::write_note(vault_root, &created, content) {
+                    return tool_err_text(&e);
+                }
+            }
+            tool_ok_json(&json!({
+                "created": created,
+                "bytes": content.len(),
+                "content_hash": vault::content_hash(content),
+            }))
+        }
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_append_to_note(vault_root: &Path, args: &Value) -> Value {
+    let Some(rel) = args.get("rel_path").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: rel_path");
+    };
+    let Some(addition) = args.get("content").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: content");
+    };
+    let expected_hash = args
+        .get("expected_hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let norm = match validate_mcp_rel_path(rel, true) {
+        Ok(n) => n,
+        Err(e) => return tool_err_text(&e),
+    };
+    if !norm.to_ascii_lowercase().ends_with(".md") {
+        return tool_err_text(&format!(
+            "Only Markdown (.md) notes can be modified via MCP: {rel}"
+        ));
+    }
+    if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
+        return tool_err_text(&e);
+    }
+    let existing = match vault::read_note(vault_root, &norm) {
+        Ok(txt) => txt,
+        Err(e) => return tool_err_text(&e.to_string()),
+    };
+    if let Some(expected) = expected_hash {
+        let actual_hash = vault::content_hash(&existing);
+        if actual_hash != expected {
+            return tool_err_text(
+                "Conflict: note was modified on disk since expected_hash was read. Re-read the note and retry.",
+            );
+        }
+    }
+    let trimmed_addition = addition.trim_start_matches(['\r', '\n']);
+    let next_content = if existing.trim().is_empty() {
+        trimmed_addition.to_string()
+    } else {
+        format!(
+            "{}\n\n{}",
+            existing.trim_end_matches(['\r', '\n']),
+            trimmed_addition
+        )
+    };
+    match vault::write_note(vault_root, &norm, &next_content) {
+        Ok(()) => tool_ok_json(&json!({
+            "rel_path": norm,
+            "bytes": next_content.len(),
+            "content_hash": vault::content_hash(&next_content),
+        })),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+/// Maximum UTF-8 byte length returned to the in-process AI tool loop per tool call.
+pub const MAX_TOOL_RESULT_BYTES: usize = 32_768;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+fn escape_tool_result_delimiters(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while cursor < text.len() {
+        let rest_lower = &lower[cursor..];
+        let next_open = rest_lower.find("<tool_result");
+        let next_close = rest_lower.find("</tool_result");
+        let rel_pos = match (next_open, next_close) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let Some(pos) = rel_pos else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let abs_pos = cursor + pos;
+        out.push_str(&text[cursor..abs_pos]);
+        out.push_str("&lt;");
+        cursor = abs_pos + 1;
+    }
+
+    out
+}
+
+/// Executes one of the 7 read-only vault/graph tools in-process for the AI assistant,
+/// capping output size and wrapping it in `<tool_result>` delimiters.
+pub fn execute_read_only_tool(
+    vault_root: &Path,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let allowed = matches!(
+        name,
+        "list_notes"
+            | "read_note"
+            | "get_note_outline"
+            | "search_vault"
+            | "resolve_block"
+            | "graph_neighborhood"
+            | "get_vault_graph"
+    );
+    if !allowed {
+        return Err(format!(
+            "Tool '{name}' is not available in read-only vault tools mode"
+        ));
+    }
+
+    let resp = call_tool(vault_root, name, args, McpOptions { read_only: true });
+    let is_error = resp
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = resp
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if is_error {
+        return Err(if text.is_empty() {
+            format!("Tool '{name}' failed")
+        } else {
+            text.to_string()
+        });
+    }
+
+    let (capped, truncated) = truncate_utf8_bytes(text, MAX_TOOL_RESULT_BYTES);
+    let escaped = escape_tool_result_delimiters(capped);
+    let suffix = if truncated {
+        "\n... [truncated: tool output exceeded 32768 bytes; narrow your query, max_nodes, or use get_note_outline + resolve_block]"
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        "<tool_result name=\"{name}\">\n{escaped}{suffix}\n</tool_result>"
+    ))
+}
+
+pub(super) fn call_tool(vault_root: &Path, name: &str, args: &Value, options: McpOptions) -> Value {
+    if options.read_only && matches!(name, "create_note" | "append_to_note") {
+        return tool_err_text(
+            "Write tools are disabled because Skillweaver MCP runs in read-only mode by default. Restart with --allow-writes to enable create_note and append_to_note.",
+        );
+    }
+
+    match name {
+        "list_notes" => tool_list_notes(vault_root, args),
+        "read_note" => tool_read_note(vault_root, args),
+        "get_note_outline" => tool_get_note_outline(vault_root, args),
+        "search_vault" => tool_search_vault(vault_root, args),
+        "resolve_block" => tool_resolve_block(vault_root, args),
+        "graph_neighborhood" => tool_graph_neighborhood(vault_root, args),
+        "get_vault_graph" => tool_get_vault_graph(vault_root, args),
+        "create_note" => tool_create_note(vault_root, args),
+        "append_to_note" => tool_append_to_note(vault_root, args),
+        _ => tool_err_text(&format!("Unknown tool: {name}")),
+    }
+}

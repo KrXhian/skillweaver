@@ -1,0 +1,344 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{active_root, build_note_payload, AppState, PrewarmedStartup, StartupPayload};
+use crate::prefs::{self, UiPrefs};
+use crate::vault::{
+    self, BacklinkEntry, CompactVersionedVaultGraph, ResolvedBlockRef, VaultSearchHit,
+    VaultSnapshot,
+};
+use crate::watcher::VaultWatcherState;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter, State};
+
+fn open_folder_internal(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    watcher: &State<'_, VaultWatcherState>,
+    folder: &Path,
+    remembered_file: Option<&str>,
+) -> Result<VaultSnapshot, String> {
+    if !folder.is_dir() {
+        return Err(format!("Folder does not exist: {}", folder.display()));
+    }
+    vault::purge_asset_trash(folder);
+    let scan = vault::snapshot_vault_with_known(folder, remembered_file)?;
+    {
+        let mut guard = state
+            .vault_root
+            .lock()
+            .map_err(|_| "App state lock poisoned".to_string())?;
+        if let Some(prev_root) = guard.as_ref() {
+            vault::purge_asset_trash(prev_root);
+        }
+        *guard = Some(PathBuf::from(&scan.snapshot.root_path));
+    }
+    let mut ui_prefs = prefs::load_prefs();
+    ui_prefs.last_folder = Some(scan.snapshot.root_path.clone());
+    if remembered_file.is_none() {
+        ui_prefs.last_file.clone_from(&scan.snapshot.initial_file);
+    }
+    let _ = prefs::save_prefs(&ui_prefs);
+    let _ = watcher.watch_folder_seeded_async(
+        app,
+        Path::new(&scan.snapshot.root_path),
+        scan.known_pages,
+        scan.known_dirs,
+    );
+    let prewarm_root = PathBuf::from(&scan.snapshot.root_path);
+    let app_prewarm = app.clone();
+    std::thread::spawn(move || {
+        vault::prewarm_vault_index_with_progress(&prewarm_root, move |progress| {
+            let _ = app_prewarm.emit("vault:index-progress", progress);
+        });
+    });
+    Ok(scan.snapshot)
+}
+
+/// Pre-loads prefs, vault snapshot, and initial note on a background thread during startup.
+pub fn prepare_startup_data() -> PrewarmedStartup {
+    let mut ui_prefs = prefs::load_prefs();
+    let Some(folder_str) = ui_prefs.last_folder.clone() else {
+        return PrewarmedStartup {
+            prefs: ui_prefs,
+            vault: None,
+            initial_note: None,
+        };
+    };
+
+    let folder = PathBuf::from(&folder_str);
+    if !folder.is_dir() {
+        ui_prefs.last_folder = None;
+        ui_prefs.last_file = None;
+        let _ = prefs::save_prefs(&ui_prefs);
+        return PrewarmedStartup {
+            prefs: ui_prefs,
+            vault: None,
+            initial_note: None,
+        };
+    }
+
+    vault::purge_asset_trash(&folder);
+    let Ok(scan) = vault::snapshot_vault_with_known(&folder, ui_prefs.last_file.as_deref()) else {
+        return PrewarmedStartup {
+            prefs: ui_prefs,
+            vault: None,
+            initial_note: None,
+        };
+    };
+
+    if ui_prefs.last_folder.as_deref() != Some(scan.snapshot.root_path.as_str()) {
+        ui_prefs.last_folder = Some(scan.snapshot.root_path.clone());
+        let _ = prefs::save_prefs(&ui_prefs);
+    }
+
+    let initial_note = scan.snapshot.initial_file.as_deref().and_then(|rel| {
+        let root_path = Path::new(&scan.snapshot.root_path);
+        let norm = vault::normalize_rel_path(rel).ok()?;
+        let raw_md = vault::read_note(root_path, &norm).ok()?;
+        build_note_payload(root_path, &norm, raw_md).ok()
+    });
+
+    PrewarmedStartup {
+        prefs: ui_prefs,
+        vault: Some(scan),
+        initial_note,
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_startup_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+) -> Result<StartupPayload, String> {
+    let handle_opt = state.prewarm_handle.lock().ok().and_then(|mut g| g.take());
+    let prewarmed = match handle_opt {
+        Some(handle) => handle.join().unwrap_or_else(|_| prepare_startup_data()),
+        None => prepare_startup_data(),
+    };
+
+    let vault_snap = match prewarmed.vault {
+        Some(scan) => {
+            {
+                let mut guard = state
+                    .vault_root
+                    .lock()
+                    .map_err(|_| "App state lock poisoned".to_string())?;
+                *guard = Some(PathBuf::from(&scan.snapshot.root_path));
+            }
+            let _ = watcher.watch_folder_seeded_async(
+                &app,
+                Path::new(&scan.snapshot.root_path),
+                scan.known_pages,
+                scan.known_dirs,
+            );
+            let prewarm_root = PathBuf::from(&scan.snapshot.root_path);
+            let app_prewarm = app.clone();
+            std::thread::spawn(move || {
+                vault::prewarm_vault_index_with_progress(&prewarm_root, move |progress| {
+                    let _ = app_prewarm.emit("vault:index-progress", progress);
+                });
+            });
+            Some(scan.snapshot)
+        }
+        None => None,
+    };
+
+    Ok(StartupPayload {
+        prefs: prewarmed.prefs,
+        vault: vault_snap,
+        initial_note: prewarmed.initial_note,
+    })
+}
+
+#[tauri::command]
+pub async fn pick_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+) -> Result<Option<VaultSnapshot>, String> {
+    let current = state.vault_root.lock().ok().and_then(|g| g.clone());
+
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("Open Markdown Folder");
+        if let Some(dir) = current {
+            if dir.is_dir() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        dialog.pick_folder()
+    })
+    .await
+    .map_err(|e| format!("Folder dialog failed: {e}"))?;
+
+    match picked {
+        Some(folder) => Ok(Some(open_folder_internal(
+            &app, &state, &watcher, &folder, None,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command(async)]
+pub fn open_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+    folder_path: String,
+) -> Result<VaultSnapshot, String> {
+    open_folder_internal(&app, &state, &watcher, Path::new(&folder_path), None)
+}
+
+#[tauri::command(async)]
+pub fn refresh_vault(
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+) -> Result<VaultSnapshot, String> {
+    let root = active_root(&state)?;
+    vault::mark_vault_needs_rescan(&root);
+    let scan = vault::snapshot_vault_with_known(&root, None)?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
+    Ok(scan.snapshot)
+}
+
+#[tauri::command(async)]
+pub fn resolve_link(
+    state: State<'_, AppState>,
+    current_rel: Option<String>,
+    target: String,
+) -> Result<Option<String>, String> {
+    let root = active_root(&state)?;
+    vault::resolve_link(&root, current_rel.as_deref(), &target)
+}
+
+#[tauri::command]
+pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(), String> {
+    prefs.last_folder = prefs
+        .last_folder
+        .map(|f| prefs::clean_folder_path(&f))
+        .filter(|f| !f.is_empty());
+
+    if prefs.last_folder.is_none() {
+        if let Ok(guard) = state.vault_root.lock() {
+            if let Some(root) = guard.as_ref() {
+                prefs.last_folder = Some(vault::display_path_string(root));
+            }
+        }
+    }
+    if prefs.last_folder.is_none() {
+        prefs.last_folder = prefs::load_prefs().last_folder;
+    }
+    prefs.zoom_percent = prefs::sanitize_zoom_percent(prefs.zoom_percent);
+
+    prefs::save_prefs(&prefs)
+}
+
+#[tauri::command]
+pub fn set_window_zoom(webview: tauri::WebviewWindow, zoom_percent: u32) -> Result<u32, String> {
+    let clamped = prefs::sanitize_zoom_percent(zoom_percent);
+    let factor = (clamped as f64) / 100.0;
+    webview
+        .set_zoom(factor)
+        .map_err(|e| format!("Failed to set window zoom: {e}"))?;
+    Ok(clamped)
+}
+
+#[tauri::command(async)]
+pub fn search_vault(
+    state: State<'_, AppState>,
+    query: String,
+    exclude_rel: Option<String>,
+    max_files: Option<usize>,
+) -> Result<Vec<VaultSearchHit>, String> {
+    let root = active_root(&state)?;
+    vault::search_vault(
+        &root,
+        &query,
+        exclude_rel.as_deref(),
+        max_files.unwrap_or(5),
+    )
+}
+
+#[tauri::command(async)]
+pub fn resolve_block_reference(
+    state: State<'_, AppState>,
+    current_rel: Option<String>,
+    target_ref: String,
+) -> Result<Option<ResolvedBlockRef>, String> {
+    let root = active_root(&state)?;
+    vault::resolve_block_reference(&root, current_rel.as_deref(), &target_ref)
+}
+
+#[tauri::command(async)]
+pub fn get_vault_graph(
+    state: State<'_, AppState>,
+    known_generation: Option<u64>,
+) -> Result<CompactVersionedVaultGraph, String> {
+    let root = active_root(&state)?;
+    vault::build_compact_vault_graph_if_changed(&root, known_generation)
+}
+
+#[tauri::command(async)]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return Err("Only clean http(s) URLs are supported".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_git_branch(state: State<'_, AppState>) -> Option<String> {
+    let root = state.vault_root.lock().ok().and_then(|g| g.clone())?;
+    vault::read_git_branch(&root)
+}
+
+#[tauri::command(async)]
+pub fn get_backlinks(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<Vec<BacklinkEntry>, String> {
+    let root = active_root(&state)?;
+    let norm = vault::normalize_rel_path(&rel_path)?;
+    vault::find_backlinks(&root, &norm)
+}

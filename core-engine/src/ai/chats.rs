@@ -19,6 +19,22 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
+pub struct StoredToolCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub args: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct StoredChatMessage {
     pub id: String,
     pub role: String,
@@ -32,6 +48,8 @@ pub struct StoredChatMessage {
     pub source_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<StoredToolCall>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -294,6 +312,7 @@ mod tests {
                 proposal_states: HashMap::new(),
                 source_file: None,
                 finish_reason: None,
+                tool_calls: Vec::new(),
             }],
         };
         let c2 = AiChatSession {
@@ -341,12 +360,23 @@ mod tests {
             "role": "assistant",
             "content": "Done",
             "created_at": 123,
-            "proposal_states": {"0": "accepted"}
+            "proposal_states": {"0": "accepted"},
+            "tool_calls": [
+                {
+                    "id": "call_legacy",
+                    "name": "list_notes",
+                    "args": "limit=10",
+                    "ok": true,
+                    "duration_ms": 5
+                }
+            ]
         }"#;
         let parsed: StoredChatMessage = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.id, "a-1");
         assert_eq!(parsed.source_file, None);
         assert_eq!(parsed.finish_reason, None);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].output_preview, None);
 
         let modern = StoredChatMessage {
             id: "a-2".into(),
@@ -357,6 +387,15 @@ mod tests {
             proposal_states: HashMap::new(),
             source_file: Some("notes/plan.md".into()),
             finish_reason: Some("length".into()),
+            tool_calls: vec![StoredToolCall {
+                id: "call_0".into(),
+                name: "get_vault_graph".into(),
+                args: "top 200".into(),
+                ok: true,
+                duration_ms: Some(12),
+                error: None,
+                output_preview: Some("{\"total_nodes\":24001}".into()),
+            }],
         };
         let encoded = serde_json::to_string(&modern).unwrap();
         let round_trip: StoredChatMessage = serde_json::from_str(&encoded).unwrap();

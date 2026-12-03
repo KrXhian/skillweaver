@@ -254,6 +254,7 @@
             <button id="graph-local-toggle" class="graph-pill-btn" type="button" title="Local 1-Hop Subgraph (L)">Local</button>
             <button id="graph-cluster-toggle" class="graph-pill-btn" type="button" title="Cluster by Topic Communities (B)">Clusters</button>
             <button id="graph-orphans-toggle" class="graph-pill-btn active" type="button" title="Show Unlinked Notes">Orphans</button>
+            <button id="graph-ghosts-toggle" class="graph-pill-btn active" type="button" title="Show Unresolved Ghost Links">Ghosts</button>
             <button id="graph-arrows-toggle" class="graph-pill-btn active" type="button" title="Show Link Direction Arrows">Arrows</button>
             <button id="graph-skills-toggle" class="graph-pill-btn active" type="button" title="Show @skill Nodes">Skills</button>
             <button id="graph-refresh" class="graph-pill-btn graph-reset-btn" type="button" title="Reset Filters, Focus &amp; Layout to Default (R)" aria-label="Reset Graph to Default">
@@ -282,7 +283,8 @@
           </div>
 
           <div class="graph-canvas-wrap">
-            <canvas id="graph-canvas" class="graph-canvas" tabindex="-1"></canvas>
+            <canvas id="graph-gl-canvas" class="graph-canvas graph-gl-canvas" aria-hidden="true"></canvas>
+            <canvas id="graph-canvas" class="graph-canvas graph-overlay-canvas" tabindex="-1"></canvas>
             <div id="graph-legend" class="graph-legend" aria-label="Folder Legend"></div>
             <aside id="graph-inspector" class="graph-inspector" aria-label="Selected Node Inspector" hidden></aside>
             <div class="graph-zoom-controls">
@@ -595,6 +597,17 @@
         <button id="diff-btn-keep" class="secondary-btn" type="button">Keep Mine</button>
         <button id="diff-btn-reload" class="primary-btn" type="button">Reload from Disk</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Background Vault Indexing Progress -->
+  <div id="index-progress-pill" class="index-progress-pill" hidden role="status" aria-live="polite">
+    <div class="index-progress-head">
+      <span id="index-progress-title" class="index-progress-title">Indexing vault...</span>
+      <span id="index-progress-detail" class="index-progress-detail"></span>
+    </div>
+    <div class="index-progress-track">
+      <div id="index-progress-bar" class="index-progress-bar"></div>
     </div>
   </div>
 
