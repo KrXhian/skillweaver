@@ -1391,6 +1391,25 @@ export class AiPanel {
   }
 
   async handleMessagesClick(e) {
+    const extLink = e.target.closest(".ai-md-link");
+    if (extLink) {
+      e.preventDefault();
+      const url = extLink.dataset.externalUrl || extLink.getAttribute("href") || "";
+      if (url) {
+        try {
+          await this.invoke("open_external_url", { url });
+        } catch {
+          try {
+            await navigator.clipboard.writeText(url);
+            this.onToast?.(`Copied link: ${url}`, false);
+          } catch {
+            this.onToast?.(url, false);
+          }
+        }
+      }
+      return;
+    }
+
     const refBtn = e.target.closest(".ai-ref-link");
     if (refBtn) {
       const target = refBtn.dataset.target;

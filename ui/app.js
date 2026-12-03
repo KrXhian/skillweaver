@@ -132,6 +132,8 @@ const state = {
   lastKnownMtimeMs: null,
   lastKnownDiskMd: null,
   externalConflict: null,
+  cachedDocMetrics: null,
+  docMetricsDirty: true,
   saveTimer: null,
   syncStatusTimer: null,
   zoomSaveTimer: null,
@@ -443,9 +445,11 @@ const editor = new BlockEditor(
   {
     getPages: () => state.vault?.pages || [],
     onDirty: () => {
+      state.docMetricsDirty = true;
       scheduleAutoSave();
-      scheduleStatusMetricsUpdate();
-      docOutline.scheduleRefresh(180);
+      const largeNote = editor.blocks.length > 300;
+      scheduleStatusMetricsUpdate(largeNote ? 240 : 120);
+      docOutline.scheduleRefresh(largeNote ? 300 : 180);
     },
     onOpenLink: (target) => handleOpenLink(target),
     onCreatePage: (name) => createPageFromAutocomplete(name),
@@ -573,7 +577,7 @@ const docOutline = new DocOutline(
     blocksContainerEl: el.blocksContainer,
   },
   {
-    getBlocks: () => editor.getBlocks(),
+    getBlocks: () => editor.getBlocksReadOnly(),
     getCollapsedIds: () => editor.collapsedIds,
     onJumpToBlock: (idx) => editor.scrollToBlockIndex(idx),
     onToggleHeadingCollapse: (blockId) => editor.toggleHeadingCollapse(blockId),
@@ -770,6 +774,7 @@ const graphView = new GraphView(
     canvasEl: document.getElementById("graph-canvas"),
     filterInputEl: document.getElementById("graph-filter"),
     localToggleBtn: document.getElementById("graph-local-toggle"),
+    clusterToggleBtn: document.getElementById("graph-cluster-toggle"),
     orphansToggleBtn: document.getElementById("graph-orphans-toggle"),
     arrowsToggleBtn: document.getElementById("graph-arrows-toggle"),
     skillsToggleBtn: document.getElementById("graph-skills-toggle"),
@@ -777,6 +782,7 @@ const graphView = new GraphView(
     statsEl: document.getElementById("graph-stats"),
     sideStatsEl: document.getElementById("graph-side-stats"),
     sideLocalToggleBtn: document.getElementById("graph-side-local-toggle"),
+    sideClusterToggleBtn: document.getElementById("graph-side-cluster-toggle"),
     sideFilterToggleBtn: document.getElementById("graph-side-filter-toggle"),
     sideRefreshBtn: document.getElementById("graph-side-refresh"),
     expandBtn: document.getElementById("graph-expand-btn"),
@@ -903,6 +909,8 @@ function applyHotReloadFromDisk(disk) {
   state.lastKnownDiskHash = disk.disk_hash || null;
   state.lastKnownMtimeMs = disk.mtime_ms ?? null;
   state.lastKnownDiskMd = disk.raw_md ?? "";
+  state.docMetricsDirty = true;
+  state.cachedDocMetrics = null;
 
   if (state.rawMode) {
     const ta = el.rawTextarea;
@@ -1156,6 +1164,12 @@ function scheduleAutoSave() {
   }, 900);
 }
 
+function extractLinkSignature(md) {
+  if (!md) return "";
+  const matches = String(md).match(/\[\[[^\]]+\]\]|\[[^\]]+\]\([^)]+\)/g);
+  return matches ? matches.join("\0") : "";
+}
+
 async function flushSave({ force = false } = {}) {
   clearTimeout(state.saveTimer);
   state.saveTimer = null;
@@ -1219,15 +1233,17 @@ async function flushSave({ force = false } = {}) {
     }
 
     if (state.currentFile === fileToSave) {
+      const prevLinkSig = extractLinkSignature(state.lastKnownDiskMd || "");
       state.lastKnownDiskHash = res.disk_hash || state.lastKnownDiskHash;
       state.lastKnownMtimeMs = res.mtime_ms ?? state.lastKnownMtimeMs;
       state.lastKnownDiskMd = res.raw_md ?? state.lastKnownDiskMd;
+      const nextLinkSig = extractLinkSignature(state.lastKnownDiskMd || "");
       if (state.rawMode && Array.isArray(res.backlinks)) {
         renderBacklinks(res.backlinks);
       }
       state.isDirty = false;
       setSaveStatus(force ? "saved" : "saved");
-      if (isGraphOpen()) {
+      if (isGraphOpen() && prevLinkSig !== nextLinkSig) {
         graphView.loadAndRender(false);
       }
     }
@@ -1374,9 +1390,13 @@ function updateStatusBarMetrics() {
     return;
   }
 
-  const tot = state.rawMode
-    ? extractRawMarkdownMetrics(el.rawTextarea?.value || "")
-    : extractBlocksMetrics(editor.getBlocks());
+  if (state.docMetricsDirty || !state.cachedDocMetrics) {
+    state.cachedDocMetrics = state.rawMode
+      ? extractRawMarkdownMetrics(el.rawTextarea?.value || "")
+      : extractBlocksMetrics(editor.getBlocksReadOnly());
+    state.docMetricsDirty = false;
+  }
+  const tot = state.cachedDocMetrics;
   const sel = getActiveSelectionMetrics();
 
   el.statusWords.hidden = false;
@@ -1640,6 +1660,8 @@ function applyOpenedNotePayload(payload) {
     state.graphDisplayMode = "side";
   }
   state.isDirty = false;
+  state.docMetricsDirty = true;
+  state.cachedDocMetrics = null;
   state.lastKnownDiskHash = payload.disk_hash || null;
   state.lastKnownMtimeMs = payload.mtime_ms ?? null;
   state.lastKnownDiskMd = payload.raw_md ?? "";
@@ -1733,6 +1755,7 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
   el.vaultName.textContent = snapshot.root_name;
   el.vaultName.parentElement.title = snapshot.root_path;
   updateGitBranchUi(snapshot.git_branch || null);
+  sidebar.setAssetsDir(snapshot.assets_dir || "_assets");
   sidebar.setTree(snapshot.tree, state.currentFile);
 
   if (openInitial && snapshot.initial_file) {
@@ -1755,6 +1778,9 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
 
   if (openInitial && snapshot.root_path) {
     terminal.syncCwd(snapshot.root_path);
+    if (!isGraphOpen()) {
+      graphView.schedulePrewarm(350);
+    }
   }
 
   if (aiPanel.isOpen() || aiPanel.prefsLoaded) {
@@ -1922,7 +1948,8 @@ async function promptRenameEntry(node) {
     return;
   }
   const isDir = node.is_dir;
-  const isAsset = !isDir && IMAGE_ASSET_EXT_RE.test(node.rel_path);
+  const isAsset = !isDir && !/\.md$/i.test(node.rel_path);
+  const assetsRootLabel = state.vault?.assets_dir || "_assets";
   const normalizedRel = node.rel_path.replace(/\\/g, "/");
   const lastSlash = normalizedRel.lastIndexOf("/");
   const parentDir = lastSlash >= 0 ? normalizedRel.slice(0, lastSlash) : "";
@@ -1931,7 +1958,7 @@ async function promptRenameEntry(node) {
   const input = await modal.prompt({
     title: isDir ? "Rename Folder" : isAsset ? "Rename Asset" : "Rename Note",
     description: isAsset
-      ? "Updates the filename on disk inside assets/."
+      ? `Updates the filename on disk inside ${assetsRootLabel}/.`
       : "Links across other markdown files update automatically.",
     defaultValue: currentName,
     confirmLabel: "Rename",
@@ -2194,6 +2221,7 @@ async function toggleRawMode() {
     const rawMd = await invoke("serialize_blocks_to_md", { blocks });
     el.rawTextarea.value = rawMd;
     state.rawMode = true;
+    state.docMetricsDirty = true;
     updateViewVisibility();
     el.rawTextarea.focus();
   } else {
@@ -2202,6 +2230,7 @@ async function toggleRawMode() {
     const collapsedIndices = state.prefs.collapsed_headings[foldKey(state.currentFile)] || [];
     editor.loadDocument(blocks, collapsedIndices);
     state.rawMode = false;
+    state.docMetricsDirty = true;
     updateViewVisibility();
     if (state.isDirty) {
       await flushSave();
@@ -2259,8 +2288,10 @@ async function setGraphDisplayMode(mode) {
       showToast("Resolve the disk conflict first", true);
       return;
     }
-    const saved = await flushSave();
-    if (!saved) return;
+    if (state.isDirty) {
+      const saved = await flushSave();
+      if (!saved) return;
+    }
   }
   if (mode === "side" && aiPanel.isOpen()) {
     aiPanel.close();
@@ -2269,15 +2300,15 @@ async function setGraphDisplayMode(mode) {
   updateViewVisibility();
 }
 
-async function toggleGraphMode() {
+function toggleGraphMode() {
   if (!state.vault) {
     showToast("Open a folder first", false);
     return;
   }
   if (isGraphOpen()) {
-    await setGraphDisplayMode("closed");
+    setGraphDisplayMode("closed");
   } else {
-    await setGraphDisplayMode("side");
+    setGraphDisplayMode("side");
   }
 }
 
@@ -2327,6 +2358,7 @@ el.backlinksToggle.addEventListener("click", () => {
 });
 
 el.rawTextarea.addEventListener("input", () => {
+  state.docMetricsDirty = true;
   scheduleAutoSave();
   scheduleStatusMetricsUpdate();
 });

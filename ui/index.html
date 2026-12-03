@@ -217,6 +217,14 @@
                   <circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/>
                 </svg>
               </button>
+              <button id="graph-side-cluster-toggle" class="icon-btn" type="button" title="Cluster by Topic Communities (B)" aria-label="Cluster by Topic Communities">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="4.5" cy="5.2" r="1.8"/>
+                  <circle cx="11.5" cy="4.6" r="1.8"/>
+                  <circle cx="8" cy="11.5" r="2.0"/>
+                  <path d="M6.2 5.0l3.6-.3M5.5 6.8l1.6 3.1M10.5 6.2l-1.5 3.6"/>
+                </svg>
+              </button>
               <button id="graph-side-filter-toggle" class="icon-btn" type="button" title="Filter &amp; Display Options (/)" aria-label="Filter Options">
                 <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
                   <path d="M2.2 3.5h11.6L9.4 8.6v3.7l-2.8 1.2V8.6z"/>
@@ -244,6 +252,7 @@
           <div class="graph-controls">
             <input id="graph-filter" class="graph-filter-input" type="search" placeholder="Filter notes or @skills (/)" autocomplete="off" />
             <button id="graph-local-toggle" class="graph-pill-btn" type="button" title="Local 1-Hop Subgraph (L)">Local</button>
+            <button id="graph-cluster-toggle" class="graph-pill-btn" type="button" title="Cluster by Topic Communities (B)">Clusters</button>
             <button id="graph-orphans-toggle" class="graph-pill-btn active" type="button" title="Show Unlinked Notes">Orphans</button>
             <button id="graph-arrows-toggle" class="graph-pill-btn active" type="button" title="Show Link Direction Arrows">Arrows</button>
             <button id="graph-skills-toggle" class="graph-pill-btn active" type="button" title="Show @skill Nodes">Skills</button>

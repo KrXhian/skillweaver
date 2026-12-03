@@ -27,7 +27,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Plain `.md` Files on Disk** | Yes (100% local folders) | Yes (local Markdown) | No (proprietary cloud DB) | Partial (outliner `.md`/EDN) |
 | **Built-In Core Capabilities** | Blocks, graph, BYOK AI, terminal & MCP included | Available via community plugins | Integrated cloud workspace | Core outliner + plugin ecosystem |
-| **Citation-Weighted Knowledge Graph** | Side (`Ctrl+G`) & fullscreen (`Ctrl+Shift+G`), `[[wikilink]]` citation weights (`×N`), `<--->` / `--->` strength-colored arrows, calm hop muting, 1-click AI cluster loading | Unweighted global/local graph | None | Unweighted graph |
+| **Citation-Weighted Knowledge Graph** | Side (`Ctrl+G`) & fullscreen (`Ctrl+Shift+G`), `[[wikilink]]` citation weights (`×N`), `<--->` / `--->` strength-colored arrows, 1-click Louvain `Clusters` (`B`) topic constellations (`4.33 ms` at 10k nodes), local GraphRAG-style community pre-index | Unweighted global/local graph | None | Unweighted graph |
 | **Structured Block Editing + Outdent** | `#`–`###` folding, `Shift+Tab` outdent, resizable tables, block colors | Plain text / Live Preview | Cloud blocks | Bullet outliner |
 | **Multi-Key, Multi-Provider BYOK AI** | Unlimited named API key profiles (DPAPI-encrypted) + 1-click switcher | Community plugins / third-party | Subscription add-on | Third-party plugins |
 | **Portable `@skill` Workflows** | Standard `skills/*/SKILL.md` instructions | Not native | Not native | Not native |
@@ -39,33 +39,33 @@
 ## Core Features
 
 ### 1. Structured Block Editor & Plain Markdown Round-Tripping
-- **Structured Blocks & Raw Mode (`Ctrl+Shift+M`)**: Edit headings (`#`, `##`, `###`), paragraphs, bullet/numbered lists, interactive checklists (`- [ ]`), quotes, dividers, embedded images (`assets/`), Prism-highlighted fenced code blocks, and resizable GFM tables (`/table` or `| A | B |` + Enter), or flip instantaneously to Raw Markdown.
+- **Structured Blocks & Raw Mode (`Ctrl+Shift+M`)**: Edit headings (`#`, `##`, `###`), paragraphs, bullet/numbered lists, interactive checklists (`- [ ]`), quotes, dividers, embedded media (`_assets/`), Prism-highlighted fenced code blocks, and resizable GFM tables (`/table` or `| A | B |` + Enter), or flip instantaneously to Raw Markdown.
 - **Collapsible Sections & Block Outdenting (`Shift+Tab`)**: Fold any `#`, `##`, or `###` section (`ui.prefs` persists collapsed headings per note) and outdent callouts cleanly without breaking heading nesting (`<!-- outdent:N -->`).
 - **9 Semantic Text & Block Colors (`Ctrl+Shift+H`)**: Style inline spans or whole blocks using `<!-- style:color=...;bg=... -->` tokens tuned for Dark and Light themes.
-- **Image Pasting & Drag-Drop**: Paste screenshots (`Ctrl+V`) or drop image files to save automatically into `<vault>/assets/` as portable `![alt](assets/...)` Markdown.
+- **Classified, Indexed Assets (`_assets/`)**: Paste screenshots (`Ctrl+V`) or drop files to organize automatically into `<vault>/_assets/images/`, `audio/`, `video/`, and `files/` (customizable via `.skillweaver/config.yml` `assets_dir`, backward-compatible with legacy `assets/`), indexed in memory by `AssetIndex` for instant bare-filename resolution and undo-safe session trash.
 
-### 2. Fast Folder Explorer, Properties & Templates
-- **Interactive Folder Hubs**: Click any folder name in the sidebar or breadcrumbs to inspect clean note cards, subfolders, folder-level metadata (`.skillweaver/frontmatter.yml`), and reusable page templates (`.skillweaver/templates/*.md` with `{{title}}`, `{{date}}`, `{{folder}}` placeholders).
+### 2. Virtualized Sidebar, Fast Folder Explorer, Properties & Templates
+- **Virtualized 10k-Scale Explorer**: Fixed-row tree windowing in the sidebar and `150`-row paginated Folder Hubs keep opening folders with thousands of notes snappy alongside `.skillweaver/frontmatter.yml` metadata and reusable `.skillweaver/templates/*.md` templates (`{{title}}`, `{{date}}`, `{{folder}}`).
 - **`hero.md` Landing & Single-Page Focus**: Opening a vault automatically opens `hero.md` when present, keeping writing focused and fast via Quick Open (`Ctrl+P` / `Ctrl+K`) and `[[wikilinks]]`.
 
 ### 3. Left Collapsible Outline (`Ctrl+Shift+O`)
 - Toggle the clean left Outline drawer from the top-left editor icon (or `Ctrl+Shift+O`) to view your indented heading hierarchy, highlight the active section while scrolling, fold/expand nested headings two-way with the editor, and see live word/token/read-time stats.
 
-### 4. Side-Docked (`Ctrl+G`) & Fullscreen (`Ctrl+Shift+G`) Citation-Weighted Knowledge Graph
-- **Side Drawer by Default (`Ctrl+G`)**: Opens docked on the right alongside your active note (mutually exclusive with the AI drawer) while keeping editing live; single-click any node to open it in the editor.
+### 4. Instant 1-Frame (`Ctrl+G`) & Fullscreen (`Ctrl+Shift+G`) Citation-Weighted Knowledge Graph
+- **Side Drawer by Default (`Ctrl+G`) & Pre-Warmed Instant Open**: Keeps settled layout coordinates cached in memory across close/reopen cycles with generation-gated Rust incremental updates and background idle prewarming, plus live single-click node navigation alongside the editor.
+- **Node-Safe Panning & Calm Bounded Physics**: Pan cleanly anywhere, even straight across dense 10,000-node clusters, using **Right-click drag**, **Middle-click drag**, or **`Space + Left-drag`** without risking accidental node clicks or selection loss. Softened Barnes-Hut repulsion, degree-normalized springs, and strict monotonic cooling keep large graphs calm and drop to 0% idle CPU.
 - **True Fullscreen Explorer (`Ctrl+Shift+G` or `⤢`)**: Expands edge-to-edge across the entire window (`100vw × 100vh`) with folder-color legend filtering, Local 1-hop Subgraph (`L`), `@skill` violet diamond badges, unresolved coral ghost links, and a floating **Node Inspector Card** (`Open/Create Note`, `Focus 1-Hop`, `Ask AI (Node / Cluster)`).
-- **Citation-Frequency Edge Weights (`×N`)**: Repeated `[[wikilink]]` citations between two notes increment directed edge `weight` (`×2`, `×3`, ...) in Rust, pulling strongly tied pages closer in the force simulation, boosting 1-hop relevance, ranking Inspector neighbor chips by citation strength, and rendering midpoint `×N` citation pills on focus/hover.
-- **Single Clean `<--->` & `--->` Arrows + Strength Color Coding**: Consolidates reciprocal links into a single bidirectional arrow (`<--->`) and one-way references into a single directional arrow (`--->`). Relationships are color-coded by composite tie strength (`tieScore` combining citations, mutual links, and shared neighbors): **Emerald Green** (strong citation/mutual tie), **Accent Blue** (mutual/medium tie), and **Calm Slate** (single passing mention), with line thickness scaling smoothly by `log2(weight)`.
-- **Unmistakable Active-Page Focus & Calm Muting**: Highlights your currently open page with a crisp double blue ring while proportionally fading and muting distant or unrelated nodes by hop distance and tie strength so the active neighborhood stands out cleanly instead of getting lost in a crowded full-vault graph.
-- **Auto-Reset & Manual Reset (`R`)**: Closing the graph or exiting Fullscreen back to Side resets filters, selection, Local mode, and dragged positions to default automatically, or press `R` / click **Reset** anytime.
+- **Citation-Frequency Edge Weights (`×N`)**: Repeated `[[wikilink]]` citations between two notes increment directed edge `weight` (`×2`, `×3`, ...) in Rust, pulling strongly tied pages closer, boosting 1-hop relevance, ranking Inspector neighbor chips by citation strength, and rendering midpoint `×N` citation pills on focus/hover.
+- **Citation-Weighted Louvain Topic Clusters (`Clusters` / `B`)**: Runs deterministic multi-level citation-weighted Louvain community detection in Rust (`4.33 ms` across 10,000 nodes and 49,975 links) as a zero-LLM local GraphRAG-style pre-index. Click **Clusters** (or press `B`) to reorganize dense folders into clean separated topic constellations with tinted intra-cluster edges, thin neutral bridge threads (zero noisy polygons), topic legend filtering, and `communities` (`top_hubs`, `bridge_communities`) exposed via `--mcp` `get_vault_graph`.
+- **Single Clean `<--->` & `--->` Arrows + Strength Color Coding**: Consolidates reciprocal links into a single bidirectional arrow (`<--->`) and one-way references into a single directional arrow (`--->`), color-coded Emerald Green (strong), Accent Blue (medium), and Calm Slate (passing mention), with 1-hop active-note focus rings and `R` reset anytime.
 
-### 5. Multi-Key BYOK AI Assistant & Portable `SKILL.md` Bank
+### 5. Multi-Key BYOK AI Assistant, Full Markdown Rendering & Portable `SKILL.md` Bank
 - **Unlimited Named Key Profiles**: Save multiple keys side-by-side across **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Ollama (local), and custom OpenAI-compatible endpoints** inside `%USERPROFILE%\.skillweaver\ai.prefs` (each key encrypted individually at rest using Windows DPAPI). Switch keys and fetched models in one click from the header badge.
-- **Surgical Block Edits & Prompt Caching**: Ask AI on selected blocks (`Ctrl+J`), inline highlights, or graph clusters (`✦ AI`) with Accept / Reject structured edit diffs, `@skill` one-turn workflows, pinned conversation skills, and multi-session chat history.
+- **Full Streaming-Safe Chat Markdown & Surgical Block Edits**: Renders headings, horizontal rules, nested lists, task checkboxes, language-tagged code blocks, blockquotes, GFM tables, `[[wikilinks]]`, and safe external URLs natively in assistant bubbles, alongside Accept / Reject structured `skillweaver-edits` diffs, `@skill` workflows, pinned skills, and multi-session chat history.
 
-### 6. Live Vault Hot-Reload, Conflict Diff & MCP Server
-- **Debounced Recursive Watcher (`notify`)**: Detects changes made by AI agents, scripts, or Git on disk, updating the file tree, backlinks, and graph live. Clean open notes hot-reload seamlessly preserving cursor and fold state; dirty notes show a **View Diff / Keep Mine / Reload** banner.
-- **Built-In Stdio MCP Server (`--mcp`)**: Run `skillweaver.exe --mcp "<vault>"` to give Claude Code, Cursor, Codex, or Antigravity 7 fast disk/index tools (`list_notes`, `read_note`, `search_vault`, `resolve_block`, `get_vault_graph` with `kind`, `skill_slug`, `folder`, `in_degree`, `out_degree`, `est_tokens`, and edge citation `weight`, `create_note`, `append_to_note`).
+### 6. Persistent Parallel Index, Live Hot-Reload & MCP Server
+- **Debounced Recursive Watcher & Persistent `VaultIndexCache`**: Detects external agent or Git edits live, syncs the in-memory `DerivedVaultIndex` + `AssetIndex` across CPU cores, hot-reloads clean open notes seamlessly, and shows a **View Diff / Keep Mine / Reload** banner on dirty buffers.
+- **Built-In Stdio MCP Server (`--mcp`)**: Run `skillweaver.exe --mcp "<vault>"` to give Claude Code, Cursor, Codex, or Antigravity 7 read-only-by-default tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, and hub-capped `get_vault_graph`), plus opt-in `--allow-writes` (`create_note`, `append_to_note` with `expected_hash`).
 
 ### 7. Integrated PowerShell Terminal & Token Telemetry
 - Press `` Ctrl+` `` / `Ctrl+~` for an integrated PowerShell terminal anchored in your vault folder with Unicode box-drawing (`tree`), ANSI colors, and path Tab completion.
@@ -96,7 +96,7 @@
 | `Ctrl+S` | Save immediately (auto-saves on edit & switch) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom window in / out / reset to 100% |
 
-**Graph View Shortcuts** *(when Graph View is open)*: `/` focus search filter · `L` toggle Local 1-hop subgraph · `F` fit graph to viewport · `C` center on active note · `R` reset filters, focus & layout to default · `Enter` open selected node · `Esc` clear focus or return to Side view.
+**Graph View Shortcuts & Controls** *(when Graph View is open)*: `Right-click drag` / `Middle-click drag` / `Space + Left-drag` pan safely over any cluster · `/` focus search filter · `L` toggle Local 1-hop subgraph · `B` toggle Louvain topic clusters · `F` fit graph to viewport · `C` center on active note · `R` reset filters, focus & layout to default · `Enter` open selected node · `Esc` clear focus or return to Side view.
 
 ---
 
@@ -105,10 +105,10 @@
 Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
 
 - `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and command handlers.
-- `core-engine/src/vault.rs`: Traversal-guarded `.md` CRUD, `PageIndex`, link/backlink indexing, search, token/degree/citation-weighted graph builder, and asset embeds.
-- `core-engine/src/folder.rs`: Folder Explorer overviews, `.skillweaver/frontmatter.yml` metadata, and template substitution.
+- `core-engine/src/vault.rs`: Traversal-guarded `.md` CRUD, persistent parallel `DerivedVaultIndex` + `AssetIndex` inside `VaultIndexCache`, citation-weighted Louvain community detection, versioned `build_vault_graph_if_changed`, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds.
+- `core-engine/src/folder.rs`: Fast Folder Explorer overviews (with parallel 2 KB title extraction), `.skillweaver/frontmatter.yml` metadata, and template substitution.
 - `core-engine/src/markdown.rs`: Structured block parser/serializer, `[[wikilink]]` rewriter, lazy `^block-id` anchors, outdent, and style metadata.
-- `core-engine/src/watcher.rs`: Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression.
+- `core-engine/src/watcher.rs`: Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression and persistent index sync.
 - `core-engine/src/mcp.rs`: Zero-dependency JSON-RPC 2.0 MCP server.
 - `core-engine/src/ai/`: In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
 - `core-engine/src/terminal.rs`: Integrated PowerShell host with UTF-8/CP1252 handling and path completion.
@@ -162,7 +162,7 @@ Connect Claude Code, Cursor, Codex, OpenCode, or Antigravity directly to any Ski
 }
 ```
 
-By default, `--mcp` exposes `list_notes`, `read_note`, `search_vault`, `resolve_block`, and `get_vault_graph`. Pass `--allow-writes` only when you want an external agent to create or append notes (`create_note` and `append_to_note` with `expected_hash` optimistic concurrency):
+By default, `--mcp` exposes `list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, and hub-capped `get_vault_graph`. Pass `--allow-writes` only when you want an external agent to create or append notes (`create_note` and `append_to_note` with `expected_hash` optimistic concurrency):
 
 ```json
 "args": ["--mcp", "--allow-writes", "C:\\path\\to\\your-markdown-folder"]
@@ -192,7 +192,7 @@ Yes. Launch `skillweaver.exe --mcp "<vault>"` for read-only inspection (includin
 In unweighted full-vault graphs, a single passing mention looks identical to a core dependency. Skillweaver models your vault as a **citation-weighted local relationship network**: repeated `[[wikilinks]]` increase edge weight (`×N`) to pull tightly coupled pages closer, mutual links collapse into single bidirectional `<--->` or one-way `--->` arrows color-coded by relationship strength (emerald green, blue, slate), the active note stands out inside a double blue ring while distant hops calmly mute, and `Ask AI (Cluster)` loads a note's 1-hop neighborhood straight into BYOK AI.
 
 **Does Skillweaver lock my notes into a proprietary database?**
-No. Every note is a plain `.md` file inside normal OS folders, and pasted images sit in a standard `<vault>/assets/` subfolder. You can open the same folder in VS Code, Obsidian, or Git at any time.
+No. Every note is a plain `.md` file inside normal OS folders, and pasted/dropped assets organize cleanly inside `<vault>/_assets/` (`images/`, `audio/`, `video/`, `files/` - configurable in `.skillweaver/config.yml`, with legacy `assets/` support). You can open the same folder in VS Code, Obsidian, or Git at any time.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the latest additions and fixes.
 
