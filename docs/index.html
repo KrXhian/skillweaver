@@ -64,7 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
-        "softwareVersion": "1.2.0",
+        "softwareVersion": "1.3.0",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -189,7 +189,7 @@
           <a class="btn-primary" href="./download/">Download Windows .exe</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.2.0 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+        <div class="hero-meta">v1.3.0 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
       </div>
 
       <figure class="shot-frame shot-hero">
@@ -215,16 +215,16 @@
 
     <section class="strip" aria-label="Measured 10,000-note benchmarks and runtime highlights">
       <div class="strip-item">
-        <strong>0.42 ms</strong>
+        <strong>0.62 ms</strong>
         <span>Citation-authority solver across 10,000 notes and 49,975 links</span>
       </div>
       <div class="strip-item">
-        <strong>227.63 ms</strong>
+        <strong>137.32 ms</strong>
         <span>2-hop token-budgeted neighborhood walk at 10,000-note scale</span>
       </div>
       <div class="strip-item">
-        <strong>0 MB Node.js</strong>
-        <span>Single native Rust binary over OS WebView2</span>
+        <strong>1-Frame Graph</strong>
+        <span>Pre-warmed <code>Ctrl+G</code> reopen, calm cooling &amp; right-click pan</span>
       </div>
       <div class="strip-item">
         <strong>Read-Only MCP</strong>
@@ -234,25 +234,26 @@
 
     <section id="graph" class="spotlight">
       <div class="spotlight-copy">
-        <h2>Citation weights &amp; Barnes-Hut physics at 10,000-note scale</h2>
+        <h2>Citation weights &amp; calm Barnes-Hut physics at 10,000-note scale</h2>
         <p>
-          Repeated <code>[[wikilinks]]</code> increase each edge's citation weight, pulling closely cited topics tighter together and coloring reciprocal links emerald green (<code>&lt;---&gt;</code>) versus one-way mentions.
+          Repeated <code>[[wikilinks]]</code> increase each edge's citation weight, pulling closely cited topics tighter together with bounded cooling to 0% idle CPU. Reopen instantly in 1 frame via <code>Ctrl+G</code> and pan straight across dense clusters with right-click, middle-click, or <code>Space</code> drag.
         </p>
         <ul>
-          <li>Relative authority badges (<code>PR 4.2x</code>) stay legible even across massive vaults.</li>
-          <li>Global link-authority breaks label collisions and ranks 1-hop neighbors first.</li>
+          <li>Generation-gated cache + background prewarm eliminates reopen IPC and warmup stalls.</li>
+          <li>Global link-authority breaks label collisions, shows relative <code>PR 4.2x</code> badges, and ranks 1-hop neighbors.</li>
           <li>First-class <code>@skill</code> nodes let you filter reusable <code>SKILL.md</code> prompts right on the graph.</li>
         </ul>
         <div class="code-card">
           <div class="code-card-head">
-            <span>bench_10k_vault_disk_and_cache (release --locked)</span>
+            <span>bench_10k_vault_disk_and_cache (v1.3.0 release --locked)</span>
             <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
           </div>
-          <pre id="bench-code" class="code-box">pagerank_only_ms        =   0.42 ms  # 10,000 nodes / 49,975 edges
-neighborhood_2hop_ms    = 227.63 ms  # depth=2, max_tokens=2000
-center_folder_search_ms = 234.80 ms  # folder + center-seeded authority
-warm_graph_ms           = 277.91 ms  # mtime+size VaultIndexCache
-cold_graph_ms           = 636.94 ms  # initial NTFS vault scan</pre>
+          <pre id="bench-code" class="code-box">pagerank_only_ms        =   0.62 ms  # 10,000 nodes / 49,975 edges
+neighborhood_2hop_ms    = 137.32 ms  # depth=2, max_tokens=2000
+list_paginated_ms       = 139.93 ms  # paginated degree summaries
+warm_graph_ms           = 143.63 ms  # persistent DerivedVaultIndex
+warm_search_ms          = 152.96 ms  # authority-boosted search
+center_folder_search_ms = 155.75 ms  # folder + center-seeded search</pre>
         </div>
       </div>
 
@@ -303,13 +304,13 @@ cold_graph_ms           = 636.94 ms  # initial NTFS vault scan</pre>
       </figure>
 
       <div class="spotlight-copy">
-        <h2>Draggable blocks &amp; resilient <code>^block-id</code> references</h2>
+        <h2>Draggable blocks, virtualized explorer &amp; classified <code>_assets/</code></h2>
         <p>
-          Every note remains a clean, readable <code>.md</code> file on disk, enhanced with Notion-style drag-and-drop handles, multi-block selection, heading folds, and resizable tables.
+          Every note remains a clean, readable <code>.md</code> file on disk, backed by virtualized 10,000-file sidebar/folder navigation, lazy <code>^block-id</code> anchors, and indexed <code>_assets/</code> subfolders.
         </p>
         <ul>
-          <li><strong>Lazy block anchors:</strong> Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only on blocks you explicitly link, keeping 99% of your Markdown clean.</li>
-          <li><strong>Safe to reorder:</strong> Dragging blocks, folding sections, or using <code>Turn Into</code> keeps <code>[[page#^block-id]]</code> links intact; <code>Ctrl+D</code> strips IDs on duplicates so links never collide.</li>
+          <li><strong>Classified, indexed assets:</strong> Saves pasted/dropped media cleanly under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (customizable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</li>
+          <li><strong>Lazy block anchors:</strong> Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only on linked blocks; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</li>
           <li><strong>Vault-wide link rewrites:</strong> Renaming or moving a note rewrites incoming <code>[[wikilinks]]</code> and block anchors automatically.</li>
         </ul>
       </div>
@@ -322,7 +323,7 @@ cold_graph_ms           = 636.94 ms  # initial NTFS vault scan</pre>
           Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), and connect Claude Code, Cursor, or Antigravity directly over stdio.
         </p>
         <ul>
-          <li>Fetch provider model lists live and pin context chips (<code>Page</code>, <code>Search Folder</code>, <code>+ Skills</code>) per prompt.</li>
+          <li>Full streaming-safe AI chat Markdown renderer (headings, lists, code fences, quotes, tables, <code>[[wikilinks]]</code>, and browser links) plus live model lists and pinned <code>Page</code> / <code>Search Folder</code> / <code>+ Skills</code> chips.</li>
           <li>Walk huge vaults cheaply via <code>search_vault</code> (returns <code>target_ref</code>), <code>get_note_outline</code>, token-budgeted <code>graph_neighborhood</code> (1-2 hops with <code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs by default.</li>
           <li>External agents start read-only; pass <code>--allow-writes</code> for atomic creates/appends with live diff detection on dirty buffers.</li>
         </ul>
@@ -386,7 +387,7 @@ cold_graph_ms           = 636.94 ms  # initial NTFS vault scan</pre>
 
     <section class="cta-band">
       <div>
-        <h2>Inspect the code or grab v1.2.0</h2>
+        <h2>Inspect the code or grab v1.3.0</h2>
         <p>Portable single Windows executable, Apache-2.0 licensed, over your own local Markdown folder.</p>
       </div>
       <div class="cta-row">
@@ -398,7 +399,7 @@ cold_graph_ms           = 636.94 ms  # initial NTFS vault scan</pre>
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.2.0 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.3.0 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>
