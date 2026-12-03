@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { escapeHtml } from "./inline.js";
+import { GraphWebGLRenderer } from "./graph-webgl.js";
 
 const FOLDER_PALETTE_DARK = [
   "#34d399", // Emerald
@@ -268,11 +269,13 @@ export class GraphView {
   constructor(elements, callbacks) {
     this.viewEl = elements.viewEl;
     this.canvasWrapEl = elements.canvasWrapEl || elements.viewEl;
+    this.glCanvasEl = elements.glCanvasEl || null;
     this.canvasEl = elements.canvasEl;
     this.filterInputEl = elements.filterInputEl;
     this.localToggleBtn = elements.localToggleBtn;
     this.clusterToggleBtn = elements.clusterToggleBtn;
     this.orphansToggleBtn = elements.orphansToggleBtn;
+    this.ghostsToggleBtn = elements.ghostsToggleBtn;
     this.arrowsToggleBtn = elements.arrowsToggleBtn;
     this.skillsToggleBtn = elements.skillsToggleBtn;
     this.refreshBtn = elements.refreshBtn;
@@ -313,6 +316,9 @@ export class GraphView {
     this.clusterMode = false;
     this.localCenterId = null;
     this.showOrphans = true;
+    this.showGhosts = true;
+    this._userToggledGhosts = false;
+    this.omittedGhostCount = 0;
     this.showArrows = true;
     this.showSkills = true;
     this.filterText = "";
@@ -321,21 +327,35 @@ export class GraphView {
 
     this.rawNodes = [];
     this.rawEdges = [];
+    this.rawEdgeTriples = new Int32Array(0);
+    this.rawIdxById = new Map();
+    this.rawIdxByNormId = new Map();
     this.communities = [];
     this.nodes = [];
     this.nodesByPriority = [];
-    this.edges = [];
     this.displayEdges = [];
     this.nodeMap = new Map();
-    this.outAdjMap = new Map();
-    this.inAdjMap = new Map();
-    this.adjMap = new Map();
-    this.directedWeightMap = new Map();
-    this.pairEdgeMap = new Map();
+    this.rawToActiveIdx = new Int32Array(0);
+    this.outOffsets = new Int32Array(0);
+    this.outTargets = new Int32Array(0);
+    this.outWeights = new Int32Array(0);
+    this.inOffsets = new Int32Array(0);
+    this.inTargets = new Int32Array(0);
+    this.inWeights = new Int32Array(0);
     this.folderIndexMap = new Map();
     this.communityLabelMap = new Map();
     this.communityAnchors = new Map();
     this.relevanceMap = null;
+
+    this.glRenderer = this.glCanvasEl ? new GraphWebGLRenderer(this.glCanvasEl) : null;
+    this._glEdgeBuf = new Float32Array(0);
+    this._glNodeBuf = new Float32Array(0);
+    this._glEdgesDirty = true;
+    this._glNodesDirty = true;
+    this._lastGlVisualKey = "";
+    this._spatialGrid = null;
+    this._spatialCellSize = 80;
+    this._spatialGridDirty = true;
 
     this.camera = { x: 0, y: 0, zoom: 1 };
     this.cameraAnim = null;
@@ -420,6 +440,13 @@ export class GraphView {
       this.rebuildActiveGraph(false);
     });
 
+    this.ghostsToggleBtn?.addEventListener("click", () => {
+      this.showGhosts = !this.showGhosts;
+      this._userToggledGhosts = true;
+      this.syncControlStates();
+      this.rebuildActiveGraph(false);
+    });
+
     this.arrowsToggleBtn?.addEventListener("click", () => {
       this.showArrows = !this.showArrows;
       this.syncControlStates();
@@ -481,6 +508,13 @@ export class GraphView {
     this.clusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.sideClusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.orphansToggleBtn?.classList.toggle("active", this.showOrphans);
+    if (this.ghostsToggleBtn) {
+      this.ghostsToggleBtn.classList.toggle("active", this.showGhosts);
+      this.ghostsToggleBtn.title =
+        this.omittedGhostCount > 0
+          ? `Show Top Unresolved Ghost Links (${this.omittedGhostCount.toLocaleString()} rare ghosts capped)`
+          : "Show Unresolved Ghost Links";
+    }
     this.arrowsToggleBtn?.classList.toggle("active", this.showArrows);
     this.skillsToggleBtn?.classList.toggle("active", this.showSkills);
     this.sideFilterToggleBtn?.classList.toggle("active", this.sideFiltersOpen);
@@ -513,6 +547,9 @@ export class GraphView {
     this.communityAnchors.clear();
     this.localCenterId = null;
     this.showOrphans = true;
+    if (!this._userToggledGhosts) {
+      this.showGhosts = true;
+    }
     this.showArrows = true;
     this.showSkills = true;
     this.filterText = "";
@@ -538,16 +575,22 @@ export class GraphView {
 
     if (!reload && !relayout) {
       this.stopSimulation();
+      this.glRenderer?.clear();
       this.nodes = [];
       this.nodesByPriority = [];
-      this.edges = [];
       this.displayEdges = [];
       this.nodeMap.clear();
-      this.outAdjMap.clear();
-      this.inAdjMap.clear();
-      this.adjMap.clear();
-      this.directedWeightMap.clear();
-      this.pairEdgeMap.clear();
+      this.rawToActiveIdx = new Int32Array(0);
+      this.outOffsets = new Int32Array(0);
+      this.outTargets = new Int32Array(0);
+      this.outWeights = new Int32Array(0);
+      this.inOffsets = new Int32Array(0);
+      this.inTargets = new Int32Array(0);
+      this.inWeights = new Int32Array(0);
+      this._spatialGrid = null;
+      this._spatialGridDirty = true;
+      this._glEdgesDirty = true;
+      this._glNodesDirty = true;
       this.relevanceMap = null;
       if (this.legendEl) this.legendEl.innerHTML = "";
       this.renderInspector();
@@ -615,9 +658,14 @@ export class GraphView {
     this._loadInFlight = null;
     this._interactiveLoadWanted = false;
     this._interactiveResetWanted = false;
+    this._userToggledGhosts = false;
+    this.omittedGhostCount = 0;
     this.resetToDefault({ reload: false, relayout: false });
     this.rawNodes = [];
     this.rawEdges = [];
+    this.rawEdgeTriples = new Int32Array(0);
+    this.rawIdxById.clear();
+    this.rawIdxByNormId.clear();
     this.communities = [];
     this.folderIndexMap.clear();
     this.communityLabelMap.clear();
@@ -939,6 +987,9 @@ export class GraphView {
     const knownGeneration = resetPositions ? null : this.loadedGeneration;
     const reqPromise = this.invoke("get_vault_graph", { knownGeneration });
     this._loadInFlight = reqPromise;
+    if (this.isOpen && this.rawNodes.length === 0) {
+      this.scheduleDraw();
+    }
 
     try {
       const data = await reqPromise;
@@ -959,7 +1010,40 @@ export class GraphView {
       this.loadedGeneration =
         typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
       this.rawNodes = data?.nodes || [];
-      this.rawEdges = data?.edges || [];
+      this.omittedGhostCount = Number(data?.omitted_ghost_count) || 0;
+      this.rawIdxById = new Map();
+      this.rawIdxByNormId = new Map();
+      let ghostCount = 0;
+      for (let i = 0; i < this.rawNodes.length; i++) {
+        const n = this.rawNodes[i];
+        this.rawIdxById.set(n.id, i);
+        this.rawIdxByNormId.set(normalizeNodeId(n.id), i);
+        if (!n.exists || n.kind === "ghost") ghostCount++;
+      }
+
+      if (Array.isArray(data?.edge_triples)) {
+        this.rawEdgeTriples = Int32Array.from(data.edge_triples);
+        this.rawEdges = [];
+      } else {
+        this.rawEdges = data?.edges || [];
+        const tmp = new Int32Array(this.rawEdges.length * 3);
+        let write = 0;
+        for (let i = 0; i < this.rawEdges.length; i++) {
+          const e = this.rawEdges[i];
+          const si = this.rawIdxById.get(e.source);
+          const ti = this.rawIdxById.get(e.target);
+          if (si === undefined || ti === undefined || si === ti) continue;
+          tmp[write++] = si;
+          tmp[write++] = ti;
+          tmp[write++] = Math.max(1, Number(e.weight) || 1);
+        }
+        this.rawEdgeTriples = tmp.subarray(0, write);
+      }
+
+      if (!this._userToggledGhosts) {
+        this.showGhosts = ghostCount <= 1500 && this.omittedGhostCount === 0;
+      }
+
       this.communities = Array.isArray(data?.communities) ? data.communities : [];
       this.communityLabelMap = new Map(
         this.communities.map((c) => [c.id, c.label || `Topic ${c.id + 1}`])
@@ -996,6 +1080,9 @@ export class GraphView {
         this._loadInFlight = null;
         this._interactiveLoadWanted = false;
         this._interactiveResetWanted = false;
+        if (this.isOpen && this.nodes.length === 0) {
+          this.scheduleDraw();
+        }
       }
     }
   }
@@ -1037,71 +1124,136 @@ export class GraphView {
     this.draw();
   }
 
+  getDirectedWeight(srcIdx, dstIdx) {
+    if (srcIdx < 0 || srcIdx >= this.nodes.length) return 0;
+    const start = this.outOffsets[srcIdx];
+    const end = this.outOffsets[srcIdx + 1];
+    for (let k = start; k < end; k++) {
+      if (this.outTargets[k] === dstIdx) return this.outWeights[k];
+    }
+    return 0;
+  }
+
+  getUndirectedNeighborIndices(nodeIdx) {
+    const set = new Set();
+    if (nodeIdx < 0 || nodeIdx >= this.nodes.length) return set;
+    const oStart = this.outOffsets[nodeIdx];
+    const oEnd = this.outOffsets[nodeIdx + 1];
+    for (let k = oStart; k < oEnd; k++) {
+      set.add(this.outTargets[k]);
+    }
+    const iStart = this.inOffsets[nodeIdx];
+    const iEnd = this.inOffsets[nodeIdx + 1];
+    for (let k = iStart; k < iEnd; k++) {
+      set.add(this.inTargets[k]);
+    }
+    return set;
+  }
+
+  getUndirectedNeighborIds(node) {
+    const set = new Set();
+    if (!node || typeof node._idx !== "number") return set;
+    for (const idx of this.getUndirectedNeighborIndices(node._idx)) {
+      const nb = this.nodes[idx];
+      if (nb) set.add(nb.id);
+    }
+    return set;
+  }
+
+  countSharedNeighbors(nodeIdx, curIdx, curAdjSet) {
+    let shared = 0;
+    const seen = new Set();
+    const oStart = this.outOffsets[nodeIdx];
+    const oEnd = this.outOffsets[nodeIdx + 1];
+    for (let k = oStart; k < oEnd; k++) {
+      const nb = this.outTargets[k];
+      if (nb !== curIdx && curAdjSet.has(nb) && !seen.has(nb)) {
+        seen.add(nb);
+        shared++;
+      }
+    }
+    const iStart = this.inOffsets[nodeIdx];
+    const iEnd = this.inOffsets[nodeIdx + 1];
+    for (let k = iStart; k < iEnd; k++) {
+      const nb = this.inTargets[k];
+      if (nb !== curIdx && curAdjSet.has(nb) && !seen.has(nb)) {
+        seen.add(nb);
+        shared++;
+      }
+    }
+    return shared;
+  }
+
   computeCurrentRelevance() {
     const currentNode = this.findNodeById(this.getCurrentFile());
-    if (!currentNode) {
+    if (!currentNode || typeof currentNode._idx !== "number") {
       this.relevanceMap = null;
       return;
     }
 
-    const curOut = this.outAdjMap.get(currentNode.id);
-    const curIn = this.inAdjMap.get(currentNode.id);
-    const curAdj = this.adjMap.get(currentNode.id) || new Set();
+    const curIdx = currentNode._idx;
+    const curOutSet = new Set();
+    for (let k = this.outOffsets[curIdx]; k < this.outOffsets[curIdx + 1]; k++) {
+      curOutSet.add(this.outTargets[k]);
+    }
+    const curInSet = new Set();
+    for (let k = this.inOffsets[curIdx]; k < this.inOffsets[curIdx + 1]; k++) {
+      curInSet.add(this.inTargets[k]);
+    }
+    const curAdj = this.getUndirectedNeighborIndices(curIdx);
 
-    const hopMap = new Map([[currentNode.id, 0]]);
-    const queue = [currentNode.id];
+    const hopByIdx = new Int8Array(this.nodes.length);
+    hopByIdx.fill(3);
+    hopByIdx[curIdx] = 0;
+    const queue = [curIdx];
     for (let qIdx = 0; qIdx < queue.length; qIdx++) {
-      const id = queue[qIdx];
-      const hop = hopMap.get(id);
+      const idx = queue[qIdx];
+      const hop = hopByIdx[idx];
       if (hop >= 2) continue;
-      const neighbors = this.adjMap.get(id);
-      if (!neighbors) continue;
-      for (const nxt of neighbors) {
-        if (!hopMap.has(nxt)) {
-          hopMap.set(nxt, hop + 1);
+      for (let k = this.outOffsets[idx]; k < this.outOffsets[idx + 1]; k++) {
+        const nxt = this.outTargets[k];
+        if (hopByIdx[nxt] === 3) {
+          hopByIdx[nxt] = hop + 1;
+          queue.push(nxt);
+        }
+      }
+      for (let k = this.inOffsets[idx]; k < this.inOffsets[idx + 1]; k++) {
+        const nxt = this.inTargets[k];
+        if (hopByIdx[nxt] === 3) {
+          hopByIdx[nxt] = hop + 1;
           queue.push(nxt);
         }
       }
     }
 
     const map = new Map();
-    for (const node of this.nodes) {
-      if (node.id === currentNode.id) {
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node = this.nodes[i];
+      const hop = hopByIdx[i];
+      if (hop === 0) {
         map.set(node.id, { hop: 0, score: 1.0, mutual: true, shared: 0 });
-        continue;
-      }
-      const hop = hopMap.get(node.id);
-      if (hop === 1) {
-        const mutual = Boolean(curOut?.has(node.id) && curIn?.has(node.id));
-        const neighbors = this.adjMap.get(node.id);
-        let shared = 0;
-        if (neighbors) {
-          for (const nId of neighbors) {
-            if (nId !== currentNode.id && curAdj.has(nId)) shared++;
-          }
-        }
-        const pair = this.pairEdgeMap.get(orderedPairKey(currentNode.id, node.id));
-        const totalWeight = pair?.totalWeight || 1;
-        const citeBoost = Math.min(0.22, Math.log2(Math.max(1, totalWeight)) * 0.11);
+      } else if (hop === 1) {
+        const fwd = this.getDirectedWeight(curIdx, i);
+        const rev = this.getDirectedWeight(i, curIdx);
+        const mutual = curOutSet.has(i) && curInSet.has(i);
+        const shared = this.countSharedNeighbors(i, curIdx, curAdj);
+        const totalWeight = Math.max(1, fwd + rev);
+        const citeBoost = Math.min(0.22, Math.log2(totalWeight) * 0.11);
         const score = mutual
           ? Math.min(0.92, 0.72 + citeBoost + shared * 0.025)
           : Math.min(0.84, 0.48 + citeBoost + shared * 0.03);
+        const tieScore = totalWeight + (mutual ? 1.5 : 0) + Math.min(2, shared * 0.45);
+        const strength = tieScore >= 4.0 ? "strong" : tieScore >= 2.5 ? "medium" : "weak";
         map.set(node.id, {
           hop: 1,
           score,
           mutual,
           shared,
           totalWeight,
-          strength: pair?.strength || "weak",
+          strength,
         });
       } else if (hop === 2) {
-        const neighbors = this.adjMap.get(node.id);
-        let shared = 0;
-        if (neighbors) {
-          for (const nId of neighbors) {
-            if (curAdj.has(nId)) shared++;
-          }
-        }
+        const shared = this.countSharedNeighbors(i, curIdx, curAdj);
         const score = Math.min(0.38, 0.22 + shared * 0.05);
         map.set(node.id, { hop: 2, score, mutual: false, shared });
       } else {
@@ -1275,74 +1427,99 @@ export class GraphView {
     const currentFile = this.getCurrentFile();
     const localFocus = this.localMode ? this.localCenterId || currentFile : null;
     const localFocusNorm = normalizeNodeId(localFocus);
-    let allowedIds = null;
+    let allowedRawSet = null;
 
     if (localFocusNorm) {
-      allowedIds = new Set();
-      for (const n of this.rawNodes) {
-        if (normalizeNodeId(n.id) === localFocusNorm) {
-          allowedIds.add(n.id);
-        }
-      }
-      for (const edge of this.rawEdges) {
-        if (normalizeNodeId(edge.source) === localFocusNorm) {
-          allowedIds.add(edge.source);
-          allowedIds.add(edge.target);
-        }
-        if (normalizeNodeId(edge.target) === localFocusNorm) {
-          allowedIds.add(edge.source);
-          allowedIds.add(edge.target);
+      allowedRawSet = new Set();
+      const focusRawIdx = this.rawIdxByNormId.get(localFocusNorm);
+      if (focusRawIdx !== undefined) {
+        allowedRawSet.add(focusRawIdx);
+        const triples = this.rawEdgeTriples;
+        for (let k = 0; k < triples.length; k += 3) {
+          const s = triples[k];
+          const t = triples[k + 1];
+          if (s === focusRawIdx || t === focusRawIdx) {
+            allowedRawSet.add(s);
+            allowedRawSet.add(t);
+          }
         }
       }
     }
 
     const q = this.filterText;
-    const candidateNodes = this.rawNodes.filter((n) => {
-      const isFocus = localFocusNorm && normalizeNodeId(n.id) === localFocusNorm;
+    const rawCount = this.rawNodes.length;
+    const rawToActive = new Int32Array(rawCount);
+    rawToActive.fill(-1);
+    const candidateRawIdx = [];
+    const candidateNodes = [];
+
+    for (let rawIdx = 0; rawIdx < rawCount; rawIdx++) {
+      const n = this.rawNodes[rawIdx];
+      const isFocus = Boolean(localFocusNorm && normalizeNodeId(n.id) === localFocusNorm);
       const isCurrent = this.isCurrentNode(n, currentFile);
-      if (!this.showSkills && n.kind === "skill" && !isFocus) return false;
-      if (allowedIds && !allowedIds.has(n.id)) return false;
+      if (!this.showGhosts && (!n.exists || n.kind === "ghost") && !isCurrent && !isFocus) {
+        continue;
+      }
+      if (!this.showSkills && n.kind === "skill" && !isFocus) continue;
+      if (allowedRawSet && !allowedRawSet.has(rawIdx)) continue;
       if (!this.showOrphans && n.degree === 0 && !isCurrent && !isFocus) {
-        return false;
+        continue;
       }
       if (this.activeFolderGroup && this.nodeGroupKey(n) !== this.activeFolderGroup) {
-        if (!isFocus) return false;
+        if (!isFocus) continue;
       }
       if (q) {
         const hay = `${n.label} ${n.rel_path || ""} ${n.folder || ""} ${n.skill_slug || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(q)) continue;
       }
-      return true;
-    });
-
-    const activeIdSet = new Set(candidateNodes.map((n) => n.id));
-    this.edges = this.rawEdges.filter(
-      (e) => activeIdSet.has(e.source) && activeIdSet.has(e.target)
-    );
-
-    this.directedWeightMap = new Map();
-    for (const e of this.edges) {
-      this.directedWeightMap.set(
-        `${e.source}\0${e.target}`,
-        Math.max(1, Number(e.weight) || 1)
-      );
-    }
-
-    const visibleDegree = new Map();
-    for (const e of this.edges) {
-      visibleDegree.set(e.source, (visibleDegree.get(e.source) || 0) + 1);
-      visibleDegree.set(e.target, (visibleDegree.get(e.target) || 0) + 1);
+      rawToActive[rawIdx] = candidateNodes.length;
+      candidateRawIdx.push(rawIdx);
+      candidateNodes.push(n);
     }
 
     const count = candidateNodes.length;
-    const nodeCountAll = Math.max(1, this.rawNodes.length);
+    const triples = this.rawEdgeTriples;
+    const outCount = new Int32Array(count);
+    const inCount = new Int32Array(count);
+    const visibleDegree = new Int32Array(count);
+    let activeEdgeCount = 0;
+
+    for (let k = 0; k < triples.length; k += 3) {
+      const s = rawToActive[triples[k]];
+      const t = rawToActive[triples[k + 1]];
+      if (s >= 0 && t >= 0 && s !== t) {
+        outCount[s]++;
+        inCount[t]++;
+        visibleDegree[s]++;
+        visibleDegree[t]++;
+        activeEdgeCount++;
+      }
+    }
+
+    const outOffsets = new Int32Array(count + 1);
+    const inOffsets = new Int32Array(count + 1);
+    for (let i = 0; i < count; i++) {
+      outOffsets[i + 1] = outOffsets[i] + outCount[i];
+      inOffsets[i + 1] = inOffsets[i] + inCount[i];
+    }
+
+    const outTargets = new Int32Array(activeEdgeCount);
+    const outWeights = new Int32Array(activeEdgeCount);
+    const inTargets = new Int32Array(activeEdgeCount);
+    const inWeights = new Int32Array(activeEdgeCount);
+    const outCursor = new Int32Array(outOffsets.subarray(0, count));
+    const inCursor = new Int32Array(inOffsets.subarray(0, count));
+
+    const nodeCountAll = Math.max(1, rawCount);
     const spacing = count > 1000 ? 22 : count > 200 ? 34 : 58;
     const prevNodeCount = this.nodes.length;
     const prevEdgeCount = this.displayEdges.length;
 
-    const preparedNodes = candidateNodes.map((n) => {
+    const preparedNodes = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const n = candidateNodes[i];
       const groupKey = this.nodeGroupKey(n);
-      const visDegree = visibleDegree.get(n.id) || 0;
+      const visDegree = visibleDegree[i];
       const prRatio =
         typeof n.pagerank === "number" && n.pagerank > 0 ? n.pagerank * nodeCountAll : 1;
       const excessPr = Math.max(0, prRatio - 1);
@@ -1362,8 +1539,9 @@ export class GraphView {
 
       const prev = prevPositions.get(n.id);
       if (prev) {
-        return {
+        preparedNodes[i] = {
           ...n,
+          _idx: i,
           groupKey,
           visDegree,
           _baseRadius: baseRadius,
@@ -1373,10 +1551,10 @@ export class GraphView {
           vx: prev.vx,
           vy: prev.vy,
         };
-      }
-      if (localFocusNorm && normalizeNodeId(n.id) === localFocusNorm) {
-        return {
+      } else if (localFocusNorm && normalizeNodeId(n.id) === localFocusNorm) {
+        preparedNodes[i] = {
           ...n,
+          _idx: i,
           groupKey,
           visDegree,
           _baseRadius: baseRadius,
@@ -1386,20 +1564,22 @@ export class GraphView {
           vx: 0,
           vy: 0,
         };
+      } else {
+        preparedNodes[i] = {
+          ...n,
+          _idx: i,
+          groupKey,
+          visDegree,
+          _baseRadius: baseRadius,
+          _labelScore: labelScore,
+          x: 0,
+          y: 0,
+          vx: 0,
+          vy: 0,
+          _needsSpiral: true,
+        };
       }
-      return {
-        ...n,
-        groupKey,
-        visDegree,
-        _baseRadius: baseRadius,
-        _labelScore: labelScore,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        _needsSpiral: true,
-      };
-    });
+    }
 
     if (this.clusterMode) {
       this.computeCommunityAnchors(preparedNodes, spacing);
@@ -1409,7 +1589,7 @@ export class GraphView {
 
     // Place newly added nodes along a compact phyllotaxis spiral (per galaxy in Clusters mode)
     const unplaced = [];
-    for (let i = 0; i < preparedNodes.length; i++) {
+    for (let i = 0; i < count; i++) {
       if (preparedNodes[i]._needsSpiral) {
         unplaced.push(preparedNodes[i]);
       }
@@ -1451,64 +1631,132 @@ export class GraphView {
 
     this.nodes = preparedNodes;
     this.nodesByPriority = preparedNodes.slice().sort((a, b) => b._labelScore - a._labelScore);
+    this.rawToActiveIdx = rawToActive;
+    this.outOffsets = outOffsets;
+    this.outTargets = outTargets;
+    this.outWeights = outWeights;
+    this.inOffsets = inOffsets;
+    this.inTargets = inTargets;
+    this.inWeights = inWeights;
 
-    this.nodeMap = new Map(this.nodes.map((n) => [n.id, n]));
-    this.outAdjMap = new Map(this.nodes.map((n) => [n.id, new Set()]));
-    this.inAdjMap = new Map(this.nodes.map((n) => [n.id, new Set()]));
-    this.adjMap = new Map(this.nodes.map((n) => [n.id, new Set()]));
-
-    for (const edge of this.edges) {
-      this.outAdjMap.get(edge.source)?.add(edge.target);
-      this.inAdjMap.get(edge.target)?.add(edge.source);
-      this.adjMap.get(edge.source)?.add(edge.target);
-      this.adjMap.get(edge.target)?.add(edge.source);
+    this.nodeMap = new Map();
+    for (let i = 0; i < count; i++) {
+      this.nodeMap.set(preparedNodes[i].id, preparedNodes[i]);
     }
 
+    const pairIndexByKey = new Map();
     this.displayEdges = [];
-    this.pairEdgeMap = new Map();
-    const skipSharedAnalysis = this.edges.length > 4000;
+    for (let k = 0; k < triples.length; k += 3) {
+      const sIdx = rawToActive[triples[k]];
+      const tIdx = rawToActive[triples[k + 1]];
+      if (sIdx < 0 || tIdx < 0 || sIdx === tIdx) continue;
+      const w = Math.max(1, triples[k + 2]);
+
+      const oPos = outCursor[sIdx]++;
+      outTargets[oPos] = tIdx;
+      outWeights[oPos] = w;
+      const iPos = inCursor[tIdx]++;
+      inTargets[iPos] = sIdx;
+      inWeights[iPos] = w;
+
+      const lo = sIdx < tIdx ? sIdx : tIdx;
+      const hi = sIdx < tIdx ? tIdx : sIdx;
+      const pKey = lo * count + hi;
+      let deIdx = pairIndexByKey.get(pKey);
+      if (deIdx === undefined) {
+        deIdx = this.displayEdges.length;
+        pairIndexByKey.set(pKey, deIdx);
+        const srcNode = preparedNodes[sIdx];
+        const dstNode = preparedNodes[tIdx];
+        this.displayEdges.push({
+          srcIdx: sIdx,
+          dstIdx: tIdx,
+          source: srcNode.id,
+          target: dstNode.id,
+          srcNode,
+          dstNode,
+          bidirectional: false,
+          forwardWeight: w,
+          backwardWeight: 0,
+          totalWeight: w,
+          shared: 0,
+          tieScore: w,
+          strength: "weak",
+          bias: 0.5,
+          crossCommunity: false,
+          springK: 0.1,
+          targetLen: 80,
+        });
+      } else {
+        const dEdge = this.displayEdges[deIdx];
+        if (dEdge.srcIdx === sIdx) {
+          dEdge.forwardWeight += w;
+        } else {
+          dEdge.backwardWeight += w;
+          dEdge.bidirectional = true;
+        }
+        dEdge.totalWeight = dEdge.forwardWeight + dEdge.backwardWeight;
+      }
+    }
+
     const baseSpringRate = count > 500 ? 0.35 : 0.28;
+    const skipSharedAnalysis = activeEdgeCount > 4000;
+    const neighborScratch = skipSharedAnalysis ? null : new Set();
 
-    for (const e of this.edges) {
-      const pairKey = orderedPairKey(e.source, e.target);
-      if (this.pairEdgeMap.has(pairKey)) continue;
-
-      const srcNode = this.nodeMap.get(e.source);
-      const dstNode = this.nodeMap.get(e.target);
-      if (!srcNode || !dstNode) continue;
-
-      const fwdWeight = this.directedWeightMap.get(`${e.source}\0${e.target}`) || 1;
-      const revWeight = this.directedWeightMap.get(`${e.target}\0${e.source}`) || 0;
-      const bidirectional = revWeight > 0;
+    for (let i = 0; i < this.displayEdges.length; i++) {
+      const dEdge = this.displayEdges[i];
+      const srcNode = dEdge.srcNode;
+      const dstNode = dEdge.dstNode;
+      const degS = Math.max(1, srcNode.visDegree || 1);
+      const degT = Math.max(1, dstNode.visDegree || 1);
 
       let shared = 0;
-      if (!skipSharedAnalysis) {
-        const srcAdj = this.adjMap.get(e.source);
-        const dstAdj = this.adjMap.get(e.target);
-        if (srcAdj && dstAdj && srcAdj.size <= 80 && dstAdj.size <= 80) {
-          const smaller = srcAdj.size <= dstAdj.size ? srcAdj : dstAdj;
-          const larger = srcAdj.size <= dstAdj.size ? dstAdj : srcAdj;
-          for (const nId of smaller) {
-            if (nId !== e.source && nId !== e.target && larger.has(nId)) {
-              shared++;
-            }
+      if (!skipSharedAnalysis && degS <= 80 && degT <= 80) {
+        neighborScratch.clear();
+        const sIdx = dEdge.srcIdx;
+        const tIdx = dEdge.dstIdx;
+        for (let k = outOffsets[sIdx]; k < outOffsets[sIdx + 1]; k++) {
+          const nb = outTargets[k];
+          if (nb !== tIdx) neighborScratch.add(nb);
+        }
+        for (let k = inOffsets[sIdx]; k < inOffsets[sIdx + 1]; k++) {
+          const nb = inTargets[k];
+          if (nb !== tIdx) neighborScratch.add(nb);
+        }
+        const seenDst = new Set();
+        for (let k = outOffsets[tIdx]; k < outOffsets[tIdx + 1]; k++) {
+          const nb = outTargets[k];
+          if (nb !== sIdx && neighborScratch.has(nb) && !seenDst.has(nb)) {
+            seenDst.add(nb);
+            shared++;
+          }
+        }
+        for (let k = inOffsets[tIdx]; k < inOffsets[tIdx + 1]; k++) {
+          const nb = inTargets[k];
+          if (nb !== sIdx && neighborScratch.has(nb) && !seenDst.has(nb)) {
+            seenDst.add(nb);
+            shared++;
           }
         }
       }
 
-      const totalWeight = fwdWeight + revWeight;
-      const tieScore = totalWeight + (bidirectional ? 1.5 : 0) + Math.min(2, shared * 0.45);
-      const strength = tieScore >= 4.0 ? "strong" : tieScore >= 2.5 ? "medium" : "weak";
+      const totalWeight = dEdge.totalWeight;
+      const tieScore = totalWeight + (dEdge.bidirectional ? 1.5 : 0) + Math.min(2, shared * 0.45);
+      dEdge.shared = shared;
+      dEdge.tieScore = tieScore;
+      dEdge.strength = tieScore >= 4.0 ? "strong" : tieScore >= 2.5 ? "medium" : "weak";
 
-      const degS = Math.max(1, srcNode.visDegree || 1);
-      const degT = Math.max(1, dstNode.visDegree || 1);
       const bias = degS / (degS + degT);
       const degNorm = 1 / Math.min(degS, degT);
       const wMult =
-        1 + Math.min(0.6, Math.log2(Math.max(1, totalWeight)) * 0.25 + (bidirectional ? 0.15 : 0));
+        1 +
+        Math.min(
+          0.6,
+          Math.log2(Math.max(1, totalWeight)) * 0.25 + (dEdge.bidirectional ? 0.15 : 0)
+        );
       const weightPull = Math.min(
         48,
-        Math.log2(Math.max(1, totalWeight)) * 22 + (bidirectional ? 12 : 0)
+        Math.log2(Math.max(1, totalWeight)) * 22 + (dEdge.bidirectional ? 12 : 0)
       );
       const sameTopicCluster =
         this.clusterMode &&
@@ -1519,33 +1767,18 @@ export class GraphView {
         count > 1000
           ? Math.max(36, 62 - Math.min(20, Math.log2(Math.max(1, totalWeight)) * 10))
           : Math.max(96, 155 + Math.min(60, (degS + degT) * 2.5) - weightPull);
-      const targetLen = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
-      const springK = Math.min(
+      dEdge.bias = bias;
+      dEdge.crossCommunity = crossCommunity;
+      dEdge.targetLen = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
+      dEdge.springK = Math.min(
         0.45,
         baseSpringRate * degNorm * wMult * (crossCommunity ? 0.28 : 1.0)
       );
-
-      const dEdge = {
-        pairKey,
-        source: e.source,
-        target: e.target,
-        srcNode,
-        dstNode,
-        bidirectional,
-        forwardWeight: fwdWeight,
-        backwardWeight: revWeight,
-        totalWeight,
-        shared,
-        tieScore,
-        strength,
-        bias,
-        crossCommunity,
-        springK,
-        targetLen,
-      };
-      this.pairEdgeMap.set(pairKey, dEdge);
-      this.displayEdges.push(dEdge);
     }
+
+    this._glEdgesDirty = true;
+    this._glNodesDirty = true;
+    this._spatialGridDirty = true;
 
     if (this.selectedNodeId && !this.findNodeById(this.selectedNodeId)) {
       this.selectedNodeId = null;
@@ -1565,8 +1798,8 @@ export class GraphView {
     if (needsWarmup && this.nodes.length > 0) {
       if (deferWarmup && !this.isOpen) {
         this._hasFramedView = false;
-        this.energy = count > 1500 ? 0.55 : 0.45;
-        this.startIdleWarmup(count > 3000 ? 22 : 36);
+        this.energy = count > 6000 ? 0.35 : count > 1500 ? 0.55 : 0.45;
+        this.startIdleWarmup(count > 6000 ? 14 : count > 3000 ? 22 : 36);
         return;
       }
 
@@ -1583,7 +1816,7 @@ export class GraphView {
         }
         this.energy = 0.22;
       } else {
-        this.energy = count > 1500 ? 0.55 : 0.45;
+        this.energy = count > 6000 ? 0.35 : count > 1500 ? 0.55 : 0.45;
       }
       this.fitToView(false);
       this._hasFramedView = true;
@@ -1613,6 +1846,7 @@ export class GraphView {
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this.canvasEl.width = Math.round(this.width * this.dpr);
     this.canvasEl.height = Math.round(this.height * this.dpr);
+    this.glRenderer?.resize(this.width, this.height, this.dpr);
   }
 
   scheduleDraw() {
@@ -1828,6 +2062,28 @@ export class GraphView {
       }
     }
 
+    if (nLen > 8000) {
+      // Initial phyllotaxis spiral already spaced nodes; run O(N + E) cluster attraction + springs
+      const gravityX = 0.004;
+      const gravityY = 0.0042;
+      for (let i = 0; i < nLen; i++) {
+        const node = nodes[i];
+        if (node === this.draggedNode) continue;
+        if (this.clusterMode && this.communityAnchors.size > 0) {
+          const anchor = this.communityAnchors.get(node.groupKey);
+          if (anchor) {
+            node.vx += (anchor.x - node.x) * gravityX * 1.6 * alpha;
+            node.vy += (anchor.y - node.y) * gravityY * 1.6 * alpha;
+          }
+        } else {
+          node.vx -= node.x * gravityX * alpha;
+          node.vy -= node.y * gravityY * alpha;
+        }
+      }
+      this.applySpringAndIntegrate(alpha, 0.58, nLen, alphaOverride);
+      return;
+    }
+
     const span = Math.max(64, maxX - minX, maxY - minY) + 16;
     const maxDistSq = Math.max(1400000, span * span * 0.6);
     const qt = new QuadTreeNode(minX - 8, minY - 8, span);
@@ -1901,13 +2157,16 @@ export class GraphView {
       node.x += node.vx;
       node.y += node.vy;
     }
+    this._glEdgesDirty = true;
+    this._glNodesDirty = true;
+    this._spatialGridDirty = true;
 
     // Strict monotonic cooling prevents jitter from re-energizing the simulation forever
     if (alphaOverride === null) {
       if (this.draggedNode) {
         this.energy = Math.max(this.energy * 0.96, nLen > 1500 ? 0.10 : 0.22);
       } else {
-        const decay = nLen > 1500 ? 0.935 : nLen > 300 ? 0.945 : 0.955;
+        const decay = nLen > 6000 ? 0.87 : nLen > 1500 ? 0.935 : nLen > 300 ? 0.945 : 0.955;
         this.energy *= decay;
         if (this.energy < 0.015) {
           this.energy = 0;
@@ -2008,21 +2267,77 @@ export class GraphView {
     };
   }
 
+  buildSpatialGrid() {
+    const grid = new Map();
+    const cellSize = Math.max(48, (this.nodes.length > 1000 ? 22 : 58) * 2.5);
+    this._spatialCellSize = cellSize;
+    for (let i = 0; i < this.nodes.length; i++) {
+      const n = this.nodes[i];
+      const cx = Math.floor(n.x / cellSize) + 32768;
+      const cy = Math.floor(n.y / cellSize) + 32768;
+      const key = cx * 65536 + cy;
+      let bucket = grid.get(key);
+      if (!bucket) {
+        bucket = [];
+        grid.set(key, bucket);
+      }
+      bucket.push(i);
+    }
+    this._spatialGrid = grid;
+    this._spatialGridDirty = false;
+  }
+
   findNodeAt(worldX, worldY) {
     const currentFile = this.getCurrentFile();
     const pad = 7 / this.camera.zoom;
-    for (let i = this.nodes.length - 1; i >= 0; i--) {
-      const node = this.nodes[i];
-      const r = this.nodeRadius(node, currentFile) + pad;
-      const dx = worldX - node.x;
-      if (dx > r || dx < -r) continue;
-      const dy = worldY - node.y;
-      if (dy > r || dy < -r) continue;
-      if (dx * dx + dy * dy <= r * r) {
-        return node;
+
+    if (this.nodes.length <= 120) {
+      for (let i = this.nodes.length - 1; i >= 0; i--) {
+        const node = this.nodes[i];
+        const r = this.nodeRadius(node, currentFile) + pad;
+        const dx = worldX - node.x;
+        if (dx > r || dx < -r) continue;
+        const dy = worldY - node.y;
+        if (dy > r || dy < -r) continue;
+        if (dx * dx + dy * dy <= r * r) {
+          return node;
+        }
+      }
+      return null;
+    }
+
+    if (this._spatialGridDirty || !this._spatialGrid) {
+      this.buildSpatialGrid();
+    }
+    const cellSize = this._spatialCellSize;
+    const radCells = Math.min(5, Math.max(1, Math.ceil((22 + pad) / cellSize)));
+    const cx = Math.floor(worldX / cellSize) + 32768;
+    const cy = Math.floor(worldY / cellSize) + 32768;
+
+    let bestNode = null;
+    let bestScore = -1;
+    for (let ox = -radCells; ox <= radCells; ox++) {
+      for (let oy = -radCells; oy <= radCells; oy++) {
+        const bucket = this._spatialGrid.get((cx + ox) * 65536 + (cy + oy));
+        if (!bucket) continue;
+        for (let b = 0; b < bucket.length; b++) {
+          const node = this.nodes[bucket[b]];
+          const r = this.nodeRadius(node, currentFile) + pad;
+          const dx = worldX - node.x;
+          if (dx > r || dx < -r) continue;
+          const dy = worldY - node.y;
+          if (dy > r || dy < -r) continue;
+          if (dx * dx + dy * dy <= r * r) {
+            const score = node._idx;
+            if (score > bestScore) {
+              bestScore = score;
+              bestNode = node;
+            }
+          }
+        }
       }
     }
-    return null;
+    return bestNode;
   }
 
   selectNode(nodeId, { panIntoView = false } = {}) {
@@ -2051,6 +2366,9 @@ export class GraphView {
     const currentFile = this.getCurrentFile();
     const counts = new Map();
     for (const n of this.rawNodes) {
+      if (!this.showGhosts && (!n.exists || n.kind === "ghost") && !this.isCurrentNode(n, currentFile)) {
+        continue;
+      }
       if (!this.showSkills && n.kind === "skill") continue;
       if (!this.showOrphans && n.degree === 0 && !this.isCurrentNode(n, currentFile)) continue;
       const key = this.nodeGroupKey(n);
@@ -2141,8 +2459,11 @@ export class GraphView {
     const colors = this.getThemeColors();
     const isCurrent = this.isCurrentNode(node, currentFile);
     const dotColor = isCurrent ? colors.accent : this.nodeColor(node, colors);
-    const inCount = node.in_degree ?? (this.inAdjMap.get(node.id)?.size || 0);
-    const outCount = node.out_degree ?? (this.outAdjMap.get(node.id)?.size || 0);
+    const nIdx = typeof node._idx === "number" ? node._idx : -1;
+    const inCount =
+      node.in_degree ?? (nIdx >= 0 ? this.inOffsets[nIdx + 1] - this.inOffsets[nIdx] : 0);
+    const outCount =
+      node.out_degree ?? (nIdx >= 0 ? this.outOffsets[nIdx + 1] - this.outOffsets[nIdx] : 0);
     const prBadgeText = node.exists ? formatPageRankBadge(node.pagerank, this.rawNodes.length) : "";
     const prBadge = prBadgeText ? ` &middot; ${escapeHtml(prBadgeText)}` : "";
     const metaText = node.exists
@@ -2197,24 +2518,40 @@ export class GraphView {
       return;
     }
 
-    const outIds = Array.from(this.outAdjMap.get(node.id) || []);
-    const inIds = Array.from(this.inAdjMap.get(node.id) || []);
-    const outNodes = outIds
-      .map((id) => this.nodeMap.get(id))
-      .filter(Boolean)
-      .sort((a, b) => {
-        const wa = this.directedWeightMap.get(`${node.id}\0${a.id}`) || 1;
-        const wb = this.directedWeightMap.get(`${node.id}\0${b.id}`) || 1;
+    const nIdx = typeof node._idx === "number" ? node._idx : -1;
+    const outNodes = [];
+    if (nIdx >= 0) {
+      const seenOut = new Set();
+      for (let k = this.outOffsets[nIdx]; k < this.outOffsets[nIdx + 1]; k++) {
+        const tIdx = this.outTargets[k];
+        if (!seenOut.has(tIdx) && this.nodes[tIdx]) {
+          seenOut.add(tIdx);
+          outNodes.push(this.nodes[tIdx]);
+        }
+      }
+      outNodes.sort((a, b) => {
+        const wa = this.getDirectedWeight(nIdx, a._idx) || 1;
+        const wb = this.getDirectedWeight(nIdx, b._idx) || 1;
         return wb - wa || (b.pagerank || 0) - (a.pagerank || 0) || (b.degree || 0) - (a.degree || 0);
       });
-    const inNodes = inIds
-      .map((id) => this.nodeMap.get(id))
-      .filter(Boolean)
-      .sort((a, b) => {
-        const wa = this.directedWeightMap.get(`${a.id}\0${node.id}`) || 1;
-        const wb = this.directedWeightMap.get(`${b.id}\0${node.id}`) || 1;
+    }
+
+    const inNodes = [];
+    if (nIdx >= 0) {
+      const seenIn = new Set();
+      for (let k = this.inOffsets[nIdx]; k < this.inOffsets[nIdx + 1]; k++) {
+        const sIdx = this.inTargets[k];
+        if (!seenIn.has(sIdx) && this.nodes[sIdx]) {
+          seenIn.add(sIdx);
+          inNodes.push(this.nodes[sIdx]);
+        }
+      }
+      inNodes.sort((a, b) => {
+        const wa = this.getDirectedWeight(a._idx, nIdx) || 1;
+        const wb = this.getDirectedWeight(b._idx, nIdx) || 1;
         return wb - wa || (b.pagerank || 0) - (a.pagerank || 0) || (b.degree || 0) - (a.degree || 0);
       });
+    }
 
     const neighborMap = new Map();
     for (const item of [...outNodes, ...inNodes]) {
@@ -2223,8 +2560,8 @@ export class GraphView {
     const nodeCount = Math.max(1, this.rawNodes.length);
     const existingNeighbors = Array.from(neighborMap.values()).sort((a, b) => {
       const scoreNeighbor = (item) => {
-        const fwd = this.directedWeightMap.get(`${node.id}\0${item.id}`) || 0;
-        const rev = this.directedWeightMap.get(`${item.id}\0${node.id}`) || 0;
+        const fwd = nIdx >= 0 ? this.getDirectedWeight(nIdx, item._idx) : 0;
+        const rev = nIdx >= 0 ? this.getDirectedWeight(item._idx, nIdx) : 0;
         const edgeWeight = fwd + rev;
         const prRatio =
           typeof item.pagerank === "number" && item.pagerank > 0 ? item.pagerank * nodeCount : 0;
@@ -2253,9 +2590,11 @@ export class GraphView {
       list
         .map((item) => {
           const w =
-            direction === "out"
-              ? this.directedWeightMap.get(`${node.id}\0${item.id}`) || 1
-              : this.directedWeightMap.get(`${item.id}\0${node.id}`) || 1;
+            nIdx < 0
+              ? 1
+              : direction === "out"
+                ? this.getDirectedWeight(nIdx, item._idx) || 1
+                : this.getDirectedWeight(item._idx, nIdx) || 1;
           const weightSuffix = w >= 2 ? ` ×${w}` : "";
           const cls =
             item.kind === "skill"
@@ -2275,7 +2614,7 @@ export class GraphView {
     const prHtml = prBadgeText ? `<span>&middot;</span><span>${escapeHtml(prBadgeText)}</span>` : "";
     const topicHtml =
       node.exists && node.community_label
-        ? `<span>&middot;</span><span title="Citation-weighted Louvain topic">${escapeHtml(node.community_label)}</span>`
+        ? `<span>&middot;</span><span title="Citation-weighted Leiden topic">${escapeHtml(node.community_label)}</span>`
         : "";
     const metricsHtml = node.exists
       ? `
@@ -2393,7 +2732,8 @@ export class GraphView {
     const currentNode = currentFile ? this.findNodeById(currentFile) : null;
     const activeCurrentId = currentNode ? currentNode.id : null;
     const focusId = this.hoveredNodeId || (this.displayMode === "fullscreen" ? this.selectedNodeId : null);
-    const focusNeighbors = focusId ? this.adjMap.get(focusId) : null;
+    const focusNode = focusId ? this.findNodeById(focusId) : null;
+    const focusNeighbors = focusNode ? this.getUndirectedNeighborIds(focusNode) : null;
     const folderHover = !focusId ? this.hoveredFolderGroup : null;
     const hasActiveRest = Boolean(activeCurrentId && !focusId && !folderHover && !this.clusterMode);
     const now = performance.now();
@@ -2438,18 +2778,183 @@ export class GraphView {
     }
 
     if (this.nodes.length === 0) {
+      this.glRenderer?.clear();
       ctx.fillStyle = colors.textMuted;
       ctx.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
       ctx.textAlign = "center";
       ctx.fillText(
-        this.rawNodes.length === 0
-          ? "Open a folder with Markdown notes to view the graph."
-          : "No nodes match the current graph filter.",
+        this._loadInFlight
+          ? "Building knowledge graph..."
+          : this.rawNodes.length === 0
+            ? "Open a folder with Markdown notes to view the graph."
+            : "No nodes match the current graph filter.",
         this.width / 2,
         this.height / 2
       );
       ctx.restore();
       return;
+    }
+
+    const useWebGL = Boolean(this.glRenderer?.supported && this.nodes.length > 1500);
+    if (!useWebGL) {
+      this.glRenderer?.clear();
+    } else {
+      const visualKey = `${colors.isLight ? 1 : 0}|${this.clusterMode ? 1 : 0}|${focusId || ""}|${folderHover || ""}|${activeCurrentId || ""}`;
+      if (visualKey !== this._lastGlVisualKey) {
+        this._glEdgesDirty = true;
+        this._glNodesDirty = true;
+        this._lastGlVisualKey = visualKey;
+      }
+      const glRgbCache = new Map();
+      const getRgb = (hexOrRgb) => {
+        let parsed = glRgbCache.get(hexOrRgb);
+        if (!parsed) {
+          const c = parseColorRgb(hexOrRgb);
+          parsed = [c.r / 255, c.g / 255, c.b / 255];
+          glRgbCache.set(hexOrRgb, parsed);
+        }
+        return parsed;
+      };
+
+      if (this._glEdgesDirty) {
+        const needed = this.displayEdges.length * 12;
+        if (this._glEdgeBuf.length < needed) {
+          this._glEdgeBuf = new Float32Array(needed);
+        }
+        const buf = this._glEdgeBuf;
+        let ptr = 0;
+        const dimAlpha = focusId ? 0.06 : folderHover ? 0.10 : 0.05;
+        const baseRgb = getRgb(colors.edgeBase);
+        const strongRgb = getRgb(colors.strongEdge);
+        const mediumRgb = getRgb(colors.mediumEdge);
+
+        for (let i = 0; i < this.displayEdges.length; i++) {
+          const dEdge = this.displayEdges[i];
+          const src = dEdge.srcNode;
+          const dst = dEdge.dstNode;
+          if (!src || !dst) continue;
+          const touchesFocus = Boolean(
+            focusId && (dEdge.source === focusId || dEdge.target === focusId)
+          );
+          const touchesCurrent = Boolean(
+            activeCurrentId &&
+              (dEdge.source === activeCurrentId || dEdge.target === activeCurrentId)
+          );
+          const isFolderEdge =
+            folderHover && (src.groupKey === folderHover || dst.groupKey === folderHover);
+          if (touchesFocus || touchesCurrent || isFolderEdge) {
+            continue; // Drawn crisply with arrowheads & highlights on 2D overlay
+          }
+
+          let rgb = baseRgb;
+          let a = 0.24;
+          if (focusId || folderHover || hasActiveRest) {
+            a = dimAlpha;
+          } else if (this.clusterMode) {
+            if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+              rgb = getRgb(this.groupColor(src.groupKey, colors));
+              a = 0.30;
+            } else {
+              a = 0.09;
+            }
+          } else if (dEdge.strength === "strong") {
+            rgb = strongRgb;
+            a = 0.52;
+          } else if (dEdge.strength === "medium") {
+            rgb = mediumRgb;
+            a = 0.40;
+          }
+
+          buf[ptr++] = src.x;
+          buf[ptr++] = src.y;
+          buf[ptr++] = rgb[0];
+          buf[ptr++] = rgb[1];
+          buf[ptr++] = rgb[2];
+          buf[ptr++] = a;
+
+          buf[ptr++] = dst.x;
+          buf[ptr++] = dst.y;
+          buf[ptr++] = rgb[0];
+          buf[ptr++] = rgb[1];
+          buf[ptr++] = rgb[2];
+          buf[ptr++] = a;
+        }
+        this.glRenderer.uploadEdges(buf, ptr);
+        this._glEdgesDirty = false;
+      }
+
+      if (this._glNodesDirty) {
+        const needed = this.nodes.length * 7;
+        if (this._glNodeBuf.length < needed) {
+          this._glNodeBuf = new Float32Array(needed);
+        }
+        const buf = this._glNodeBuf;
+        let ptr = 0;
+        const neutralRgb = getRgb(colors.neutralNode);
+
+        for (let i = 0; i < this.nodes.length; i++) {
+          const node = this.nodes[i];
+          const isHovered = node.id === this.hoveredNodeId;
+          const isSelected = this.displayMode === "fullscreen" && node.id === this.selectedNodeId;
+          const isCurrent = Boolean(activeCurrentId && node.id === activeCurrentId);
+          const isNeighbor = Boolean(focusNeighbors && focusNeighbors.has(node.id));
+          if (
+            isCurrent ||
+            isHovered ||
+            isSelected ||
+            isNeighbor ||
+            (node.kind === "skill" && !hasActiveRest)
+          ) {
+            continue; // Drawn crisply on 2D overlay
+          }
+
+          const matchesFolderHover = folderHover && node.groupKey === folderHover;
+          const isDimmed = Boolean((focusId && !isNeighbor) || (folderHover && !matchesFolderHover));
+          const isGhost = !node.exists || node.kind === "ghost";
+          const r = this.nodeRadius(node, currentFile);
+          let rgb;
+          let a;
+
+          if (hasActiveRest) {
+            const rel = this.relevanceMap?.get(node.id);
+            const hop = rel?.hop ?? 3;
+            const score = rel?.score ?? 0.12;
+            if (hop === 1) {
+              const colorMix =
+                rel.strength === "strong" ? 0.50 : rel.strength === "medium" ? 0.36 : 0.22;
+              rgb = getRgb(blendColors(colors.neutralNode, this.nodeColor(node, colors), colorMix));
+              a = Math.min(0.84, 0.44 + (score - 0.48) * 0.9);
+            } else if (hop === 2) {
+              rgb = neutralRgb;
+              a = this.displayMode === "side" ? 0.24 : 0.32;
+            } else {
+              rgb = neutralRgb;
+              a = this.displayMode === "side" ? 0.13 : 0.18;
+            }
+          } else {
+            rgb = getRgb(this.nodeColor(node, colors));
+            a = isDimmed ? 0.16 : isGhost ? 0.45 : 1.0;
+          }
+
+          buf[ptr++] = node.x;
+          buf[ptr++] = node.y;
+          buf[ptr++] = r;
+          buf[ptr++] = rgb[0];
+          buf[ptr++] = rgb[1];
+          buf[ptr++] = rgb[2];
+          buf[ptr++] = a;
+        }
+        this.glRenderer.uploadNodes(buf, ptr);
+        this._glNodesDirty = false;
+      }
+
+      this.glRenderer.render(
+        this.camera.x,
+        this.camera.y,
+        this.camera.zoom,
+        this.width,
+        this.height
+      );
     }
 
     // World space transform for edges & nodes
@@ -2515,6 +3020,10 @@ export class GraphView {
       );
       const isFolderEdge =
         folderHover && (src.groupKey === folderHover || dst.groupKey === folderHover);
+
+      if (useWebGL && !touchesFocus && !touchesCurrent && !isFolderEdge) {
+        continue; // Rendered by WebGL2 batch above
+      }
 
       if (ultraFastBgEdges && !touchesFocus && !touchesCurrent && !isFolderEdge) {
         if (dx * dx + dy * dy < minWorldLenSq) continue;
@@ -2731,7 +3240,26 @@ export class GraphView {
 
     const zoomScale = Math.max(0.75, zoom);
     let drawOrder = visibleNodes;
-    if (largeGraph) {
+    if (useWebGL) {
+      const specialNodes = [];
+      for (let i = 0; i < visibleNodes.length; i++) {
+        const node = visibleNodes[i];
+        const isHovered = node.id === this.hoveredNodeId;
+        const isSelected = this.displayMode === "fullscreen" && node.id === this.selectedNodeId;
+        const isCurrent = Boolean(activeCurrentId && node.id === activeCurrentId);
+        const isNeighbor = Boolean(focusNeighbors && focusNeighbors.has(node.id));
+        if (
+          isCurrent ||
+          isHovered ||
+          isSelected ||
+          isNeighbor ||
+          (node.kind === "skill" && !hasActiveRest)
+        ) {
+          specialNodes.push(node);
+        }
+      }
+      drawOrder = specialNodes;
+    } else if (largeGraph) {
       const specialNodes = [];
       const nodeBuckets = new Map();
 
@@ -3335,6 +3863,9 @@ export class GraphView {
       this.draggedNode.y = world.y;
       this.draggedNode.vx = 0;
       this.draggedNode.vy = 0;
+      this._glEdgesDirty = true;
+      this._glNodesDirty = true;
+      this._spatialGridDirty = true;
       this.wakeSimulation(this.nodes.length > 1500 ? 0.10 : 0.22);
       return;
     }
