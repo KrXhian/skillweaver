@@ -19,12 +19,14 @@ mod http;
 mod models;
 mod prefs;
 mod skills;
+mod sse_tools;
 mod stream;
+mod tools;
 
 pub use chats::{
     chats_dir, delete_chat, delete_chat_in, list_chats, list_chats_in, load_chat, load_chat_in,
     save_chat, save_chat_in, update_chat_meta, update_chat_meta_in, AiChatSession, AiChatSummary,
-    StoredChatMessage,
+    StoredChatMessage, StoredToolCall,
 };
 pub use http::extract_http_error_message;
 pub use models::{
@@ -42,7 +44,14 @@ pub use skills::{
     list_skills_in, parse_skill_markdown, sanitize_skill_slug, save_skill, save_skill_in,
     ParsedSkillMarkdown, SaveSkillRequest, SkillEntry,
 };
+pub use sse_tools::SseTurnAccumulator;
 pub use stream::{
     build_provider_http_request, cancel_stream, parse_sse_delta, parse_sse_finish_reason,
     start_chat_stream, AiChatMessage, AiChatRequest, AiState, AiStreamEvent, ProviderHttpRequest,
+};
+pub use tools::{
+    build_anthropic_tools, build_gemini_tools, build_openai_tools, build_tool_output_preview,
+    is_tool_unsupported_http_error, summarize_tool_args, ExecutedToolResult, PendingToolCall,
+    ProviderConversation, SseTurnOutput, MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_PREVIEW_CHARS,
+    MAX_TOOL_ROUNDS,
 };
