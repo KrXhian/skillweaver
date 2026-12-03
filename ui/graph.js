@@ -18,20 +18,30 @@ const FOLDER_PALETTE_DARK = [
   "#34d399", // Emerald
   "#38bdf8", // Sky
   "#fbbf24", // Amber
-  "#2dd4bf", // Teal
+  "#f472b6", // Rose
   "#818cf8", // Indigo
   "#fb923c", // Orange
-  "#f472b6", // Pink
+  "#2dd4bf", // Teal
+  "#a78bfa", // Violet
+  "#a3e635", // Lime
+  "#22d3ee", // Cyan
+  "#fb7185", // Coral
+  "#facc15", // Gold
 ];
 
 const FOLDER_PALETTE_LIGHT = [
   "#059669", // Emerald
   "#0284c7", // Sky
   "#d97706", // Amber
-  "#0d9488", // Teal
+  "#db2777", // Rose
   "#4f46e5", // Indigo
   "#ea580c", // Orange
-  "#db2777", // Pink
+  "#0d9488", // Teal
+  "#7c3aed", // Violet
+  "#65a30d", // Lime
+  "#0891b2", // Cyan
+  "#e11d48", // Coral
+  "#ca8a04", // Gold
 ];
 
 function topLevelFolder(folder) {
@@ -261,6 +271,7 @@ export class GraphView {
     this.canvasEl = elements.canvasEl;
     this.filterInputEl = elements.filterInputEl;
     this.localToggleBtn = elements.localToggleBtn;
+    this.clusterToggleBtn = elements.clusterToggleBtn;
     this.orphansToggleBtn = elements.orphansToggleBtn;
     this.arrowsToggleBtn = elements.arrowsToggleBtn;
     this.skillsToggleBtn = elements.skillsToggleBtn;
@@ -268,6 +279,7 @@ export class GraphView {
     this.statsEl = elements.statsEl;
     this.sideStatsEl = elements.sideStatsEl;
     this.sideLocalToggleBtn = elements.sideLocalToggleBtn;
+    this.sideClusterToggleBtn = elements.sideClusterToggleBtn;
     this.sideFilterToggleBtn = elements.sideFilterToggleBtn;
     this.sideRefreshBtn = elements.sideRefreshBtn;
     this.expandBtn = elements.expandBtn;
@@ -298,6 +310,7 @@ export class GraphView {
     this.activePulseUntil = 0;
 
     this.localMode = false;
+    this.clusterMode = false;
     this.localCenterId = null;
     this.showOrphans = true;
     this.showArrows = true;
@@ -308,6 +321,7 @@ export class GraphView {
 
     this.rawNodes = [];
     this.rawEdges = [];
+    this.communities = [];
     this.nodes = [];
     this.nodesByPriority = [];
     this.edges = [];
@@ -319,6 +333,8 @@ export class GraphView {
     this.directedWeightMap = new Map();
     this.pairEdgeMap = new Map();
     this.folderIndexMap = new Map();
+    this.communityLabelMap = new Map();
+    this.communityAnchors = new Map();
     this.relevanceMap = null;
 
     this.camera = { x: 0, y: 0, zoom: 1 };
@@ -384,6 +400,14 @@ export class GraphView {
 
     this.sideLocalToggleBtn?.addEventListener("click", () => {
       this.toggleLocalMode();
+    });
+
+    this.clusterToggleBtn?.addEventListener("click", () => {
+      this.toggleClusterMode();
+    });
+
+    this.sideClusterToggleBtn?.addEventListener("click", () => {
+      this.toggleClusterMode();
     });
 
     this.sideFilterToggleBtn?.addEventListener("click", () => {
@@ -454,6 +478,8 @@ export class GraphView {
   syncControlStates() {
     this.localToggleBtn?.classList.toggle("active", this.localMode);
     this.sideLocalToggleBtn?.classList.toggle("active", this.localMode);
+    this.clusterToggleBtn?.classList.toggle("active", this.clusterMode);
+    this.sideClusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.orphansToggleBtn?.classList.toggle("active", this.showOrphans);
     this.arrowsToggleBtn?.classList.toggle("active", this.showArrows);
     this.skillsToggleBtn?.classList.toggle("active", this.showSkills);
@@ -483,6 +509,8 @@ export class GraphView {
   resetToDefault({ reload = false, relayout = false, notify = false } = {}) {
     this.cameraAnim = null;
     this.localMode = false;
+    this.clusterMode = false;
+    this.communityAnchors.clear();
     this.localCenterId = null;
     this.showOrphans = true;
     this.showArrows = true;
@@ -590,7 +618,10 @@ export class GraphView {
     this.resetToDefault({ reload: false, relayout: false });
     this.rawNodes = [];
     this.rawEdges = [];
+    this.communities = [];
     this.folderIndexMap.clear();
+    this.communityLabelMap.clear();
+    this.communityAnchors.clear();
     if (this.statsEl) this.statsEl.textContent = "0 nodes · 0 links";
     if (this.sideStatsEl) this.sideStatsEl.textContent = "0 nodes · 0 links";
   }
@@ -696,6 +727,9 @@ export class GraphView {
     } else if (e.key === "l" || e.key === "L") {
       e.preventDefault();
       this.toggleLocalMode();
+    } else if (e.key === "b" || e.key === "B") {
+      e.preventDefault();
+      this.toggleClusterMode();
     } else if (e.key === "c" || e.key === "C") {
       e.preventDefault();
       this.locateCurrentNode(true);
@@ -746,6 +780,19 @@ export class GraphView {
     this.localCenterId = this.localMode ? center : null;
     this.syncControlStates();
     this.rebuildActiveGraph(true);
+  }
+
+  toggleClusterMode() {
+    this.clusterMode = !this.clusterMode;
+    this.activeFolderGroup = null;
+    this.hoveredFolderGroup = null;
+    if (!this.clusterMode) {
+      this.communityAnchors.clear();
+    }
+    this.syncControlStates();
+    if (this.rawNodes.length > 0) {
+      this.rebuildActiveGraph(true);
+    }
   }
 
   cancelIdleWarmup() {
@@ -913,6 +960,10 @@ export class GraphView {
         typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
       this.rawNodes = data?.nodes || [];
       this.rawEdges = data?.edges || [];
+      this.communities = Array.isArray(data?.communities) ? data.communities : [];
+      this.communityLabelMap = new Map(
+        this.communities.map((c) => [c.id, c.label || `Topic ${c.id + 1}`])
+      );
 
       const uniqueTopFolders = Array.from(
         new Set(
@@ -1089,6 +1140,13 @@ export class GraphView {
 
   nodeGroupKey(node) {
     if (!node.exists || node.kind === "ghost") return "__ghost__";
+    if (this.clusterMode) {
+      if (typeof node.community_id === "number" && node.community_id >= 0) {
+        return `topic:${node.community_id}`;
+      }
+      if (node.kind === "skill") return "__skill__";
+      return "__unclustered__";
+    }
     if (node.kind === "skill") return "__skill__";
     const top = topLevelFolder(node.folder);
     return top ? `folder:${top}` : "__root__";
@@ -1098,7 +1156,111 @@ export class GraphView {
     if (groupKey === "__ghost__") return "Unresolved";
     if (groupKey === "__skill__") return "@skills";
     if (groupKey === "__root__") return "Root Vault";
+    if (groupKey === "__unclustered__") return "Long Tail";
+    if (groupKey.startsWith("topic:")) {
+      const cid = Number(groupKey.slice(6));
+      return this.communityLabelMap.get(cid) || `Topic ${cid + 1}`;
+    }
     return groupKey.slice(7);
+  }
+
+  computeCommunityAnchors(nodes, spacing) {
+    const counts = new Map();
+    for (let i = 0; i < nodes.length; i++) {
+      const g = nodes[i].groupKey;
+      if (g && g !== "__ghost__") {
+        counts.set(g, (counts.get(g) || 0) + 1);
+      }
+    }
+
+    const groups = Array.from(counts.entries())
+      .map(([key, count]) => ({
+        key,
+        count,
+        rank: key.startsWith("topic:")
+          ? Number(key.slice(6))
+          : key === "__unclustered__"
+            ? 1000
+            : 1001,
+      }))
+      .sort((a, b) => a.rank - b.rank || b.count - a.count);
+
+    const anchors = new Map();
+    if (groups.length === 0) {
+      this.communityAnchors = anchors;
+      return;
+    }
+
+    const gap = Math.max(95, spacing * 3.6);
+    const placed = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      const radius = Math.max(spacing * 2.8, spacing * 1.12 * Math.sqrt(g.count) + spacing * 1.4);
+      let x = 0;
+      let y = 0;
+      if (i > 0) {
+        const angle = i * 2.399963229728653;
+        const r = Math.max(gap + radius, gap * 1.65 * Math.sqrt(i));
+        x = Math.cos(angle) * r;
+        y = Math.sin(angle) * r;
+      }
+      placed.push({ key: g.key, count: g.count, radius, x, y });
+    }
+
+    for (let iter = 0; iter < 20; iter++) {
+      for (let i = 0; i < placed.length; i++) {
+        for (let j = i + 1; j < placed.length; j++) {
+          const a = placed[i];
+          const b = placed[j];
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let dist = Math.hypot(dx, dy);
+          const minDist = a.radius + b.radius + gap;
+          if (dist < 0.01) {
+            dx = 1;
+            dy = 0.5;
+            dist = Math.hypot(dx, dy);
+          }
+          if (dist < minDist) {
+            const push = (minDist - dist) * 0.5;
+            const nx = (dx / dist) * push;
+            const ny = (dy / dist) * push;
+            if (i === 0) {
+              b.x += nx * 2;
+              b.y += ny * 2;
+            } else {
+              a.x -= nx;
+              a.y -= ny;
+              b.x += nx;
+              b.y += ny;
+            }
+          }
+        }
+      }
+    }
+
+    let cx = 0;
+    let cy = 0;
+    let totalWeight = 0;
+    for (const p of placed) {
+      cx += p.x * p.count;
+      cy += p.y * p.count;
+      totalWeight += p.count;
+    }
+    if (totalWeight > 0) {
+      cx /= totalWeight;
+      cy /= totalWeight;
+    }
+
+    for (const p of placed) {
+      anchors.set(p.key, {
+        x: p.x - cx,
+        y: p.y - cy,
+        radius: p.radius,
+        count: p.count,
+      });
+    }
+    this.communityAnchors = anchors;
   }
 
   rebuildActiveGraph(resetPositions = false, { deferWarmup = false } = {}) {
@@ -1239,7 +1401,13 @@ export class GraphView {
       };
     });
 
-    // Place newly added nodes along a compact phyllotaxis spiral grouped by folder
+    if (this.clusterMode) {
+      this.computeCommunityAnchors(preparedNodes, spacing);
+    } else {
+      this.communityAnchors.clear();
+    }
+
+    // Place newly added nodes along a compact phyllotaxis spiral (per galaxy in Clusters mode)
     const unplaced = [];
     for (let i = 0; i < preparedNodes.length; i++) {
       if (preparedNodes[i]._needsSpiral) {
@@ -1250,16 +1418,34 @@ export class GraphView {
       unplaced.sort(
         (a, b) =>
           (a.exists === b.exists ? 0 : a.exists ? -1 : 1) ||
+          (this.clusterMode ? (a.groupKey < b.groupKey ? -1 : a.groupKey > b.groupKey ? 1 : 0) : 0) ||
           b._labelScore - a._labelScore ||
           (a.groupKey < b.groupKey ? -1 : a.groupKey > b.groupKey ? 1 : 0)
       );
-      for (let idx = 0; idx < unplaced.length; idx++) {
-        const node = unplaced[idx];
-        delete node._needsSpiral;
-        const angle = idx * 2.399963229728653;
-        const r = spacing * Math.sqrt(idx + 0.5);
-        node.x = Math.cos(angle) * r;
-        node.y = Math.sin(angle) * r;
+      if (this.clusterMode && this.communityAnchors.size > 0) {
+        const groupCursor = new Map();
+        for (let idx = 0; idx < unplaced.length; idx++) {
+          const node = unplaced[idx];
+          delete node._needsSpiral;
+          const gIdx = groupCursor.get(node.groupKey) || 0;
+          groupCursor.set(node.groupKey, gIdx + 1);
+          const anchor = this.communityAnchors.get(node.groupKey);
+          const cx = anchor ? anchor.x : 0;
+          const cy = anchor ? anchor.y : 0;
+          const angle = gIdx * 2.399963229728653;
+          const r = spacing * Math.sqrt(gIdx + 0.5);
+          node.x = cx + Math.cos(angle) * r;
+          node.y = cy + Math.sin(angle) * r;
+        }
+      } else {
+        for (let idx = 0; idx < unplaced.length; idx++) {
+          const node = unplaced[idx];
+          delete node._needsSpiral;
+          const angle = idx * 2.399963229728653;
+          const r = spacing * Math.sqrt(idx + 0.5);
+          node.x = Math.cos(angle) * r;
+          node.y = Math.sin(angle) * r;
+        }
       }
     }
 
@@ -1324,10 +1510,20 @@ export class GraphView {
         48,
         Math.log2(Math.max(1, totalWeight)) * 22 + (bidirectional ? 12 : 0)
       );
-      const targetLen =
+      const sameTopicCluster =
+        this.clusterMode &&
+        srcNode.groupKey === dstNode.groupKey &&
+        srcNode.groupKey.startsWith("topic:");
+      const crossCommunity = this.clusterMode && !sameTopicCluster;
+      const baseTargetLen =
         count > 1000
           ? Math.max(36, 62 - Math.min(20, Math.log2(Math.max(1, totalWeight)) * 10))
           : Math.max(96, 155 + Math.min(60, (degS + degT) * 2.5) - weightPull);
+      const targetLen = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
+      const springK = Math.min(
+        0.45,
+        baseSpringRate * degNorm * wMult * (crossCommunity ? 0.28 : 1.0)
+      );
 
       const dEdge = {
         pairKey,
@@ -1343,7 +1539,8 @@ export class GraphView {
         tieScore,
         strength,
         bias,
-        springK: Math.min(0.45, baseSpringRate * degNorm * wMult),
+        crossCommunity,
+        springK,
         targetLen,
       };
       this.pairEdgeMap.set(pairKey, dEdge);
@@ -1523,8 +1720,18 @@ export class GraphView {
       for (let i = 0; i < nLen; i++) {
         const node = nodes[i];
         if (node === this.draggedNode) continue;
-        node.vx -= node.x * gravityX * alpha;
-        node.vy -= node.y * gravityY * alpha;
+        if (this.clusterMode && this.communityAnchors.size > 0) {
+          const anchor = this.communityAnchors.get(node.groupKey);
+          if (anchor) {
+            node.vx += (anchor.x - node.x) * gravityX * 1.45 * alpha;
+            node.vy += (anchor.y - node.y) * gravityY * 1.45 * alpha;
+          }
+          node.vx -= node.x * gravityX * 0.16 * alpha;
+          node.vy -= node.y * gravityY * 0.16 * alpha;
+        } else {
+          node.vx -= node.x * gravityX * alpha;
+          node.vy -= node.y * gravityY * alpha;
+        }
       }
 
       for (let i = 0; i < nLen; i++) {
@@ -1592,8 +1799,18 @@ export class GraphView {
     for (let i = 0; i < nLen; i++) {
       const node = nodes[i];
       if (node !== this.draggedNode) {
-        node.vx -= node.x * gravityX * alpha;
-        node.vy -= node.y * gravityY * alpha;
+        if (this.clusterMode && this.communityAnchors.size > 0) {
+          const anchor = this.communityAnchors.get(node.groupKey);
+          if (anchor) {
+            node.vx += (anchor.x - node.x) * gravityX * 1.5 * alpha;
+            node.vy += (anchor.y - node.y) * gravityY * 1.5 * alpha;
+          }
+          node.vx -= node.x * gravityX * 0.12 * alpha;
+          node.vy -= node.y * gravityY * 0.12 * alpha;
+        } else {
+          node.vx -= node.x * gravityX * alpha;
+          node.vy -= node.y * gravityY * alpha;
+        }
       }
       if (node.x < minX) minX = node.x;
       if (node.x > maxX) maxX = node.x;
@@ -1735,7 +1952,11 @@ export class GraphView {
   groupColor(groupKey, colors) {
     if (groupKey === "__ghost__") return colors.ghostColor;
     if (groupKey === "__skill__") return colors.skillColor;
-    if (groupKey === "__root__") return colors.rootColor;
+    if (groupKey === "__root__" || groupKey === "__unclustered__") return colors.rootColor;
+    if (groupKey.startsWith("topic:")) {
+      const cid = Number(groupKey.slice(6)) || 0;
+      return colors.folderPalette[Math.abs(cid) % colors.folderPalette.length];
+    }
     const folderName = groupKey.slice(7);
     const idx = this.folderIndexMap.get(folderName) ?? 0;
     return colors.folderPalette[idx % colors.folderPalette.length];
@@ -1838,9 +2059,21 @@ export class GraphView {
 
     const keys = Array.from(counts.keys()).sort((a, b) => {
       const rank = (k) =>
-        k === "__root__" ? 0 : k.startsWith("folder:") ? 1 : k === "__skill__" ? 2 : 3;
+        k === "__root__"
+          ? 0
+          : k.startsWith("topic:") || k.startsWith("folder:")
+            ? 1
+            : k === "__unclustered__"
+              ? 2
+              : k === "__skill__"
+                ? 3
+                : 4;
       const diff = rank(a) - rank(b);
-      return diff !== 0 ? diff : a.localeCompare(b);
+      if (diff !== 0) return diff;
+      if (a.startsWith("topic:") && b.startsWith("topic:")) {
+        return Number(a.slice(6)) - Number(b.slice(6));
+      }
+      return a.localeCompare(b);
     });
 
     if (keys.length <= 1) {
@@ -2040,6 +2273,10 @@ export class GraphView {
 
     const prBadgeText = node.exists ? formatPageRankBadge(node.pagerank, this.rawNodes.length) : "";
     const prHtml = prBadgeText ? `<span>&middot;</span><span>${escapeHtml(prBadgeText)}</span>` : "";
+    const topicHtml =
+      node.exists && node.community_label
+        ? `<span>&middot;</span><span title="Citation-weighted Louvain topic">${escapeHtml(node.community_label)}</span>`
+        : "";
     const metricsHtml = node.exists
       ? `
         <span>&larr; ${node.in_degree ?? inNodes.length} in</span>
@@ -2048,6 +2285,7 @@ export class GraphView {
         <span>&middot;</span>
         <span>${formatTokens(node.est_tokens)} tok</span>
         ${prHtml}
+        ${topicHtml}
         ${
           existingNeighbors.length > 0
             ? `<span>&middot; 1-hop ${formatTokens(clusterTokens)}</span>`
@@ -2157,7 +2395,7 @@ export class GraphView {
     const focusId = this.hoveredNodeId || (this.displayMode === "fullscreen" ? this.selectedNodeId : null);
     const focusNeighbors = focusId ? this.adjMap.get(focusId) : null;
     const folderHover = !focusId ? this.hoveredFolderGroup : null;
-    const hasActiveRest = Boolean(activeCurrentId && !focusId && !folderHover);
+    const hasActiveRest = Boolean(activeCurrentId && !focusId && !folderHover && !this.clusterMode);
     const now = performance.now();
     const pulseBoost =
       this.activePulseUntil > now
@@ -2241,6 +2479,16 @@ export class GraphView {
     const bgWeakBatch = largeGraph ? [] : null;
     const bgMediumBatch = largeGraph ? [] : null;
     const bgStrongBatch = largeGraph ? [] : null;
+    const clusterEdgeBatches = largeGraph && this.clusterMode ? new Map() : null;
+    const clusterBridgeBatch = largeGraph && this.clusterMode ? [] : null;
+    const pushClusterBatch = (groupKey, x1, y1, x2, y2) => {
+      let arr = clusterEdgeBatches.get(groupKey);
+      if (!arr) {
+        arr = [];
+        clusterEdgeBatches.set(groupKey, arr);
+      }
+      arr.push(x1, y1, x2, y2);
+    };
 
     for (let i = 0; i < this.displayEdges.length; i++) {
       const dEdge = this.displayEdges[i];
@@ -2272,6 +2520,12 @@ export class GraphView {
         if (dx * dx + dy * dy < minWorldLenSq) continue;
         if (focusId || folderHover || hasActiveRest) {
           bgDimBatch.push(src.x, src.y, dst.x, dst.y);
+        } else if (this.clusterMode) {
+          if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+            pushClusterBatch(src.groupKey, src.x, src.y, dst.x, dst.y);
+          } else {
+            clusterBridgeBatch.push(src.x, src.y, dst.x, dst.y);
+          }
         } else if (dEdge.strength === "strong") {
           bgStrongBatch.push(src.x, src.y, dst.x, dst.y);
         } else if (dEdge.strength === "medium") {
@@ -2357,6 +2611,15 @@ export class GraphView {
             lineWidth = baseLineWidth * 0.85;
           }
         }
+      } else if (this.clusterMode) {
+        if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+          strokeColor = this.groupColor(src.groupKey, colors);
+          alpha = dEdge.strength === "strong" ? 0.56 : dEdge.strength === "medium" ? 0.44 : 0.30;
+        } else {
+          strokeColor = colors.edgeBase;
+          alpha = dEdge.strength === "strong" ? 0.24 : 0.12;
+          lineWidth = baseLineWidth * 0.9;
+        }
       } else {
         strokeColor =
           dEdge.strength === "strong" || dEdge.strength === "medium"
@@ -2376,21 +2639,24 @@ export class GraphView {
       const lineEndX = endTipX - ux * arrowInset;
       const lineEndY = endTipY - uy * arrowInset;
 
-      if (
-        largeGraph &&
-        !touchesFocus &&
-        !touchesCurrent &&
-        !isFolderEdge &&
-        !drawArrow &&
-        strokeColor === colors.edgeBase
-      ) {
-        if (alpha <= 0.14) {
-          bgDimBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
+      if (largeGraph && !touchesFocus && !touchesCurrent && !isFolderEdge && !drawArrow) {
+        if (this.clusterMode && !focusId && !folderHover) {
+          if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+            pushClusterBatch(src.groupKey, lineStartX, lineStartY, lineEndX, lineEndY);
+          } else {
+            clusterBridgeBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
+          }
           continue;
         }
-        if (dEdge.totalWeight === 1) {
-          bgWeakBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
-          continue;
+        if (strokeColor === colors.edgeBase) {
+          if (alpha <= 0.14) {
+            bgDimBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
+            continue;
+          }
+          if (dEdge.totalWeight === 1) {
+            bgWeakBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
+            continue;
+          }
         }
       }
 
@@ -2435,6 +2701,12 @@ export class GraphView {
       }
       ctx.stroke();
     };
+    if (clusterEdgeBatches) {
+      flushEdgeBatch(clusterBridgeBatch, colors.edgeBase, 0.11, baseLineWidth * 0.85);
+      for (const [groupKey, batch] of clusterEdgeBatches.entries()) {
+        flushEdgeBatch(batch, this.groupColor(groupKey, colors), 0.34, baseLineWidth);
+      }
+    }
     flushEdgeBatch(bgDimBatch, colors.edgeBase, focusId ? 0.07 : folderHover ? 0.12 : 0.06, baseLineWidth * 0.9);
     flushEdgeBatch(bgWeakBatch, colors.edgeBase, 0.36, baseLineWidth);
     flushEdgeBatch(bgMediumBatch, colors.mediumEdge, 0.44, baseLineWidth * 1.15);

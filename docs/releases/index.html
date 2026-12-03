@@ -115,29 +115,29 @@
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.62 ms</div>
-          <div class="bench-lbl">Authority Solver</div>
-          <div class="bench-sub">10,000 nodes &middot; 49,975 edges in Rust</div>
+          <div class="bench-val">0.41 ms</div>
+          <div class="bench-lbl">PageRank Authority Solver</div>
+          <div class="bench-sub">4.33 ms weighted Louvain communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">137.32 ms</div>
+          <div class="bench-val">131.94 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
           <div class="bench-sub">Token-budgeted traversal + link anchors</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">152.96 ms</div>
+          <div class="bench-val">141.49 ms</div>
           <div class="bench-lbl">Authority Search</div>
-          <div class="bench-sub">155.75 ms with folder + center seeding</div>
+          <div class="bench-sub">145.17 ms with folder + center seeding</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">143.63 ms</div>
+          <div class="bench-val">140.00 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">184.93 ms after 1-note incremental edit</div>
+          <div class="bench-sub">196.13 ms after 1-note incremental edit</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">139.93 ms</div>
+          <div class="bench-val">123.73 ms</div>
           <div class="bench-lbl">Paginated 10k List</div>
-          <div class="bench-sub">2,700.22 ms cold full-vault pre-index</div>
+          <div class="bench-sub">2,910.17 ms cold full-vault pre-index</div>
         </div>
       </div>
 
@@ -172,12 +172,13 @@
 
         <article class="matrix-item">
           <span class="matrix-tag">Knowledge Graph</span>
-          <h3>Calm Barnes-Hut physics, 1-frame open &amp; node-safe panning</h3>
+          <h3>Louvain topic galaxies, 1-frame open &amp; node-safe panning</h3>
           <ul>
+            <li>Deterministic citation-weighted Louvain community detection runs in <code>4.33 ms</code> across 10k nodes, powering the 1-click <code>Clusters</code> (<code>B</code>) galaxy view with color-batched intra-cluster edges and thin bridge threads.</li>
             <li>Side-docked (<code>Ctrl+G</code>) and fullscreen (<code>Ctrl+Shift+G</code>) Canvas graph views with preserved layout cache, background prewarm, generation-gated IPC, and instant reset (<code>R</code>).</li>
             <li>Bounded softened repulsion, degree-normalized springs, and strict monotonic cooling settle 10,000-node graphs calmly and drop to 0% idle CPU.</li>
             <li>Node-safe panning via Right-click drag, Middle-click drag, and <code>Space + Left-drag</code> without accidental clicks or node drags across dense clusters.</li>
-            <li><code>O(N log N)</code> Barnes-Hut quadtree repulsion, adaptive <code>PR 4.2x</code> badges, viewport culling, batched edges, and single <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows.</li>
+            <li><code>O(N log N)</code> Barnes-Hut quadtree repulsion, adaptive <code>PR 4.2x</code> badges, viewport culling, and single <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows.</li>
           </ul>
         </article>
 
@@ -241,10 +242,11 @@
             <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.3.0">GitHub Release</a></span>
           </div>
           <div class="release-body">
-            <h3>10k-Node Speed &amp; Stability, Instant Ctrl+G, Node-Safe Pan &amp; Classified _assets/</h3>
+            <h3>10k-Node Speed, Louvain Topic Clusters, Instant Ctrl+G &amp; Classified _assets/</h3>
             <ul>
+              <li><strong>Citation-Weighted Louvain Communities &amp; <code>Clusters</code> (<code>B</code>) Galaxies:</strong> Added deterministic multi-level weighted Louvain community detection in Rust (<code>4.33 ms</code> across 10k nodes / 49,975 links) as a local GraphRAG-style pre-index exposing top 12 hub-named topics (<code>top_hubs</code>, <code>bridge_communities</code>) via <code>get_vault_graph</code>, paired with 1-click <code>Clusters</code> galaxy layout with tinted intra-cluster edges and thin neutral bridge threads.</li>
               <li><strong>Calm Graph Physics &amp; Instant 1-Frame <code>Ctrl+G</code>:</strong> Replaced runaway repulsion scaling with softened inverse-square repulsion, degree-normalized springs, and strict monotonic cooling (0% idle CPU). Added cached graph preservation across close/open, generation-gated <code>get_vault_graph</code> (0-byte unchanged response), background idle prewarm, 0 ms warmup stall, and <strong>Right-click / Middle-click / <code>Space + Left-drag</code></strong> node-safe panning.</li>
-              <li><strong>Persistent Parallel Rust Index &amp; Virtualized UI:</strong> Added parallel <code>std::thread::scope</code> vault indexing and persistent <code>DerivedVaultIndex</code> (<code>143.63 ms</code> warm 10k-note graph, <code>137.32 ms</code> 2-hop neighborhood, <code>139.93 ms</code> paginated list, <code>&lt; 1 ms</code> warm backlinks), virtualized sidebar tree, paginated 150-row Folder Explorer, and O(B) block sync.</li>
+              <li><strong>Persistent Parallel Rust Index &amp; Virtualized UI:</strong> Added parallel <code>std::thread::scope</code> vault indexing and persistent <code>DerivedVaultIndex</code> (<code>0.41 ms</code> PageRank, <code>4.33 ms</code> Louvain, <code>123.73 ms</code> paginated list, <code>131.94 ms</code> 2-hop neighborhood, <code>140.00 ms</code> warm 10k-note graph), virtualized sidebar tree, paginated 150-row Folder Explorer, and O(B) block sync.</li>
               <li><strong>Classified, Indexed <code>_assets/</code> &amp; Streaming AI Markdown:</strong> Switched default storage to collision-safe <code>_assets/</code> (<code>images/</code>, <code>audio/</code>, <code>video/</code>, <code>files/</code>) with per-vault <code>.skillweaver/config.yml</code> override, legacy <code>assets/</code> compatibility, and in-memory <code>AssetIndex</code>. Added full Markdown rendering (headings, rules, nested lists, code blocks, quotes, tables, safe links) to AI Assistant replies.</li>
             </ul>
           </div>

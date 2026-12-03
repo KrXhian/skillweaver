@@ -1110,11 +1110,25 @@ pub struct GraphNeighborhood {
     pub neighbors: Vec<NeighborhoodNode>,
 }
 
+/// Macro topic cluster detected by citation-weighted Louvain community detection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GraphCommunitySummary {
+    pub id: usize,
+    pub label: String,
+    pub node_count: usize,
+    pub existing_count: usize,
+    pub top_hubs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridge_communities: Vec<usize>,
+}
+
 /// Hub-capped graph payload safe for LLM inspection on large vaults.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CappedVaultGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub communities: Vec<GraphCommunitySummary>,
     pub total_nodes: usize,
     pub total_edges: usize,
     pub truncated: bool,
@@ -1150,6 +1164,10 @@ pub struct GraphNode {
     pub est_tokens: usize,
     #[serde(default)]
     pub pagerank: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_label: Option<String>,
 }
 
 fn default_edge_weight() -> usize {
@@ -1170,6 +1188,8 @@ pub struct GraphEdge {
 pub struct VaultGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub communities: Vec<GraphCommunitySummary>,
 }
 
 /// Generation-aware graph payload returned to the desktop UI to skip duplicate transfers.
@@ -1181,6 +1201,8 @@ pub struct VersionedVaultGraph {
     pub nodes: Option<Vec<GraphNode>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edges: Option<Vec<GraphEdge>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub communities: Option<Vec<GraphCommunitySummary>>,
 }
 
 /// Note whose incoming wikilinks were rewritten during a rename or move.
@@ -3774,6 +3796,7 @@ pub fn build_vault_graph_if_changed(
                         unchanged: true,
                         nodes: None,
                         edges: None,
+                        communities: None,
                     });
                 }
             }
@@ -3787,6 +3810,7 @@ pub fn build_vault_graph_if_changed(
             unchanged: true,
             nodes: None,
             edges: None,
+            communities: None,
         });
     }
 
@@ -3795,7 +3819,308 @@ pub fn build_vault_graph_if_changed(
         unchanged: false,
         nodes: Some(graph.nodes.clone()),
         edges: Some(graph.edges.clone()),
+        communities: Some(graph.communities.clone()),
     })
+}
+
+const MAX_LABELED_COMMUNITIES: usize = 12;
+
+fn coalesce_undirected_adj(mut adj: Vec<Vec<(usize, f64)>>) -> Vec<Vec<(usize, f64)>> {
+    for neighbors in &mut adj {
+        if neighbors.len() <= 1 {
+            continue;
+        }
+        neighbors.sort_unstable_by_key(|&(dst, _)| dst);
+        let mut write_idx = 0usize;
+        for read_idx in 0..neighbors.len() {
+            let (dst, w) = neighbors[read_idx];
+            if write_idx > 0 && neighbors[write_idx - 1].0 == dst {
+                neighbors[write_idx - 1].1 += w;
+            } else {
+                neighbors[write_idx] = (dst, w);
+                write_idx += 1;
+            }
+        }
+        neighbors.truncate(write_idx);
+    }
+    adj
+}
+
+fn compute_weighted_louvain(
+    node_count: usize,
+    directed_edges: &[(usize, usize, usize)],
+) -> Vec<Option<usize>> {
+    if node_count < 2 || directed_edges.is_empty() {
+        return vec![None; node_count];
+    }
+
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); node_count];
+    let mut k: Vec<f64> = vec![0.0; node_count];
+    let mut m2 = 0.0_f64;
+
+    for &(src, dst, weight) in directed_edges {
+        if src >= node_count || dst >= node_count || src == dst || weight == 0 {
+            continue;
+        }
+        let w = weight as f64;
+        adj[src].push((dst, w));
+        adj[dst].push((src, w));
+        k[src] += w;
+        k[dst] += w;
+        m2 += 2.0 * w;
+    }
+
+    if m2 <= 0.0 {
+        return vec![None; node_count];
+    }
+
+    adj = coalesce_undirected_adj(adj);
+    let has_links: Vec<bool> = k.iter().map(|&deg| deg > 0.0).collect();
+    let mut orig_comm: Vec<usize> = (0..node_count).collect();
+    let mut cur_n = node_count;
+
+    for _level in 0..4 {
+        let mut comm: Vec<usize> = (0..cur_n).collect();
+        let mut sigma_tot = k.clone();
+        let mut k_in = vec![0.0_f64; cur_n];
+        let mut touched: Vec<usize> = Vec::new();
+        let min_move_threshold = (cur_n / 200).max(1);
+
+        for pass in 0..20 {
+            let mut moves = 0usize;
+            for u in 0..cur_n {
+                let k_u = k[u];
+                if k_u <= 0.0 || adj[u].is_empty() {
+                    continue;
+                }
+                let old_c = comm[u];
+                sigma_tot[old_c] -= k_u;
+                comm[u] = usize::MAX;
+
+                let mut old_k_in = 0.0_f64;
+                for &(v, w) in &adj[u] {
+                    let c = comm[v];
+                    if c == usize::MAX {
+                        continue;
+                    }
+                    if c == old_c {
+                        old_k_in += w;
+                    }
+                    if k_in[c] == 0.0 {
+                        touched.push(c);
+                    }
+                    k_in[c] += w;
+                }
+
+                let ku_over_m2 = k_u / m2;
+                let mut best_c = old_c;
+                let mut best_score = old_k_in - sigma_tot[old_c] * ku_over_m2;
+
+                for &c in &touched {
+                    let c_in = k_in[c];
+                    k_in[c] = 0.0;
+                    let score = c_in - sigma_tot[c] * ku_over_m2;
+                    if score > best_score + 1e-12
+                        || ((score - best_score).abs() <= 1e-12 && c < best_c)
+                    {
+                        best_score = score;
+                        best_c = c;
+                    }
+                }
+                touched.clear();
+
+                comm[u] = best_c;
+                sigma_tot[best_c] += k_u;
+                if best_c != old_c {
+                    moves += 1;
+                }
+            }
+            if moves == 0 || (pass >= 2 && moves <= min_move_threshold) {
+                break;
+            }
+        }
+
+        let mut remap = vec![usize::MAX; cur_n];
+        let mut next_n = 0usize;
+        for u in 0..cur_n {
+            if k[u] <= 0.0 && adj[u].is_empty() {
+                continue;
+            }
+            let c = comm[u];
+            if remap[c] == usize::MAX {
+                remap[c] = next_n;
+                next_n += 1;
+            }
+        }
+
+        if next_n == 0 || next_n >= cur_n {
+            break;
+        }
+
+        for oc in &mut orig_comm {
+            let mapped = if *oc < remap.len() {
+                let c = comm[*oc];
+                remap[c]
+            } else {
+                usize::MAX
+            };
+            if mapped != usize::MAX {
+                *oc = mapped;
+            }
+        }
+
+        if next_n <= 2 {
+            break;
+        }
+
+        let mut next_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); next_n];
+        let mut next_k: Vec<f64> = vec![0.0; next_n];
+        for u in 0..cur_n {
+            let cu = if comm[u] < remap.len() {
+                remap[comm[u]]
+            } else {
+                usize::MAX
+            };
+            if cu == usize::MAX {
+                continue;
+            }
+            next_k[cu] += k[u];
+            for &(v, w) in &adj[u] {
+                let cv = remap[comm[v]];
+                if cu != cv && cv != usize::MAX {
+                    next_adj[cu].push((cv, w));
+                }
+            }
+        }
+
+        adj = coalesce_undirected_adj(next_adj);
+        k = next_k;
+        cur_n = next_n;
+    }
+
+    has_links
+        .into_iter()
+        .enumerate()
+        .map(|(idx, linked)| linked.then(|| orig_comm[idx]))
+        .collect()
+}
+
+fn assign_top_communities(
+    nodes: &mut [GraphNode],
+    edge_pairs: &[(usize, usize, usize)],
+) -> Vec<GraphCommunitySummary> {
+    let raw_comm = compute_weighted_louvain(nodes.len(), edge_pairs);
+    let mut members_by_raw: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, c_opt) in raw_comm.into_iter().enumerate() {
+        if let Some(raw_id) = c_opt {
+            members_by_raw.entry(raw_id).or_default().push(idx);
+        }
+    }
+
+    let mut candidate_groups: Vec<(usize, usize, f64, usize, Vec<usize>)> = members_by_raw
+        .into_values()
+        .filter(|m| m.len() >= 2)
+        .map(|members| {
+            let existing_count = members.iter().filter(|&&idx| nodes[idx].exists).count();
+            let pr_sum: f64 = members.iter().map(|&idx| nodes[idx].pagerank).sum();
+            let min_idx = *members.iter().min().unwrap_or(&usize::MAX);
+            let total = members.len();
+            (existing_count, total, pr_sum, min_idx, members)
+        })
+        .collect();
+
+    candidate_groups.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    candidate_groups.truncate(MAX_LABELED_COMMUNITIES);
+
+    let mut assigned_comm: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut labels_by_id: Vec<String> = Vec::with_capacity(candidate_groups.len());
+    let mut hubs_by_id: Vec<Vec<String>> = Vec::with_capacity(candidate_groups.len());
+    let mut counts_by_id: Vec<(usize, usize)> = Vec::with_capacity(candidate_groups.len());
+
+    for (cid, (_, total, _, _, mut members)) in candidate_groups.into_iter().enumerate() {
+        members.sort_by(|&a, &b| {
+            nodes[b]
+                .exists
+                .cmp(&nodes[a].exists)
+                .then_with(|| {
+                    nodes[b]
+                        .pagerank
+                        .partial_cmp(&nodes[a].pagerank)
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| nodes[b].degree.cmp(&nodes[a].degree))
+                .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+        });
+
+        let label = members
+            .first()
+            .map(|&idx| nodes[idx].label.clone())
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| format!("Topic {}", cid + 1));
+
+        let top_hubs: Vec<String> = members
+            .iter()
+            .filter(|&&idx| nodes[idx].exists)
+            .take(5)
+            .map(|&idx| {
+                nodes[idx]
+                    .rel_path
+                    .clone()
+                    .unwrap_or_else(|| nodes[idx].label.clone())
+            })
+            .collect();
+        let existing_count = members.iter().filter(|&&idx| nodes[idx].exists).count();
+
+        for &idx in &members {
+            assigned_comm[idx] = Some(cid);
+            nodes[idx].community_id = Some(cid);
+            nodes[idx].community_label = Some(label.clone());
+        }
+
+        labels_by_id.push(label);
+        hubs_by_id.push(top_hubs);
+        counts_by_id.push((total, existing_count));
+    }
+
+    let c_len = labels_by_id.len();
+    let mut bridge_weights: Vec<HashMap<usize, usize>> = vec![HashMap::new(); c_len];
+    for &(src, dst, w) in edge_pairs {
+        if let (Some(ca), Some(cb)) = (assigned_comm[src], assigned_comm[dst]) {
+            if ca != cb {
+                *bridge_weights[ca].entry(cb).or_insert(0) += w;
+                *bridge_weights[cb].entry(ca).or_insert(0) += w;
+            }
+        }
+    }
+
+    (0..c_len)
+        .map(|cid| {
+            let mut bridges: Vec<(usize, usize)> = bridge_weights[cid]
+                .iter()
+                .map(|(&other, &w)| (other, w))
+                .collect();
+            bridges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let bridge_communities = bridges
+                .into_iter()
+                .take(5)
+                .map(|(other, _)| other)
+                .collect();
+            let (node_count, existing_count) = counts_by_id[cid];
+            GraphCommunitySummary {
+                id: cid,
+                label: labels_by_id[cid].clone(),
+                node_count,
+                existing_count,
+                top_hubs: hubs_by_id[cid].clone(),
+                bridge_communities,
+            }
+        })
+        .collect()
 }
 
 fn build_vault_graph_arc_with_gen(canon_root: &Path) -> Result<(Arc<VaultGraph>, u64), String> {
@@ -3824,6 +4149,8 @@ fn build_vault_graph_arc_with_gen(canon_root: &Path) -> Result<(Arc<VaultGraph>,
             out_degree: 0,
             est_tokens: cached.map(|c| c.est_tokens).unwrap_or(0),
             pagerank: 0.0,
+            community_id: None,
+            community_label: None,
         });
     }
 
@@ -3868,6 +4195,8 @@ fn build_vault_graph_arc_with_gen(canon_root: &Path) -> Result<(Arc<VaultGraph>,
                         out_degree: 0,
                         est_tokens: 0,
                         pagerank: 0.0,
+                        community_id: None,
+                        community_label: None,
                     });
                     next_idx
                 };
@@ -3904,7 +4233,13 @@ fn build_vault_graph_arc_with_gen(canon_root: &Path) -> Result<(Arc<VaultGraph>,
         node.pagerank = rank;
     }
 
-    let arc_graph = Arc::new(VaultGraph { nodes, edges });
+    let communities = assign_top_communities(&mut nodes, &pr_edges);
+
+    let arc_graph = Arc::new(VaultGraph {
+        nodes,
+        edges,
+        communities,
+    });
     if let Ok(mut map) = vault_cache_map().lock() {
         if let Some(cache) = map.get_mut(canon_root) {
             if cache.generation == gen_at_start {
@@ -3927,6 +4262,7 @@ pub fn cap_vault_graph(mut graph: VaultGraph, max_nodes: usize) -> CappedVaultGr
         return CappedVaultGraph {
             nodes: graph.nodes,
             edges: graph.edges,
+            communities: graph.communities,
             total_nodes,
             total_edges,
             truncated: false,
@@ -3949,6 +4285,7 @@ pub fn cap_vault_graph(mut graph: VaultGraph, max_nodes: usize) -> CappedVaultGr
     CappedVaultGraph {
         nodes: graph.nodes,
         edges: graph.edges,
+        communities: graph.communities,
         total_nodes,
         total_edges,
         truncated: true,
@@ -5401,8 +5738,12 @@ mod tests {
         let _ranks = compute_weighted_pagerank(node_count, &pr_edges);
         let pr_ms = t_pr.elapsed().as_secs_f64() * 1000.0;
 
+        let t_lv = std::time::Instant::now();
+        let _comms = compute_weighted_louvain(node_count, &pr_edges);
+        let louvain_ms = t_lv.elapsed().as_secs_f64() * 1000.0;
+
         eprintln!(
-            "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} center_folder_search_ms={:.2} list_paginated_ms={:.2} neighborhood_2hop_ms={:.2} pagerank_only_ms={:.2}",
+            "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} center_folder_search_ms={:.2} list_paginated_ms={:.2} neighborhood_2hop_ms={:.2} pagerank_only_ms={:.2} louvain_only_ms={:.2}",
             warm_graph.nodes.len(),
             warm_graph.edges.len(),
             cold_ms,
@@ -5412,7 +5753,8 @@ mod tests {
             center_search_ms,
             list_ms,
             nbr_ms,
-            pr_ms
+            pr_ms,
+            louvain_ms
         );
 
         invalidate_vault_cache(&root);
@@ -5810,6 +6152,52 @@ Points to [[hop2_target]]. ^h2ref
         let graph = build_vault_graph(&root).unwrap();
         assert_eq!(graph.nodes.len(), 3);
         assert_eq!(graph.edges.len(), 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn louvain_separates_citation_weighted_cliques_and_reports_bridges() {
+        let root = temp_vault("louvain_clusters");
+        for name in ["a1", "a2", "a3", "a4", "b1", "b2", "b3", "b4", "orphan"] {
+            create_note(&root, name).unwrap();
+        }
+        // Dense weighted clique A (centered on a1)
+        write_note(&root, "a1.md", "[[a2]] [[a3]] [[a4]] [[b1]]\n").unwrap();
+        write_note(&root, "a2.md", "[[a1]] [[a1]] [[a3]] [[a4]]\n").unwrap();
+        write_note(&root, "a3.md", "[[a1]] [[a1]] [[a2]] [[a4]]\n").unwrap();
+        write_note(&root, "a4.md", "[[a1]] [[a2]] [[a3]]\n").unwrap();
+
+        // Dense weighted clique B (centered on b1), linked to A by a single bridge edge
+        write_note(&root, "b1.md", "[[b2]] [[b3]] [[b4]] [[a1]]\n").unwrap();
+        write_note(&root, "b2.md", "[[b1]] [[b1]] [[b3]] [[b4]]\n").unwrap();
+        write_note(&root, "b3.md", "[[b1]] [[b1]] [[b2]] [[b4]]\n").unwrap();
+        write_note(&root, "b4.md", "[[b1]] [[b2]] [[b3]]\n").unwrap();
+
+        write_note(&root, "orphan.md", "# Isolated\nNo links.\n").unwrap();
+
+        let graph = build_vault_graph(&root).unwrap();
+        assert_eq!(graph.communities.len(), 2);
+
+        let a1 = graph.nodes.iter().find(|n| n.id == "a1.md").unwrap();
+        let a2 = graph.nodes.iter().find(|n| n.id == "a2.md").unwrap();
+        let b1 = graph.nodes.iter().find(|n| n.id == "b1.md").unwrap();
+        let b2 = graph.nodes.iter().find(|n| n.id == "b2.md").unwrap();
+        let orphan = graph.nodes.iter().find(|n| n.id == "orphan.md").unwrap();
+
+        assert!(a1.community_id.is_some());
+        assert_eq!(a1.community_id, a2.community_id);
+        assert!(b1.community_id.is_some());
+        assert_eq!(b1.community_id, b2.community_id);
+        assert_ne!(a1.community_id, b1.community_id);
+        assert!(orphan.community_id.is_none());
+
+        assert!(graph.communities.iter().all(|c| !c.label.is_empty()
+            && !c.top_hubs.is_empty()
+            && !c.bridge_communities.is_empty()));
+
+        let capped = cap_vault_graph(graph, 4);
+        assert_eq!(capped.communities.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }

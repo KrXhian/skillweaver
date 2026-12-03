@@ -27,7 +27,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Plain `.md` Files on Disk** | Yes (100% local folders) | Yes (local Markdown) | No (proprietary cloud DB) | Partial (outliner `.md`/EDN) |
 | **Built-In Core Capabilities** | Blocks, graph, BYOK AI, terminal & MCP included | Available via community plugins | Integrated cloud workspace | Core outliner + plugin ecosystem |
-| **Citation-Weighted Knowledge Graph** | Side (`Ctrl+G`) & fullscreen (`Ctrl+Shift+G`), `[[wikilink]]` citation weights (`×N`), `<--->` / `--->` strength-colored arrows, calm hop muting, 1-click AI cluster loading | Unweighted global/local graph | None | Unweighted graph |
+| **Citation-Weighted Knowledge Graph** | Side (`Ctrl+G`) & fullscreen (`Ctrl+Shift+G`), `[[wikilink]]` citation weights (`×N`), `<--->` / `--->` strength-colored arrows, 1-click Louvain `Clusters` (`B`) topic constellations (`4.33 ms` at 10k nodes), local GraphRAG-style community pre-index | Unweighted global/local graph | None | Unweighted graph |
 | **Structured Block Editing + Outdent** | `#`–`###` folding, `Shift+Tab` outdent, resizable tables, block colors | Plain text / Live Preview | Cloud blocks | Bullet outliner |
 | **Multi-Key, Multi-Provider BYOK AI** | Unlimited named API key profiles (DPAPI-encrypted) + 1-click switcher | Community plugins / third-party | Subscription add-on | Third-party plugins |
 | **Portable `@skill` Workflows** | Standard `skills/*/SKILL.md` instructions | Not native | Not native | Not native |
@@ -56,6 +56,7 @@
 - **Node-Safe Panning & Calm Bounded Physics**: Pan cleanly anywhere, even straight across dense 10,000-node clusters, using **Right-click drag**, **Middle-click drag**, or **`Space + Left-drag`** without risking accidental node clicks or selection loss. Softened Barnes-Hut repulsion, degree-normalized springs, and strict monotonic cooling keep large graphs calm and drop to 0% idle CPU.
 - **True Fullscreen Explorer (`Ctrl+Shift+G` or `⤢`)**: Expands edge-to-edge across the entire window (`100vw × 100vh`) with folder-color legend filtering, Local 1-hop Subgraph (`L`), `@skill` violet diamond badges, unresolved coral ghost links, and a floating **Node Inspector Card** (`Open/Create Note`, `Focus 1-Hop`, `Ask AI (Node / Cluster)`).
 - **Citation-Frequency Edge Weights (`×N`)**: Repeated `[[wikilink]]` citations between two notes increment directed edge `weight` (`×2`, `×3`, ...) in Rust, pulling strongly tied pages closer, boosting 1-hop relevance, ranking Inspector neighbor chips by citation strength, and rendering midpoint `×N` citation pills on focus/hover.
+- **Citation-Weighted Louvain Topic Clusters (`Clusters` / `B`)**: Runs deterministic multi-level citation-weighted Louvain community detection in Rust (`4.33 ms` across 10,000 nodes and 49,975 links) as a zero-LLM local GraphRAG-style pre-index. Click **Clusters** (or press `B`) to reorganize dense folders into clean separated topic constellations with tinted intra-cluster edges, thin neutral bridge threads (zero noisy polygons), topic legend filtering, and `communities` (`top_hubs`, `bridge_communities`) exposed via `--mcp` `get_vault_graph`.
 - **Single Clean `<--->` & `--->` Arrows + Strength Color Coding**: Consolidates reciprocal links into a single bidirectional arrow (`<--->`) and one-way references into a single directional arrow (`--->`), color-coded Emerald Green (strong), Accent Blue (medium), and Calm Slate (passing mention), with 1-hop active-note focus rings and `R` reset anytime.
 
 ### 5. Multi-Key BYOK AI Assistant, Full Markdown Rendering & Portable `SKILL.md` Bank
@@ -95,7 +96,7 @@
 | `Ctrl+S` | Save immediately (auto-saves on edit & switch) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom window in / out / reset to 100% |
 
-**Graph View Shortcuts & Controls** *(when Graph View is open)*: `Right-click drag` / `Middle-click drag` / `Space + Left-drag` pan safely over any cluster · `/` focus search filter · `L` toggle Local 1-hop subgraph · `F` fit graph to viewport · `C` center on active note · `R` reset filters, focus & layout to default · `Enter` open selected node · `Esc` clear focus or return to Side view.
+**Graph View Shortcuts & Controls** *(when Graph View is open)*: `Right-click drag` / `Middle-click drag` / `Space + Left-drag` pan safely over any cluster · `/` focus search filter · `L` toggle Local 1-hop subgraph · `B` toggle Louvain topic clusters · `F` fit graph to viewport · `C` center on active note · `R` reset filters, focus & layout to default · `Enter` open selected node · `Esc` clear focus or return to Side view.
 
 ---
 
@@ -104,7 +105,7 @@
 Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
 
 - `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and command handlers.
-- `core-engine/src/vault.rs`: Traversal-guarded `.md` CRUD, persistent parallel `DerivedVaultIndex` + `AssetIndex` inside `VaultIndexCache`, versioned `build_vault_graph_if_changed`, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds.
+- `core-engine/src/vault.rs`: Traversal-guarded `.md` CRUD, persistent parallel `DerivedVaultIndex` + `AssetIndex` inside `VaultIndexCache`, citation-weighted Louvain community detection, versioned `build_vault_graph_if_changed`, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds.
 - `core-engine/src/folder.rs`: Fast Folder Explorer overviews (with parallel 2 KB title extraction), `.skillweaver/frontmatter.yml` metadata, and template substitution.
 - `core-engine/src/markdown.rs`: Structured block parser/serializer, `[[wikilink]]` rewriter, lazy `^block-id` anchors, outdent, and style metadata.
 - `core-engine/src/watcher.rs`: Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression and persistent index sync.
