@@ -9,7 +9,17 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.3.0 (2026-12-03)
+## Latest Release: v2.0.0 (2026-12-03)
+
+- **In-Process Read-Only Vault Tools Agent Loop Across All 6 BYOK Providers (`core-engine/src/ai/tools.rs`, `core-engine/src/ai/stream.rs`, `core-engine/src/mcp/{schema,tools}.rs`)**:
+  - Built-in BYOK AI sidebar supports native in-process tool calling across Google Gemini, OpenAI, OpenRouter, Ollama, Custom OpenAI-compatible, and Anthropic Claude, reusing the 7 read-only MCP tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `get_vault_graph`) directly inside Rust with zero stdio or subprocess overhead.
+  - Enforces read-only mode (`allow_writes = false`, 32 KiB payload cap, `<tool_result>` delimiter escaping), explicit 1-based `rank` fields on `search_vault` and `graph_neighborhood`, bounded `MAX_TOOL_ROUNDS = 10` with graceful tool-disabled final synthesis, `spawn_blocking` execution, immediate Cancel checks, automatic HTTP 400 fallback retry for tool-unsupported local models, `Vault Tools` composer toggle chip, and clickable millisecond activity pills (`StoredToolCall` + `output_preview` persisted in chat history).
+- **Modular Rust Core (`core-engine/src/{vault,markdown,mcp,commands,folder}/`)**: Split all monolithic Rust modules into domain submodules under ~850 lines per file with dedicated test modules.
+- **Citation-Weighted Leiden & Reference Validation**: Upgraded pure-Rust community detection from Louvain to deterministic multi-level Leiden guaranteeing strictly connected communities, raised weighted PageRank `MAX_ITERS` from `40` to `100`, and added analytical/NetworkX-matched PageRank, Zachary's Karate Club (`Q = 0.4188`), and Traag disconnected-community trap unit tests.
+- **`.swidx` Binary Disk Cache, Zero-Syscall Stamps & O(N) Cold Indexing**: Added pure-`std` `SWIDX001` binary disk cache (`vault/disk_cache.rs`), single-pass `FindNextFileW` stamps, zero-allocation `visit_non_code_segments` + `extract_link_targets`, `resolve_in_lookup_maps_fast`, top-4,000 citation-ranked ghost cap, compact `edge_triples` IPC, live `vault:index-progress` events, and `OnceLock<Arc<CachedFullGraph>>` (`cold_graph_ms = 335.51 ms`, `warm_restart_swidx_ms = 121.83 ms`, `warm_graph_ms = 56.76 ms`, `incremental_1edit_ms = 121.68 ms`, `list_paginated_ms = 50.80 ms`, `neighborhood_2hop_ms = 52.18 ms`, `center_folder_search_ms = 57.22 ms`, `pagerank_only_ms = 0.77 ms`, `leiden_only_ms = 10.43 ms` on `--release --locked` `bench_10k_vault_disk_and_cache`; `2,987.63 ms` true cold and `1,607.62 - 2,049.37 ms` warm `.swidx` restart on 20,001 SimpleWiki articles with 1,020,831 wikilinks).
+- **WebGL2 Hybrid Graph Renderer & Flat CSR `Int32Array` Engine (`ui/graph-webgl.js`, `ui/graph.js`)**: Instanced SDF GPU nodes + `gl.LINES` edge VBO above 1,500 nodes paired with Canvas 2D label/arrow overlay, flat CSR `Int32Array` adjacency, `O(1)` spatial hit-testing grid, smart `Ghosts` toggle, and `#index-progress-pill`.
+
+## Previous Release: v1.3.0 (2026-12-03)
 
 - **10k-Node Graph Speed, Stability, Louvain Pre-Index & Node-Safe Navigation**:
   - Calm bounded inverse-square Barnes-Hut repulsion, degree-normalized springs (`1 / min(degA, degB)`), and strict monotonic cooling (0% idle CPU) across 9,500-10,000 node vaults.

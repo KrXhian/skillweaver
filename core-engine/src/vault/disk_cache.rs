@@ -1,0 +1,317 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::cache::CachedNoteEntry;
+use crate::fs_util::write_atomic;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const SWIDX_MAGIC: &[u8; 8] = b"SWIDX001";
+const SWIDX_VERSION: u32 = 1;
+const SWIDX_HEADER_LEN: usize = 20;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+pub(super) fn disk_cache_path(canon_root: &Path) -> Option<PathBuf> {
+    let key = canon_root.to_string_lossy().to_ascii_lowercase();
+    let hash = fnv1a_64(key.as_bytes());
+    dirs::home_dir().map(|home| {
+        home.join(".skillweaver")
+            .join("cache")
+            .join(format!("vault-{hash:016x}.swidx"))
+    })
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&s.as_bytes()[..len as usize]);
+}
+
+fn intern_str<'a>(map: &mut HashMap<&'a str, u32>, vec: &mut Vec<&'a str>, s: &'a str) -> u32 {
+    if let Some(&id) = map.get(s) {
+        return id;
+    }
+    let id = u32::try_from(vec.len()).unwrap_or(u32::MAX);
+    vec.push(s);
+    map.insert(s, id);
+    id
+}
+
+fn encode_entries(entries: &HashMap<String, Arc<CachedNoteEntry>>) -> Vec<u8> {
+    let mut intern_map: HashMap<&str, u32> = HashMap::new();
+    let mut strings: Vec<&str> = Vec::new();
+
+    let mut payload = Vec::with_capacity(entries.len().saturating_mul(96).max(64));
+
+    // Reserve two-pass structure cleanly by building entry body first
+    let mut body = Vec::with_capacity(entries.len().saturating_mul(64));
+    let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&count.to_le_bytes());
+
+    for (rel_path, entry) in entries.iter().take(count as usize) {
+        push_str(&mut body, rel_path);
+        body.extend_from_slice(&entry.mtime_nanos.to_le_bytes());
+        body.extend_from_slice(&entry.byte_len.to_le_bytes());
+        let est_tokens = u32::try_from(entry.est_tokens).unwrap_or(u32::MAX);
+        body.extend_from_slice(&est_tokens.to_le_bytes());
+        match entry.skill_slug.as_deref() {
+            Some(slug) => {
+                body.push(1);
+                push_str(&mut body, slug);
+            }
+            None => {
+                body.push(0);
+            }
+        }
+
+        let links_len = u32::try_from(entry.raw_links.len()).unwrap_or(u32::MAX);
+        body.extend_from_slice(&links_len.to_le_bytes());
+        for link in entry.raw_links.iter().take(links_len as usize) {
+            let sid = intern_str(&mut intern_map, &mut strings, link.as_str());
+            body.extend_from_slice(&sid.to_le_bytes());
+        }
+
+        let assets_len = u32::try_from(entry.raw_asset_names.len()).unwrap_or(u32::MAX);
+        body.extend_from_slice(&assets_len.to_le_bytes());
+        for asset in entry.raw_asset_names.iter().take(assets_len as usize) {
+            let sid = intern_str(&mut intern_map, &mut strings, asset.as_str());
+            body.extend_from_slice(&sid.to_le_bytes());
+        }
+    }
+
+    let str_count = u32::try_from(strings.len()).unwrap_or(u32::MAX);
+    payload.extend_from_slice(&str_count.to_le_bytes());
+    for s in strings.iter().take(str_count as usize) {
+        push_str(&mut payload, s);
+    }
+    payload.extend_from_slice(&body);
+
+    let checksum = fnv1a_64(&payload);
+    let mut out = Vec::with_capacity(SWIDX_HEADER_LEN + payload.len());
+    out.extend_from_slice(SWIDX_MAGIC);
+    out.extend_from_slice(&SWIDX_VERSION.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let slice = self.data.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_le_bytes(slice.try_into().ok()?))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let slice = self.data.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        Some(u64::from_le_bytes(slice.try_into().ok()?))
+    }
+
+    fn read_u128(&mut self) -> Option<u128> {
+        let slice = self.data.get(self.pos..self.pos + 16)?;
+        self.pos += 16;
+        Some(u128::from_le_bytes(slice.try_into().ok()?))
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.data.get(self.pos..self.pos + len)?;
+        self.pos += len;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+}
+
+fn decode_entries(bytes: &[u8]) -> Option<HashMap<String, Arc<CachedNoteEntry>>> {
+    if bytes.len() < SWIDX_HEADER_LEN || &bytes[..8] != SWIDX_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if version != SWIDX_VERSION {
+        return None;
+    }
+    let expected_sum = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+    let payload = &bytes[SWIDX_HEADER_LEN..];
+    if fnv1a_64(payload) != expected_sum {
+        return None;
+    }
+
+    let mut cur = Cursor::new(payload);
+    let str_count = cur.read_u32()? as usize;
+    if str_count > 2_000_000 {
+        return None;
+    }
+    let mut strings = Vec::with_capacity(str_count);
+    for _ in 0..str_count {
+        strings.push(cur.read_str()?);
+    }
+
+    let entry_count = cur.read_u32()? as usize;
+    if entry_count > 1_000_000 {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let rel_path = cur.read_str()?;
+        let mtime_nanos = cur.read_u128()?;
+        let byte_len = cur.read_u64()?;
+        let est_tokens = cur.read_u32()? as usize;
+        let has_slug = cur.read_u8()?;
+        let skill_slug = if has_slug != 0 {
+            Some(cur.read_str()?)
+        } else {
+            None
+        };
+
+        let links_len = cur.read_u32()? as usize;
+        if links_len > 100_000 {
+            return None;
+        }
+        let mut raw_links = Vec::with_capacity(links_len);
+        for _ in 0..links_len {
+            let sid = cur.read_u32()? as usize;
+            raw_links.push(strings.get(sid)?.clone());
+        }
+
+        let assets_len = cur.read_u32()? as usize;
+        if assets_len > 100_000 {
+            return None;
+        }
+        let mut raw_asset_names = Vec::with_capacity(assets_len);
+        for _ in 0..assets_len {
+            let sid = cur.read_u32()? as usize;
+            raw_asset_names.push(strings.get(sid)?.clone());
+        }
+
+        map.insert(
+            rel_path,
+            Arc::new(CachedNoteEntry {
+                mtime_nanos,
+                byte_len,
+                est_tokens,
+                skill_slug,
+                raw_links,
+                raw_asset_names,
+                content: None,
+            }),
+        );
+    }
+
+    Some(map)
+}
+
+pub(super) fn load_vault_disk_cache(canon_root: &Path) -> HashMap<String, Arc<CachedNoteEntry>> {
+    let Some(path) = disk_cache_path(canon_root) else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return HashMap::new();
+    };
+    decode_entries(&bytes).unwrap_or_default()
+}
+
+pub(super) fn save_vault_disk_cache(
+    canon_root: &Path,
+    entries: &HashMap<String, Arc<CachedNoteEntry>>,
+) {
+    let Some(path) = disk_cache_path(canon_root) else {
+        return;
+    };
+    let bytes = encode_entries(entries);
+    let _ = write_atomic(&path, &bytes);
+}
+
+pub(super) fn remove_vault_disk_cache(canon_root: &Path) {
+    if let Some(path) = disk_cache_path(canon_root) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swidx_round_trips_and_rejects_corruption() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "A/Alpha.md".to_string(),
+            Arc::new(CachedNoteEntry {
+                mtime_nanos: 123_456_789_012_345,
+                byte_len: 987,
+                est_tokens: 247,
+                skill_slug: Some("alpha-skill".to_string()),
+                raw_links: vec!["Beta".to_string(), "Gamma".to_string()],
+                raw_asset_names: vec!["diagram.png".to_string()],
+                content: Some(Arc::new("ignored raw body".to_string())),
+            }),
+        );
+        entries.insert(
+            "B/Beta.md".to_string(),
+            Arc::new(CachedNoteEntry {
+                mtime_nanos: 555_666,
+                byte_len: 120,
+                est_tokens: 30,
+                skill_slug: None,
+                raw_links: vec!["Alpha".to_string()],
+                raw_asset_names: Vec::new(),
+                content: None,
+            }),
+        );
+
+        let mut encoded = encode_entries(&entries);
+        let decoded = decode_entries(&encoded).expect("valid SWIDX payload should decode");
+        assert_eq!(decoded.len(), 2);
+
+        let alpha = decoded.get("A/Alpha.md").unwrap();
+        assert_eq!(alpha.mtime_nanos, 123_456_789_012_345);
+        assert_eq!(alpha.byte_len, 987);
+        assert_eq!(alpha.est_tokens, 247);
+        assert_eq!(alpha.skill_slug.as_deref(), Some("alpha-skill"));
+        assert_eq!(alpha.raw_links, vec!["Beta", "Gamma"]);
+        assert_eq!(alpha.raw_asset_names, vec!["diagram.png"]);
+        assert!(alpha.content.is_none());
+
+        // Single-bit corruption is caught cleanly by FNV-1a checksum.
+        let last_idx = encoded.len() - 1;
+        encoded[last_idx] ^= 0x01;
+        assert!(decode_entries(&encoded).is_none());
+        assert!(decode_entries(&encoded[..10]).is_none());
+    }
+}

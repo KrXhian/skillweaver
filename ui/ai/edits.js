@@ -61,6 +61,97 @@ export function isTruncatedFinishReason(reason) {
   return lower === "length" || lower === "max_tokens";
 }
 
+export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
+  const calls = Array.isArray(msg?.toolCalls) ? msg.toolCalls : [];
+  if (!calls.length) return "";
+
+  const runningCalls = calls.filter((c) => c.status === "running");
+  const totalMs = calls.reduce((sum, c) => sum + (Number(c.durationMs) || 0), 0);
+  const errorCount = calls.filter((c) => c.status === "error").length;
+
+  let summaryText;
+  if (isStreamingThisMsg && runningCalls.length > 0) {
+    const activeName = runningCalls[runningCalls.length - 1].name;
+    summaryText = `Running ${activeName}...`;
+  } else {
+    const countLabel = `${calls.length} call${calls.length === 1 ? "" : "s"}`;
+    const timePart = totalMs > 0 ? ` · ${totalMs} ms` : "";
+    const errPart = errorCount > 0 ? ` · ${errorCount} failed` : "";
+    summaryText = `Vault Tools (${countLabel}${timePart}${errPart})`;
+  }
+
+  const expandedMap = msg?._expandedTools || {};
+  const pillsHtml = calls
+    .map((c, idx) => {
+      const statusCls =
+        c.status === "running" ? "is-running" : c.status === "error" ? "is-error" : "is-done";
+      const isExpanded = Boolean(expandedMap[idx]);
+      const argsHtml = c.args
+        ? `<span class="ai-tool-args">(${escapeHtml(c.args)})</span>`
+        : "";
+      let metaHtml = "";
+      if (c.status === "running") {
+        metaHtml = `<span class="ai-tool-ms">...</span>`;
+      } else if (c.status === "error") {
+        metaHtml = `<span class="ai-tool-ms">error</span>`;
+      } else if (c.durationMs !== undefined && c.durationMs !== null) {
+        metaHtml = `<span class="ai-tool-ms">&middot; ${Number(c.durationMs)} ms</span>`;
+      }
+      const titleParts = [c.name];
+      if (c.args) titleParts.push(`(${c.args})`);
+      if (c.error) titleParts.push(`- ${c.error}`);
+      titleParts.push("(Click to inspect output)");
+      const titleAttr = ` title="${escapeHtml(titleParts.join(" "))}"`;
+      return `<button type="button" class="ai-tool-pill ${statusCls}${isExpanded ? " is-selected" : ""}" data-tool-inspect="${escapeHtml(msg.id || "")}" data-tool-idx="${idx}" aria-expanded="${isExpanded ? "true" : "false"}"${titleAttr}><span class="ai-tool-dot" aria-hidden="true"></span><span class="ai-tool-name">${escapeHtml(c.name)}</span>${argsHtml}${metaHtml}</button>`;
+    })
+    .join("");
+
+  const inspectorsHtml = calls
+    .map((c, idx) => {
+      if (!expandedMap[idx]) return "";
+      const timing =
+        c.status === "running"
+          ? "running..."
+          : c.status === "error"
+            ? "error"
+            : c.durationMs !== undefined && c.durationMs !== null
+              ? `${Number(c.durationMs)} ms`
+              : "done";
+      const argsLine = c.args
+        ? `<div class="ai-tool-inspector-args">args: <code>${escapeHtml(c.args)}</code></div>`
+        : "";
+      const previewBody = c.outputPreview
+        ? c.outputPreview
+        : c.error
+          ? c.error
+          : c.status === "running"
+            ? "Running tool..."
+            : "No output preview recorded.";
+      return `
+        <div class="ai-tool-inspector">
+          <div class="ai-tool-inspector-head">
+            <span class="ai-tool-inspector-title"><code>${escapeHtml(c.name)}</code> &middot; ${escapeHtml(timing)}</span>
+            <button type="button" class="ai-tool-inspector-close" data-tool-close="${escapeHtml(msg.id || "")}" data-tool-idx="${idx}" title="Hide output">&times;</button>
+          </div>
+          ${argsLine}
+          <pre class="ai-tool-preview-pre"><code>${escapeHtml(previewBody)}</code></pre>
+        </div>
+      `;
+    })
+    .join("");
+
+  const openAttr = msg?._toolsCollapsed ? "" : " open";
+  return `
+    <details class="ai-tools-trace" data-tools-msg="${escapeHtml(msg.id || "")}"${openAttr}>
+      <summary class="ai-tools-summary">
+        <span class="ai-tools-summary-label">${escapeHtml(summaryText)}</span>
+      </summary>
+      <div class="ai-tools-list">${pillsHtml}</div>
+      ${inspectorsHtml}
+    </details>
+  `;
+}
+
 export function tryParseJsonWithRepair(raw) {
   let candidate = String(raw || "").trim();
   if (!candidate) return null;
@@ -689,6 +780,10 @@ function renderSkillProposalCard(proposal, msg, sIdx) {
 export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
   const text = msg.content || "";
   const parts = [];
+  const toolTraceHtml = renderToolCallsHtml(msg, isStreamingThisMsg);
+  if (toolTraceHtml) {
+    parts.push(toolTraceHtml);
+  }
   const allFences = [
     ...extractEditFences(text).map((f, idx) => ({ ...f, kind: "edit", idx })),
     ...extractSkillFences(text).map((f, idx) => ({ ...f, kind: "skill", idx })),
@@ -743,7 +838,11 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
     }
   }
 
-  if (!isStreamingThisMsg && isTruncatedFinishReason(msg.finishReason)) {
+  if (!isStreamingThisMsg && msg.finishReason === "tool_round_limit") {
+    parts.push(
+      `<div class="ai-truncation-warn">Reached the maximum Vault Tools round limit.</div>`
+    );
+  } else if (!isStreamingThisMsg && isTruncatedFinishReason(msg.finishReason)) {
     parts.push(
       `<div class="ai-truncation-warn">Response stopped early (max output limit reached). Text or proposed edits may be incomplete.</div>`
     );

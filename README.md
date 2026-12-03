@@ -27,9 +27,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Plain `.md` Files on Disk** | Yes (100% local folders) | Yes (local Markdown) | No (proprietary cloud DB) | Partial (outliner `.md`/EDN) |
 | **Built-In Core Capabilities** | Blocks, graph, BYOK AI, terminal & MCP included | Available via community plugins | Integrated cloud workspace | Core outliner + plugin ecosystem |
-| **Citation-Weighted Knowledge Graph** | Side (`Ctrl+G`) & fullscreen (`Ctrl+Shift+G`), `[[wikilink]]` citation weights (`×N`), `<--->` / `--->` strength-colored arrows, 1-click Louvain `Clusters` (`B`) topic constellations (`4.33 ms` at 10k nodes), local GraphRAG-style community pre-index | Unweighted global/local graph | None | Unweighted graph |
+| **Citation-Weighted Knowledge Graph** | Side (`Ctrl+G`) & fullscreen (`Ctrl+Shift+G`), WebGL2 + Canvas 2D hybrid renderer, `[[wikilink]]` citation weights (`×N`), `<--->` / `--->` strength-colored arrows, `Ghosts` toggle, 1-click Leiden `Clusters` (`B`) topic constellations (`335.51 ms` cold / `121.83 ms` `.swidx` restart at 10k nodes), local GraphRAG-style community pre-index | Unweighted global/local graph | None | Unweighted graph |
 | **Structured Block Editing + Outdent** | `#`–`###` folding, `Shift+Tab` outdent, resizable tables, block colors | Plain text / Live Preview | Cloud blocks | Bullet outliner |
-| **Multi-Key, Multi-Provider BYOK AI** | Unlimited named API key profiles (DPAPI-encrypted) + 1-click switcher | Community plugins / third-party | Subscription add-on | Third-party plugins |
+| **Multi-Key, Multi-Provider BYOK AI** | Unlimited named API key profiles (DPAPI-encrypted), 1-click switcher & in-process read-only Vault Tools agent loop | Community plugins / third-party | Subscription add-on | Third-party plugins |
 | **Portable `@skill` Workflows** | Standard `skills/*/SKILL.md` instructions | Not native | Not native | Not native |
 | **Live External Agent Co-Editing** | Built-in `--mcp` stdio server + conflict diff resolver | Third-party REST/MCP bridges | API rate-limited | Not native |
 | **Runtime Footprint** | Single Rust + WebView2 `.exe` (no bundled Node.js) | Electron desktop app | Web / Electron desktop app | Electron desktop app |
@@ -52,19 +52,20 @@
 - Toggle the clean left Outline drawer from the top-left editor icon (or `Ctrl+Shift+O`) to view your indented heading hierarchy, highlight the active section while scrolling, fold/expand nested headings two-way with the editor, and see live word/token/read-time stats.
 
 ### 4. Instant 1-Frame (`Ctrl+G`) & Fullscreen (`Ctrl+Shift+G`) Citation-Weighted Knowledge Graph
-- **Side Drawer by Default (`Ctrl+G`) & Pre-Warmed Instant Open**: Keeps settled layout coordinates cached in memory across close/reopen cycles with generation-gated Rust incremental updates and background idle prewarming, plus live single-click node navigation alongside the editor.
-- **Node-Safe Panning & Calm Bounded Physics**: Pan cleanly anywhere, even straight across dense 10,000-node clusters, using **Right-click drag**, **Middle-click drag**, or **`Space + Left-drag`** without risking accidental node clicks or selection loss. Softened Barnes-Hut repulsion, degree-normalized springs, and strict monotonic cooling keep large graphs calm and drop to 0% idle CPU.
+- **Side Drawer by Default (`Ctrl+G`), WebGL2 Acceleration & Pre-Warmed Instant Open**: Keeps settled layout coordinates cached in memory across close/reopen cycles with generation-gated compact `edge_triples` IPC, a `.swidx` binary disk index cache (`%USERPROFILE%\.skillweaver\cache\`) for fast restarts, and a zero-dependency WebGL2 instanced renderer (`ui/graph-webgl.js`) + flat CSR `Int32Array` graph engine (`> 1,500` nodes) with a 2D Canvas overlay for crisp arrows and labels. On 10,000-note benchmarks: `335.51 ms` cold build and `121.83 ms` warm `.swidx` restart; on 20,001 real Wikipedia articles (`1,020,831` links): `2.99 s` cold and `1.61 - 2.05 s` warm `.swidx` restart.
+- **Node-Safe Panning, `Ghosts` Filter & Calm Bounded Physics**: Pan cleanly anywhere, even straight across 20,000-node clusters, using **Right-click drag**, **Middle-click drag**, or **`Space + Left-drag`** without risking accidental node clicks or selection loss. Toggle unresolved links via **Ghosts** (smart top-4,000 ghost cap, auto-hidden on huge vaults so topic islands stay razor sharp), while softened Barnes-Hut repulsion, `O(1)` spatial hit-testing, and strict monotonic cooling keep large graphs calm at 0% idle CPU.
 - **True Fullscreen Explorer (`Ctrl+Shift+G` or `⤢`)**: Expands edge-to-edge across the entire window (`100vw × 100vh`) with folder-color legend filtering, Local 1-hop Subgraph (`L`), `@skill` violet diamond badges, unresolved coral ghost links, and a floating **Node Inspector Card** (`Open/Create Note`, `Focus 1-Hop`, `Ask AI (Node / Cluster)`).
 - **Citation-Frequency Edge Weights (`×N`)**: Repeated `[[wikilink]]` citations between two notes increment directed edge `weight` (`×2`, `×3`, ...) in Rust, pulling strongly tied pages closer, boosting 1-hop relevance, ranking Inspector neighbor chips by citation strength, and rendering midpoint `×N` citation pills on focus/hover.
-- **Citation-Weighted Louvain Topic Clusters (`Clusters` / `B`)**: Runs deterministic multi-level citation-weighted Louvain community detection in Rust (`4.33 ms` across 10,000 nodes and 49,975 links) as a zero-LLM local GraphRAG-style pre-index. Click **Clusters** (or press `B`) to reorganize dense folders into clean separated topic constellations with tinted intra-cluster edges, thin neutral bridge threads (zero noisy polygons), topic legend filtering, and `communities` (`top_hubs`, `bridge_communities`) exposed via `--mcp` `get_vault_graph`.
+- **Citation-Weighted Leiden Topic Clusters (`Clusters` / `B`)**: Runs deterministic multi-level citation-weighted Leiden community detection in Rust (`5.27 - 10.43 ms` across 10,000 nodes and 49,975 links, guaranteeing strictly connected communities and validated against analytical PageRank, Zachary's Karate Club `Q = 0.4188`, and Traag's disconnected-community trap) as a zero-LLM local GraphRAG-style pre-index. Click **Clusters** (or press `B`) to reorganize dense folders into clean separated topic constellations with tinted intra-cluster edges, thin neutral bridge threads (zero noisy polygons), topic legend filtering, and `communities` (`top_hubs`, `bridge_communities`) exposed via `--mcp` `get_vault_graph`.
 - **Single Clean `<--->` & `--->` Arrows + Strength Color Coding**: Consolidates reciprocal links into a single bidirectional arrow (`<--->`) and one-way references into a single directional arrow (`--->`), color-coded Emerald Green (strong), Accent Blue (medium), and Calm Slate (passing mention), with 1-hop active-note focus rings and `R` reset anytime.
 
-### 5. Multi-Key BYOK AI Assistant, Full Markdown Rendering & Portable `SKILL.md` Bank
+### 5. Multi-Key BYOK AI Assistant, In-Process Vault Tools, Full Markdown Rendering & Portable `SKILL.md` Bank
 - **Unlimited Named Key Profiles**: Save multiple keys side-by-side across **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Ollama (local), and custom OpenAI-compatible endpoints** inside `%USERPROFILE%\.skillweaver\ai.prefs` (each key encrypted individually at rest using Windows DPAPI). Switch keys and fetched models in one click from the header badge.
+- **In-Process Read-Only Vault Tools Agent Loop**: Toggle **Vault Tools** in the AI composer so any supported provider can natively invoke Skillweaver's 7 read-only vault and graph tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `get_vault_graph`) directly inside Rust (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, `<tool_result>` delimiters, clickable millisecond activity pills with `output_preview` inspection, and automatic HTTP 400 fallback for tool-unsupported local models).
 - **Full Streaming-Safe Chat Markdown & Surgical Block Edits**: Renders headings, horizontal rules, nested lists, task checkboxes, language-tagged code blocks, blockquotes, GFM tables, `[[wikilinks]]`, and safe external URLs natively in assistant bubbles, alongside Accept / Reject structured `skillweaver-edits` diffs, `@skill` workflows, pinned skills, and multi-session chat history.
 
-### 6. Persistent Parallel Index, Live Hot-Reload & MCP Server
-- **Debounced Recursive Watcher & Persistent `VaultIndexCache`**: Detects external agent or Git edits live, syncs the in-memory `DerivedVaultIndex` + `AssetIndex` across CPU cores, hot-reloads clean open notes seamlessly, and shows a **View Diff / Keep Mine / Reload** banner on dirty buffers.
+### 6. Persistent `.swidx` + Parallel Index, Live Hot-Reload & MCP Server
+- **Debounced Recursive Watcher & Persistent `.swidx` + `VaultIndexCache`**: Combines an atomic binary `.swidx` disk cache (no note bodies duplicated on disk), zero-syscall `FindNextFileW` metadata stamps, parallel multi-core indexing, and live OS watcher sync (`vault:index-progress` status pill on large cold opens) to hot-reload clean notes seamlessly and show a **View Diff / Keep Mine / Reload** banner on dirty buffers.
 - **Built-In Stdio MCP Server (`--mcp`)**: Run `skillweaver.exe --mcp "<vault>"` to give Claude Code, Cursor, Codex, or Antigravity 7 read-only-by-default tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, and hub-capped `get_vault_graph`), plus opt-in `--allow-writes` (`create_note`, `append_to_note` with `expected_hash`).
 
 ### 7. Integrated PowerShell Terminal & Token Telemetry
@@ -96,7 +97,7 @@
 | `Ctrl+S` | Save immediately (auto-saves on edit & switch) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom window in / out / reset to 100% |
 
-**Graph View Shortcuts & Controls** *(when Graph View is open)*: `Right-click drag` / `Middle-click drag` / `Space + Left-drag` pan safely over any cluster · `/` focus search filter · `L` toggle Local 1-hop subgraph · `B` toggle Louvain topic clusters · `F` fit graph to viewport · `C` center on active note · `R` reset filters, focus & layout to default · `Enter` open selected node · `Esc` clear focus or return to Side view.
+**Graph View Shortcuts & Controls** *(when Graph View is open)*: `Right-click drag` / `Middle-click drag` / `Space + Left-drag` pan safely over any cluster · `/` focus search filter · `L` toggle Local 1-hop subgraph · `B` toggle Leiden topic clusters · `F` fit graph to viewport · `C` center on active note · `R` reset filters, focus & layout to default · `Enter` open selected node · `Esc` clear focus or return to Side view.
 
 ---
 
@@ -104,15 +105,16 @@
 
 Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
 
-- `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and command handlers.
-- `core-engine/src/vault.rs`: Traversal-guarded `.md` CRUD, persistent parallel `DerivedVaultIndex` + `AssetIndex` inside `VaultIndexCache`, citation-weighted Louvain community detection, versioned `build_vault_graph_if_changed`, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds.
-- `core-engine/src/folder.rs`: Fast Folder Explorer overviews (with parallel 2 KB title extraction), `.skillweaver/frontmatter.yml` metadata, and template substitution.
-- `core-engine/src/markdown.rs`: Structured block parser/serializer, `[[wikilink]]` rewriter, lazy `^block-id` anchors, outdent, and style metadata.
+- `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and Tauri command wiring.
+- `core-engine/src/commands/`: Tauri command handlers split by domain (`vault.rs`, `notes.rs`, `assets.rs`, `ai.rs`, `terminal.rs`, `folders.rs`, `tests.rs`).
+- `core-engine/src/vault/`: Traversal-guarded `.md` CRUD, `.swidx` binary disk index cache (`disk_cache.rs`), persistent parallel `DerivedVaultIndex` (`OnceLock`-cached `CachedFullGraph` with compact `edge_triples` & top-4k ghost cap) + `AssetIndex` inside `VaultIndexCache`, citation-weighted PageRank and pure-Rust Leiden community detection, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds (`types.rs`, `paths.rs`, `cache.rs`, `disk_cache.rs`, `tree.rs`, `notes.rs`, `links.rs`, `assets.rs`, `search.rs`, `graph.rs`, `community.rs`, `neighborhood.rs`, `tests/`).
+- `core-engine/src/folder/`: Fast Folder Explorer overviews (with parallel 2 KB title extraction), `.skillweaver/frontmatter.yml` metadata, and template substitution (`properties.rs`, `templates.rs`, `overview.rs`, `tests.rs`).
+- `core-engine/src/markdown/`: Structured block parser/serializer, GFM table normalization, zero-allocation `[[wikilink]]` target extraction, wikilink rewriter, lazy `^block-id` anchors, outdent, and style metadata (`types.rs`, `table.rs`, `parser.rs`, `serializer.rs`, `links.rs`, `tests.rs`).
 - `core-engine/src/watcher.rs`: Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression and persistent index sync.
-- `core-engine/src/mcp.rs`: Zero-dependency JSON-RPC 2.0 MCP server.
-- `core-engine/src/ai/`: In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
+- `core-engine/src/mcp/`: Zero-dependency JSON-RPC 2.0 MCP server and shared read-only tool registry/dispatcher (`protocol.rs`, `schema.rs`, `tools.rs`, `tests.rs`).
+- `core-engine/src/ai/`: In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), multi-provider Vault Tools agent loop (`tools.rs`), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
 - `core-engine/src/terminal.rs`: Integrated PowerShell host with UTF-8/CP1252 handling and path completion.
-- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `editor.js`, `outline.js`, `graph.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
+- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `editor.js`, `outline.js`, `graph.js`, `graph-webgl.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
 
 ---
 
