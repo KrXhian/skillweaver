@@ -14,17 +14,36 @@
 
 import { escapeHtml } from "./inline.js";
 
-const IMAGE_ASSET_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+const IMAGE_ASSET_RE = /\.(png|jpe?g|gif|webp|bmp|svg|ico|avif)$/i;
+const ROW_HEIGHT = 27;
+const OVERSCAN = 12;
+
+const SVG_CHEVRON =
+  '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2.5L7.5 6L4 9.5"/></svg>';
+const SVG_FOLDER =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1.5 3.5h4.2l1.3 1.4h7.5v7.6h-13z"/></svg>';
+const SVG_IMAGE =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.5" cy="6" r="1.1"/><path d="M2.5 11.5l3.2-3.2 2.4 2.3 2.1-2.1 3.3 3"/></svg>';
+const SVG_FILE =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3.5 2h6l3 3v9h-9z"/><path d="M9.5 2v3h3"/></svg>';
 
 function isImageRelPath(relPath) {
   return IMAGE_ASSET_RE.test(String(relPath || ""));
 }
 
-function isAssetsDir(node) {
+function isAssetsRelPath(relPath, assetsDir = "_assets") {
+  const clean = String(relPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (!clean) return false;
+  const cfg = String(assetsDir || "_assets").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (cfg && (clean === cfg || clean.startsWith(`${cfg}/`))) {
+    return true;
+  }
+  return clean.split("/").some((s) => s === "assets");
+}
+
+function isAssetsDir(node, assetsDir = "_assets") {
   if (!node?.is_dir) return false;
-  return String(node.rel_path || "")
-    .split("/")
-    .some((s) => s.toLowerCase() === "assets");
+  return isAssetsRelPath(node.rel_path, assetsDir);
 }
 
 /**
@@ -154,17 +173,119 @@ export class SidebarController {
     this.onResizeEnd = onResizeEnd;
 
     this.tree = [];
+    this.flatRows = [];
+    this.rowIndexByRel = new Map();
+    this.assetsDir = "_assets";
     this.activeFile = null;
     this.activeFolder = null;
     this.expandedDirs = new Set();
     this.treeDrag = null;
     this.suppressNextClick = false;
+    this._spacerEl = null;
+    this._viewportEl = null;
+    this._lastRange = null;
+    this._scrollRaf = null;
 
     document.addEventListener("mousedown", (e) => {
       if (!this.contextMenuEl.hidden && !this.contextMenuEl.contains(e.target)) {
         this.closeContextMenu();
       }
     });
+
+    this.treeEl.addEventListener(
+      "scroll",
+      () => {
+        if (this._scrollRaf) return;
+        this._scrollRaf = requestAnimationFrame(() => {
+          this._scrollRaf = null;
+          this.renderVisibleSlice(false);
+        });
+      },
+      { passive: true }
+    );
+
+    this.treeEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest(".tree-mini-btn")) return;
+      const row = e.target.closest(".tree-row");
+      if (!row) return;
+      const item = this.flatRows[Number(row.dataset.flatIdx)];
+      if (!item || item.isImage || item.isAssetFile) return;
+      this.cleanupTreeDrag();
+      this.treeDrag = {
+        node: item.node,
+        sourceRelPath: item.node.rel_path,
+        sourceRow: row,
+        startX: e.clientX,
+        startY: e.clientY,
+        started: false,
+        ghostEl: null,
+        targetFolder: null,
+        autoExpandTimer: null,
+        lastHoverDir: null,
+      };
+    });
+
+    this.treeEl.addEventListener("click", (e) => {
+      if (this.suppressNextClick) {
+        this.suppressNextClick = false;
+        return;
+      }
+      const row = e.target.closest(".tree-row");
+      if (!row) return;
+      const item = this.flatRows[Number(row.dataset.flatIdx)];
+      if (!item) return;
+      const { node, isImage, isAssetFile, inAssets } = item;
+
+      const miniBtn = e.target.closest(".tree-mini-btn");
+      if (miniBtn) {
+        e.stopPropagation();
+        if (miniBtn.dataset.act === "new") {
+          this.expandedDirs.add(node.rel_path);
+          this.onNewNote(node.rel_path);
+        } else if (miniBtn.dataset.act === "more") {
+          const rect = miniBtn.getBoundingClientRect();
+          this.openContextMenu(rect.left, rect.bottom + 4, node);
+        }
+        return;
+      }
+
+      if (node.is_dir) {
+        if (inAssets || e.target.closest(".tree-chevron") || !this.onOpenFolder) {
+          if (this.expandedDirs.has(node.rel_path)) {
+            this.expandedDirs.delete(node.rel_path);
+          } else {
+            this.expandedDirs.add(node.rel_path);
+          }
+          this.rebuildFlatRows();
+          this.render(true);
+        } else {
+          this.expandedDirs.add(node.rel_path);
+          this.onOpenFolder(node.rel_path);
+        }
+      } else if (isImage) {
+        this.onOpenAsset?.(node.rel_path);
+      } else if (isAssetFile) {
+        this.onCopyAssetMarkdown?.(node.rel_path);
+      } else {
+        this.onOpenFile(node.rel_path);
+      }
+    });
+
+    this.treeEl.addEventListener("contextmenu", (e) => {
+      const row = e.target.closest(".tree-row");
+      if (!row) return;
+      const item = this.flatRows[Number(row.dataset.flatIdx)];
+      if (!item) return;
+      e.preventDefault();
+      this.openContextMenu(e.clientX, e.clientY, item.node);
+    });
+
+    this._resizeObserver = new ResizeObserver(() => {
+      if (this.flatRows.length > 0) {
+        this.renderVisibleSlice(false);
+      }
+    });
+    this._resizeObserver.observe(this.treeEl);
 
     window.addEventListener("pointermove", (e) => this.handleTreePointerMove(e));
     window.addEventListener("pointerup", () => this.handleTreePointerUp());
@@ -222,33 +343,112 @@ export class SidebarController {
 
   setTree(tree, activeFile) {
     this.tree = tree || [];
-    this.setActiveFile(activeFile);
+    this.setActiveFile(activeFile, { forceRebuild: true });
   }
 
-  setActiveFile(relPath) {
+  setActiveFile(relPath, { forceRebuild = false } = {}) {
     this.activeFile = relPath || null;
+    let expandedChanged = false;
     if (this.activeFile) {
       this.activeFolder = null;
       const parts = this.activeFile.split("/");
       for (let i = 1; i < parts.length; i++) {
-        this.expandedDirs.add(parts.slice(0, i).join("/"));
+        const dir = parts.slice(0, i).join("/");
+        if (!this.expandedDirs.has(dir)) {
+          this.expandedDirs.add(dir);
+          expandedChanged = true;
+        }
       }
     }
-    this.render();
+    if (forceRebuild || expandedChanged || !this._viewportEl) {
+      this.rebuildFlatRows();
+      this.render(true);
+    } else {
+      this.syncActiveRowInPlace();
+    }
   }
 
   setActiveFolder(relDir) {
     this.activeFolder = relDir === null || relDir === undefined ? null : relDir;
+    let expandedChanged = false;
     if (this.activeFolder !== null) {
       this.activeFile = null;
       if (this.activeFolder) {
         const parts = this.activeFolder.split("/");
         for (let i = 1; i <= parts.length; i++) {
-          this.expandedDirs.add(parts.slice(0, i).join("/"));
+          const dir = parts.slice(0, i).join("/");
+          if (!this.expandedDirs.has(dir)) {
+            this.expandedDirs.add(dir);
+            expandedChanged = true;
+          }
         }
       }
     }
-    this.render();
+    if (expandedChanged || !this._viewportEl) {
+      this.rebuildFlatRows();
+      this.render(true);
+    } else {
+      this.syncActiveRowInPlace();
+    }
+  }
+
+  syncActiveRowInPlace() {
+    if (!this._viewportEl) return;
+    const targetRel = this.activeFolder !== null ? this.activeFolder : this.activeFile;
+    const targetIsDir = this.activeFolder !== null;
+    const rows = this._viewportEl.querySelectorAll(".tree-row");
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const match =
+        Boolean(targetRel !== null) &&
+        r.dataset.relPath === targetRel &&
+        (r.dataset.isDir === "true") === targetIsDir;
+      r.classList.toggle("active", match);
+    }
+    if (targetRel) {
+      const idx = this.rowIndexByRel.get(targetRel);
+      if (idx !== undefined) {
+        const top = idx * ROW_HEIGHT;
+        const bottom = top + ROW_HEIGHT;
+        const viewTop = this.treeEl.scrollTop;
+        const viewH = this.treeEl.clientHeight || 0;
+        if (viewH > 0) {
+          if (top < viewTop) {
+            this.treeEl.scrollTop = top;
+          } else if (bottom > viewTop + viewH) {
+            this.treeEl.scrollTop = bottom - viewH;
+          }
+        }
+      }
+    }
+  }
+
+  setAssetsDir(assetsDir) {
+    const clean = String(assetsDir || "_assets").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    this.assetsDir = clean || "_assets";
+  }
+
+  rebuildFlatRows() {
+    const flat = [];
+    const byRel = new Map();
+    const walk = (nodes, depth) => {
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        const isImage = !node.is_dir && isImageRelPath(node.rel_path);
+        const inAssets = isAssetsDir(node, this.assetsDir);
+        const isAssetFile =
+          !node.is_dir && !/\.md$/i.test(node.rel_path) && (isImage || isAssetsRelPath(node.rel_path, this.assetsDir));
+        const isExpanded = Boolean(node.is_dir && this.expandedDirs.has(node.rel_path));
+        byRel.set(node.rel_path, flat.length);
+        flat.push({ node, depth, isImage, isAssetFile, inAssets, isExpanded });
+        if (isExpanded && node.children?.length) {
+          walk(node.children, depth + 1);
+        }
+      }
+    };
+    walk(this.tree, 0);
+    this.flatRows = flat;
+    this.rowIndexByRel = byRel;
   }
 
   closeContextMenu() {
@@ -259,7 +459,9 @@ export class SidebarController {
   openContextMenu(x, y, node) {
     const items = [];
     const isImage = !node.is_dir && isImageRelPath(node.rel_path);
-    const inAssets = isAssetsDir(node);
+    const isAssetFile =
+      !node.is_dir && !/\.md$/i.test(node.rel_path) && (isImage || isAssetsRelPath(node.rel_path, this.assetsDir));
+    const inAssets = isAssetsDir(node, this.assetsDir);
     if (node.is_dir && !inAssets) {
       items.push({
         label: "Open Folder View",
@@ -270,6 +472,12 @@ export class SidebarController {
       items.push({ divider: true });
     } else if (isImage) {
       items.push({ label: "Preview Image", action: () => this.onOpenAsset?.(node.rel_path) });
+      items.push({
+        label: "Copy Markdown Link",
+        action: () => this.onCopyAssetMarkdown?.(node.rel_path),
+      });
+      items.push({ divider: true });
+    } else if (isAssetFile) {
       items.push({
         label: "Copy Markdown Link",
         action: () => this.onCopyAssetMarkdown?.(node.rel_path),
@@ -303,31 +511,60 @@ export class SidebarController {
     });
   }
 
-  render() {
-    this.treeEl.innerHTML = "";
-    if (!this.tree.length) {
+  render(forceFull = true) {
+    if (!this.flatRows.length) {
+      this._spacerEl = null;
+      this._viewportEl = null;
+      this._lastRange = null;
       this.treeEl.innerHTML = `<div class="tree-empty">No markdown files yet.</div>`;
       return;
     }
 
-    const frag = document.createDocumentFragment();
-    this.renderNodes(this.tree, 0, frag);
-    this.treeEl.appendChild(frag);
+    if (!this._spacerEl || !this._viewportEl || !this.treeEl.contains(this._spacerEl)) {
+      this.treeEl.innerHTML = "";
+      this._spacerEl = document.createElement("div");
+      this._spacerEl.className = "tree-virtual-spacer";
+      this._spacerEl.style.position = "relative";
+      this._viewportEl = document.createElement("div");
+      this._viewportEl.className = "tree-virtual-viewport";
+      this._viewportEl.style.position = "absolute";
+      this._viewportEl.style.left = "0";
+      this._viewportEl.style.right = "0";
+      this._spacerEl.appendChild(this._viewportEl);
+      this.treeEl.appendChild(this._spacerEl);
+    }
+
+    this._spacerEl.style.height = `${this.flatRows.length * ROW_HEIGHT}px`;
+    this.renderVisibleSlice(forceFull);
   }
 
-  renderNodes(nodes, depth, container) {
-    for (const node of nodes) {
-      const row = document.createElement("div");
-      const isImage = !node.is_dir && isImageRelPath(node.rel_path);
-      const inAssets = isAssetsDir(node);
+  renderVisibleSlice(force = false) {
+    if (!this._viewportEl || !this.flatRows.length) return;
+    const scrollTop = this.treeEl.scrollTop;
+    const viewH = this.treeEl.clientHeight || 600;
+    const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+    const end = Math.min(this.flatRows.length, Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN);
+
+    if (!force && this._lastRange && this._lastRange.start === start && this._lastRange.end === end) {
+      return;
+    }
+    this._lastRange = { start, end };
+    this._viewportEl.style.top = `${start * ROW_HEIGHT}px`;
+
+    const frag = document.createDocumentFragment();
+    const draggingRel = this.treeDrag?.started ? this.treeDrag.sourceRelPath : null;
+
+    for (let i = start; i < end; i++) {
+      const { node, depth, isImage, isAssetFile, inAssets, isExpanded } = this.flatRows[i];
       const isActive = node.is_dir
         ? this.activeFolder === node.rel_path
         : this.activeFile === node.rel_path;
-      const isExpanded = node.is_dir && this.expandedDirs.has(node.rel_path);
 
-      row.className = `tree-row${isActive ? " active" : ""}`;
+      const row = document.createElement("div");
+      row.className = `tree-row${isActive ? " active" : ""}${draggingRel === node.rel_path ? " dragging" : ""}`;
       row.style.paddingLeft = `${8 + depth * 14}px`;
       row.setAttribute("role", "treeitem");
+      row.dataset.flatIdx = String(i);
       row.dataset.relPath = node.rel_path;
       row.dataset.isDir = String(Boolean(node.is_dir));
       row.title = node.rel_path;
@@ -335,12 +572,12 @@ export class SidebarController {
       if (node.is_dir) {
         const chev = document.createElement("span");
         chev.className = `tree-chevron${isExpanded ? " expanded" : ""}`;
-        chev.innerHTML = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2.5L7.5 6L4 9.5"/></svg>`;
+        chev.innerHTML = SVG_CHEVRON;
         row.appendChild(chev);
 
         const icon = document.createElement("span");
         icon.className = "tree-icon";
-        icon.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1.5 3.5h4.2l1.3 1.4h7.5v7.6h-13z"/></svg>`;
+        icon.innerHTML = SVG_FOLDER;
         row.appendChild(icon);
       } else {
         const spacer = document.createElement("span");
@@ -349,15 +586,14 @@ export class SidebarController {
 
         const icon = document.createElement("span");
         icon.className = "tree-icon";
-        icon.innerHTML = isImage
-          ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.5" cy="6" r="1.1"/><path d="M2.5 11.5l3.2-3.2 2.4 2.3 2.1-2.1 3.3 3"/></svg>`
-          : `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3.5 2h6l3 3v9h-9z"/><path d="M9.5 2v3h3"/></svg>`;
+        icon.innerHTML = isImage ? SVG_IMAGE : SVG_FILE;
         row.appendChild(icon);
       }
 
       const label = document.createElement("span");
       label.className = "tree-label";
-      label.textContent = node.is_dir || isImage ? node.name : node.name.replace(/\.md$/i, "");
+      label.textContent =
+        node.is_dir || isImage || isAssetFile ? node.name : node.name.replace(/\.md$/i, "");
       row.appendChild(label);
 
       const actions = document.createElement("div");
@@ -366,79 +602,24 @@ export class SidebarController {
       if (node.is_dir && !inAssets) {
         const addBtn = document.createElement("button");
         addBtn.className = "tree-mini-btn";
+        addBtn.dataset.act = "new";
         addBtn.title = "New Note in Folder";
         addBtn.textContent = "+";
-        addBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          this.expandedDirs.add(node.rel_path);
-          this.onNewNote(node.rel_path);
-        });
         actions.appendChild(addBtn);
       }
 
       const moreBtn = document.createElement("button");
       moreBtn.className = "tree-mini-btn";
+      moreBtn.dataset.act = "more";
       moreBtn.title = "Actions";
       moreBtn.textContent = "⋯";
-      moreBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const rect = moreBtn.getBoundingClientRect();
-        this.openContextMenu(rect.left, rect.bottom + 4, node);
-      });
       actions.appendChild(moreBtn);
       row.appendChild(actions);
 
-      row.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0 || isImage || e.target.closest(".tree-mini-btn")) return;
-        this.cleanupTreeDrag();
-        this.treeDrag = {
-          node,
-          sourceRow: row,
-          startX: e.clientX,
-          startY: e.clientY,
-          started: false,
-          ghostEl: null,
-          targetFolder: null,
-          autoExpandTimer: null,
-          lastHoverDir: null,
-        };
-      });
-
-      row.addEventListener("click", (e) => {
-        if (this.suppressNextClick) {
-          this.suppressNextClick = false;
-          return;
-        }
-        if (node.is_dir) {
-          if (inAssets || e.target.closest(".tree-chevron") || !this.onOpenFolder) {
-            if (this.expandedDirs.has(node.rel_path)) {
-              this.expandedDirs.delete(node.rel_path);
-            } else {
-              this.expandedDirs.add(node.rel_path);
-            }
-            this.render();
-          } else {
-            this.expandedDirs.add(node.rel_path);
-            this.onOpenFolder(node.rel_path);
-          }
-        } else if (isImage) {
-          this.onOpenAsset?.(node.rel_path);
-        } else {
-          this.onOpenFile(node.rel_path);
-        }
-      });
-
-      row.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        this.openContextMenu(e.clientX, e.clientY, node);
-      });
-
-      container.appendChild(row);
-
-      if (node.is_dir && isExpanded && node.children?.length) {
-        this.renderNodes(node.children, depth + 1, container);
-      }
+      frag.appendChild(row);
     }
+
+    this._viewportEl.replaceChildren(frag);
   }
 
   parentDir(relPath) {
@@ -511,7 +692,8 @@ export class SidebarController {
           drag.autoExpandTimer = setTimeout(() => {
             if (this.treeDrag?.started && this.treeDrag.lastHoverDir === rel) {
               this.expandedDirs.add(rel);
-              this.render();
+              this.rebuildFlatRows();
+              this.render(true);
             }
           }, 550);
         }
@@ -575,6 +757,9 @@ export class SidebarController {
     clearTimeout(drag.autoExpandTimer);
     if (drag.ghostEl) drag.ghostEl.remove();
     drag.sourceRow?.classList.remove("dragging");
+    this.treeEl
+      .querySelectorAll(".tree-row.dragging")
+      .forEach((el) => el.classList.remove("dragging"));
     document.body.classList.remove("is-dragging-tree");
     this.clearDropHighlights();
     this.treeDrag = null;

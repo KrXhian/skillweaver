@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.2.0 Changelog &amp; 10k-Note Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.3.0 Changelog &amp; 10k-Note Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability: citation-weighted link-authority solver (0.42 ms on 10k notes), token-budgeted MCP graph traversal, Barnes-Hut knowledge graph, BYOK AI, and v1.2.0 release notes."
+    content="Every shipped Skillweaver capability: calm 10k-note Barnes-Hut graph, instant 1-frame Ctrl+G, classified indexed _assets/, streaming AI Markdown, and v1.3.0 release notes."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.2.0.
+        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.3.0.
       </p>
-      <div class="hero-meta">Latest: v1.2.0 (2026-12-02) &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.3.0 (2026-12-03) &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -115,29 +115,29 @@
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.42 ms</div>
-          <div class="bench-lbl">Authority Solver</div>
-          <div class="bench-sub">10,000 nodes &middot; 49,975 edges in Rust</div>
+          <div class="bench-val">0.41 ms</div>
+          <div class="bench-lbl">PageRank Authority Solver</div>
+          <div class="bench-sub">4.33 ms weighted Louvain communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">227.63 ms</div>
+          <div class="bench-val">131.94 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
           <div class="bench-sub">Token-budgeted traversal + link anchors</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">242.74 ms</div>
+          <div class="bench-val">141.49 ms</div>
           <div class="bench-lbl">Authority Search</div>
-          <div class="bench-sub">234.80 ms with folder + center seeding</div>
+          <div class="bench-sub">145.17 ms with folder + center seeding</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">277.91 ms</div>
+          <div class="bench-val">140.00 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">265.01 ms after 1-note incremental edit</div>
+          <div class="bench-sub">196.13 ms after 1-note incremental edit</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">636.94 ms</div>
-          <div class="bench-lbl">Cold 10k-File Scan</div>
-          <div class="bench-sub">224.34 ms paginated list with degrees</div>
+          <div class="bench-val">123.73 ms</div>
+          <div class="bench-lbl">Paginated 10k List</div>
+          <div class="bench-sub">2,910.17 ms cold full-vault pre-index</div>
         </div>
       </div>
 
@@ -163,30 +163,31 @@
           <span class="matrix-tag">Block Editor</span>
           <h3>Structured Markdown &amp; lossless round-tripping</h3>
           <ul>
-            <li>Instant block editing for foldable headings (<code>#</code> to <code>###</code>), lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks.</li>
+            <li>Instant block editing for foldable headings (<code>#</code> to <code>###</code>), lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks with chunked mounting for giant notes.</li>
             <li>Draggable handles, multi-block selection, <code>Shift+Tab</code> outdenting, 9 semantic colors (<code>Ctrl+Shift+H</code>), and <code>Ctrl+Shift+M</code> raw <code>.md</code> toggle.</li>
             <li>Lazy <code>^block-id</code> anchors preserved across block dragging, reordering, <code>Turn Into</code> conversions, and vault file renames.</li>
-            <li>Visible <code>assets/</code> sidebar preview with undo-safe session trash (<code>.skillweaver/.trash/</code> purged on exit) and automated corpus round-trip tests.</li>
+            <li>Classified, indexed <code>_assets/</code> storage (<code>images/</code>, <code>audio/</code>, <code>video/</code>, <code>files/</code>; customizable via <code>.skillweaver/config.yml</code>) with legacy <code>assets/</code> fallback and undo-safe session trash (<code>.skillweaver/.trash/</code>).</li>
           </ul>
         </article>
 
         <article class="matrix-item">
           <span class="matrix-tag">Knowledge Graph</span>
-          <h3>Citation-weighted authority &amp; Barnes-Hut layout</h3>
+          <h3>Louvain topic galaxies, 1-frame open &amp; node-safe panning</h3>
           <ul>
-            <li>Side-docked (<code>Ctrl+G</code>) and fullscreen (<code>Ctrl+Shift+G</code>) Canvas graph views with instant reset (<code>R</code>).</li>
-            <li>Global citation-weighted link-authority (damping 0.85) sizing hub nodes, breaking label collisions, ranking AI clusters, and boosting <code>search_vault</code>.</li>
-            <li>Adaptive authority badges (<code>PR 4.2x</code> vs vault average) so large graphs never collapse to <code>0.0%</code>.</li>
-            <li><code>O(N log N)</code> Barnes-Hut quadtree repulsion, viewport frustum culling, batched edges, and single <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows.</li>
+            <li>Deterministic citation-weighted Louvain community detection runs in <code>4.33 ms</code> across 10k nodes, powering the 1-click <code>Clusters</code> (<code>B</code>) galaxy view with color-batched intra-cluster edges and thin bridge threads.</li>
+            <li>Side-docked (<code>Ctrl+G</code>) and fullscreen (<code>Ctrl+Shift+G</code>) Canvas graph views with preserved layout cache, background prewarm, generation-gated IPC, and instant reset (<code>R</code>).</li>
+            <li>Bounded softened repulsion, degree-normalized springs, and strict monotonic cooling settle 10,000-node graphs calmly and drop to 0% idle CPU.</li>
+            <li>Node-safe panning via Right-click drag, Middle-click drag, and <code>Space + Left-drag</code> without accidental clicks or node drags across dense clusters.</li>
+            <li><code>O(N log N)</code> Barnes-Hut quadtree repulsion, adaptive <code>PR 4.2x</code> badges, viewport culling, and single <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows.</li>
           </ul>
         </article>
 
         <article class="matrix-item">
           <span class="matrix-tag">BYOK AI &amp; Skills</span>
-          <h3>Multi-key DPAPI AI &amp; <code>SKILL.md</code> workflows</h3>
+          <h3>Multi-key DPAPI AI, rich Markdown chat &amp; <code>SKILL.md</code> workflows</h3>
           <ul>
-            <li>Unlimited named profiles for Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, and custom endpoints.</li>
-            <li>Windows DPAPI (<code>CryptProtectData</code>) per-key encryption at rest, in-process <code>reqwest</code> + Windows Schannel TLS, and scrubbed error reporting.</li>
+            <li>Unlimited named profiles for Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI.</li>
+            <li>Streaming-safe AI chat Markdown renderer supporting headings, dividers, nested lists, task checkboxes, code fences, blockquotes, GFM tables, <code>[[wikilinks]]</code>, and safe browser links.</li>
             <li>Reusable <code>SKILL.md</code> workflows invoked via <code>@skill</code>, plus <code>@@page</code> and 1-hop graph cluster chips.</li>
             <li>Reviewable <code>skillweaver-edits</code> block diffs with one-click Accept / Reject, prompt-injection delimiters, and BPE-aware token budgets.</li>
           </ul>
@@ -205,9 +206,9 @@
 
         <article class="matrix-item">
           <span class="matrix-tag">Workspace &amp; Terminal</span>
-          <h3>Folder explorer, outline &amp; integrated shell</h3>
+          <h3>Virtualized explorer, outline &amp; integrated shell</h3>
           <ul>
-            <li>Interactive Folder Hubs with <code>.skillweaver/frontmatter.yml</code> metadata and reusable <code>.skillweaver/templates/*.md</code> templates.</li>
+            <li>Virtualized sidebar file tree (<code>27 px</code> fixed row windowing) and 150-row paginated Folder Hubs with parallel 2 KB title extraction, <code>.skillweaver/frontmatter.yml</code> metadata, and <code>.skillweaver/templates/*.md</code> templates.</li>
             <li>Two-way synced Left Document Outline (<code>Ctrl+Shift+O</code>) with heading folding and live word, token, and read-time telemetry.</li>
             <li>Integrated PowerShell terminal (<code>Ctrl+~</code>) with UTF-8 / CP1252 support, Unicode <code>tree</code> output, and path Tab completion.</li>
             <li>Direct Git branch status badge without spawning external <code>git.exe</code> processes.</li>
@@ -234,6 +235,23 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-3-0">
+          <div class="release-meta">
+            <span class="release-ver">v1.3.0</span>
+            <span class="release-date">2026-12-03</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.3.0">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>10k-Node Speed, Louvain Topic Clusters, Instant Ctrl+G &amp; Classified _assets/</h3>
+            <ul>
+              <li><strong>Citation-Weighted Louvain Communities &amp; <code>Clusters</code> (<code>B</code>) Galaxies:</strong> Added deterministic multi-level weighted Louvain community detection in Rust (<code>4.33 ms</code> across 10k nodes / 49,975 links) as a local GraphRAG-style pre-index exposing top 12 hub-named topics (<code>top_hubs</code>, <code>bridge_communities</code>) via <code>get_vault_graph</code>, paired with 1-click <code>Clusters</code> galaxy layout with tinted intra-cluster edges and thin neutral bridge threads.</li>
+              <li><strong>Calm Graph Physics &amp; Instant 1-Frame <code>Ctrl+G</code>:</strong> Replaced runaway repulsion scaling with softened inverse-square repulsion, degree-normalized springs, and strict monotonic cooling (0% idle CPU). Added cached graph preservation across close/open, generation-gated <code>get_vault_graph</code> (0-byte unchanged response), background idle prewarm, 0 ms warmup stall, and <strong>Right-click / Middle-click / <code>Space + Left-drag</code></strong> node-safe panning.</li>
+              <li><strong>Persistent Parallel Rust Index &amp; Virtualized UI:</strong> Added parallel <code>std::thread::scope</code> vault indexing and persistent <code>DerivedVaultIndex</code> (<code>0.41 ms</code> PageRank, <code>4.33 ms</code> Louvain, <code>123.73 ms</code> paginated list, <code>131.94 ms</code> 2-hop neighborhood, <code>140.00 ms</code> warm 10k-note graph), virtualized sidebar tree, paginated 150-row Folder Explorer, and O(B) block sync.</li>
+              <li><strong>Classified, Indexed <code>_assets/</code> &amp; Streaming AI Markdown:</strong> Switched default storage to collision-safe <code>_assets/</code> (<code>images/</code>, <code>audio/</code>, <code>video/</code>, <code>files/</code>) with per-vault <code>.skillweaver/config.yml</code> override, legacy <code>assets/</code> compatibility, and in-memory <code>AssetIndex</code>. Added full Markdown rendering (headings, rules, nested lists, code blocks, quotes, tables, safe links) to AI Assistant replies.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-2-0">
           <div class="release-meta">
             <span class="release-ver">v1.2.0</span>

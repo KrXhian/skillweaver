@@ -30,6 +30,7 @@ const SKILLWEAVER_META_DIR: &str = ".skillweaver";
 const FRONTMATTER_FILE: &str = "frontmatter.yml";
 const TEMPLATES_DIR: &str = "templates";
 const FAST_TITLE_READ_BYTES: usize = 2048;
+const HUGE_FOLDER_TITLE_THRESHOLD: usize = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FolderProperty {
@@ -711,22 +712,10 @@ fn strip_inline_markup(input: &str) -> String {
     cleaned.replace('*', "").trim().to_string()
 }
 
-/// Extracts a clean display title from the first 2 KB of a Markdown file without full AST parsing.
-pub fn extract_fast_note_title(path: &Path, fallback_stem: &str) -> String {
-    let Ok(file) = File::open(path) else {
-        return fallback_stem.to_string();
-    };
-    let mut buf = Vec::with_capacity(FAST_TITLE_READ_BYTES);
-    if file
-        .take(FAST_TITLE_READ_BYTES as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.is_empty()
-    {
+fn extract_fast_note_title_from_str(lossy: &str, fallback_stem: &str) -> String {
+    if lossy.is_empty() {
         return fallback_stem.to_string();
     }
-
-    let lossy = String::from_utf8_lossy(&buf);
     let normalized = lossy
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -809,6 +798,44 @@ pub fn extract_fast_note_title(path: &Path, fallback_stem: &str) -> String {
     frontmatter_title.unwrap_or_else(|| fallback_stem.to_string())
 }
 
+/// Extracts a clean display title from the first 2 KB of a Markdown file without full AST parsing.
+pub fn extract_fast_note_title(path: &Path, fallback_stem: &str) -> String {
+    let Ok(file) = File::open(path) else {
+        return fallback_stem.to_string();
+    };
+    let mut buf = Vec::with_capacity(FAST_TITLE_READ_BYTES);
+    if file
+        .take(FAST_TITLE_READ_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.is_empty()
+    {
+        return fallback_stem.to_string();
+    }
+
+    let lossy = String::from_utf8_lossy(&buf);
+    extract_fast_note_title_from_str(&lossy, fallback_stem)
+}
+
+struct PendingMdItem {
+    path: PathBuf,
+    stem: String,
+    rel_path: String,
+    file_name: String,
+    modified_ms: u64,
+}
+
+fn prefix_utf8_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Scans immediate folders and `.md` notes inside `folder_rel`, plus folder properties and templates.
 pub fn get_folder_overview(root: &Path, folder_rel: &str) -> Result<FolderOverview, String> {
     let (norm_rel, folder_dir, folder_name) = resolve_folder_dir(root, folder_rel)?;
@@ -822,6 +849,7 @@ pub fn get_folder_overview(root: &Path, folder_rel: &str) -> Result<FolderOvervi
         )
     })?;
     let mut entries = Vec::new();
+    let mut md_items = Vec::new();
 
     for entry_res in read_dir {
         let Ok(entry) = entry_res else {
@@ -858,14 +886,88 @@ pub fn get_folder_overview(root: &Path, folder_rel: &str) -> Result<FolderOvervi
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| file_name.clone());
-            let title = extract_fast_note_title(&path, &stem);
-            entries.push(FolderItemEntry {
-                name: stem,
+            md_items.push(PendingMdItem {
+                path,
+                stem,
                 rel_path,
-                kind: "note".to_string(),
-                title: Some(title),
                 file_name,
                 modified_ms,
+            });
+        }
+    }
+
+    if md_items.len() > HUGE_FOLDER_TITLE_THRESHOLD {
+        for item in md_items {
+            let title = if let Some(cached_txt) =
+                crate::vault::get_cached_note_content(root, &item.rel_path)
+            {
+                let head = prefix_utf8_slice(&cached_txt, FAST_TITLE_READ_BYTES);
+                extract_fast_note_title_from_str(head, &item.stem)
+            } else {
+                item.stem.clone()
+            };
+            entries.push(FolderItemEntry {
+                name: item.stem,
+                rel_path: item.rel_path,
+                kind: "note".to_string(),
+                title: Some(title),
+                file_name: item.file_name,
+                modified_ms: item.modified_ms,
+                child_count: 0,
+            });
+        }
+    } else if md_items.len() >= 48 {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(md_items.len());
+        let chunk_size = md_items.len().div_ceil(num_threads);
+        let titles: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = md_items
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|item| extract_fast_note_title(&item.path, &item.stem))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for (item, title) in md_items.into_iter().zip(titles) {
+            entries.push(FolderItemEntry {
+                name: item.stem,
+                rel_path: item.rel_path,
+                kind: "note".to_string(),
+                title: Some(title),
+                file_name: item.file_name,
+                modified_ms: item.modified_ms,
+                child_count: 0,
+            });
+        }
+    } else {
+        for item in md_items {
+            let title = if let Some(cached_txt) =
+                crate::vault::get_cached_note_content(root, &item.rel_path)
+            {
+                let head = prefix_utf8_slice(&cached_txt, FAST_TITLE_READ_BYTES);
+                extract_fast_note_title_from_str(head, &item.stem)
+            } else {
+                extract_fast_note_title(&item.path, &item.stem)
+            };
+            entries.push(FolderItemEntry {
+                name: item.stem,
+                rel_path: item.rel_path,
+                kind: "note".to_string(),
+                title: Some(title),
+                file_name: item.file_name,
+                modified_ms: item.modified_ms,
                 child_count: 0,
             });
         }
