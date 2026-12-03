@@ -21,8 +21,8 @@ use crate::markdown::{self, Block};
 use crate::prefs::{self, UiPrefs};
 use crate::terminal::{TerminalStartPayload, TerminalState};
 use crate::vault::{
-    self, BacklinkEntry, FileTreeNode, ResolvedBlockRef, VaultGraph, VaultScan, VaultSearchHit,
-    VaultSnapshot,
+    self, BacklinkEntry, FileTreeNode, ResolvedBlockRef, VaultScan, VaultSearchHit, VaultSnapshot,
+    VersionedVaultGraph,
 };
 use crate::watcher::{SelfWriteKind, VaultWatcherState};
 use serde::Serialize;
@@ -200,6 +200,10 @@ fn open_folder_internal(
         scan.known_pages,
         scan.known_dirs,
     );
+    let prewarm_root = PathBuf::from(&scan.snapshot.root_path);
+    std::thread::spawn(move || {
+        vault::prewarm_vault_index(&prewarm_root);
+    });
     Ok(scan.snapshot)
 }
 
@@ -281,6 +285,10 @@ pub fn get_startup_state(
                 scan.known_pages,
                 scan.known_dirs,
             );
+            let prewarm_root = PathBuf::from(&scan.snapshot.root_path);
+            std::thread::spawn(move || {
+                vault::prewarm_vault_index(&prewarm_root);
+            });
             Some(scan.snapshot)
         }
         None => None,
@@ -337,8 +345,10 @@ pub fn refresh_vault(
     watcher: State<'_, VaultWatcherState>,
 ) -> Result<VaultSnapshot, String> {
     let root = active_root(&state)?;
-    watcher.sync_known_vault(&root);
-    vault::snapshot_vault(&root, None)
+    vault::mark_vault_needs_rescan(&root);
+    let scan = vault::snapshot_vault_with_known(&root, None)?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
+    Ok(scan.snapshot)
 }
 
 #[tauri::command(async)]
@@ -348,14 +358,17 @@ pub fn open_note(state: State<'_, AppState>, rel_path: String) -> Result<NotePay
     let raw_md = vault::read_note(&root, &norm)?;
 
     let root_str = vault::display_path_string(&root);
-    let mut ui_prefs = prefs::load_prefs();
-    if ui_prefs.last_folder.as_deref() != Some(root_str.as_str())
-        || ui_prefs.last_file.as_deref() != Some(norm.as_str())
-    {
-        ui_prefs.last_folder = Some(root_str);
-        ui_prefs.last_file = Some(norm.clone());
-        let _ = prefs::save_prefs(&ui_prefs);
-    }
+    let norm_for_prefs = norm.clone();
+    std::thread::spawn(move || {
+        let mut ui_prefs = prefs::load_prefs();
+        if ui_prefs.last_folder.as_deref() != Some(root_str.as_str())
+            || ui_prefs.last_file.as_deref() != Some(norm_for_prefs.as_str())
+        {
+            ui_prefs.last_folder = Some(root_str);
+            ui_prefs.last_file = Some(norm_for_prefs);
+            let _ = prefs::save_prefs(&ui_prefs);
+        }
+    });
 
     build_note_payload(&root, &norm, raw_md)
 }
@@ -592,11 +605,11 @@ pub fn create_note(
     let empty_hash = vault::content_hash("");
     let created = vault::create_note(&root, &rel_path)?;
     watcher.record_self_write(&created, SelfWriteKind::ContentHash(empty_hash));
-    watcher.sync_known_vault(&root);
-    let snap = vault::snapshot_vault(&root, Some(&created))?;
+    let scan = vault::snapshot_vault_with_known(&root, Some(&created))?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
     Ok(CreateResult {
         rel_path: created,
-        vault: snap,
+        vault: scan.snapshot,
     })
 }
 
@@ -609,8 +622,9 @@ pub fn create_folder(
     let root = active_root(&state)?;
     let norm = vault::create_folder(&root, &rel_path)?;
     watcher.record_self_write(&norm, SelfWriteKind::StructuralCreateOrUpdate);
-    watcher.sync_known_vault(&root);
-    vault::snapshot_vault(&root, None)
+    let scan = vault::snapshot_vault_with_known(&root, None)?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
+    Ok(scan.snapshot)
 }
 
 #[tauri::command(async)]
@@ -635,11 +649,11 @@ pub fn rename_entry(
             SelfWriteKind::ContentHash(item.content_hash),
         );
     }
-    watcher.sync_known_vault(&root);
-    let snap = vault::snapshot_vault(&root, None)?;
+    let scan = vault::snapshot_vault_with_known(&root, None)?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
     Ok(RenameResult {
         new_rel: outcome.new_rel_path,
-        vault: snap,
+        vault: scan.snapshot,
     })
 }
 
@@ -654,8 +668,9 @@ pub fn delete_entry(
         watcher.record_self_write(&norm, SelfWriteKind::Delete);
     }
     vault::delete_entry(&root, &rel_path)?;
-    watcher.sync_known_vault(&root);
-    vault::snapshot_vault(&root, None)
+    let scan = vault::snapshot_vault_with_known(&root, None)?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
+    Ok(scan.snapshot)
 }
 
 #[tauri::command(async)]
@@ -974,9 +989,49 @@ pub fn resolve_block_reference(
 }
 
 #[tauri::command(async)]
-pub fn get_vault_graph(state: State<'_, AppState>) -> Result<VaultGraph, String> {
+pub fn get_vault_graph(
+    state: State<'_, AppState>,
+    known_generation: Option<u64>,
+) -> Result<VersionedVaultGraph, String> {
     let root = active_root(&state)?;
-    vault::build_vault_graph(&root)
+    vault::build_vault_graph_if_changed(&root, known_generation)
+}
+
+#[tauri::command(async)]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return Err("Only clean http(s) URLs are supported".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
 }
 
 #[tauri::command(async)]
@@ -1065,11 +1120,11 @@ pub fn create_note_from_template(
     let disk_content = vault::read_note(&root, &created).unwrap_or_default();
     let hash = vault::content_hash(&disk_content);
     watcher.record_self_write(&created, SelfWriteKind::ContentHash(hash));
-    watcher.sync_known_vault(&root);
-    let snap = vault::snapshot_vault(&root, Some(&created))?;
+    let scan = vault::snapshot_vault_with_known(&root, Some(&created))?;
+    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
     Ok(CreateResult {
         rel_path: created,
-        vault: snap,
+        vault: scan.snapshot,
     })
 }
 

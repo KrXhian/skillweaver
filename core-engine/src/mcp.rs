@@ -302,7 +302,7 @@ fn tools_definitions(read_only: bool) -> Value {
         }),
         json!({
             "name": "get_vault_graph",
-            "description": "Return a hub-capped overview of the vault link graph (top nodes by citation-weighted centrality and degree, plus induced edges). Use graph_neighborhood for local token-budgeted traversal.",
+            "description": "Return a hub-capped overview of the vault link graph plus pre-indexed citation-weighted Louvain communities (topic labels, sizes, top hubs, and inter-community bridges). Use graph_neighborhood for local token-budgeted traversal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1576,11 +1576,16 @@ mod tests {
             "hub#^w100"
         );
 
-        // 5. get_vault_graph caps hubs when max_nodes=1
+        // 5. get_vault_graph caps hubs when max_nodes=1 and preserves topic communities
         let capped = call("get_vault_graph", json!({ "max_nodes": 1 }));
         assert_eq!(capped["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(capped["total_nodes"], 2);
         assert_eq!(capped["truncated"], true);
+        assert!(!capped["communities"].as_array().unwrap().is_empty());
+        assert!(!capped["communities"][0]["top_hubs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

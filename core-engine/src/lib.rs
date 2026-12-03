@@ -101,6 +101,7 @@ pub fn run() {
             commands::search_vault,
             commands::resolve_block_reference,
             commands::get_vault_graph,
+            commands::open_external_url,
             commands::get_git_branch,
             commands::get_backlinks,
             commands::get_folder_overview,

@@ -9,8 +9,18 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.2.0 (2026-12-02)
+## Latest Release: v1.3.0 (2026-12-03)
 
+- **10k-Node Graph Speed, Stability, Louvain Pre-Index & Node-Safe Navigation**:
+  - Calm bounded inverse-square Barnes-Hut repulsion, degree-normalized springs (`1 / min(degA, degB)`), and strict monotonic cooling (0% idle CPU) across 9,500-10,000 node vaults.
+  - Citation-weighted multi-level Louvain community detection (`4.33 ms` across 10,000 nodes / 49,975 edges) acting as a local zero-LLM GraphRAG-style pre-index (top 12 hub-named topics with `top_hubs` and `bridge_communities` in `get_vault_graph`), paired with a 1-click `Clusters` (`B`) galaxy constellation layout with tinted intra-cluster edges and thin bridge threads (zero shaded blobs).
+  - Instant 1-frame `Ctrl+G` graph reopen preserving settled coordinates and graph maps in RAM, backed by generation-gated `get_vault_graph(known_generation)` (returns `{ unchanged: true }` with 0 graph payload when clean), Rust + JS idle background prewarm, and 0 ms synchronous warmup stall.
+  - Node-safe graph panning via Right-click drag, Middle-click drag, and `Space + Left-drag`, bypassing node hit-testing cleanly without clearing selection or triggering context menus.
+- **Persistent Parallel Index & Virtualized UI**:
+  - Multi-threaded `std::thread::scope` indexing feeding persistent `DerivedVaultIndex` + `AssetIndex` in `VaultIndexCache`, yielding `< 1 ms` warm GUI backlinks and faster 10k MCP queries alongside virtualized 27 px sidebar tree windowing, 150-row paginated Folder Explorer, and O(B) editor block sync.
+- **Classified, Indexed `_assets/` & Full AI Chat Markdown**:
+  - Default asset storage under `_assets/` (`images/`, `audio/`, `video/`, `files/`, customizable per vault in `.skillweaver/config.yml` `assets_dir`), backward-compatible with legacy `assets/`, with O(1) filename resolution and indexed reverse-ref trash checks.
+  - Streaming-safe AI chat Markdown renderer supporting headings, horizontal rules, nested lists, task checkboxes, fenced code blocks, blockquotes, GFM tables, `[[wikilinks]]`, and safe external URL links via `open_external_url`.
 - **Progressive-Disclosure MCP Graph Traversal (`--mcp`)**:
   - `skillweaver.exe --mcp "<vault>"` starts read-only by default with 7 tools:
     - `list_notes(folder?, limit?, cursor?)`: paginated summaries with `est_tokens`, `in_degree`, and `out_degree`.
@@ -18,18 +28,19 @@
     - `search_vault(query, max_files?, folder?, center?)`: keyword + heading + wikilink scoring with `target_ref` (`resolve_block` pointer), `est_tokens`, optional `folder` filter, and `center`-seeded local authority ranking.
     - `graph_neighborhood(center, depth?, max_tokens?, max_nodes?)`: 1-2 hop walk ordered by hop, edge citation weight, and center-seeded authority inside a hard token cap, including `#Heading` / `^block-id` citation anchors.
     - `resolve_block(target_ref, current_rel?)`: exact Markdown section or `^block-id` resolution.
-    - `get_vault_graph(max_nodes?)`: hub-capped overview (default top 200 nodes) so LLMs never pull million-token full-vault graphs accidentally.
+    - `get_vault_graph(max_nodes?)`: hub-capped overview (default top 200 nodes) plus pre-indexed Louvain topic `communities` (`label`, `node_count`, `top_hubs`, `bridge_communities`) so LLMs never pull million-token full-vault graphs accidentally.
     - `read_note(rel_path, include_backlinks?)`: full note content + `content_hash` + `est_tokens` (`include_backlinks` defaults to `false`).
   - Pass `--allow-writes` explicitly to enable `create_note` (atomic `create_new(true)`) and `append_to_note` (with optional `expected_hash` FNV-1a optimistic concurrency). `--read-only` remains accepted as a strict override.
-- **10,000-Note Graph & Traversal Speed (Windows `--release --locked` `bench_10k_vault_disk_and_cache`)**:
-  - `pagerank_only_ms`: `0.42 ms` (10,000 nodes, 49,975 edges)
-  - `list_paginated_ms`: `224.34 ms`
-  - `neighborhood_2hop_ms`: `227.63 ms` (`depth=2`, `max_tokens=2000`)
-  - `center_folder_search_ms`: `234.80 ms` (`folder` + `center`-seeded search)
-  - `warm_search_ms`: `242.74 ms`
-  - `incremental_1edit_ms`: `265.01 ms`
-  - `warm_graph_ms`: `277.91 ms` (incremental `mtime`+size `VaultIndexCache`)
-  - `cold_graph_ms`: `636.94 ms`
+- **10,000-Note Graph & Traversal Speed (Windows v1.3.0 `--release --locked` `bench_10k_vault_disk_and_cache`)**:
+  - `pagerank_only_ms`: `0.41 ms` (10,000 nodes, 49,975 edges)
+  - `louvain_only_ms`: `4.33 ms` (citation-weighted multi-level Louvain community detection)
+  - `list_paginated_ms`: `123.73 ms`
+  - `neighborhood_2hop_ms`: `131.94 ms` (`depth=2`, `max_tokens=2000`)
+  - `warm_graph_ms`: `140.00 ms` (persistent `DerivedVaultIndex`)
+  - `warm_search_ms`: `141.49 ms`
+  - `center_folder_search_ms`: `145.17 ms` (`folder` + `center`-seeded search)
+  - `incremental_1edit_ms`: `196.13 ms`
+  - `cold_graph_ms`: `2,910.17 ms`
   - Reproduce via: `cargo test --manifest-path core-engine/Cargo.toml --release --locked -- --ignored bench_10k_vault_disk_and_cache --nocapture`
 - **Security & Data Integrity**:
   - Bounded stdin JSON-RPC framing (`MAX_JSONRPC_LINE_BYTES = 2 MiB`), dotfile/hidden-dir exclusion, symlink/NTFS junction blocking, Win32 `GetFinalPathNameByHandleW` handle verification, and rejection of Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`) and trailing dots/spaces across all MCP tools.
