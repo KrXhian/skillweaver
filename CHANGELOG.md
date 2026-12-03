@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
-## [2.0.0] - 2026-12-03
+## [1.4.0] - 2026-12-03
 
 ### AI Assistant & In-Process Vault Tools
 - **In-Process Read-Only Vault Tools Agent Loop Across All 6 BYOK Providers (`core-engine/src/ai/tools.rs`, `core-engine/src/ai/stream.rs`, `core-engine/src/mcp/{schema,tools}.rs`, `core-engine/src/commands/ai.rs`)**:

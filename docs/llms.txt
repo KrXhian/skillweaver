@@ -9,7 +9,7 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v2.0.0 (2026-12-03)
+## Latest Release: v1.4.0 (2026-12-03)
 
 - **In-Process Read-Only Vault Tools Agent Loop Across All 6 BYOK Providers (`core-engine/src/ai/tools.rs`, `core-engine/src/ai/stream.rs`, `core-engine/src/mcp/{schema,tools}.rs`)**:
   - Built-in BYOK AI sidebar supports native in-process tool calling across Google Gemini, OpenAI, OpenRouter, Ollama, Custom OpenAI-compatible, and Anthropic Claude, reusing the 7 read-only MCP tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `get_vault_graph`) directly inside Rust with zero stdio or subprocess overhead.
