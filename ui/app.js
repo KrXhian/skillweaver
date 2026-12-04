@@ -381,6 +381,10 @@ const sidebar = new SidebarController(
     onRename: (node) => promptRenameEntry(node),
     onDelete: (node) => promptDeleteEntry(node),
     onMoveEntry: (node, targetFolder) => handleMoveEntry(node, targetFolder),
+    onCopyPath: (node) => copyEntryPath(node),
+    onPasteEntry: (node) => pasteEntryInto(node),
+    onClipboardNotice: (mode, node) =>
+      showToast(mode === "cut" ? `Cut ${node.rel_path}` : `Copied ${node.rel_path}`),
     onResizeEnd: (width) => {
       state.prefs.sidebar_width = width;
       persistPrefs();
@@ -2030,6 +2034,135 @@ async function promptRenameEntry(node) {
   }
 }
 
+function absoluteVaultPath(relPath) {
+  const root = String(state.vault?.root_path || "").replace(/[\\/]+$/, "");
+  const rel = String(relPath || "")
+    .replace(/[\\/]+/g, "\\")
+    .replace(/^\\/, "");
+  if (!root) return rel;
+  if (!rel) return root;
+  return `${root}\\${rel}`;
+}
+
+async function copyEntryPath(node) {
+  const full = absoluteVaultPath(node.rel_path);
+  try {
+    await navigator.clipboard.writeText(full);
+    showToast(`Copied path ${full}`);
+  } catch {
+    showToast(full);
+  }
+}
+
+function clipboardName(stem, index) {
+  return index === 0 ? `${stem} copy` : `${stem} copy ${index + 1}`;
+}
+
+async function noteRelIsFree(relPath) {
+  const disk = await invoke("check_note_on_disk", { relPath });
+  return !disk?.exists;
+}
+
+async function duplicateNoteFile(sourceRel, destRel) {
+  const disk = await invoke("check_note_on_disk", { relPath: sourceRel });
+  if (!disk?.exists) throw new Error(`Note not found: ${sourceRel}`);
+  const created = await invoke("create_note", { relPath: destRel });
+  await invoke("save_note_raw", {
+    relPath: created.rel_path,
+    rawMd: disk.raw_md || "",
+    expectedHash: null,
+    force: true,
+  });
+  return created.rel_path;
+}
+
+async function duplicateEntryInto(clip, targetFolder) {
+  const saved = await flushSave();
+  if (!saved) return;
+  if (!clip.is_dir && !/\.md$/i.test(clip.rel_path)) {
+    showToast("Copy is available for notes and folders. Cut still moves other files.", true);
+    return;
+  }
+  if (clip.is_dir) {
+    const stem = clip.name;
+    let destFolder = null;
+    for (let i = 0; i < 100; i++) {
+      const name = clipboardName(stem, i);
+      const rel = targetFolder ? `${targetFolder}/${name}` : name;
+      try {
+        await invoke("create_folder", { relPath: rel });
+        destFolder = rel;
+        break;
+      } catch (err) {
+        if (!String(err).includes("already exists")) throw err;
+      }
+    }
+    if (!destFolder) throw new Error("Could not find a free folder name");
+    const files = [];
+    const walk = (node, parentRel) => {
+      for (const child of node.children || []) {
+        if (child.is_dir) walk(child, parentRel);
+        else if (/\.md$/i.test(child.rel_path)) files.push(child);
+      }
+    };
+    walk(clip, clip.rel_path);
+    const prefix = `${clip.rel_path}/`;
+    for (const file of files) {
+      if (!file.rel_path.startsWith(prefix)) continue;
+      const rest = file.rel_path.slice(prefix.length);
+      await duplicateNoteFile(file.rel_path, `${destFolder}/${rest}`);
+    }
+    const snapshot = await invoke("refresh_vault");
+    await applyVaultSnapshot(snapshot, false);
+    showToast(`Copied folder to "${destFolder}"`);
+    return;
+  }
+
+  const stem = clip.name.replace(/\.md$/i, "");
+  let destRel = null;
+  for (let i = 0; i < 100; i++) {
+    const name = clipboardName(stem, i);
+    const rel = targetFolder ? `${targetFolder}/${name}.md` : `${name}.md`;
+    if (await noteRelIsFree(rel)) {
+      destRel = rel;
+      break;
+    }
+  }
+  if (!destRel) throw new Error("Could not find a free note name");
+  const createdRel = await duplicateNoteFile(clip.rel_path, destRel);
+  const snapshot = await invoke("refresh_vault");
+  await applyVaultSnapshot(snapshot, false);
+  showToast(`Copied note to "${createdRel}"`);
+}
+
+async function pasteEntryInto(folderNode) {
+  const clip = sidebar.entryClipboard;
+  if (!clip) {
+    showToast("Nothing to paste", true);
+    return;
+  }
+  if (
+    clip.is_dir &&
+    (folderNode.rel_path === clip.rel_path || folderNode.rel_path.startsWith(`${clip.rel_path}/`))
+  ) {
+    showToast("Cannot paste a folder into itself", true);
+    return;
+  }
+  try {
+    if (clip.mode === "cut") {
+      await handleMoveEntry(
+        { rel_path: clip.rel_path, name: clip.name, is_dir: clip.is_dir },
+        folderNode.rel_path
+      );
+      sidebar.entryClipboard = null;
+      return;
+    }
+    await duplicateEntryInto(clip, folderNode.rel_path);
+  } catch (err) {
+    showToast(`Paste failed: ${err}`, true);
+  }
+}
+
 async function handleMoveEntry(node, targetFolder) {
   if (state.externalConflict) {
     showToast("Resolve the disk conflict before moving entries", true);
@@ -2481,6 +2614,11 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       editor.outdentSelectedBlocks(e.shiftKey ? 1 : -1);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      editor.selectAllBlocks();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "c") {

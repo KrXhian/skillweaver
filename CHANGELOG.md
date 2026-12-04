@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.4.1] - 2026-12-05
+
+### Editor and sidebar
+- Code-block language menu keeps `text` first and lists the other languages in alphabetical order.
+- A single click on a folder row expands or collapses it. A double-click opens the folder hub.
+- `Ctrl+A` selects the text in the focused block, and a second `Ctrl+A` selects every block on the page.
+- Block selection stays selected while scrolling. Dragging the scrollbar no longer clears it or starts a selection marquee. A drag-marquee stays anchored to the document, so scrolling while the button is held does not drop blocks that leave the screen. The selection bar follows a visible selected block, or pins to the editor edge when the selection is offscreen.
+- Copy path writes the full Windows path, such as `C:\vault\note.md`.
+- File-tree menus can copy a path, cut, copy, and paste notes and folders. Block menus can cut, copy, and paste blocks.
+
 ## [1.4.0] - 2026-12-03
 
 ### AI Assistant & In-Process Vault Tools

@@ -81,26 +81,28 @@ function updateInlineColorSpanAttrs(span, color, bg) {
 
 const CODE_LANGUAGES = [
   "text",
-  "javascript",
-  "typescript",
-  "python",
-  "rust",
-  "html",
-  "css",
-  "json",
-  "yaml",
-  "toml",
-  "bash",
-  "powershell",
-  "sql",
-  "go",
-  "c",
-  "cpp",
-  "java",
-  "csharp",
-  "docker",
-  "diff",
-  "markdown",
+  ...[
+    "bash",
+    "c",
+    "cpp",
+    "csharp",
+    "css",
+    "diff",
+    "docker",
+    "go",
+    "html",
+    "java",
+    "javascript",
+    "json",
+    "markdown",
+    "powershell",
+    "python",
+    "rust",
+    "sql",
+    "toml",
+    "typescript",
+    "yaml",
+  ],
 ];
 
 const CODE_LANG_ALIASES = {
@@ -673,6 +675,35 @@ function getTotalTextLength(root) {
   return (root.textContent || "").replace(/\u200B/g, "").length;
 }
 
+function editableSelectionCoversAll(editable) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+  const range = sel.getRangeAt(0);
+  const host = range.commonAncestorContainer;
+  if (host !== editable && !editable.contains(host)) return false;
+  const full = document.createRange();
+  full.selectNodeContents(editable);
+  return (
+    range.compareBoundaryPoints(Range.START_TO_START, full) <= 0 &&
+    range.compareBoundaryPoints(Range.END_TO_END, full) >= 0
+  );
+}
+
+function freshClipboardBlocks(blocks) {
+  return blocks.map((block) => {
+    const copy = cloneBlock(block);
+    copy.id = genBlockId();
+    delete copy.block_id;
+    return copy;
+  });
+}
+
+function tauriInvoke(cmd, args = {}) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) return Promise.reject(new Error("Tauri runtime API is unavailable"));
+  return invoke(cmd, args);
+}
+
 function setCaretAtEdge(el, atEnd, preventScroll = false) {
   el.focus(preventScroll ? { preventScroll: true } : undefined);
   const sel = window.getSelection();
@@ -856,6 +887,7 @@ export class BlockEditor {
     this.autoDetectedCodeIds = new Set();
     this.collapsedIds = new Set();
     this.selectedBlockIds = new Set();
+    this.blockClipboard = null;
     this.lastSelectedBlockId = null;
     this.menuTargetBlockId = null;
     this.undoStack = [];
@@ -1101,24 +1133,47 @@ export class BlockEditor {
         const row = e.target?.closest?.(".block-row");
         this.insertImageFromFile(imgFile, row?.dataset?.id || null);
       });
-      scrollEl.addEventListener("scroll", () => this.updateBlockSelectionBar(), { passive: true });
+      const pointerOnScrollbar = (e) => {
+        const rect = scrollEl.getBoundingClientRect();
+        const onVertical =
+          scrollEl.scrollHeight > scrollEl.clientHeight + 1 &&
+          e.clientX >= rect.left + scrollEl.clientWidth - 1;
+        const onHorizontal =
+          scrollEl.scrollWidth > scrollEl.clientWidth + 1 &&
+          e.clientY >= rect.top + scrollEl.clientHeight - 1;
+        return onVertical || onHorizontal;
+      };
+      scrollEl.addEventListener("scroll", () => {
+        this.updateBlockSelectionBar();
+        if (this.marquee?.active) {
+          this.updateMarqueeSelection(this.marquee.lastClientX, this.marquee.lastClientY);
+        }
+      }, { passive: true });
       scrollEl.addEventListener("pointerdown", (e) => {
         if (
           e.button !== 0 ||
+          pointerOnScrollbar(e) ||
           e.target.closest(".block-row, .doc-header, .backlinks-section, .popover, .block-selection-bar")
         ) {
           return;
         }
         this.cleanupMarquee();
+        const scrollRect = scrollEl.getBoundingClientRect();
         this.marquee = {
-          startX: e.clientX,
-          startY: e.clientY,
+          startContentX: e.clientX - scrollRect.left + scrollEl.scrollLeft,
+          startContentY: e.clientY - scrollRect.top + scrollEl.scrollTop,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          lastClientX: e.clientX,
+          lastClientY: e.clientY,
           additive: e.ctrlKey || e.metaKey || e.shiftKey,
           active: false,
           baseSelection: new Set(this.selectedBlockIds),
+          scrollRaf: null,
         };
       });
       scrollEl.addEventListener("mousedown", (e) => {
+        if (pointerOnScrollbar(e)) return;
         if (
           e.button === 0 &&
           !e.ctrlKey &&
@@ -3862,6 +3917,25 @@ export class BlockEditor {
       if (this.linkAutocomplete.handleKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
 
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        const repeat =
+          this._selectAllBlockId === blockId && Date.now() - (this._selectAllAt || 0) < 1500;
+        if (repeat || editableSelectionCoversAll(editable)) {
+          this._selectAllBlockId = null;
+          this.selectAllBlocks();
+        } else {
+          const range = document.createRange();
+          range.selectNodeContents(editable);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          this._selectAllBlockId = blockId;
+          this._selectAllAt = Date.now();
+        }
+        return;
+      }
+
       const idx = this.blocks.findIndex((b) => b.id === blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
@@ -4882,12 +4956,32 @@ export class BlockEditor {
       return;
     }
 
-    const firstRow = Array.from(this.containerEl.querySelectorAll(".block-row")).find((r) =>
-      this.selectedBlockIds.has(r.dataset.id)
+    const selectedRows = Array.from(this.containerEl.querySelectorAll(".block-row")).filter((row) =>
+      this.selectedBlockIds.has(row.dataset.id)
     );
-    if (!firstRow) {
+    if (!selectedRows.length) {
       bar.hidden = true;
       return;
+    }
+    const scrollElForRows = this.containerEl.closest(".editor-scroll");
+    const scrollRectForRows = scrollElForRows
+      ? scrollElForRows.getBoundingClientRect()
+      : { top: 44, bottom: window.innerHeight, left: 0 };
+    const visibleRow = selectedRows.find((row) => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > scrollRectForRows.top + 4 && rect.top < scrollRectForRows.bottom - 4;
+    });
+    const anchorRow = visibleRow || selectedRows[0];
+    const anchorMain = anchorRow.querySelector(".block-main") || anchorRow;
+    let targetRect = anchorMain.getBoundingClientRect();
+    if (!visibleRow) {
+      const above = targetRect.bottom <= scrollRectForRows.top + 4;
+      const pinTop = above ? scrollRectForRows.top + 12 : scrollRectForRows.bottom - 36;
+      targetRect = {
+        top: pinTop,
+        bottom: pinTop + 24,
+        left: scrollRectForRows.left + 48,
+      };
     }
 
     const count = this.selectedBlockIds.size;
@@ -4903,19 +4997,22 @@ export class BlockEditor {
       this.blocksOutdentBtn.disabled = !canOutdent;
     }
 
-    const mainEl = firstRow.querySelector(".block-main") || firstRow;
-    const targetRect = mainEl.getBoundingClientRect();
-    const scrollEl = this.containerEl.closest(".editor-scroll");
-    const scrollRect = scrollEl
-      ? scrollEl.getBoundingClientRect()
-      : { top: 44, bottom: window.innerHeight };
+    const scrollRect = scrollRectForRows;
 
     bar.hidden = false;
     const barRect = bar.getBoundingClientRect();
-    const idealTop = targetRect.top - barRect.height - 8;
-    const minTop = Math.max(8, scrollRect.top + 8);
-    const maxTop = Math.min(window.innerHeight - barRect.height - 8, scrollRect.bottom - barRect.height - 8);
-    const top = Math.max(minTop, Math.min(maxTop, idealTop < minTop ? targetRect.bottom + 6 : idealTop));
+    let top;
+    if (!visibleRow) {
+      top = Math.max(8, Math.min(window.innerHeight - barRect.height - 8, targetRect.top));
+    } else {
+      const idealTop = targetRect.top - barRect.height - 8;
+      const minTop = Math.max(8, scrollRect.top + 8);
+      const maxTop = Math.min(
+        window.innerHeight - barRect.height - 8,
+        scrollRect.bottom - barRect.height - 8
+      );
+      top = Math.max(minTop, Math.min(maxTop, idealTop < minTop ? targetRect.bottom + 6 : idealTop));
+    }
     const left = Math.max(
       12,
       Math.min(window.innerWidth - barRect.width - 12, targetRect.left)
@@ -4928,9 +5025,11 @@ export class BlockEditor {
   handleMarqueeMove(e) {
     const m = this.marquee;
     if (!m) return;
+    m.lastClientX = e.clientX;
+    m.lastClientY = e.clientY;
 
     if (!m.active) {
-      if (Math.hypot(e.clientX - m.startX, e.clientY - m.startY) < 6) return;
+      if (Math.hypot(e.clientX - m.startClientX, e.clientY - m.startClientY) < 6) return;
       m.active = true;
       if (document.activeElement && this.containerEl.contains(document.activeElement)) {
         document.activeElement.blur();
@@ -4939,28 +5038,30 @@ export class BlockEditor {
       this.closeBlockMenu();
       this.closeSlashMenu();
       this.hideSelectionToolbar();
+      this.ensureMarqueeAutoScroll();
     }
 
-    const x1 = Math.min(m.startX, e.clientX);
-    const y1 = Math.min(m.startY, e.clientY);
-    const x2 = Math.max(m.startX, e.clientX);
-    const y2 = Math.max(m.startY, e.clientY);
+    this.updateMarqueeSelection(e.clientX, e.clientY);
+  }
 
-    if (this.blockMarqueeEl) {
-      this.blockMarqueeEl.hidden = false;
-      this.blockMarqueeEl.style.left = `${x1}px`;
-      this.blockMarqueeEl.style.top = `${y1}px`;
-      this.blockMarqueeEl.style.width = `${Math.max(1, x2 - x1)}px`;
-      this.blockMarqueeEl.style.height = `${Math.max(1, y2 - y1)}px`;
-    }
+  updateMarqueeSelection(clientX, clientY) {
+    const m = this.marquee;
+    if (!m?.active) return;
+    const scrollEl = this.containerEl.closest(".editor-scroll");
+    if (!scrollEl) return;
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const anchorViewportX = m.startContentX - scrollEl.scrollLeft + scrollRect.left;
+    const anchorViewportY = m.startContentY - scrollEl.scrollTop + scrollRect.top;
+    const vx1 = Math.min(anchorViewportX, clientX);
+    const vy1 = Math.min(anchorViewportY, clientY);
+    const vx2 = Math.max(anchorViewportX, clientX);
+    const vy2 = Math.max(anchorViewportY, clientY);
 
     const nextIds = m.additive ? new Set(m.baseSelection) : new Set();
     this.containerEl.querySelectorAll(".block-row").forEach((row) => {
       const rect = row.getBoundingClientRect();
-      const overlaps = rect.right >= x1 && rect.left <= x2 && rect.bottom >= y1 && rect.top <= y2;
-      if (overlaps && row.dataset.id) {
-        nextIds.add(row.dataset.id);
-      }
+      const overlaps = rect.right >= vx1 && rect.left <= vx2 && rect.bottom >= vy1 && rect.top <= vy2;
+      if (overlaps && row.dataset.id) nextIds.add(row.dataset.id);
     });
 
     this.selectedBlockIds = nextIds;
@@ -4968,6 +5069,46 @@ export class BlockEditor {
       this.lastSelectedBlockId = Array.from(nextIds)[0];
     }
     this.syncSelectedClasses();
+
+    if (!this.blockMarqueeEl) return;
+    const left = Math.max(vx1, scrollRect.left);
+    const top = Math.max(vy1, scrollRect.top);
+    const right = Math.min(vx2, scrollRect.right);
+    const bottom = Math.min(vy2, scrollRect.bottom);
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 1 || height < 1) {
+      this.blockMarqueeEl.hidden = true;
+      return;
+    }
+    this.blockMarqueeEl.hidden = false;
+    this.blockMarqueeEl.style.left = `${left}px`;
+    this.blockMarqueeEl.style.top = `${top}px`;
+    this.blockMarqueeEl.style.width = `${width}px`;
+    this.blockMarqueeEl.style.height = `${height}px`;
+  }
+
+  ensureMarqueeAutoScroll() {
+    const m = this.marquee;
+    if (!m?.active || m.scrollRaf) return;
+    const tick = () => {
+      const current = this.marquee;
+      if (!current?.active) return;
+      const scrollEl = this.containerEl.closest(".editor-scroll");
+      if (!scrollEl) return;
+      const rect = scrollEl.getBoundingClientRect();
+      const edge = 36;
+      let delta = 0;
+      if (current.lastClientY < rect.top + edge) delta = -16;
+      else if (current.lastClientY > rect.bottom - edge) delta = 16;
+      if (delta) {
+        const max = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+        const next = Math.max(0, Math.min(max, scrollEl.scrollTop + delta));
+        if (next !== scrollEl.scrollTop) scrollEl.scrollTop = next;
+      }
+      current.scrollRaf = requestAnimationFrame(tick);
+    };
+    m.scrollRaf = requestAnimationFrame(tick);
   }
 
   handleMarqueeUp() {
@@ -4986,6 +5127,7 @@ export class BlockEditor {
 
   cleanupMarquee() {
     if (!this.marquee) return;
+    if (this.marquee.scrollRaf) cancelAnimationFrame(this.marquee.scrollRaf);
     this.marquee = null;
     if (this.blockMarqueeEl) {
       this.blockMarqueeEl.hidden = true;
@@ -5142,6 +5284,72 @@ export class BlockEditor {
     this.onCollapseChange(this.getCollapsedIndices());
   }
 
+  selectAllBlocks() {
+    window.getSelection()?.removeAllRanges();
+    this.selectedBlockIds = new Set(this.blocks.map((block) => block.id));
+    this.lastSelectedBlockId = this.blocks[0]?.id || null;
+    this.syncSelectedClasses();
+  }
+
+  blocksForClipboard(blockId) {
+    this.syncAllEditableFromDom();
+    if (this.selectedBlockIds.size > 1 && this.selectedBlockIds.has(blockId)) {
+      return this.blocks.filter((block) => this.selectedBlockIds.has(block.id)).map(cloneBlock);
+    }
+    const block = this.blocks.find((item) => item.id === blockId);
+    return block ? [cloneBlock(block)] : [];
+  }
+
+  async copyBlocksToClipboard(blockId) {
+    const blocks = this.blocksForClipboard(blockId);
+    if (!blocks.length) return;
+    this.blockClipboard = freshClipboardBlocks(blocks);
+    try {
+      const md = await tauriInvoke("serialize_blocks_to_md", { blocks });
+      await navigator.clipboard.writeText(md);
+    } catch {
+      /* The in-editor clipboard still holds the blocks. */
+    }
+  }
+
+  async cutBlocksToClipboard(blockId) {
+    await this.copyBlocksToClipboard(blockId);
+    if (!this.blockClipboard?.length) return;
+    if (this.selectedBlockIds.size > 1 && this.selectedBlockIds.has(blockId)) {
+      this.deleteSelectedBlocks();
+      return;
+    }
+    const idx = this.blocks.findIndex((block) => block.id === blockId);
+    if (idx !== -1) this.deleteBlock(idx);
+  }
+
+  async pasteBlocksAfter(blockId) {
+    let incoming = this.blockClipboard;
+    if (!incoming?.length) {
+      let text = "";
+      try {
+        text = await navigator.clipboard.readText();
+      } catch {
+        text = "";
+      }
+      if (!text.trim()) return;
+      const parsed = await tauriInvoke("parse_raw_markdown", { rawMd: text });
+      incoming = Array.isArray(parsed) ? parsed : [];
+    }
+    if (!incoming.length) return;
+    this.syncAllEditableFromDom();
+    const idx = this.blocks.findIndex((block) => block.id === blockId);
+    if (idx === -1) return;
+    this.pushUndoSnapshot();
+    const inserted = freshClipboardBlocks(incoming);
+    this.blocks.splice(idx + 1, 0, ...inserted);
+    this.selectedBlockIds = new Set(inserted.map((block) => block.id));
+    this.lastSelectedBlockId = inserted[0]?.id || null;
+    this.render(inserted[0]?.id || null, "start");
+    this.syncSelectedClasses();
+    this.onDirty();
+  }
+
   /* Gutter Block Menu */
   openBlockMenu(blockId, x, y) {
     this.syncAllEditableFromDom();
@@ -5168,6 +5376,9 @@ export class BlockEditor {
           shortcut: "Ctrl+D",
           run: () => this.duplicateSelectedBlocks(),
         },
+        { label: "Cut", run: () => this.cutBlocksToClipboard(blockId) },
+        { label: "Copy", run: () => this.copyBlocksToClipboard(blockId) },
+        { label: "Paste", run: () => this.pasteBlocksAfter(blockId) },
         { divider: true },
         {
           label: "Clear selection",
@@ -5270,6 +5481,9 @@ export class BlockEditor {
         shortcut: "Ctrl+D",
         run: () => this.duplicateBlock(idx),
       },
+      { label: "Cut", run: () => this.cutBlocksToClipboard(blockId) },
+      { label: "Copy", run: () => this.copyBlocksToClipboard(blockId) },
+      { label: "Paste", run: () => this.pasteBlocksAfter(blockId) },
       { divider: true },
     ];
     if (block.type !== "image") {
