@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.4.0 Changelog &amp; 10k-Note Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.4.1 Changelog &amp; 10k-Note Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability: WebGL2 + Leiden 20k-note graph, .swidx binary restart cache, in-process BYOK Vault Tools agent loop, classified _assets/, and v1.4.0 release notes."
+    content="Every shipped Skillweaver capability: WebGL2 + Leiden 20k-note graph, .swidx binary restart cache, in-process BYOK Vault Tools agent loop, classified _assets/, and v1.4.1 release notes."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.4.0.
+        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.4.1.
       </p>
-      <div class="hero-meta">Latest: v1.4.0 (2026-12-03) &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.4.1 (2026-12-05) &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -236,6 +236,24 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-4-1">
+          <div class="release-meta">
+            <span class="release-ver">v1.4.1</span>
+            <span class="release-date">2026-12-05</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.4.1">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Folder toggle, alphabetical code languages, Ctrl+A, and selection that survives scrolling</h3>
+            <ul>
+              <li><strong>Folder rows:</strong> A single click expands or collapses a folder. A double-click opens the folder hub.</li>
+              <li><strong>Code-block languages:</strong> <code>text</code> stays first. The other languages are listed alphabetically. Existing fence aliases are unchanged.</li>
+              <li><strong><code>Ctrl+A</code>:</strong> The first press selects the text in the focused block. The second press selects every block. <code>Ctrl+Shift+A</code> still toggles AI.</li>
+              <li><strong>Selection while scrolling:</strong> The scrollbar no longer clears a block selection. A drag-marquee is anchored to the document, so scrolling with the button held keeps blocks that leave the screen.</li>
+              <li><strong>Clipboard menus:</strong> Copy path writes the full Windows path. The file tree can cut, copy, and paste notes and folders. Block menus can cut, copy, and paste blocks.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-4-0">
           <div class="release-meta">
             <span class="release-ver">v1.4.0</span>
