@@ -153,6 +153,9 @@ export class SidebarController {
       onDelete,
       onMoveEntry,
       onResizeEnd,
+      onCopyPath,
+      onPasteEntry,
+      onClipboardNotice,
     }
   ) {
     this.treeEl = treeEl;
@@ -171,6 +174,10 @@ export class SidebarController {
     this.onDelete = onDelete;
     this.onMoveEntry = onMoveEntry;
     this.onResizeEnd = onResizeEnd;
+    this.onCopyPath = onCopyPath;
+    this.onPasteEntry = onPasteEntry;
+    this.onClipboardNotice = onClipboardNotice;
+    this.entryClipboard = null;
 
     this.tree = [];
     this.flatRows = [];
@@ -234,7 +241,7 @@ export class SidebarController {
       if (!row) return;
       const item = this.flatRows[Number(row.dataset.flatIdx)];
       if (!item) return;
-      const { node, isImage, isAssetFile, inAssets } = item;
+      const { node, isImage, isAssetFile } = item;
 
       const miniBtn = e.target.closest(".tree-mini-btn");
       if (miniBtn) {
@@ -250,18 +257,7 @@ export class SidebarController {
       }
 
       if (node.is_dir) {
-        if (inAssets || e.target.closest(".tree-chevron") || !this.onOpenFolder) {
-          if (this.expandedDirs.has(node.rel_path)) {
-            this.expandedDirs.delete(node.rel_path);
-          } else {
-            this.expandedDirs.add(node.rel_path);
-          }
-          this.rebuildFlatRows();
-          this.render(true);
-        } else {
-          this.expandedDirs.add(node.rel_path);
-          this.onOpenFolder(node.rel_path);
-        }
+        this.toggleDir(node.rel_path);
       } else if (isImage) {
         this.onOpenAsset?.(node.rel_path);
       } else if (isAssetFile) {
@@ -269,6 +265,18 @@ export class SidebarController {
       } else {
         this.onOpenFile(node.rel_path);
       }
+    });
+
+    this.treeEl.addEventListener("dblclick", (e) => {
+      const row = e.target.closest(".tree-row");
+      if (!row || e.target.closest(".tree-mini-btn")) return;
+      const item = this.flatRows[Number(row.dataset.flatIdx)];
+      if (!item?.node.is_dir || item.inAssets || !this.onOpenFolder) return;
+      e.preventDefault();
+      this.expandedDirs.add(item.node.rel_path);
+      this.rebuildFlatRows();
+      this.render(true);
+      this.onOpenFolder(item.node.rel_path);
     });
 
     this.treeEl.addEventListener("contextmenu", (e) => {
@@ -451,6 +459,23 @@ export class SidebarController {
     this.rowIndexByRel = byRel;
   }
 
+  toggleDir(relPath) {
+    if (this.expandedDirs.has(relPath)) this.expandedDirs.delete(relPath);
+    else this.expandedDirs.add(relPath);
+    this.rebuildFlatRows();
+    this.render(true);
+  }
+
+  rememberEntry(mode, node) {
+    this.entryClipboard = {
+      mode,
+      rel_path: node.rel_path,
+      name: node.name,
+      is_dir: Boolean(node.is_dir),
+      children: node.children || [],
+    };
+  }
+
   closeContextMenu() {
     this.contextMenuEl.hidden = true;
     this.contextMenuEl.innerHTML = "";
@@ -483,6 +508,25 @@ export class SidebarController {
         action: () => this.onCopyAssetMarkdown?.(node.rel_path),
       });
       items.push({ divider: true });
+    }
+    items.push({ divider: true });
+    items.push({ label: "Copy path", action: () => this.onCopyPath?.(node) });
+    items.push({
+      label: "Cut",
+      action: () => {
+        this.rememberEntry("cut", node);
+        this.onClipboardNotice?.("cut", node);
+      },
+    });
+    items.push({
+      label: "Copy",
+      action: () => {
+        this.rememberEntry("copy", node);
+        this.onClipboardNotice?.("copy", node);
+      },
+    });
+    if (node.is_dir && !inAssets && this.entryClipboard) {
+      items.push({ label: "Paste", action: () => this.onPasteEntry?.(node) });
     }
     items.push({ label: "Rename", action: () => this.onRename(node) });
     items.push({ label: "Delete", danger: true, action: () => this.onDelete(node) });

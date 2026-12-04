@@ -9,7 +9,15 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.4.0 (2026-12-03)
+## Latest Release: v1.4.1 (2026-12-05)
+
+- **Folder rows toggle on click (`ui/sidebar.js`)**: A single click on a folder row expands or collapses it. A double-click opens the folder hub. The chevron still toggles, and Open Folder View stays in the menu.
+- **Alphabetical code-block languages (`ui/editor.js`)**: The language menu keeps `text` first and lists the other languages in case-insensitive alphabetical order. Existing fence aliases (`js`, `py`, `cs`, and the rest) are unchanged.
+- **Two-step `Ctrl+A`**: The first `Ctrl+A` selects the text inside the focused block. A second `Ctrl+A` selects every block on the page. `Ctrl+Shift+A` still toggles the AI drawer. Raw mode keeps the browser select-all.
+- **Selection survives scrolling (`ui/editor.js`)**: Dragging the scrollbar no longer clears a block selection or starts a marquee. A drag-marquee is anchored in document coordinates, so scrolling with the button held does not drop blocks that leave the screen. The selection bar follows a visible selected block, or pins to the editor edge when the selection is offscreen.
+- **Clipboard menus (`ui/sidebar.js`, `ui/editor.js`, `ui/app.js`)**: The file-tree menu can copy the full Windows path (`C:\vault\note.md`), cut, copy, and paste notes and folders. The block menu can cut, copy, and paste blocks.
+
+## Previous Release: v1.4.0 (2026-12-03)
 
 - **In-Process Read-Only Vault Tools Agent Loop Across All 6 BYOK Providers (`core-engine/src/ai/tools.rs`, `core-engine/src/ai/stream.rs`, `core-engine/src/mcp/{schema,tools}.rs`)**:
   - Built-in BYOK AI sidebar supports native in-process tool calling across Google Gemini, OpenAI, OpenRouter, Ollama, Custom OpenAI-compatible, and Anthropic Claude, reusing the 7 read-only MCP tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `get_vault_graph`) directly inside Rust with zero stdio or subprocess overhead.
@@ -19,7 +27,7 @@
 - **`.swidx` Binary Disk Cache, Zero-Syscall Stamps & O(N) Cold Indexing**: Added pure-`std` `SWIDX001` binary disk cache (`vault/disk_cache.rs`), single-pass `FindNextFileW` stamps, zero-allocation `visit_non_code_segments` + `extract_link_targets`, `resolve_in_lookup_maps_fast`, top-4,000 citation-ranked ghost cap, compact `edge_triples` IPC, live `vault:index-progress` events, and `OnceLock<Arc<CachedFullGraph>>` (`cold_graph_ms = 335.51 ms`, `warm_restart_swidx_ms = 121.83 ms`, `warm_graph_ms = 56.76 ms`, `incremental_1edit_ms = 121.68 ms`, `list_paginated_ms = 50.80 ms`, `neighborhood_2hop_ms = 52.18 ms`, `center_folder_search_ms = 57.22 ms`, `pagerank_only_ms = 0.77 ms`, `leiden_only_ms = 10.43 ms` on `--release --locked` `bench_10k_vault_disk_and_cache`; `2,987.63 ms` true cold and `1,607.62 - 2,049.37 ms` warm `.swidx` restart on 20,001 SimpleWiki articles with 1,020,831 wikilinks).
 - **WebGL2 Hybrid Graph Renderer & Flat CSR `Int32Array` Engine (`ui/graph-webgl.js`, `ui/graph.js`)**: Instanced SDF GPU nodes + `gl.LINES` edge VBO above 1,500 nodes paired with Canvas 2D label/arrow overlay, flat CSR `Int32Array` adjacency, `O(1)` spatial hit-testing grid, smart `Ghosts` toggle, and `#index-progress-pill`.
 
-## Previous Release: v1.3.0 (2026-12-03)
+## Earlier Release: v1.3.0 (2026-12-03)
 
 - **10k-Node Graph Speed, Stability, Louvain Pre-Index & Node-Safe Navigation**:
   - Calm bounded inverse-square Barnes-Hut repulsion, degree-normalized springs (`1 / min(degA, degB)`), and strict monotonic cooling (0% idle CPU) across 9,500-10,000 node vaults.
