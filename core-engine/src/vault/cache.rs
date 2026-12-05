@@ -18,7 +18,7 @@ use super::assets::{
 };
 use super::disk_cache::{load_vault_disk_cache, remove_vault_disk_cache, save_vault_disk_cache};
 use super::graph::{
-    build_vault_graph, collect_note_and_ghost_edges_by_maps, compute_weighted_pagerank,
+    collect_note_and_ghost_edges_by_maps, compute_weighted_pagerank, prewarm_full_graph,
     CachedFullGraph,
 };
 use super::links::resolve_in_lookup_maps;
@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 pub(super) struct CachedNoteEntry {
@@ -40,9 +40,59 @@ pub(super) struct CachedNoteEntry {
     pub byte_len: u64,
     pub est_tokens: usize,
     pub skill_slug: Option<String>,
-    pub raw_links: Vec<String>,
-    pub raw_asset_names: Vec<String>,
+    pub pool: Arc<RwLock<VaultStringPool>>,
+    pub raw_links: Box<[u32]>,
+    pub raw_asset_names: Box<[u32]>,
     pub content: Option<Arc<String>>,
+}
+
+#[derive(Default)]
+pub(super) struct VaultStringPool {
+    strings: Vec<Box<str>>,
+    buckets: HashMap<u64, Vec<u32>>,
+}
+
+fn fnv_str(value: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in value.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+impl VaultStringPool {
+    pub(super) fn intern(&mut self, value: &str) -> u32 {
+        let hash = fnv_str(value);
+        if let Some(ids) = self.buckets.get(&hash) {
+            for &id in ids {
+                if self.strings[id as usize].as_ref() == value {
+                    return id;
+                }
+            }
+        }
+        let id = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+        if id as usize != self.strings.len() {
+            return id;
+        }
+        self.strings.push(Box::from(value));
+        self.buckets.entry(hash).or_default().push(id);
+        id
+    }
+
+    pub(super) fn get(&self, id: u32) -> &str {
+        self.strings.get(id as usize).map(Box::as_ref).unwrap_or("")
+    }
+
+    pub(super) fn intern_all(
+        &mut self,
+        values: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Box<[u32]> {
+        values
+            .into_iter()
+            .map(|value| self.intern(value.as_ref()))
+            .collect()
+    }
 }
 
 pub(super) struct DerivedVaultIndex {
@@ -60,7 +110,28 @@ pub(super) struct DerivedVaultIndex {
     pub global_pagerank: Vec<f64>,
     pub asset_ref_notes_by_name: HashMap<String, Vec<usize>>,
     pub full_graph: OnceLock<Arc<CachedFullGraph>>,
+    pub generation: u64,
+    pub csr: CsrGraph,
+    pub search_index: OnceLock<Arc<super::search_index::SearchPostingsIndex>>,
 }
+
+pub(super) struct CsrGraph {
+    pub out_off: Vec<u32>,
+    pub out_to: Vec<u32>,
+    pub out_w: Vec<u32>,
+    pub in_off: Vec<u32>,
+    pub in_to: Vec<u32>,
+    pub in_w: Vec<u32>,
+}
+
+#[cfg(test)]
+pub(super) static PANIC_ON_MARKER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(super) static BUMP_GENERATION_BEFORE_STORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(super) static MERGE_INVALIDATE_REL: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
 impl DerivedVaultIndex {
     pub fn resolve_idx(&self, current_rel: Option<&str>, raw_target: &str) -> Option<usize> {
@@ -85,9 +156,11 @@ pub(super) struct VaultIndexCache {
     pub watcher_active: bool,
     pub pages_valid: bool,
     pub disk_cache_loaded: bool,
+    pub disk_cache_verified: bool,
     pub pages: Vec<PageEntry>,
     pub page_stamps: HashMap<String, (u128, u64)>,
     pub entries: HashMap<String, Arc<CachedNoteEntry>>,
+    pub string_pool: Arc<RwLock<VaultStringPool>>,
     pub dirty_entries: HashSet<String>,
     pub cached_text_bytes: usize,
     pub derived: Option<Arc<DerivedVaultIndex>>,
@@ -261,7 +334,7 @@ where
         return;
     };
     let _ = ensure_vault_state_with_progress(&canon_root, false, Some(&on_progress));
-    let _ = build_vault_graph(&canon_root);
+    let _ = prewarm_full_graph(&canon_root);
     let _ = ensure_asset_index(&canon_root);
     on_progress(VaultIndexProgress {
         phase: "ready".to_string(),
@@ -297,6 +370,23 @@ pub fn invalidate_vault_cache(root: &Path) {
     remove_vault_disk_cache(&canon_root);
 }
 
+struct NoteBuild {
+    entry: Option<Arc<CachedNoteEntry>>,
+    struct_changed: bool,
+    removed: bool,
+    content_only: bool,
+}
+
+fn unchanged_note(cached: &Arc<CachedNoteEntry>) -> NoteBuild {
+    NoteBuild {
+        entry: Some(Arc::clone(cached)),
+        struct_changed: false,
+        removed: false,
+        content_only: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_cached_note_entry(
     canon_root: &Path,
     page: &PageEntry,
@@ -305,33 +395,55 @@ fn build_cached_note_entry(
     need_content: bool,
     trust_clean: bool,
     text_budget: Option<&AtomicUsize>,
-) -> (Option<Arc<CachedNoteEntry>>, bool, bool) {
-    if trust_clean {
-        if let Some(cached) = cached_opt {
-            if !need_content || cached.content.is_some() {
-                return (Some(Arc::clone(cached)), false, false);
-            }
-        }
-    }
-
+    string_pool: &Arc<RwLock<VaultStringPool>>,
+) -> NoteBuild {
     let full_path = canon_root.join(&page.rel_path);
     let stamp_opt = known_stamp.or_else(|| note_file_stamp(&full_path));
-    let Some((mtime_nanos, byte_len)) = stamp_opt else {
-        return (None, false, cached_opt.is_some());
-    };
 
-    if let Some(cached) = cached_opt {
+    if let (Some(cached), Some((mtime_nanos, byte_len))) = (cached_opt, stamp_opt) {
         if cached.mtime_nanos == mtime_nanos
             && cached.byte_len == byte_len
             && (!need_content || cached.content.is_some())
         {
-            return (Some(Arc::clone(cached)), false, false);
+            return unchanged_note(cached);
+        }
+    } else if trust_clean {
+        if let Some(cached) = cached_opt {
+            if !need_content || cached.content.is_some() {
+                return unchanged_note(cached);
+            }
         }
     }
 
-    let Ok(raw_md) = fs::read_to_string(&full_path) else {
-        return (None, false, cached_opt.is_some());
+    let Some((mtime_nanos, byte_len)) = stamp_opt else {
+        return NoteBuild {
+            entry: None,
+            struct_changed: false,
+            removed: cached_opt.is_some(),
+            content_only: false,
+        };
     };
+
+    let content_only = cached_opt.is_some_and(|cached| {
+        cached.mtime_nanos == mtime_nanos
+            && cached.byte_len == byte_len
+            && cached.content.is_none()
+            && need_content
+    });
+
+    let Ok(raw_md) = fs::read_to_string(&full_path) else {
+        return NoteBuild {
+            entry: None,
+            struct_changed: false,
+            removed: cached_opt.is_some(),
+            content_only: false,
+        };
+    };
+
+    #[cfg(test)]
+    if PANIC_ON_MARKER.load(Ordering::Relaxed) && raw_md.contains("PANIC_PARSE_MARKER") {
+        panic!("intentional vault parse panic");
+    }
 
     let est_tokens = estimate_tokens_fast(&raw_md);
     let skill_slug = detect_vault_skill_slug(&page.rel_path, &raw_md);
@@ -349,12 +461,18 @@ fn build_cached_note_entry(
         })
         .collect();
     let raw_asset_names = extract_asset_ref_names_fast(&raw_md);
+    let (raw_links, raw_asset_names) = {
+        let mut pool = string_pool
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (pool.intern_all(raw_links), pool.intern_all(raw_asset_names))
+    };
 
     let keep_content = if need_content {
         true
     } else if let Some(budget) = text_budget {
         let prev = budget.fetch_add(raw_md.len(), Ordering::Relaxed);
-        if prev + raw_md.len() <= MAX_CACHED_TEXT_BYTES {
+        if note_text_fits(prev, raw_md.len()) {
             true
         } else {
             budget.fetch_sub(raw_md.len(), Ordering::Relaxed);
@@ -369,16 +487,32 @@ fn build_cached_note_entry(
         byte_len,
         est_tokens,
         skill_slug,
+        pool: Arc::clone(string_pool),
         raw_links,
         raw_asset_names,
         content: keep_content.then(|| Arc::new(raw_md)),
     });
-    (Some(entry), true, false)
+    if content_only {
+        NoteBuild {
+            entry: Some(entry),
+            struct_changed: false,
+            removed: false,
+            content_only: true,
+        }
+    } else {
+        NoteBuild {
+            entry: Some(entry),
+            struct_changed: true,
+            removed: false,
+            content_only: false,
+        }
+    }
 }
 
 struct CachedChunkOutput {
     results: Vec<Option<Arc<CachedNoteEntry>>>,
     updates: Vec<(String, Arc<CachedNoteEntry>)>,
+    content_fills: Vec<(String, Arc<CachedNoteEntry>)>,
     missing_paths: Vec<String>,
     any_changed: bool,
 }
@@ -398,6 +532,41 @@ fn report_indexing_step(progress: ProgressCb<'_>, count: usize, total: usize) {
     }
 }
 
+fn note_text_fits(used: usize, extra: usize) -> bool {
+    let limit = MAX_CACHED_TEXT_BYTES;
+    limit > 0 && used.saturating_add(extra) <= limit
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_note_build(
+    rel_path: &str,
+    cached_opt: &Option<Arc<CachedNoteEntry>>,
+    built: NoteBuild,
+    results: &mut Vec<Option<Arc<CachedNoteEntry>>>,
+    updates: &mut Vec<(String, Arc<CachedNoteEntry>)>,
+    content_fills: &mut Vec<(String, Arc<CachedNoteEntry>)>,
+    missing_paths: &mut Vec<String>,
+    any_changed: &mut bool,
+) {
+    if built.struct_changed {
+        if let Some(ref entry) = built.entry {
+            updates.push((rel_path.to_string(), Arc::clone(entry)));
+        }
+        *any_changed = true;
+    } else if built.content_only {
+        if let Some(ref entry) = built.entry {
+            content_fills.push((rel_path.to_string(), Arc::clone(entry)));
+        }
+    } else if built.removed {
+        missing_paths.push(rel_path.to_string());
+        *any_changed = true;
+    }
+    if built.entry.is_none() && cached_opt.is_none() {
+        missing_paths.push(rel_path.to_string());
+    }
+    results.push(built.entry);
+}
+
 fn collect_cached_notes_with_change(
     canon_root: &Path,
     pages: &[PageEntry],
@@ -405,11 +574,14 @@ fn collect_cached_notes_with_change(
     need_content: bool,
     progress: ProgressCb<'_>,
 ) -> (Vec<Option<Arc<CachedNoteEntry>>>, bool) {
-    let (snapshots, watcher_active, dirty_entries, initial_text_bytes): (
-        Vec<Option<Arc<CachedNoteEntry>>>,
-        bool,
-        HashSet<String>,
-        usize,
+    let (
+        snapshots,
+        watcher_active,
+        dirty_entries,
+        snapshot_gen,
+        disk_cache_verified,
+        initial_text_bytes,
+        string_pool,
     ) = {
         if let Ok(map) = vault_cache_map().lock() {
             if let Some(cache) = map.get(canon_root) {
@@ -421,17 +593,36 @@ fn collect_cached_notes_with_change(
                     snaps,
                     cache.watcher_active,
                     cache.dirty_entries.clone(),
+                    cache.generation,
+                    cache.disk_cache_verified,
                     cache.cached_text_bytes,
+                    Arc::clone(&cache.string_pool),
                 )
             } else {
-                (vec![None; pages.len()], false, HashSet::new(), 0)
+                (
+                    vec![None; pages.len()],
+                    false,
+                    HashSet::new(),
+                    0,
+                    false,
+                    0,
+                    Arc::new(RwLock::new(VaultStringPool::default())),
+                )
             }
         } else {
-            (vec![None; pages.len()], false, HashSet::new(), 0)
+            (
+                vec![None; pages.len()],
+                false,
+                HashSet::new(),
+                0,
+                false,
+                0,
+                Arc::new(RwLock::new(VaultStringPool::default())),
+            )
         }
     };
 
-    if watcher_active && dirty_entries.is_empty() {
+    if disk_cache_verified && watcher_active && dirty_entries.is_empty() {
         let all_valid = snapshots
             .iter()
             .all(|opt| matches!(opt, Some(c) if !need_content || c.content.is_some()));
@@ -442,6 +633,7 @@ fn collect_cached_notes_with_change(
 
     let mut results: Vec<Option<Arc<CachedNoteEntry>>> = Vec::with_capacity(pages.len());
     let mut updates: Vec<(String, Arc<CachedNoteEntry>)> = Vec::new();
+    let mut content_fills: Vec<(String, Arc<CachedNoteEntry>)> = Vec::new();
     let mut missing_paths: Vec<String> = Vec::new();
     let mut any_changed = false;
     let total_pages = pages.len();
@@ -460,7 +652,8 @@ fn collect_cached_notes_with_change(
             .min(pages.len());
         let chunk_size = pages.len().div_ceil(num_threads);
         let dirty_ref = &dirty_entries;
-        let done_counter = AtomicUsize::new(0);
+        let done_counter_slot = AtomicUsize::new(0);
+        let done_counter = &done_counter_slot;
         let progress_step = (total_pages / 24).clamp(150, 500);
         report_indexing_step(progress, 0, total_pages);
 
@@ -469,62 +662,114 @@ fn collect_cached_notes_with_change(
                 .chunks(chunk_size)
                 .zip(snapshots.chunks(chunk_size))
                 .map(|(page_chunk, snap_chunk)| {
-                    scope.spawn(|| {
-                        let mut c_res = Vec::with_capacity(page_chunk.len());
-                        let mut c_upd = Vec::new();
-                        let mut c_miss = Vec::new();
-                        let mut c_changed = false;
-                        for (page, cached_opt) in page_chunk.iter().zip(snap_chunk.iter()) {
-                            let is_dirty = watcher_active
-                                && dirty_ref.contains(&page.rel_path.to_ascii_lowercase());
-                            let trust_clean = watcher_active && !is_dirty;
-                            let known_stamp = page_stamps.get(&page.rel_path).copied();
-                            let (entry_opt, updated, removed) = build_cached_note_entry(
-                                canon_root,
-                                page,
-                                known_stamp,
-                                cached_opt.as_ref(),
-                                need_content,
-                                trust_clean,
-                                text_budget,
-                            );
-                            if updated {
-                                if let Some(ref e) = entry_opt {
-                                    c_upd.push((page.rel_path.clone(), Arc::clone(e)));
+                    let chunk_len = page_chunk.len();
+                    let pool = Arc::clone(&string_pool);
+                    let handle = scope.spawn(move || {
+                        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut c_res = Vec::with_capacity(chunk_len);
+                            let mut c_upd = Vec::new();
+                            let mut c_fill = Vec::new();
+                            let mut c_miss = Vec::new();
+                            let mut c_changed = false;
+                            for (page, cached_opt) in page_chunk.iter().zip(snap_chunk.iter()) {
+                                let is_dirty = watcher_active
+                                    && dirty_ref.contains(&page.rel_path.to_ascii_lowercase());
+                                let trust_clean = watcher_active && !is_dirty;
+                                let known_stamp = page_stamps.get(&page.rel_path).copied();
+                                let parsed =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        build_cached_note_entry(
+                                            canon_root,
+                                            page,
+                                            known_stamp,
+                                            cached_opt.as_ref(),
+                                            need_content,
+                                            trust_clean,
+                                            text_budget,
+                                            &pool,
+                                        )
+                                    }));
+                                let built_note = match parsed {
+                                    Ok(note) => note,
+                                    Err(_) => {
+                                        eprintln!(
+                                            "warning: vault note parse panicked for {}",
+                                            page.rel_path
+                                        );
+                                        NoteBuild {
+                                            entry: None,
+                                            struct_changed: false,
+                                            removed: cached_opt.is_some(),
+                                            content_only: false,
+                                        }
+                                    }
+                                };
+                                record_note_build(
+                                    &page.rel_path,
+                                    cached_opt,
+                                    built_note,
+                                    &mut c_res,
+                                    &mut c_upd,
+                                    &mut c_fill,
+                                    &mut c_miss,
+                                    &mut c_changed,
+                                );
+                                if progress.is_some() {
+                                    let count = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if count.is_multiple_of(progress_step) {
+                                        report_indexing_step(progress, count, total_pages);
+                                    }
                                 }
-                                c_changed = true;
-                            } else if removed {
-                                c_miss.push(page.rel_path.clone());
-                                c_changed = true;
                             }
-                            if entry_opt.is_none() && cached_opt.is_none() {
-                                c_miss.push(page.rel_path.clone());
+                            CachedChunkOutput {
+                                results: c_res,
+                                updates: c_upd,
+                                content_fills: c_fill,
+                                missing_paths: c_miss,
+                                any_changed: c_changed,
                             }
-                            c_res.push(entry_opt);
-
-                            if progress.is_some() {
-                                let count = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                                if count.is_multiple_of(progress_step) {
-                                    report_indexing_step(progress, count, total_pages);
+                        }));
+                        match built {
+                            Ok(output) => output,
+                            Err(_) => {
+                                eprintln!("warning: vault index worker chunk panicked");
+                                CachedChunkOutput {
+                                    results: vec![None; chunk_len],
+                                    updates: Vec::new(),
+                                    content_fills: Vec::new(),
+                                    missing_paths: Vec::new(),
+                                    any_changed: false,
                                 }
                             }
                         }
-                        CachedChunkOutput {
-                            results: c_res,
-                            updates: c_upd,
-                            missing_paths: c_miss,
-                            any_changed: c_changed,
-                        }
-                    })
+                    });
+                    (chunk_len, handle)
                 })
                 .collect();
 
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            let mut outputs = Vec::with_capacity(handles.len());
+            for (chunk_len, handle) in handles {
+                match handle.join() {
+                    Ok(output) => outputs.push(output),
+                    Err(_) => {
+                        eprintln!("warning: vault index worker join panicked");
+                        outputs.push(CachedChunkOutput {
+                            results: vec![None; chunk_len],
+                            updates: Vec::new(),
+                            content_fills: Vec::new(),
+                            missing_paths: Vec::new(),
+                            any_changed: false,
+                        });
+                    }
+                }
+            }
+            outputs
         });
 
         for chunk in chunk_outputs {
             results.extend(chunk.results);
             updates.extend(chunk.updates);
+            content_fills.extend(chunk.content_fills);
             missing_paths.extend(chunk.missing_paths);
             any_changed = any_changed || chunk.any_changed;
         }
@@ -535,35 +780,60 @@ fn collect_cached_notes_with_change(
                 watcher_active && dirty_entries.contains(&page.rel_path.to_ascii_lowercase());
             let trust_clean = watcher_active && !is_dirty;
             let known_stamp = page_stamps.get(&page.rel_path).copied();
-            let (entry_opt, updated, removed) = build_cached_note_entry(
-                canon_root,
-                page,
-                known_stamp,
-                cached_opt.as_ref(),
-                need_content,
-                trust_clean,
-                text_budget,
-            );
-            if updated {
-                if let Some(ref e) = entry_opt {
-                    updates.push((page.rel_path.clone(), Arc::clone(e)));
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_cached_note_entry(
+                    canon_root,
+                    page,
+                    known_stamp,
+                    cached_opt.as_ref(),
+                    need_content,
+                    trust_clean,
+                    text_budget,
+                    &string_pool,
+                )
+            }));
+            let built_note = match built {
+                Ok(note) => note,
+                Err(_) => {
+                    eprintln!("warning: vault note parse panicked for {}", page.rel_path);
+                    NoteBuild {
+                        entry: None,
+                        struct_changed: false,
+                        removed: cached_opt.is_some(),
+                        content_only: false,
+                    }
                 }
-                any_changed = true;
-            } else if removed {
-                missing_paths.push(page.rel_path.clone());
-                any_changed = true;
-            }
-            if entry_opt.is_none() && cached_opt.is_none() {
-                missing_paths.push(page.rel_path.clone());
-            }
-            results.push(entry_opt);
+            };
+            record_note_build(
+                &page.rel_path,
+                cached_opt,
+                built_note,
+                &mut results,
+                &mut updates,
+                &mut content_fills,
+                &mut missing_paths,
+                &mut any_changed,
+            );
         }
     }
 
     let updates_len = updates.len();
     let mut disk_snapshot: Option<HashMap<String, Arc<CachedNoteEntry>>> = None;
 
-    if !updates.is_empty() || !missing_paths.is_empty() || !dirty_entries.is_empty() {
+    #[cfg(test)]
+    if let Some((root, rel)) = MERGE_INVALIDATE_REL
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    {
+        invalidate_vault_cache_entry(&root, &rel);
+    }
+
+    if !updates.is_empty()
+        || !content_fills.is_empty()
+        || !missing_paths.is_empty()
+        || !dirty_entries.is_empty()
+    {
         if let Ok(mut map) = vault_cache_map().lock() {
             let cache = map.entry(canon_root.to_path_buf()).or_default();
             let active_set: HashSet<&str> = pages.iter().map(|p| p.rel_path.as_str()).collect();
@@ -591,14 +861,19 @@ fn collect_cached_notes_with_change(
                 }
             }
             cache.entries.reserve(updates.len());
+            let mut refreshed: HashSet<String> = HashSet::new();
             for (rel, mut entry) in updates {
+                let rel_lower = rel.to_ascii_lowercase();
+                if cache.generation != snapshot_gen && cache.dirty_entries.contains(&rel_lower) {
+                    continue;
+                }
                 if let Some(prev) = cache.entries.remove(&rel) {
                     if let Some(ref txt) = prev.content {
                         cache.cached_text_bytes = cache.cached_text_bytes.saturating_sub(txt.len());
                     }
                 }
                 let text_len = entry.content.as_ref().map(|c| c.len()).unwrap_or(0);
-                if cache.cached_text_bytes + text_len <= MAX_CACHED_TEXT_BYTES {
+                if note_text_fits(cache.cached_text_bytes, text_len) {
                     cache.cached_text_bytes += text_len;
                 } else {
                     entry = Arc::new(CachedNoteEntry {
@@ -606,14 +881,45 @@ fn collect_cached_notes_with_change(
                         byte_len: entry.byte_len,
                         est_tokens: entry.est_tokens,
                         skill_slug: entry.skill_slug.clone(),
+                        pool: Arc::clone(&entry.pool),
                         raw_links: entry.raw_links.clone(),
                         raw_asset_names: entry.raw_asset_names.clone(),
                         content: None,
                     });
                 }
                 cache.entries.insert(rel, entry);
+                refreshed.insert(rel_lower);
             }
-            cache.dirty_entries.clear();
+            for (rel, entry) in content_fills {
+                let rel_lower = rel.to_ascii_lowercase();
+                if cache.generation != snapshot_gen && cache.dirty_entries.contains(&rel_lower) {
+                    continue;
+                }
+                let Some(prev) = cache.entries.get(&rel) else {
+                    continue;
+                };
+                if prev.mtime_nanos != entry.mtime_nanos || prev.byte_len != entry.byte_len {
+                    continue;
+                }
+                if prev.content.is_some() {
+                    continue;
+                }
+                let Some(ref text) = entry.content else {
+                    continue;
+                };
+                if !note_text_fits(cache.cached_text_bytes, text.len()) {
+                    continue;
+                }
+                cache.cached_text_bytes += text.len();
+                cache.entries.insert(rel, entry);
+            }
+            if cache.generation == snapshot_gen {
+                for key in &dirty_entries {
+                    if refreshed.contains(key) {
+                        cache.dirty_entries.remove(key);
+                    }
+                }
+            }
             if any_changed {
                 cache.derived = None;
             }
@@ -637,9 +943,61 @@ fn collect_cached_notes_with_change(
     (results, any_changed)
 }
 
+fn build_csr_graph(node_count: usize, edges: &[(usize, usize, usize)]) -> CsrGraph {
+    let mut out_rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); node_count];
+    let mut in_rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); node_count];
+    for &(src, dst, weight) in edges {
+        if src >= node_count || dst >= node_count || src == dst || weight == 0 {
+            continue;
+        }
+        let (Ok(src_u), Ok(dst_u)) = (u32::try_from(src), u32::try_from(dst)) else {
+            continue;
+        };
+        let weight_u = u32::try_from(weight).unwrap_or(u32::MAX);
+        out_rows[src].push((dst_u, weight_u));
+        in_rows[dst].push((src_u, weight_u));
+    }
+    fn pack(rows: &mut [Vec<(u32, u32)>]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let mut off = Vec::with_capacity(rows.len() + 1);
+        let mut to = Vec::new();
+        let mut weights = Vec::new();
+        off.push(0);
+        for row in rows.iter_mut() {
+            row.sort_unstable_by_key(|pair| pair.0);
+            let mut compacted: Vec<(u32, u32)> = Vec::new();
+            for (dest, weight) in row.drain(..) {
+                if let Some(last) = compacted.last_mut() {
+                    if last.0 == dest {
+                        last.1 = last.1.saturating_add(weight);
+                        continue;
+                    }
+                }
+                compacted.push((dest, weight));
+            }
+            for (dest, weight) in compacted {
+                to.push(dest);
+                weights.push(weight);
+            }
+            off.push(u32::try_from(to.len()).unwrap_or(u32::MAX));
+        }
+        (off, to, weights)
+    }
+    let (out_off, out_to, out_w) = pack(&mut out_rows);
+    let (in_off, in_to, in_w) = pack(&mut in_rows);
+    CsrGraph {
+        out_off,
+        out_to,
+        out_w,
+        in_off,
+        in_to,
+        in_w,
+    }
+}
+
 fn build_derived_index(
     pages: Vec<PageEntry>,
     cached_notes: &[Option<Arc<CachedNoteEntry>>],
+    generation: u64,
 ) -> DerivedVaultIndex {
     let mut by_link_target = HashMap::with_capacity(pages.len());
     let mut by_title: HashMap<String, Vec<usize>> = HashMap::with_capacity(pages.len());
@@ -656,9 +1014,13 @@ fn build_derived_index(
             .push(idx);
         index_by_rel_lower.insert(page.rel_path.to_ascii_lowercase(), idx);
         if let Some(cached) = cached_notes[idx].as_ref() {
-            for asset_name in &cached.raw_asset_names {
+            let pool = cached
+                .pool
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for &asset_id in cached.raw_asset_names.iter() {
                 asset_ref_notes_by_name
-                    .entry(asset_name.clone())
+                    .entry(pool.get(asset_id).to_string())
                     .or_default()
                     .push(idx);
             }
@@ -678,6 +1040,7 @@ fn build_derived_index(
     }
 
     let global_pagerank = compute_weighted_pagerank(pages.len(), &collected.note_edges);
+    let csr = build_csr_graph(pages.len(), &collected.note_edges);
 
     DerivedVaultIndex {
         pages,
@@ -694,6 +1057,9 @@ fn build_derived_index(
         global_pagerank,
         asset_ref_notes_by_name,
         full_graph: OnceLock::new(),
+        generation,
+        csr,
+        search_index: OnceLock::new(),
     }
 }
 
@@ -712,7 +1078,11 @@ fn ensure_vault_state_with_progress(
     // Lock-free fast path when OS watcher guarantees everything is up to date.
     if let Ok(map) = vault_cache_map().lock() {
         if let Some(cache) = map.get(canon_root) {
-            if cache.watcher_active && cache.pages_valid && cache.dirty_entries.is_empty() {
+            if cache.disk_cache_verified
+                && cache.watcher_active
+                && cache.pages_valid
+                && cache.dirty_entries.is_empty()
+            {
                 if let Some(ref derived) = cache.derived {
                     let cached_notes: CachedNotesVec = cache
                         .pages
@@ -816,6 +1186,11 @@ fn ensure_vault_state_with_progress(
                 .and_then(|m| m.get(canon_root).map(|c| c.generation))
                 .unwrap_or(gen_before);
             if cur_gen == gen_before {
+                if let Ok(mut map) = vault_cache_map().lock() {
+                    if let Some(cache) = map.get_mut(canon_root) {
+                        cache.disk_cache_verified = true;
+                    }
+                }
                 return Ok((derived, cached_notes, cur_gen));
             }
         }
@@ -830,19 +1205,178 @@ fn ensure_vault_state_with_progress(
         });
     }
 
-    let derived = Arc::new(build_derived_index(pages.clone(), &cached_notes));
+    #[cfg(test)]
+    if BUMP_GENERATION_BEFORE_STORE.swap(false, Ordering::SeqCst) {
+        if let Ok(mut map) = vault_cache_map().lock() {
+            if let Some(cache) = map.get_mut(canon_root) {
+                cache.generation = cache.generation.saturating_add(1);
+            }
+        }
+    }
+
+    let derived = Arc::new(build_derived_index(
+        pages.clone(),
+        &cached_notes,
+        gen_before,
+    ));
     let stored_gen = if let Ok(mut map) = vault_cache_map().lock() {
         let cache = map.entry(canon_root.to_path_buf()).or_default();
+        cache.disk_cache_verified = true;
         if cache.generation == gen_before {
             cache.pages = pages;
             cache.page_stamps = page_stamps;
             cache.pages_valid = true;
             cache.derived = Some(Arc::clone(&derived));
+            cache.generation
+        } else {
+            gen_before
         }
-        cache.generation
     } else {
         gen_before
     };
 
     Ok((derived, cached_notes, stored_gen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::Ordering;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_vault(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("skillweaver_cache_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stale_generation_reports_the_generation_that_was_built() {
+        let root = temp_vault("g1");
+        fs::write(root.join("a.md"), "hello\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        let (_, _, gen0) = ensure_vault_state(&canon, false).unwrap();
+        invalidate_vault_cache_entry(&canon, "a.md");
+        BUMP_GENERATION_BEFORE_STORE.store(true, Ordering::SeqCst);
+        let (_, _, reported) = ensure_vault_state(&canon, false).unwrap();
+        let map = vault_cache_map().lock().unwrap();
+        let cache = map.get(&canon).unwrap();
+        assert_eq!(reported, gen0 + 1);
+        assert!(cache.generation > reported);
+        assert!(cache.derived.is_none());
+    }
+
+    #[test]
+    fn rebuild_keeps_a_save_that_lands_during_the_merge() {
+        let root = temp_vault("c1");
+        fs::write(root.join("a.md"), "one\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        ensure_vault_state(&canon, false).unwrap();
+        invalidate_vault_cache_entry(&canon, "a.md");
+        *MERGE_INVALIDATE_REL.lock().unwrap() = Some((canon.clone(), "a.md".to_string()));
+        fs::write(root.join("a.md"), "two [[b]]\n").unwrap();
+        ensure_vault_state(&canon, false).unwrap();
+        let map = vault_cache_map().lock().unwrap();
+        let cache = map.get(&canon).unwrap();
+        assert!(cache.dirty_entries.contains("a.md"));
+        assert!(!cache.entries.contains_key("a.md"));
+    }
+
+    #[test]
+    fn offline_edit_is_reread_when_watcher_flips_before_verification() {
+        let root = temp_vault("c2");
+        fs::write(root.join("a.md"), "plain\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        ensure_vault_state(&canon, false).unwrap();
+        let entries = {
+            let map = vault_cache_map().lock().unwrap();
+            map.get(&canon).unwrap().entries.clone()
+        };
+        save_vault_disk_cache(&canon, &entries);
+        clear_memory_vault_cache(&canon);
+        fs::write(root.join("a.md"), "see [[other]]\n").unwrap();
+        set_vault_watcher_active(&canon, true);
+        ensure_vault_state(&canon, false).unwrap();
+        let map = vault_cache_map().lock().unwrap();
+        let entry = map
+            .get(&canon)
+            .unwrap()
+            .entries
+            .get("a.md")
+            .unwrap()
+            .clone();
+        let pool = entry
+            .pool
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(entry
+            .raw_links
+            .iter()
+            .any(|&link| pool.get(link) == "other"));
+    }
+
+    #[test]
+    fn content_only_reload_does_not_drop_derived() {
+        let root = temp_vault("c3");
+        fs::write(root.join("a.md"), "body [[b]]\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        ensure_vault_state(&canon, false).unwrap();
+        let ptr = {
+            let mut map = vault_cache_map().lock().unwrap();
+            let cache = map.get_mut(&canon).unwrap();
+            let old = cache.entries.get("a.md").unwrap().clone();
+            cache.entries.insert(
+                "a.md".to_string(),
+                Arc::new(CachedNoteEntry {
+                    mtime_nanos: old.mtime_nanos,
+                    byte_len: old.byte_len,
+                    est_tokens: old.est_tokens,
+                    skill_slug: old.skill_slug.clone(),
+                    pool: Arc::clone(&old.pool),
+                    raw_links: old.raw_links.clone(),
+                    raw_asset_names: old.raw_asset_names.clone(),
+                    content: None,
+                }),
+            );
+            Arc::as_ptr(cache.derived.as_ref().unwrap()) as usize
+        };
+        ensure_vault_state(&canon, true).unwrap();
+        let map = vault_cache_map().lock().unwrap();
+        let cache = map.get(&canon).unwrap();
+        assert_eq!(Arc::as_ptr(cache.derived.as_ref().unwrap()) as usize, ptr);
+        assert!(cache.entries.get("a.md").unwrap().content.is_none());
+    }
+
+    #[test]
+    fn panicking_note_parse_keeps_neighbor_indexes_aligned() {
+        let root = temp_vault("g2");
+        fs::write(root.join("a.md"), "hello [[b]]\n").unwrap();
+        fs::write(root.join("b.md"), "PANIC_PARSE_MARKER\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        PANIC_ON_MARKER.store(true, Ordering::SeqCst);
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ensure_vault_state(&canon, false)
+        }));
+        PANIC_ON_MARKER.store(false, Ordering::SeqCst);
+        let (derived, notes, _) = built.expect("ensure must not panic").unwrap();
+        assert_eq!(derived.pages.len(), notes.len());
+        let b_idx = derived
+            .pages
+            .iter()
+            .position(|page| page.rel_path == "b.md")
+            .unwrap();
+        let a_idx = derived
+            .pages
+            .iter()
+            .position(|page| page.rel_path == "a.md")
+            .unwrap();
+        assert!(notes[b_idx].is_none());
+        assert!(notes[a_idx].is_some());
+        assert!(!derived.csr.out_off.is_empty());
+    }
 }

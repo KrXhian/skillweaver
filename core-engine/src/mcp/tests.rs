@@ -74,6 +74,7 @@ fn mcp_tools_list_exposes_all_nine_tools_when_writes_allowed() {
             "search_vault",
             "resolve_block",
             "graph_neighborhood",
+            "find_graph_paths",
             "get_vault_graph",
             "create_note",
             "append_to_note"
@@ -266,6 +267,7 @@ fn mcp_defaults_to_read_only_and_blocks_write_tools() {
             "search_vault",
             "resolve_block",
             "graph_neighborhood",
+            "find_graph_paths",
             "get_vault_graph"
         ]
     );
@@ -667,6 +669,7 @@ fn in_process_read_only_tool_registry_sandbox_truncation_and_delimiters() {
             "search_vault",
             "resolve_block",
             "graph_neighborhood",
+            "find_graph_paths",
             "get_vault_graph",
         ]
     );

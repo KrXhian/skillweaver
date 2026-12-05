@@ -211,7 +211,7 @@ pub fn find_backlinks(root: &Path, target_rel: &str) -> Result<Vec<BacklinkEntry
     let target_no_ext = strip_md_ext(&target_norm);
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, true)?;
+    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, false)?;
 
     let Some(&target_idx) = derived
         .index_by_rel_lower
