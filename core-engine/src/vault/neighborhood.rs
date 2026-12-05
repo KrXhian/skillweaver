@@ -18,6 +18,7 @@ use super::paths::{is_ignored_name, normalize_rel_path};
 use super::search::{is_external_or_asset_target, parse_heading_line_text, update_fence_state};
 use super::types::{
     GraphNeighborhood, LinkAnchorRef, NeighborhoodCenter, NeighborhoodNode, PageEntry,
+    SkippedNeighbor,
 };
 use crate::markdown;
 use std::cmp::Ordering;
@@ -125,6 +126,18 @@ pub fn build_graph_neighborhood(
     max_tokens: usize,
     max_nodes: usize,
 ) -> Result<Option<GraphNeighborhood>, String> {
+    build_graph_neighborhood_page(root, center_raw, depth, max_tokens, max_nodes, "all", None)
+}
+
+pub fn build_graph_neighborhood_page(
+    root: &Path,
+    center_raw: &str,
+    depth: u8,
+    max_tokens: usize,
+    max_nodes: usize,
+    direction_filter: &str,
+    cursor: Option<&str>,
+) -> Result<Option<GraphNeighborhood>, String> {
     let walk_depth = depth.clamp(1, 2);
     let budget_max_tokens = max_tokens.clamp(100, 32_000);
     let node_cap = max_nodes.clamp(1, 100);
@@ -160,14 +173,27 @@ pub fn build_graph_neighborhood(
         return Ok(None);
     };
 
+    let direction = match direction_filter {
+        "bidirectional" | "outgoing" | "incoming" => direction_filter,
+        _ => "all",
+    };
     let pr_edges = &derived.note_edges;
     let authorities = compute_weighted_authority(pages.len(), pr_edges, Some(center_idx));
-
-    let mut out_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pages.len()];
-    let mut in_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pages.len()];
-    for &(src, dst, w) in pr_edges {
-        out_adj[src].push((dst, w));
-        in_adj[dst].push((src, w));
+    let mut cursor_stale = false;
+    let mut page_offset = 0usize;
+    if let Some(raw) = cursor.map(str::trim).filter(|value| !value.is_empty()) {
+        match parse_neighborhood_cursor(raw) {
+            Some(parsed)
+                if parsed.generation == derived.generation
+                    && parsed.center_idx == center_idx
+                    && parsed.depth == walk_depth
+                    && parsed.direction == direction =>
+            {
+                page_offset = parsed.offset;
+            }
+            Some(_) => cursor_stale = true,
+            None => return Err(format!("Invalid cursor '{raw}'")),
+        }
     }
 
     #[derive(Clone)]
@@ -180,83 +206,51 @@ pub fn build_graph_neighborhood(
     }
 
     let mut cand_map: HashMap<usize, Cand> = HashMap::new();
-    for &(dst, w) in &out_adj[center_idx] {
-        if dst == center_idx {
-            continue;
+    if !cursor_stale {
+        for (idx, out_w, in_w) in merge_csr_undirected(&derived.csr, center_idx) {
+            if idx == center_idx || !direction_matches(direction, out_w, in_w) {
+                continue;
+            }
+            cand_map.insert(
+                idx,
+                Cand {
+                    idx,
+                    hop: 1,
+                    out_w,
+                    in_w,
+                    bridge_idx: center_idx,
+                },
+            );
         }
-        cand_map
-            .entry(dst)
-            .and_modify(|c| c.out_w += w)
-            .or_insert(Cand {
-                idx: dst,
-                hop: 1,
-                out_w: w,
-                in_w: 0,
-                bridge_idx: center_idx,
-            });
-    }
-    for &(src, w) in &in_adj[center_idx] {
-        if src == center_idx {
-            continue;
-        }
-        cand_map
-            .entry(src)
-            .and_modify(|c| c.in_w += w)
-            .or_insert(Cand {
-                idx: src,
-                hop: 1,
-                out_w: 0,
-                in_w: w,
-                bridge_idx: center_idx,
-            });
     }
 
-    if walk_depth >= 2 {
-        let hop1_indices: Vec<usize> = cand_map.keys().copied().collect();
+    if !cursor_stale && walk_depth >= 2 {
+        let mut hop1_indices: Vec<usize> = cand_map.keys().copied().collect();
+        hop1_indices.sort_unstable();
         for u in hop1_indices {
-            for &(v, w) in &out_adj[u] {
+            for (v, out_w, in_w) in merge_csr_undirected(&derived.csr, u) {
                 if v == center_idx || cand_map.get(&v).is_some_and(|c| c.hop == 1) {
                     continue;
                 }
+                if !direction_matches(direction, out_w, in_w) {
+                    continue;
+                }
+                let total = out_w + in_w;
                 cand_map
                     .entry(v)
                     .and_modify(|c| {
-                        if c.bridge_idx == u {
-                            c.out_w += w;
-                        } else if w > (c.out_w + c.in_w) {
-                            c.out_w = w;
-                            c.in_w = 0;
+                        let old = c.out_w + c.in_w;
+                        if total > old || (total == old && u < c.bridge_idx) {
+                            c.out_w = out_w;
+                            c.in_w = in_w;
                             c.bridge_idx = u;
                         }
                     })
                     .or_insert(Cand {
                         idx: v,
                         hop: 2,
-                        out_w: w,
-                        in_w: 0,
-                        bridge_idx: u,
-                    });
-            }
-            for &(v, w) in &in_adj[u] {
-                if v == center_idx || cand_map.get(&v).is_some_and(|c| c.hop == 1) {
-                    continue;
-                }
-                cand_map
-                    .entry(v)
-                    .and_modify(|c| {
-                        if c.bridge_idx == u {
-                            c.in_w += w;
-                        } else if w > (c.out_w + c.in_w) {
-                            c.out_w = 0;
-                            c.in_w = w;
-                            c.bridge_idx = u;
-                        }
-                    })
-                    .or_insert(Cand {
-                        idx: v,
-                        hop: 2,
-                        out_w: 0,
-                        in_w: w,
+                        out_w,
+                        in_w,
                         bridge_idx: u,
                     });
             }
@@ -280,25 +274,53 @@ pub fn build_graph_neighborhood(
         .as_ref()
         .map(|c| c.est_tokens)
         .unwrap_or(0);
-    let mut budget_used_tokens = center_tokens;
     let total_candidates = candidates.len();
     let mut selected: Vec<Cand> = Vec::new();
     let mut truncated_count = 0usize;
+    let mut skipped_for_budget = Vec::new();
+    let mut hit_nodes = false;
+    let mut hit_tokens = false;
+    let flat_cost = 80usize;
 
-    for cand in candidates {
-        let cand_tokens = cached_notes[cand.idx]
-            .as_ref()
-            .map(|c| c.est_tokens)
-            .unwrap_or(0);
-        if selected.len() < node_cap
-            && budget_used_tokens.saturating_add(cand_tokens) <= budget_max_tokens
-        {
-            budget_used_tokens = budget_used_tokens.saturating_add(cand_tokens);
+    if !cursor_stale {
+        let start = page_offset.min(candidates.len());
+        for cand in candidates.into_iter().skip(start) {
+            let over_nodes = selected.len() >= node_cap;
+            let over_tokens = !selected.is_empty()
+                && selected
+                    .len()
+                    .saturating_mul(flat_cost)
+                    .saturating_add(flat_cost)
+                    > budget_max_tokens;
+            if selected.is_empty() && node_cap >= 1 {
+                selected.push(cand);
+                continue;
+            }
+            if over_nodes || over_tokens {
+                if over_nodes {
+                    hit_nodes = true;
+                }
+                if over_tokens {
+                    hit_tokens = true;
+                    if skipped_for_budget.len() < 3 {
+                        skipped_for_budget.push(SkippedNeighbor {
+                            rel_path: pages[cand.idx].rel_path.clone(),
+                            edge_weight: cand.out_w + cand.in_w,
+                            est_tokens: cached_notes[cand.idx]
+                                .as_ref()
+                                .map(|c| c.est_tokens)
+                                .unwrap_or(0),
+                        });
+                    }
+                }
+                truncated_count += 1;
+                continue;
+            }
             selected.push(cand);
-        } else {
-            truncated_count += 1;
         }
     }
+    let budget_used_tokens = selected.len().saturating_mul(flat_cost);
+    let selected_len = selected.len();
 
     let mut text_cache: HashMap<usize, String> = HashMap::new();
     let load_note_text = |idx: usize, cache: &mut HashMap<usize, String>| -> Option<String> {
@@ -382,8 +404,8 @@ pub fn build_graph_neighborhood(
             skill_slug: center_slug,
             folder: center_folder,
             est_tokens: center_tokens,
-            in_degree: in_adj[center_idx].len(),
-            out_degree: out_adj[center_idx].len(),
+            in_degree: csr_row_len(&derived.csr.in_off, center_idx),
+            out_degree: csr_row_len(&derived.csr.out_off, center_idx),
             authority: authorities.get(center_idx).copied().unwrap_or(0.0),
         },
         depth: walk_depth,
@@ -392,5 +414,122 @@ pub fn build_graph_neighborhood(
         total_candidates,
         truncated_count,
         neighbors,
+        status: if cursor_stale {
+            "cursor_stale"
+        } else if hit_nodes || hit_tokens {
+            "truncated"
+        } else {
+            "ok"
+        }
+        .to_string(),
+        truncated_reason: if hit_nodes && hit_tokens {
+            Some("both".to_string())
+        } else if hit_nodes {
+            Some("max_nodes".to_string())
+        } else if hit_tokens {
+            Some("max_tokens".to_string())
+        } else {
+            None
+        },
+        offset: page_offset,
+        next_cursor: if !cursor_stale && page_offset + selected_len < total_candidates {
+            Some(format!(
+                "v1|{}|{center_idx}|{walk_depth}|{direction}|{}",
+                derived.generation,
+                page_offset + selected_len
+            ))
+        } else {
+            None
+        },
+        skipped_for_budget,
     }))
+}
+
+struct NeighborhoodCursor {
+    generation: u64,
+    center_idx: usize,
+    depth: u8,
+    direction: String,
+    offset: usize,
+}
+
+fn parse_neighborhood_cursor(raw: &str) -> Option<NeighborhoodCursor> {
+    let mut parts = raw.split('|');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    Some(NeighborhoodCursor {
+        generation: parts.next()?.parse().ok()?,
+        center_idx: parts.next()?.parse().ok()?,
+        depth: parts.next()?.parse().ok()?,
+        direction: parts.next()?.to_string(),
+        offset: parts.next()?.parse().ok()?,
+    })
+}
+
+fn csr_row_len(off: &[u32], idx: usize) -> usize {
+    let Some(start) = off.get(idx).copied() else {
+        return 0;
+    };
+    let Some(end) = off.get(idx + 1).copied() else {
+        return 0;
+    };
+    (end as usize).saturating_sub(start as usize)
+}
+
+fn csr_pairs(off: &[u32], to: &[u32], weights: &[u32], idx: usize) -> Vec<(usize, usize)> {
+    let start = off.get(idx).copied().unwrap_or(0) as usize;
+    let end = off.get(idx + 1).copied().unwrap_or(0) as usize;
+    if end < start || end > to.len() || end > weights.len() {
+        return Vec::new();
+    }
+    (start..end)
+        .map(|pos| (to[pos] as usize, weights[pos] as usize))
+        .collect()
+}
+
+fn merge_csr_undirected(csr: &super::cache::CsrGraph, idx: usize) -> Vec<(usize, usize, usize)> {
+    let outgoing = csr_pairs(&csr.out_off, &csr.out_to, &csr.out_w, idx);
+    let incoming = csr_pairs(&csr.in_off, &csr.in_to, &csr.in_w, idx);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut merged = Vec::new();
+    while i < outgoing.len() || j < incoming.len() {
+        let out_dest = outgoing.get(i).map(|pair| pair.0);
+        let in_dest = incoming.get(j).map(|pair| pair.0);
+        match (out_dest, in_dest) {
+            (Some(dest), Some(other)) if dest == other => {
+                merged.push((dest, outgoing[i].1, incoming[j].1));
+                i += 1;
+                j += 1;
+            }
+            (Some(dest), Some(other)) if dest < other => {
+                merged.push((dest, outgoing[i].1, 0));
+                i += 1;
+            }
+            (Some(_), Some(_)) => {
+                merged.push((incoming[j].0, 0, incoming[j].1));
+                j += 1;
+            }
+            (Some(dest), None) => {
+                merged.push((dest, outgoing[i].1, 0));
+                i += 1;
+            }
+            (None, Some(_)) => {
+                merged.push((incoming[j].0, 0, incoming[j].1));
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    merged
+}
+
+fn direction_matches(filter: &str, out_w: usize, in_w: usize) -> bool {
+    match filter {
+        "bidirectional" => out_w > 0 && in_w > 0,
+        "outgoing" => out_w > 0 && in_w == 0,
+        "incoming" => in_w > 0 && out_w == 0,
+        _ => true,
+    }
 }

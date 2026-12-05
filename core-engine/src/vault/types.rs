@@ -198,6 +198,14 @@ pub struct NeighborhoodNode {
     pub link_anchors: Vec<LinkAnchorRef>,
 }
 
+/// A neighbor omitted because the flat metadata budget was already spent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedNeighbor {
+    pub rel_path: String,
+    pub edge_weight: usize,
+    pub est_tokens: usize,
+}
+
 /// Token-budgeted local subgraph slice centered on a single note.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GraphNeighborhood {
@@ -208,6 +216,16 @@ pub struct GraphNeighborhood {
     pub total_candidates: usize,
     pub truncated_count: usize,
     pub neighbors: Vec<NeighborhoodNode>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_for_budget: Vec<SkippedNeighbor>,
 }
 
 /// Macro topic cluster detected by citation-weighted Leiden community detection.

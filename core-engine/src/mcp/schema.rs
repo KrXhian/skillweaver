@@ -14,7 +14,7 @@
 
 use serde_json::{json, Value};
 
-/// Returns the 7 read-only Skillweaver vault/graph tool definitions shared by MCP and in-process AI tools.
+/// Returns the 8 read-only Skillweaver vault/graph tool definitions shared by MCP and in-process AI tools.
 pub fn read_only_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -125,7 +125,7 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "graph_neighborhood",
-            "description": "Walk 1-2 hops from a center note ordered by hop, edge citation weight, and seeded link authority, stopping cleanly within a token budget and returning resolve_block citation anchors.",
+            "description": "Walk 1-2 hops from a center note. Each neighbor costs a flat 80 metadata tokens (the center is free). At the defaults, max_nodes binds (24 * 80 = 1920 <= 12000). max_tokens binds when set below max_nodes * 80.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -141,9 +141,18 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
                     },
                     "max_tokens": {
                         "type": "integer",
-                        "description": "Token budget cap across center and returned neighbors (100-32000, default 2000).",
+                        "description": "Flat metadata budget. Each returned neighbor costs 80. Clamp 100-32000, default 12000. Example: 1500 yields at most 18 neighbors.",
                         "minimum": 100,
                         "maximum": 32000
+                    },
+                    "direction_filter": {
+                        "type": "string",
+                        "description": "Optional edge direction: all (default), bidirectional, outgoing, or incoming.",
+                        "enum": ["all", "bidirectional", "outgoing", "incoming"]
+                    },
+                    "cursor": {
+                        "type": "string",
+                        "description": "Opaque pagination cursor from a previous graph_neighborhood result. A stale vault generation returns status cursor_stale."
                     },
                     "max_nodes": {
                         "type": "integer",
@@ -153,6 +162,22 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["center"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "find_graph_paths",
+            "description": "Find the shortest simple link paths between two notes. Undirected search merges bidirectional edges into one step. Returns source_not_found, target_not_found, connected, or no_path_within_max_hops.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Source note path or title." },
+                    "target": { "type": "string", "description": "Target note path or title." },
+                    "max_hops": { "type": "integer", "description": "Maximum hops, 1-6, default 4.", "minimum": 1, "maximum": 6 },
+                    "max_paths": { "type": "integer", "description": "Maximum paths, 1-10, default 5.", "minimum": 1, "maximum": 10 },
+                    "directed": { "type": "boolean", "description": "When true, follow outgoing links only. Default false." }
+                },
+                "required": ["source", "target"],
                 "additionalProperties": false
             }
         }),

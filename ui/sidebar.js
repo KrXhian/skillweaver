@@ -26,6 +26,8 @@ const SVG_IMAGE =
   '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.5" cy="6" r="1.1"/><path d="M2.5 11.5l3.2-3.2 2.4 2.3 2.1-2.1 3.3 3"/></svg>';
 const SVG_FILE =
   '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3.5 2h6l3 3v9h-9z"/><path d="M9.5 2v3h3"/></svg>';
+const SVG_NOTE =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"><path d="M3.15 1.6h6.15L13 5.15V14.4H3.15z" fill="currentColor" fill-opacity="0.16"/><path d="M9.2 1.7V5.2H13"/><path d="M5.05 8.05h5.9M5.05 10.25h4.35M5.05 12.45h2.9" stroke-linecap="round"/></svg>';
 
 function isImageRelPath(relPath) {
   return IMAGE_ASSET_RE.test(String(relPath || ""));
@@ -280,11 +282,17 @@ export class SidebarController {
     });
 
     this.treeEl.addEventListener("contextmenu", (e) => {
-      const row = e.target.closest(".tree-row");
-      if (!row) return;
-      const item = this.flatRows[Number(row.dataset.flatIdx)];
-      if (!item) return;
       e.preventDefault();
+      const row = e.target.closest(".tree-row");
+      if (!row) {
+        this.openRootContextMenu(e.clientX, e.clientY);
+        return;
+      }
+      const item = this.flatRows[Number(row.dataset.flatIdx)];
+      if (!item) {
+        this.openRootContextMenu(e.clientX, e.clientY);
+        return;
+      }
       this.openContextMenu(e.clientX, e.clientY, item.node);
     });
 
@@ -481,6 +489,21 @@ export class SidebarController {
     this.contextMenuEl.innerHTML = "";
   }
 
+  openRootContextMenu(x, y) {
+    const items = [
+      { label: "New Note", action: () => this.onNewNote?.("") },
+      { label: "New Folder", action: () => this.onNewFolder?.("") },
+    ];
+    if (this.entryClipboard) {
+      items.push({ divider: true });
+      items.push({
+        label: "Paste",
+        action: () => this.onPasteEntry?.({ rel_path: "", name: "", is_dir: true }),
+      });
+    }
+    this.renderContextMenu(items, x, y);
+  }
+
   openContextMenu(x, y, node) {
     const items = [];
     const isImage = !node.is_dir && isImageRelPath(node.rel_path);
@@ -531,6 +554,10 @@ export class SidebarController {
     items.push({ label: "Rename", action: () => this.onRename(node) });
     items.push({ label: "Delete", danger: true, action: () => this.onDelete(node) });
 
+    this.renderContextMenu(items, x, y);
+  }
+
+  renderContextMenu(items, x, y) {
     this.contextMenuEl.innerHTML = items
       .map((item, idx) => {
         if (item.divider) return `<div class="popover-divider"></div>`;
@@ -630,7 +657,14 @@ export class SidebarController {
 
         const icon = document.createElement("span");
         icon.className = "tree-icon";
-        icon.innerHTML = isImage ? SVG_IMAGE : SVG_FILE;
+        if (isImage) {
+          icon.innerHTML = SVG_IMAGE;
+        } else if (isAssetFile) {
+          icon.innerHTML = SVG_FILE;
+        } else {
+          icon.classList.add("tree-icon-note");
+          icon.innerHTML = SVG_NOTE;
+        }
         row.appendChild(icon);
       }
 

@@ -15,6 +15,7 @@
 use super::parser::{has_image_extension, is_fence_close, parse_fence_open};
 use super::table::find_closing_backticks;
 use super::types::{BasenameMatch, ExtractedLink, RewriteResult};
+use std::collections::HashMap;
 
 /// Iterates over non-code-block lines and non-inline-code segments of a markdown string.
 fn process_non_code_segments<F>(markdown: &str, mut on_segment: F) -> String
@@ -133,7 +134,101 @@ where
     }
 }
 
-fn extract_links_from_segment(seg: &str, out: &mut Vec<ExtractedLink>) {
+fn strip_dest_title(raw: &str) -> &str {
+    let s = raw.trim();
+    let Some(quote) = s.as_bytes().last().copied() else {
+        return s;
+    };
+    if quote != b'"' && quote != b'\'' {
+        return s;
+    }
+    let inner = &s[..s.len() - 1];
+    let Some(open) = inner.rfind(char::from(quote)) else {
+        return s;
+    };
+    if open == 0 {
+        return s;
+    }
+    let prev = inner.as_bytes()[open - 1];
+    if prev == b' ' || prev == b'\t' {
+        inner[..open].trim()
+    } else {
+        s
+    }
+}
+
+fn clean_md_destination(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_title = if trimmed.starts_with('<') {
+        trimmed
+    } else {
+        strip_dest_title(trimmed)
+    };
+    let href = without_title
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(without_title.trim())
+        .trim();
+    let href = href.strip_prefix("./").unwrap_or(href).trim();
+    let href = href.split('#').next().unwrap_or(href).trim();
+    let href = href.strip_prefix("./").unwrap_or(href).trim();
+    if href.is_empty()
+        || href.starts_with('#')
+        || starts_with_ignore_ascii_case(href, "http://")
+        || starts_with_ignore_ascii_case(href, "https://")
+        || starts_with_ignore_ascii_case(href, "mailto:")
+    {
+        return None;
+    }
+    Some(href.to_string())
+}
+
+fn collect_reference_definitions(seg: &str, defs: &mut HashMap<String, String>) {
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'[' || (i > 0 && bytes[i - 1] == b'!') {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 1;
+            continue;
+        }
+        if let Some(close) = seg[i + 1..].find(']') {
+            let label_end = i + 1 + close;
+            if label_end + 1 < bytes.len() && bytes[label_end + 1] == b':' {
+                let id = seg[i + 1..label_end].trim().to_ascii_lowercase();
+                let rest = seg[label_end + 2..].trim_start();
+                let dest_raw = if rest.starts_with('<') {
+                    rest.find('>').map(|end| &rest[..=end]).unwrap_or(rest)
+                } else if rest.ends_with('"') || rest.ends_with('\'') {
+                    rest
+                } else {
+                    rest.split_whitespace().next().unwrap_or(rest)
+                };
+                if !id.is_empty() {
+                    if let Some(dest) = clean_md_destination(dest_raw) {
+                        defs.entry(id).or_insert(dest);
+                    }
+                }
+                i = label_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_links_from_segment(
+    seg: &str,
+    defs: &HashMap<String, String>,
+    out: &mut Vec<ExtractedLink>,
+) {
     let mut i = 0usize;
     let bytes = seg.as_bytes();
     while i < bytes.len() {
@@ -163,23 +258,13 @@ fn extract_links_from_segment(seg: &str, out: &mut Vec<ExtractedLink>) {
         if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
             if let Some(close_bracket) = seg[i + 1..].find(']') {
                 let label_end = i + 1 + close_bracket;
+                let label = seg[i + 1..label_end].trim();
                 if label_end + 1 < bytes.len() && bytes[label_end + 1] == b'(' {
                     if let Some(close_paren) = seg[label_end + 2..].find(')') {
                         let raw_href = seg[label_end + 2..label_end + 2 + close_paren].trim();
-                        let href = raw_href
-                            .strip_prefix('<')
-                            .and_then(|s| s.strip_suffix('>'))
-                            .unwrap_or(raw_href);
-                        let lower = href.to_ascii_lowercase();
-                        if !href.is_empty()
-                            && !lower.starts_with("http://")
-                            && !lower.starts_with("https://")
-                            && !lower.starts_with("mailto:")
-                            && !href.starts_with('#')
-                        {
-                            let label = seg[i + 1..label_end].trim();
+                        if let Some(href) = clean_md_destination(raw_href) {
                             out.push(ExtractedLink {
-                                target: href.to_string(),
+                                target: href,
                                 label: if label.is_empty() {
                                     None
                                 } else {
@@ -188,6 +273,23 @@ fn extract_links_from_segment(seg: &str, out: &mut Vec<ExtractedLink>) {
                             });
                         }
                         i = label_end + 2 + close_paren + 1;
+                        continue;
+                    }
+                } else if label_end + 1 < bytes.len() && bytes[label_end + 1] == b'[' {
+                    if let Some(id_close) = seg[label_end + 2..].find(']') {
+                        let id_raw = seg[label_end + 2..label_end + 2 + id_close].trim();
+                        let id = if id_raw.is_empty() { label } else { id_raw };
+                        if let Some(dest) = defs.get(&id.to_ascii_lowercase()) {
+                            out.push(ExtractedLink {
+                                target: dest.clone(),
+                                label: if label.is_empty() {
+                                    None
+                                } else {
+                                    Some(label.to_string())
+                                },
+                            });
+                        }
+                        i = label_end + 2 + id_close + 1;
                         continue;
                     }
                 }
@@ -203,7 +305,11 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn extract_link_targets_from_segment(seg: &str, out: &mut Vec<String>) {
+fn extract_link_targets_from_segment(
+    seg: &str,
+    defs: &HashMap<String, String>,
+    out: &mut Vec<String>,
+) {
     let mut i = 0usize;
     let bytes = seg.as_bytes();
     while i < bytes.len() {
@@ -230,22 +336,24 @@ fn extract_link_targets_from_segment(seg: &str, out: &mut Vec<String>) {
         if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
             if let Some(close_bracket) = seg[i + 1..].find(']') {
                 let label_end = i + 1 + close_bracket;
+                let label = seg[i + 1..label_end].trim();
                 if label_end + 1 < bytes.len() && bytes[label_end + 1] == b'(' {
                     if let Some(close_paren) = seg[label_end + 2..].find(')') {
                         let raw_href = seg[label_end + 2..label_end + 2 + close_paren].trim();
-                        let href = raw_href
-                            .strip_prefix('<')
-                            .and_then(|s| s.strip_suffix('>'))
-                            .unwrap_or(raw_href);
-                        if !href.is_empty()
-                            && !starts_with_ignore_ascii_case(href, "http://")
-                            && !starts_with_ignore_ascii_case(href, "https://")
-                            && !starts_with_ignore_ascii_case(href, "mailto:")
-                            && !href.starts_with('#')
-                        {
-                            out.push(href.to_string());
+                        if let Some(href) = clean_md_destination(raw_href) {
+                            out.push(href);
                         }
                         i = label_end + 2 + close_paren + 1;
+                        continue;
+                    }
+                } else if label_end + 1 < bytes.len() && bytes[label_end + 1] == b'[' {
+                    if let Some(id_close) = seg[label_end + 2..].find(']') {
+                        let id_raw = seg[label_end + 2..label_end + 2 + id_close].trim();
+                        let id = if id_raw.is_empty() { label } else { id_raw };
+                        if let Some(dest) = defs.get(&id.to_ascii_lowercase()) {
+                            out.push(dest.clone());
+                        }
+                        i = label_end + 2 + id_close + 1;
                         continue;
                     }
                 }
@@ -257,19 +365,29 @@ fn extract_link_targets_from_segment(seg: &str, out: &mut Vec<String>) {
 }
 
 /// Extracts all `[[wikilinks]]` and local `[md](links)` outside of code blocks and inline code.
+fn reference_definitions(markdown: &str) -> HashMap<String, String> {
+    let mut defs = HashMap::new();
+    visit_non_code_segments(markdown, |seg| {
+        collect_reference_definitions(seg, &mut defs);
+    });
+    defs
+}
+
 pub fn extract_links(markdown: &str) -> Vec<ExtractedLink> {
+    let defs = reference_definitions(markdown);
     let mut links = Vec::new();
     visit_non_code_segments(markdown, |seg| {
-        extract_links_from_segment(seg, &mut links);
+        extract_links_from_segment(seg, &defs, &mut links);
     });
     links
 }
 
 /// Extracts link targets without allocating display labels (for cold vault indexing).
 pub fn extract_link_targets(markdown: &str) -> Vec<String> {
+    let defs = reference_definitions(markdown);
     let mut targets = Vec::new();
     visit_non_code_segments(markdown, |seg| {
-        extract_link_targets_from_segment(seg, &mut targets);
+        extract_link_targets_from_segment(seg, &defs, &mut targets);
     });
     targets
 }

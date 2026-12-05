@@ -225,6 +225,7 @@ fn collect_disk_asset_paths(canon_root: &Path, assets_dir: &str) -> Vec<String> 
 }
 
 pub(super) fn ensure_asset_index(canon_root: &Path) -> Arc<AssetIndex> {
+    let _test_guard = super::cache::vault_test_guard();
     let assets_dir = resolve_vault_assets_dir(canon_root);
     if let Ok(map) = vault_cache_map().lock() {
         if let Some(cache) = map.get(canon_root) {
@@ -246,6 +247,7 @@ pub(super) fn ensure_asset_index(canon_root: &Path) -> Arc<AssetIndex> {
 
 /// Invalidates only the cached asset index for `root` (called on external asset/config changes).
 pub fn invalidate_asset_index(root: &Path) {
+    let _test_guard = super::cache::vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };

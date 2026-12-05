@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Builds a configured `reqwest::Client` using OS-native TLS and system proxy settings.
+/// `total_timeout` is a whole-request deadline for non-streaming metadata calls.
 pub(crate) fn build_http_client(
     connect_timeout: Duration,
     total_timeout: Duration,
@@ -27,6 +28,19 @@ pub(crate) fn build_http_client(
     Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(total_timeout)
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+}
+
+/// Streaming chat client: bounded connect and idle read, with no total request deadline.
+/// A total timeout would kill long reasoning traces and local models mid-stream.
+pub(crate) fn build_streaming_http_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }

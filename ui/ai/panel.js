@@ -1485,7 +1485,51 @@ export class AiPanel {
     );
   }
 
+  async continueFromCutoff() {
+    if (this.isStreaming) return;
+    await this.send("Continue from the exact cutoff. Do not repeat text already written.");
+  }
+
+  async retryPartialReply(msgId) {
+    if (this.isStreaming) return;
+    const idx = this.messages.findIndex((m) => m.id === msgId);
+    if (idx < 0) return;
+    let userIdx = -1;
+    for (let i = idx - 1; i >= 0; i--) {
+      if (this.messages[i].role === "user") {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx < 0) return;
+    const prompt = String(this.messages[userIdx].content || "").trim();
+    if (!prompt) return;
+    await this.ensurePrefsLoaded();
+    const preset = PROVIDER_PRESETS[this.prefs.provider] || PROVIDER_PRESETS.openai;
+    if (preset.needsKey && !this.prefs.api_key?.trim()) {
+      this.onToast?.("Enter your API key first", true);
+      return;
+    }
+    if (!this.prefs.model?.trim()) {
+      this.onToast?.("Pick an AI model first", true);
+      return;
+    }
+    this.messages.splice(userIdx, idx - userIdx + 1);
+    await this.send(prompt);
+  }
+
   async handleMessagesClick(e) {
+    const continueBtn = e.target.closest("[data-stream-continue]");
+    if (continueBtn) {
+      await this.continueFromCutoff();
+      return;
+    }
+    const retryBtn = e.target.closest("[data-stream-retry]");
+    if (retryBtn) {
+      await this.retryPartialReply(retryBtn.dataset.streamRetry || "");
+      return;
+    }
+
     const toolInspectBtn = e.target.closest("[data-tool-inspect], [data-tool-close]");
     if (toolInspectBtn) {
       const msgId = toolInspectBtn.dataset.toolInspect || toolInspectBtn.dataset.toolClose;

@@ -91,9 +91,10 @@ export function extractOutlineEntries(blocks = [], collapsedIds = null) {
  * Collapsible Google Colab-style left outline drawer synced two-way with editor headings.
  */
 export class DocOutline {
-  constructor({ toggleBtn, panelEl, scrollEl, blocksContainerEl }, callbacks = {}) {
+  constructor({ toggleBtn, panelEl, resizerEl, scrollEl, blocksContainerEl }, callbacks = {}) {
     this.toggleBtn = toggleBtn;
     this.panelEl = panelEl;
+    this.resizerEl = resizerEl;
     this.scrollEl = scrollEl;
     this.blocksContainerEl = blocksContainerEl;
 
@@ -101,6 +102,10 @@ export class DocOutline {
     this.getCollapsedIds = callbacks.getCollapsedIds || (() => new Set());
     this.onJumpToBlock = callbacks.onJumpToBlock || (() => {});
     this.onToggleHeadingCollapse = callbacks.onToggleHeadingCollapse || (() => {});
+    this.onResizeEnd = callbacks.onResizeEnd || (() => {});
+    this.width = 236;
+
+    this.initResizer();
 
     this.visible = false;
     this.isPanelOpen = false;
@@ -144,14 +149,53 @@ export class DocOutline {
     }
   }
 
+  setWidth(width) {
+    const clamped = Math.min(480, Math.max(180, Math.round(Number(width) || 236)));
+    this.width = clamped;
+    if (this.panelEl) this.panelEl.style.width = `${clamped}px`;
+  }
+
+  initResizer() {
+    if (!this.resizerEl || !this.panelEl) return;
+    let dragging = false;
+    let startX = 0;
+    let startWidth = this.width;
+
+    this.resizerEl.addEventListener("mousedown", (e) => {
+      if (this.panelEl.hidden) return;
+      dragging = true;
+      startX = e.clientX;
+      startWidth = this.panelEl.getBoundingClientRect().width;
+      this.resizerEl.classList.add("dragging");
+      document.body.style.cursor = "col-resize";
+      e.preventDefault();
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      this.setWidth(startWidth + (e.clientX - startX));
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      this.resizerEl.classList.remove("dragging");
+      document.body.style.cursor = "";
+      this.onResizeEnd(this.width);
+    });
+  }
+
   syncVisibility() {
+    const showPanel = this.visible && this.isPanelOpen;
     if (!this.visible) {
       if (this.toggleBtn) this.toggleBtn.hidden = true;
       if (this.panelEl) this.panelEl.hidden = true;
+      if (this.resizerEl) this.resizerEl.hidden = true;
       return;
     }
     if (this.toggleBtn) this.toggleBtn.hidden = this.isPanelOpen;
-    if (this.panelEl) this.panelEl.hidden = !this.isPanelOpen;
+    if (this.panelEl) this.panelEl.hidden = !showPanel;
+    if (this.resizerEl) this.resizerEl.hidden = !showPanel;
   }
 
   scheduleRefresh(delayMs = 180) {

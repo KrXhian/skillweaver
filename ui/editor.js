@@ -323,6 +323,29 @@ const TABLE_MIN_COL_WIDTH = 64;
 const TABLE_MAX_COL_WIDTH = 900;
 const TABLE_DEFAULT_COL_WIDTH = 160;
 
+function redistributeColumnWidth(startWidths, colIdx, dx, minW, maxW) {
+  const widths = startWidths.slice();
+  if (colIdx < 0 || colIdx >= widths.length) return widths;
+  let next = Math.round(startWidths[colIdx] + dx);
+  next = Math.max(minW, Math.min(maxW, next));
+  const neighbor = colIdx + 1;
+  if (neighbor >= widths.length) {
+    widths[colIdx] = next;
+    return widths;
+  }
+  let other = startWidths[neighbor] - (next - startWidths[colIdx]);
+  if (other < minW) {
+    next -= minW - other;
+    other = minW;
+  } else if (other > maxW) {
+    next += other - maxW;
+    other = maxW;
+  }
+  widths[colIdx] = Math.max(minW, Math.min(maxW, next));
+  widths[neighbor] = other;
+  return widths;
+}
+
 let localIdSeq = 1;
 function genBlockId() {
   localIdSeq += 1;
@@ -2805,15 +2828,18 @@ export class BlockEditor {
       drag.guideEl.classList.add("visible", "dragging");
     }
 
-    const nextW = Math.max(
+    const widths = redistributeColumnWidth(
+      drag.startWidths,
+      drag.colIdx,
+      dx,
       TABLE_MIN_COL_WIDTH,
-      Math.min(TABLE_MAX_COL_WIDTH, Math.round(drag.startWidths[drag.colIdx] + dx))
+      TABLE_MAX_COL_WIDTH
     );
-    drag.currentWidths[drag.colIdx] = nextW;
-    if (drag.colEls[drag.colIdx]) {
-      drag.colEls[drag.colIdx].style.width = `${nextW}px`;
+    drag.currentWidths = widths;
+    for (let i = 0; i < widths.length; i++) {
+      if (drag.colEls[i]) drag.colEls[i].style.width = `${widths[i]}px`;
     }
-    const total = drag.currentWidths.reduce((s, w) => s + w, 0);
+    const total = widths.reduce((s, w) => s + w, 0);
     drag.tableEl.style.width = `${total + 2}px`;
 
     const block = this.blocks.find((b) => b.id === drag.blockId);

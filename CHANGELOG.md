@@ -6,6 +6,43 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.5.0] - 2026-12-05
+
+Upcoming release on `development`. The GitHub tag is not published yet, so the download page still serves the latest tagged installer until that tag exists. Numbers below are the behavior in this tree, not a new `simplewiki-vault` timing pass.
+
+### Streams and recovery
+- A chat stream that dies after visible text, or an empty HTTP 200, finishes as `stream_interrupted` instead of a silent stop. Transport errors before any text stay errors. Truncated tool-call JSON is not executed.
+- Provider stop reasons are normalized once (`MAX_TOKENS` to `length`, `STOP` to `stop`).
+- Chat requests use a 20-second connect timeout and a 120-second idle read timeout, with no total request deadline.
+- Gemini records a `functionCall` only when the name is non-empty and the round is still under 12 accepted calls. A repeated full OpenAI tool name is ignored. Replacing the active stream aborts the previous task while the slot lock is held.
+- Continue and Retry live on the assistant message when a reply was cut off (`ui/ai/recovery.js`).
+
+### Vault index
+- Cache generation mismatches report the generation the rebuild used. A save that lands during a rebuild is not overwritten, and `dirty_entries` is no longer cleared wholesale.
+- `.swidx` is version 2. Version 1 files are rejected and rebuilt. Expanded link text above 256 MiB aborts the decode.
+- Note bodies are not kept in the bulk text cache. `find_backlinks` and `search_vault` no longer ask for every note body.
+- Link and asset names are `u32` ids in one shared string pool. The hot graph keeps integer triples, nodes, PageRank, and communities, and does not keep a second list of path-string edges.
+- Wikilink extraction strips titles, `./`, and fragments, and resolves reference-style links in the same note.
+- Search scores from a lazy BM25 posting index (`Posting` is 8 bytes). The index can be stored in `.swftx` and is not built just because a folder was opened.
+
+### Graph tools and the graph view
+- `graph_neighborhood` charges a flat 80 tokens per neighbor. The center is free. Rank 1 is kept even at a 100-token cap. Hop order is deterministic. Optional `direction_filter` and a generation-bound `cursor` are accepted. The tool default `max_tokens` is 12000.
+- `find_graph_paths` is the 8th read-only tool. It returns shortest hops first and merges a bidirectional pair into one step.
+- Opening a vault does not build the graph in the page. WebGL2 starts only when the graph is open and has more than 1500 nodes, on the default GPU. Closing the graph drops that context after 15 seconds.
+- Edges in the page are typed arrays (`edgeSrc`, `edgeDst`, weights, spring, bias, flags) instead of one object per link.
+- The image preview cache stops at 24 entries or 32 MB of data-URL text.
+
+### Editor
+- After Copy on a note, right-clicking empty file-tree space or the welcome screen offers Paste into the vault root.
+- The document outline can be dragged from 180 to 480 px. The width is remembered.
+- Dragging a table column divider gives that width to the next column, down to 64 px, so the last column wraps and keeps its right border.
+- Markdown notes in the file tree use a filled page icon.
+
+### Not in this cut yet
+- Structured 32 KB tool-result shrinking, `tool_status` pills, the `[EVIDENCE GUARD]` trailer, and citation underlines.
+- One shared `pages` table, and graph IPC that serializes the compact graph without cloning it.
+- New `simplewiki-vault` private-working-set numbers, and the published GitHub release tag.
+
 ## [1.4.1] - 2026-12-05
 
 ### Editor and sidebar

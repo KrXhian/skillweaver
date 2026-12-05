@@ -61,7 +61,7 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
     let decls = gem.body["tools"][0]["functionDeclarations"]
         .as_array()
         .unwrap();
-    assert_eq!(decls.len(), 7);
+    assert_eq!(decls.len(), 8);
     assert!(!has_key_recursive(
         &gem.body["tools"],
         "additionalProperties"
@@ -86,7 +86,7 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
         };
         let conv = ProviderConversation::new(&prefs, &req_with, true).unwrap();
         let oa_tools = conv.body["tools"].as_array().unwrap();
-        assert_eq!(oa_tools.len(), 7, "provider {prov}");
+        assert_eq!(oa_tools.len(), 8, "provider {prov}");
         assert_eq!(oa_tools[0]["type"], "function");
         assert!(oa_tools
             .iter()
@@ -102,7 +102,7 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
     };
     let ant = ProviderConversation::new(&ant_prefs, &req_with, true).unwrap();
     let ant_tools = ant.body["tools"].as_array().unwrap();
-    assert_eq!(ant_tools.len(), 7);
+    assert_eq!(ant_tools.len(), 8);
     assert!(ant_tools[0].get("input_schema").is_some());
 }
 
@@ -566,5 +566,115 @@ fn tool_output_preview_unwraps_envelope_truncates_utf8_and_streams_in_loop() {
     assert_eq!(
         res_ev.output_preview.as_deref(),
         Some("{\"notes\":[\"a.md\"]}")
+    );
+}
+
+#[test]
+fn gemini_function_call_parts_stay_lockstep_with_accepted_calls() {
+    let mut acc = SseTurnAccumulator::new("gemini", 0);
+    let mut parts = Vec::new();
+    parts.push(json!({ "text": "thinking", "thought": true }));
+    for i in 0..13 {
+        parts.push(json!({
+            "functionCall": { "name": format!("read_note_{i}"), "args": {} }
+        }));
+    }
+    parts.push(json!({ "functionCall": { "name": "", "args": {} } }));
+    let payload = json!({
+        "candidates": [{ "content": { "parts": parts } }]
+    });
+    acc.feed_json(&payload.to_string());
+    let turn = acc.finish();
+    assert_eq!(turn.tool_calls.len(), 12);
+    let function_parts = turn
+        .gemini_model_parts
+        .iter()
+        .filter(|part| part.get("functionCall").is_some())
+        .count();
+    assert_eq!(function_parts, 12);
+    assert_eq!(function_parts, turn.tool_calls.len());
+    assert!(turn
+        .gemini_model_parts
+        .iter()
+        .any(|part| part.get("thought").and_then(Value::as_bool) == Some(true)));
+    assert!(turn.tool_calls.iter().all(|call| !call.name.is_empty()));
+}
+
+#[test]
+fn openai_tool_name_deltas_cover_repeat_cumulative_and_fragment() {
+    fn name_after(chunks: &[&str]) -> String {
+        let mut acc = SseTurnAccumulator::new("openai", 0);
+        for chunk in chunks {
+            let payload = json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": { "name": chunk }
+                        }]
+                    }
+                }]
+            });
+            acc.feed_json(&payload.to_string());
+        }
+        acc.finish().tool_calls[0].name.clone()
+    }
+
+    assert_eq!(name_after(&["read_note", "read_note"]), "read_note");
+    assert_eq!(name_after(&["read", "read_note"]), "read_note");
+    assert_eq!(name_after(&["read", "_note"]), "read_note");
+}
+
+#[test]
+fn finish_reason_normalization_maps_length_and_stop_aliases() {
+    assert_eq!(
+        normalize_finish_reason(Some("MAX_TOKENS".into())).as_deref(),
+        Some("length")
+    );
+    assert_eq!(
+        normalize_finish_reason(Some("max_tokens".into())).as_deref(),
+        Some("length")
+    );
+    assert_eq!(
+        normalize_finish_reason(Some("STOP".into())).as_deref(),
+        Some("stop")
+    );
+    assert_eq!(
+        normalize_finish_reason(Some("stream_interrupted".into())).as_deref(),
+        Some("stream_interrupted")
+    );
+    assert_eq!(
+        normalize_finish_reason(Some("content_filter".into())).as_deref(),
+        Some("content_filter")
+    );
+
+    let prefs = AiPrefs {
+        provider: "openai".into(),
+        api_key: "sk-test".into(),
+        model: "gpt-4o-mini".into(),
+        ..AiPrefs::default()
+    };
+    let mut conv = ProviderConversation::new(&prefs, &sample_req(false), false).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut events = Vec::new();
+    tauri::async_runtime::block_on(run_tool_agent_loop(
+        "r-norm",
+        &mut conv,
+        false,
+        &cancelled,
+        |_round, _req| async {
+            Ok(SseTurnOutput {
+                text: "partial".into(),
+                finish_reason: Some("MAX_TOKENS".into()),
+                tool_calls: Vec::new(),
+                gemini_model_parts: Vec::new(),
+            })
+        },
+        |_name, _args| async { (Ok("{}".into()), 0) },
+        |ev| events.push(ev),
+    ));
+    assert_eq!(
+        events.last().unwrap().finish_reason.as_deref(),
+        Some("length")
     );
 }
