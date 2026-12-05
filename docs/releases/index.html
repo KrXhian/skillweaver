@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.4.1 Changelog &amp; 10k-Note Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.5.0 Changelog &amp; 10k-Note Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability: WebGL2 + Leiden 20k-note graph, .swidx binary restart cache, in-process BYOK Vault Tools agent loop, classified _assets/, and v1.4.1 release notes."
+    content="Every shipped Skillweaver capability, plus the upcoming v1.5.0 notes: honest streams, .swidx v2, find_graph_paths, word-boundary search, and a leaner graph."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.4.1.
+        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through the upcoming v1.5.0.
       </p>
-      <div class="hero-meta">Latest: v1.4.1 (2026-12-05) &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Upcoming: v1.5.0 (2026-12-05) &middot; Published installer: v1.4.1 &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -175,7 +175,7 @@
           <h3>Leiden topic galaxies, WebGL2 &amp; <code>.swidx</code> restart cache</h3>
           <ul>
             <li>Deterministic citation-weighted Leiden community detection guarantees strictly connected communities and runs in milliseconds across 10k-20k nodes, powering the 1-click <code>Clusters</code> (<code>B</code>) galaxy view.</li>
-            <li>Zero-dependency WebGL2 GPU instanced renderer + flat CSR <code>Int32Array</code> engine above 1,500 nodes paired with 2D Canvas overlay, <code>O(1)</code> spatial hit grid, smart <code>Ghosts</code> toggle, and <code>.swidx</code> binary restart cache (<code>1.61-2.05 s</code> warm restart on 20k Wikipedia articles).</li>
+            <li>Zero-dependency WebGL2 GPU instanced renderer, created only after the graph is open and has more than 1,500 nodes, plus typed-array edges, a flat CSR <code>Int32Array</code> engine, <code>O(1)</code> spatial hit grid, smart <code>Ghosts</code> toggle, and <code>.swidx</code> v2 restart cache.</li>
             <li>Side-docked (<code>Ctrl+G</code>) and fullscreen (<code>Ctrl+Shift+G</code>) views with preserved layout cache, generation-gated compact <code>edge_triples</code> IPC, and instant reset (<code>R</code>).</li>
             <li>Node-safe panning via Right-click drag, Middle-click drag, and <code>Space + Left-drag</code> without accidental clicks or node drags across dense clusters.</li>
             <li><code>O(N log N)</code> Barnes-Hut quadtree repulsion, adaptive <code>PR 4.2x</code> badges, viewport culling, and single <code>&lt;---&gt;</code> / <code>---&gt;</code> strength-colored arrows.</li>
@@ -187,7 +187,7 @@
           <h3>In-process Vault Tools agent loop, multi-key DPAPI AI &amp; <code>SKILL.md</code></h3>
           <ul>
             <li>Unlimited named profiles for Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI.</li>
-            <li>Built-in <strong>Vault Tools</strong> loop lets every supported provider invoke all 7 read-only vault and graph tools directly in-process (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, clickable millisecond pills with <code>output_preview</code> inspection, and HTTP 400 fallback for unsupported local models).</li>
+            <li>Built-in <strong>Vault Tools</strong> loop lets every supported provider invoke all 8 read-only vault and graph tools directly in-process, including <code>find_graph_paths</code> (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, clickable millisecond pills with <code>output_preview</code> inspection, and HTTP 400 fallback for unsupported local models).</li>
             <li>Streaming-safe AI chat Markdown renderer supporting headings, dividers, nested lists, task checkboxes, code fences, blockquotes, GFM tables, <code>[[wikilinks]]</code>, and safe browser links.</li>
             <li>Reusable <code>SKILL.md</code> workflows invoked via <code>@skill</code>, plus <code>@@page</code> and 1-hop graph cluster chips.</li>
             <li>Reviewable <code>skillweaver-edits</code> block diffs with one-click Accept / Reject, <code>&lt;tool_result&gt;</code> prompt-injection delimiters, and BPE-aware token budgets.</li>
@@ -198,7 +198,7 @@
           <span class="matrix-tag">MCP &amp; Traversal</span>
           <h3>Progressive 4-step graph walk &amp; read-only default</h3>
           <ul>
-            <li><code>skillweaver.exe --mcp &lt;vault&gt;</code> starts <strong>read-only by default</strong> across 7 tools: <code>list_notes</code>, <code>read_note</code>, <code>get_note_outline</code>, <code>search_vault</code>, <code>resolve_block</code>, <code>graph_neighborhood</code>, and hub-capped <code>get_vault_graph</code>.</li>
+            <li><code>skillweaver.exe --mcp &lt;vault&gt;</code> starts <strong>read-only by default</strong> across 8 tools: <code>list_notes</code>, <code>read_note</code>, <code>get_note_outline</code>, <code>search_vault</code>, <code>resolve_block</code>, <code>graph_neighborhood</code>, <code>find_graph_paths</code>, and hub-capped <code>get_vault_graph</code>.</li>
             <li>Recommended progressive walk saves tokens: <code>search_vault</code> (returns <code>target_ref</code>) -&gt; <code>get_note_outline</code> -&gt; <code>graph_neighborhood(max_tokens)</code> -&gt; <code>resolve_block</code>.</li>
             <li>Pass <code>--allow-writes</code> explicitly to enable <code>create_note</code> (atomic <code>create_new(true)</code>) and <code>append_to_note</code> (optimistic <code>expected_hash</code> check).</li>
             <li>Desktop file watcher hot-reloads clean notes live and opens a side-by-side diff resolver on dirty edits.</li>
@@ -210,7 +210,7 @@
           <h3>Virtualized explorer, outline &amp; integrated shell</h3>
           <ul>
             <li>Virtualized sidebar file tree (<code>27 px</code> fixed row windowing) and 150-row paginated Folder Hubs with parallel 2 KB title extraction, <code>.skillweaver/frontmatter.yml</code> metadata, and <code>.skillweaver/templates/*.md</code> templates.</li>
-            <li>Two-way synced Left Document Outline (<code>Ctrl+Shift+O</code>) with heading folding and live word, token, and read-time telemetry.</li>
+            <li>Two-way synced Left Document Outline (<code>Ctrl+Shift+O</code>) with a resizable width, heading folding, and live word, token, and read-time telemetry.</li>
             <li>Integrated PowerShell terminal (<code>Ctrl+~</code>) with UTF-8 / CP1252 support, Unicode <code>tree</code> output, and path Tab completion.</li>
             <li>Direct Git branch status badge without spawning external <code>git.exe</code> processes.</li>
           </ul>
@@ -220,7 +220,7 @@
           <span class="matrix-tag">Security &amp; Supply Chain</span>
           <h3>Sandboxed paths, strict CSP &amp; verifiable builds</h3>
           <ul>
-            <li>Rejects traversal (<code>..</code>), drive letters, UNC paths, alternate data streams, Windows reserved device names (<code>CON</code>-<code>LPT9</code>), trailing dots/spaces, and symlinks or NTFS junctions across all 9 MCP tools.</li>
+            <li>Rejects traversal (<code>..</code>), drive letters, UNC paths, alternate data streams, Windows reserved device names (<code>CON</code>-<code>LPT9</code>), trailing dots/spaces, and symlinks or NTFS junctions across all 10 MCP tools.</li>
             <li>Verifies opened read handles via Win32 <code>GetFinalPathNameByHandleW</code>.</li>
             <li>Strict WebView2 CSP (<code>default-src 'self'; script-src 'self'</code>) with HTML-escaped rendering across notes, AI output, and terminal ANSI output.</li>
             <li>CI enforces <code>cargo fmt</code>, <code>cargo clippy -D warnings</code>, <code>--locked</code> tests, <code>cargo audit</code>, SHA-256 sums, and GitHub build provenance.</li>
@@ -236,6 +236,25 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-5-0">
+          <div class="release-meta">
+            <span class="release-ver">v1.5.0</span>
+            <span class="release-date">2026-12-05</span>
+            <span class="release-ext">Upcoming on <code>development</code></span>
+          </div>
+          <div class="release-body">
+            <h3>Honest streams, leaner vault index, and a graph that waits until you open it</h3>
+            <ul>
+              <li><strong>Streams:</strong> A cutoff after visible text becomes <code>stream_interrupted</code>. Chat uses a 120-second idle read timeout. Gemini stays under 12 tool calls. Continue and Retry sit on the cut-off reply.</li>
+              <li><strong>Index:</strong> <code>.swidx</code> is version 2. Note bodies are not pinned in RAM. Link text is one shared string pool. Search uses lazy word-boundary BM25 instead of loading every note.</li>
+              <li><strong>Paths:</strong> <code>find_graph_paths</code> is the 8th read-only tool. <code>graph_neighborhood</code> charges a flat 80 tokens per neighbor and can page with a generation-bound cursor.</li>
+              <li><strong>Graph view:</strong> Opening a vault does not build the graph in the page. WebGL2 starts only when the graph is open and has more than 1,500 nodes. Edges are typed arrays.</li>
+              <li><strong>Editor:</strong> Paste a copied note from empty file-tree space or the welcome screen. The outline width is draggable. Table columns wrap instead of pushing the last border away. Notes have a filled page icon.</li>
+              <li><strong>Not in this cut yet:</strong> 32 KB tool-result shrinking, evidence-guard pills, citation underlines, and a new <code>simplewiki-vault</code> memory measurement. The published installer stays v1.4.1 until the GitHub tag exists.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-4-1">
           <div class="release-meta">
             <span class="release-ver">v1.4.1</span>
