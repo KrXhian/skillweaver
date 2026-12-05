@@ -162,7 +162,7 @@ pub(super) fn vault_test_guard() -> VaultTestGuard {
         } else {
             None
         };
-        return VaultTestGuard { _guard: guard };
+        VaultTestGuard { _guard: guard }
     }
     #[cfg(not(test))]
     VaultTestGuard {}
