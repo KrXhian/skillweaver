@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ## [1.5.0] - 2026-12-05
 
-Upcoming release on `development`. The GitHub tag is not published yet, so the download page still serves the latest tagged installer until that tag exists. Numbers below are the behavior in this tree, not a new `simplewiki-vault` timing pass.
+Shipped on 2026-12-05. Installers are on the [v1.5.0 GitHub release](https://github.com/KrXhian/skillweaver/releases/tag/v1.5.0). Numbers below are the behavior in this tree, not a new `simplewiki-vault` timing pass.
 
 ### Streams and recovery
 - A chat stream that dies after visible text, or an empty HTTP 200, finishes as `stream_interrupted` instead of a silent stop. Transport errors before any text stay errors. Truncated tool-call JSON is not executed.

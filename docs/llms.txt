@@ -9,9 +9,12 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Upcoming Release: v1.5.0 (2026-12-05)
+## Latest Release: v1.5.0 (2026-12-05)
 
-On branch `development`. The GitHub release tag is not published yet. The download page still serves the latest tagged installer.
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.0
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/SHA256SUMS.txt
 
 - **Honest streams (`core-engine/src/ai/stream.rs`, `ui/ai/recovery.js`)**: Cutoffs after visible text become `stream_interrupted`. Chat uses a 20s connect timeout and a 120s idle read timeout. Gemini keeps accepted `functionCall` parts at or under 12. Continue and Retry are offered on a cut-off reply.
 - **`.swidx` v2 and a shared string pool (`core-engine/src/vault/`)**: Version 1 index files are rejected. Note bodies are not bulk-cached. `raw_links` are `u32` ids in one `VaultStringPool`. The hot graph keeps integer triples and does not keep a second `Vec<GraphEdge>`.
@@ -19,7 +22,7 @@ On branch `development`. The GitHub release tag is not published yet. The downlo
 - **`find_graph_paths`**: 8th read-only tool. Shortest hops first. A bidirectional pair is one step.
 - **Graph view (`ui/graph.js`, `ui/graph-webgl.js`)**: Vault open does not prewarm the page graph. WebGL2 is created only when the graph is open and has more than 1,500 nodes, with `powerPreference: "default"`, and is released 15 seconds after close. Edges are typed arrays.
 - **Editor**: Paste a copied note from empty tree space or the welcome canvas. The outline width is draggable (180–480 px). Table column resize wraps the next column. Markdown files use a filled note icon.
-- **Still open before the tag**: structured 32 KB tool shrinking, `tool_status` pills, `[EVIDENCE GUARD]`, citation underlines, shared `pages`, and a new `simplewiki-vault` private-working-set measurement.
+- **Still ahead:** structured 32 KB tool shrinking, `tool_status` pills, `[EVIDENCE GUARD]`, citation underlines, shared `pages`, and a new `simplewiki-vault` private-working-set measurement.
 
 ## Previous Release: v1.4.1 (2026-12-05)
 
