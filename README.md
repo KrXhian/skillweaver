@@ -49,7 +49,7 @@
 - **`hero.md` Landing & Single-Page Focus**: Opening a vault automatically opens `hero.md` when present, keeping writing focused and fast via Quick Open (`Ctrl+P` / `Ctrl+K`) and `[[wikilinks]]`.
 
 ### 3. Left Collapsible Outline (`Ctrl+Shift+O`)
-- Toggle the clean left Outline drawer from the top-left editor icon (or `Ctrl+Shift+O`) to view your indented heading hierarchy, highlight the active section while scrolling, fold/expand nested headings two-way with the editor, and see live word/token/read-time stats.
+- Toggle the clean left Outline drawer from the top-left editor icon (or `Ctrl+Shift+O`) to view your indented heading hierarchy, highlight the active section while scrolling, fold/expand nested headings two-way with the editor, and see live word/token/read-time stats. Drag the outline's right edge to resize it (180–480 px). The width is remembered.
 
 ### 4. Instant 1-Frame (`Ctrl+G`) & Fullscreen (`Ctrl+Shift+G`) Citation-Weighted Knowledge Graph
 - **Side Drawer by Default (`Ctrl+G`), WebGL2 Acceleration & Pre-Warmed Instant Open**: Keeps settled layout coordinates cached in memory across close/reopen cycles with generation-gated compact `edge_triples` IPC, a `.swidx` binary disk index cache (`%USERPROFILE%\.skillweaver\cache\`) for fast restarts, and a zero-dependency WebGL2 instanced renderer (`ui/graph-webgl.js`) + flat CSR `Int32Array` graph engine (`> 1,500` nodes) with a 2D Canvas overlay for crisp arrows and labels. On 10,000-note benchmarks: `335.51 ms` cold build and `121.83 ms` warm `.swidx` restart; on 20,001 real Wikipedia articles (`1,020,831` links): `2.99 s` cold and `1.61 - 2.05 s` warm `.swidx` restart.
@@ -61,12 +61,12 @@
 
 ### 5. Multi-Key BYOK AI Assistant, In-Process Vault Tools, Full Markdown Rendering & Portable `SKILL.md` Bank
 - **Unlimited Named Key Profiles**: Save multiple keys side-by-side across **OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Ollama (local), and custom OpenAI-compatible endpoints** inside `%USERPROFILE%\.skillweaver\ai.prefs` (each key encrypted individually at rest using Windows DPAPI). Switch keys and fetched models in one click from the header badge.
-- **In-Process Read-Only Vault Tools Agent Loop**: Toggle **Vault Tools** in the AI composer so any supported provider can natively invoke Skillweaver's 7 read-only vault and graph tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `get_vault_graph`) directly inside Rust (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, `<tool_result>` delimiters, clickable millisecond activity pills with `output_preview` inspection, and automatic HTTP 400 fallback for tool-unsupported local models).
+- **In-Process Read-Only Vault Tools Agent Loop**: Toggle **Vault Tools** in the AI composer so any supported provider can natively invoke Skillweaver's 8 read-only vault and graph tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `find_graph_paths`, `get_vault_graph`) directly inside Rust (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, `<tool_result>` delimiters, clickable millisecond activity pills with `output_preview` inspection, and automatic HTTP 400 fallback for tool-unsupported local models).
 - **Full Streaming-Safe Chat Markdown & Surgical Block Edits**: Renders headings, horizontal rules, nested lists, task checkboxes, language-tagged code blocks, blockquotes, GFM tables, `[[wikilinks]]`, and safe external URLs natively in assistant bubbles, alongside Accept / Reject structured `skillweaver-edits` diffs, `@skill` workflows, pinned skills, and multi-session chat history.
 
 ### 6. Persistent `.swidx` + Parallel Index, Live Hot-Reload & MCP Server
 - **Debounced Recursive Watcher & Persistent `.swidx` + `VaultIndexCache`**: Combines an atomic binary `.swidx` disk cache (no note bodies duplicated on disk), zero-syscall `FindNextFileW` metadata stamps, parallel multi-core indexing, and live OS watcher sync (`vault:index-progress` status pill on large cold opens) to hot-reload clean notes seamlessly and show a **View Diff / Keep Mine / Reload** banner on dirty buffers.
-- **Built-In Stdio MCP Server (`--mcp`)**: Run `skillweaver.exe --mcp "<vault>"` to give Claude Code, Cursor, Codex, or Antigravity 7 read-only-by-default tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, and hub-capped `get_vault_graph`), plus opt-in `--allow-writes` (`create_note`, `append_to_note` with `expected_hash`).
+- **Built-In Stdio MCP Server (`--mcp`)**: Run `skillweaver.exe --mcp "<vault>"` to give Claude Code, Cursor, Codex, or Antigravity 8 read-only-by-default tools (`list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `find_graph_paths`, and hub-capped `get_vault_graph`), plus opt-in `--allow-writes` (`create_note`, `append_to_note` with `expected_hash`).
 
 ### 7. Integrated PowerShell Terminal & Token Telemetry
 - Press `` Ctrl+` `` / `Ctrl+~` for an integrated PowerShell terminal anchored in your vault folder with Unicode box-drawing (`tree`), ANSI colors, and path Tab completion.
@@ -164,7 +164,7 @@ Connect Claude Code, Cursor, Codex, OpenCode, or Antigravity directly to any Ski
 }
 ```
 
-By default, `--mcp` exposes `list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, and hub-capped `get_vault_graph`. Pass `--allow-writes` only when you want an external agent to create or append notes (`create_note` and `append_to_note` with `expected_hash` optimistic concurrency):
+By default, `--mcp` exposes `list_notes`, `read_note`, `get_note_outline`, `search_vault`, `resolve_block`, `graph_neighborhood`, `find_graph_paths`, and hub-capped `get_vault_graph`. Pass `--allow-writes` only when you want an external agent to create or append notes (`create_note` and `append_to_note` with `expected_hash` optimistic concurrency):
 
 ```json
 "args": ["--mcp", "--allow-writes", "C:\\path\\to\\your-markdown-folder"]

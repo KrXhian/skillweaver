@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::cache::CachedNoteEntry;
+use super::cache::{CachedNoteEntry, VaultStringPool};
 use crate::fs_util::write_atomic;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const SWIDX_MAGIC: &[u8; 8] = b"SWIDX001";
-const SWIDX_VERSION: u32 = 1;
+const SWIDX_VERSION: u32 = 2;
+const MAX_DECODED_LINK_BYTES: usize = 256 * 1024 * 1024;
 const SWIDX_HEADER_LEN: usize = 20;
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -48,19 +49,19 @@ fn push_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&s.as_bytes()[..len as usize]);
 }
 
-fn intern_str<'a>(map: &mut HashMap<&'a str, u32>, vec: &mut Vec<&'a str>, s: &'a str) -> u32 {
+fn intern_owned(map: &mut HashMap<String, u32>, vec: &mut Vec<String>, s: &str) -> u32 {
     if let Some(&id) = map.get(s) {
         return id;
     }
     let id = u32::try_from(vec.len()).unwrap_or(u32::MAX);
-    vec.push(s);
-    map.insert(s, id);
+    vec.push(s.to_string());
+    map.insert(s.to_string(), id);
     id
 }
 
 fn encode_entries(entries: &HashMap<String, Arc<CachedNoteEntry>>) -> Vec<u8> {
-    let mut intern_map: HashMap<&str, u32> = HashMap::new();
-    let mut strings: Vec<&str> = Vec::new();
+    let mut intern_map: HashMap<String, u32> = HashMap::new();
+    let mut strings: Vec<String> = Vec::new();
 
     let mut payload = Vec::with_capacity(entries.len().saturating_mul(96).max(64));
 
@@ -85,17 +86,21 @@ fn encode_entries(entries: &HashMap<String, Arc<CachedNoteEntry>>) -> Vec<u8> {
             }
         }
 
+        let pool = entry
+            .pool
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let links_len = u32::try_from(entry.raw_links.len()).unwrap_or(u32::MAX);
         body.extend_from_slice(&links_len.to_le_bytes());
-        for link in entry.raw_links.iter().take(links_len as usize) {
-            let sid = intern_str(&mut intern_map, &mut strings, link.as_str());
+        for &link_id in entry.raw_links.iter().take(links_len as usize) {
+            let sid = intern_owned(&mut intern_map, &mut strings, pool.get(link_id));
             body.extend_from_slice(&sid.to_le_bytes());
         }
 
         let assets_len = u32::try_from(entry.raw_asset_names.len()).unwrap_or(u32::MAX);
         body.extend_from_slice(&assets_len.to_le_bytes());
-        for asset in entry.raw_asset_names.iter().take(assets_len as usize) {
-            let sid = intern_str(&mut intern_map, &mut strings, asset.as_str());
+        for &asset_id in entry.raw_asset_names.iter().take(assets_len as usize) {
+            let sid = intern_owned(&mut intern_map, &mut strings, pool.get(asset_id));
             body.extend_from_slice(&sid.to_le_bytes());
         }
     }
@@ -159,6 +164,13 @@ impl<'a> Cursor<'a> {
 }
 
 fn decode_entries(bytes: &[u8]) -> Option<HashMap<String, Arc<CachedNoteEntry>>> {
+    decode_entries_limited(bytes, MAX_DECODED_LINK_BYTES)
+}
+
+fn decode_entries_limited(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+) -> Option<HashMap<String, Arc<CachedNoteEntry>>> {
     if bytes.len() < SWIDX_HEADER_LEN || &bytes[..8] != SWIDX_MAGIC {
         return None;
     }
@@ -187,6 +199,8 @@ fn decode_entries(bytes: &[u8]) -> Option<HashMap<String, Arc<CachedNoteEntry>>>
         return None;
     }
     let mut map = HashMap::with_capacity(entry_count);
+    let pool = Arc::new(RwLock::new(VaultStringPool::default()));
+    let mut total_decoded_bytes = 0usize;
     for _ in 0..entry_count {
         let rel_path = cur.read_str()?;
         let mtime_nanos = cur.read_u128()?;
@@ -204,19 +218,35 @@ fn decode_entries(bytes: &[u8]) -> Option<HashMap<String, Arc<CachedNoteEntry>>>
             return None;
         }
         let mut raw_links = Vec::with_capacity(links_len);
-        for _ in 0..links_len {
-            let sid = cur.read_u32()? as usize;
-            raw_links.push(strings.get(sid)?.clone());
-        }
+        let mut raw_asset_names = Vec::new();
+        {
+            let mut guard = pool
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for _ in 0..links_len {
+                let sid = cur.read_u32()? as usize;
+                let link = strings.get(sid)?;
+                total_decoded_bytes = total_decoded_bytes.saturating_add(link.len());
+                if total_decoded_bytes > max_decoded_bytes {
+                    return None;
+                }
+                raw_links.push(guard.intern(link));
+            }
 
-        let assets_len = cur.read_u32()? as usize;
-        if assets_len > 100_000 {
-            return None;
-        }
-        let mut raw_asset_names = Vec::with_capacity(assets_len);
-        for _ in 0..assets_len {
-            let sid = cur.read_u32()? as usize;
-            raw_asset_names.push(strings.get(sid)?.clone());
+            let assets_len = cur.read_u32()? as usize;
+            if assets_len > 100_000 {
+                return None;
+            }
+            raw_asset_names.reserve(assets_len);
+            for _ in 0..assets_len {
+                let sid = cur.read_u32()? as usize;
+                let asset = strings.get(sid)?;
+                total_decoded_bytes = total_decoded_bytes.saturating_add(asset.len());
+                if total_decoded_bytes > max_decoded_bytes {
+                    return None;
+                }
+                raw_asset_names.push(guard.intern(asset));
+            }
         }
 
         map.insert(
@@ -226,8 +256,9 @@ fn decode_entries(bytes: &[u8]) -> Option<HashMap<String, Arc<CachedNoteEntry>>>
                 byte_len,
                 est_tokens,
                 skill_slug,
-                raw_links,
-                raw_asset_names,
+                pool: Arc::clone(&pool),
+                raw_links: raw_links.into_boxed_slice(),
+                raw_asset_names: raw_asset_names.into_boxed_slice(),
                 content: None,
             }),
         );
@@ -267,32 +298,58 @@ pub(super) fn remove_vault_disk_cache(canon_root: &Path) {
 mod tests {
     use super::*;
 
+    fn pooled_entry(
+        mtime_nanos: u128,
+        byte_len: u64,
+        est_tokens: usize,
+        skill_slug: Option<String>,
+        links: &[&str],
+        assets: &[&str],
+        content: Option<Arc<String>>,
+    ) -> Arc<CachedNoteEntry> {
+        let pool = Arc::new(RwLock::new(VaultStringPool::default()));
+        let (raw_links, raw_asset_names) = {
+            let mut guard = pool.write().unwrap();
+            (
+                guard.intern_all(links.iter().copied()),
+                guard.intern_all(assets.iter().copied()),
+            )
+        };
+        Arc::new(CachedNoteEntry {
+            mtime_nanos,
+            byte_len,
+            est_tokens,
+            skill_slug,
+            pool,
+            raw_links,
+            raw_asset_names,
+            content,
+        })
+    }
+
+    fn texts(entry: &CachedNoteEntry, ids: &[u32]) -> Vec<String> {
+        let pool = entry.pool.read().unwrap();
+        ids.iter().map(|&id| pool.get(id).to_string()).collect()
+    }
+
     #[test]
     fn swidx_round_trips_and_rejects_corruption() {
         let mut entries = HashMap::new();
         entries.insert(
             "A/Alpha.md".to_string(),
-            Arc::new(CachedNoteEntry {
-                mtime_nanos: 123_456_789_012_345,
-                byte_len: 987,
-                est_tokens: 247,
-                skill_slug: Some("alpha-skill".to_string()),
-                raw_links: vec!["Beta".to_string(), "Gamma".to_string()],
-                raw_asset_names: vec!["diagram.png".to_string()],
-                content: Some(Arc::new("ignored raw body".to_string())),
-            }),
+            pooled_entry(
+                123_456_789_012_345,
+                987,
+                247,
+                Some("alpha-skill".to_string()),
+                &["Beta", "Gamma"],
+                &["diagram.png"],
+                Some(Arc::new("ignored raw body".to_string())),
+            ),
         );
         entries.insert(
             "B/Beta.md".to_string(),
-            Arc::new(CachedNoteEntry {
-                mtime_nanos: 555_666,
-                byte_len: 120,
-                est_tokens: 30,
-                skill_slug: None,
-                raw_links: vec!["Alpha".to_string()],
-                raw_asset_names: Vec::new(),
-                content: None,
-            }),
+            pooled_entry(555_666, 120, 30, None, &["Alpha"], &[], None),
         );
 
         let mut encoded = encode_entries(&entries);
@@ -304,8 +361,8 @@ mod tests {
         assert_eq!(alpha.byte_len, 987);
         assert_eq!(alpha.est_tokens, 247);
         assert_eq!(alpha.skill_slug.as_deref(), Some("alpha-skill"));
-        assert_eq!(alpha.raw_links, vec!["Beta", "Gamma"]);
-        assert_eq!(alpha.raw_asset_names, vec!["diagram.png"]);
+        assert_eq!(texts(alpha, &alpha.raw_links), vec!["Beta", "Gamma"]);
+        assert_eq!(texts(alpha, &alpha.raw_asset_names), vec!["diagram.png"]);
         assert!(alpha.content.is_none());
 
         // Single-bit corruption is caught cleanly by FNV-1a checksum.
@@ -313,5 +370,31 @@ mod tests {
         encoded[last_idx] ^= 0x01;
         assert!(decode_entries(&encoded).is_none());
         assert!(decode_entries(&encoded[..10]).is_none());
+    }
+
+    #[test]
+    fn swidx_version_1_is_rejected_so_links_are_reextracted() {
+        assert_eq!(SWIDX_VERSION, 2);
+        let mut entries = HashMap::new();
+        entries.insert(
+            "A.md".to_string(),
+            pooled_entry(1, 2, 1, None, &["B"], &[], None),
+        );
+        let mut encoded = encode_entries(&entries);
+        encoded[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_entries(&encoded).is_none());
+    }
+
+    #[test]
+    fn swidx_over_decoded_string_budget_returns_none() {
+        assert_eq!(MAX_DECODED_LINK_BYTES, 256 * 1024 * 1024);
+        let mut entries = HashMap::new();
+        entries.insert(
+            "A.md".to_string(),
+            pooled_entry(1, 2, 1, None, &["0123456789"], &[], None),
+        );
+        let encoded = encode_entries(&entries);
+        assert!(decode_entries_limited(&encoded, 8).is_none());
+        assert!(decode_entries(&encoded).is_some());
     }
 }

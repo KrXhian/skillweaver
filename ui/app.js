@@ -115,6 +115,7 @@ const state = {
     theme: "dark",
     sidebar_width: 240,
     sidebar_collapsed: false,
+    outline_width: 236,
     terminal_height: 240,
     ai_panel_width: 340,
     zoom_percent: ZOOM_DEFAULT_PERCENT,
@@ -145,10 +146,50 @@ const state = {
   backlinksRequestSeq: 0,
 };
 
+const IMAGE_CACHE_MAX_ENTRIES = 24;
+const IMAGE_CACHE_MAX_CHARS = 32 * 1024 * 1024;
 const imageCache = new Map();
+let imageCacheChars = 0;
 
 function imageCacheKey(src) {
   return `${state.currentFile || ""}::${src}`;
+}
+
+function imageCacheRemember(key, dataUrl) {
+  if (!key || typeof dataUrl !== "string") return;
+  if (imageCache.has(key)) {
+    imageCacheChars -= imageCache.get(key).length;
+    imageCache.delete(key);
+  }
+  imageCache.set(key, dataUrl);
+  imageCacheChars += dataUrl.length;
+  while (
+    imageCache.size > 1 &&
+    (imageCache.size > IMAGE_CACHE_MAX_ENTRIES || imageCacheChars > IMAGE_CACHE_MAX_CHARS)
+  ) {
+    const oldest = imageCache.keys().next().value;
+    imageCacheChars -= imageCache.get(oldest).length;
+    imageCache.delete(oldest);
+  }
+}
+
+function imageCacheRead(key) {
+  if (!imageCache.has(key)) return undefined;
+  const value = imageCache.get(key);
+  imageCache.delete(key);
+  imageCache.set(key, value);
+  return value;
+}
+
+function imageCacheForget(key) {
+  if (!imageCache.has(key)) return;
+  imageCacheChars -= imageCache.get(key).length;
+  imageCache.delete(key);
+}
+
+function imageCacheClear() {
+  imageCache.clear();
+  imageCacheChars = 0;
 }
 
 let assetOpQueue = Promise.resolve();
@@ -191,14 +232,14 @@ async function openAssetPreview(relPath) {
   if (!relPath || !el.assetPreviewModal) return;
   try {
     const cacheKey = `::${relPath}`;
-    let dataUrl = imageCache.get(cacheKey);
+    let dataUrl = imageCacheRead(cacheKey);
     if (!dataUrl) {
       await assetOpQueue;
       dataUrl = await invoke("read_image_data_url", {
         currentRel: null,
         src: relPath,
       });
-      imageCache.set(cacheKey, dataUrl);
+      imageCacheRemember(cacheKey, dataUrl);
     }
     activePreviewRelPath = relPath;
     el.assetPreviewTitle.textContent = relPath;
@@ -384,7 +425,7 @@ const sidebar = new SidebarController(
     onCopyPath: (node) => copyEntryPath(node),
     onPasteEntry: (node) => pasteEntryInto(node),
     onClipboardNotice: (mode, node) =>
-      showToast(mode === "cut" ? `Cut ${node.rel_path}` : `Copied ${node.rel_path}`),
+      showToast(mode === "cut" ? `Cut ${node.rel_path}` : `Copied ${node.rel_path}. Right-click empty space to paste.`),
     onResizeEnd: (width) => {
       state.prefs.sidebar_width = width;
       persistPrefs();
@@ -475,7 +516,7 @@ const editor = new BlockEditor(
           currentRel: state.currentFile,
           dataUrl,
         });
-        imageCache.set(imageCacheKey(res.src), res.data_url);
+        imageCacheRemember(imageCacheKey(res.src), res.data_url);
         if (Array.isArray(res.tree) && state.vault) {
           state.vault.tree = res.tree;
           sidebar.setTree(res.tree, state.currentFile);
@@ -497,15 +538,14 @@ const editor = new BlockEditor(
         return src;
       }
       const key = imageCacheKey(src);
-      if (imageCache.has(key)) {
-        return imageCache.get(key);
-      }
+      const cached = imageCacheRead(key);
+      if (cached) return cached;
       await assetOpQueue;
       const dataUrl = await invoke("read_image_data_url", {
         currentRel: state.currentFile,
         src,
       });
-      imageCache.set(key, dataUrl);
+      imageCacheRemember(key, dataUrl);
       return dataUrl;
     },
     getCachedImageUrl: (src) => {
@@ -518,7 +558,7 @@ const editor = new BlockEditor(
       ) {
         return src;
       }
-      return imageCache.get(imageCacheKey(src)) || "";
+      return imageCacheRead(imageCacheKey(src)) || "";
     },
     onImagesRemoved: (srcs) => {
       const noteRel = state.currentFile;
@@ -577,6 +617,7 @@ const docOutline = new DocOutline(
   {
     toggleBtn: document.getElementById("btn-toggle-outline"),
     panelEl: document.getElementById("doc-outline-panel"),
+    resizerEl: document.getElementById("outline-resizer"),
     scrollEl: el.editorScroll,
     blocksContainerEl: el.blocksContainer,
   },
@@ -585,8 +626,18 @@ const docOutline = new DocOutline(
     getCollapsedIds: () => editor.collapsedIds,
     onJumpToBlock: (idx) => editor.scrollToBlockIndex(idx),
     onToggleHeadingCollapse: (blockId) => editor.toggleHeadingCollapse(blockId),
+    onResizeEnd: (width) => {
+      state.prefs.outline_width = width;
+      persistPrefs();
+    },
   }
 );
+
+el.welcomeView?.addEventListener("contextmenu", (e) => {
+  if (!state.vault || el.welcomeView.hidden) return;
+  e.preventDefault();
+  sidebar.openRootContextMenu(e.clientX, e.clientY);
+});
 
 const aiPanel = new AiPanel(
   {
@@ -1784,9 +1835,6 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
 
   if (openInitial && snapshot.root_path) {
     terminal.syncCwd(snapshot.root_path);
-    if (!isGraphOpen()) {
-      graphView.schedulePrewarm(350);
-    }
   }
 
   if (aiPanel.isOpen() || aiPanel.prefsLoaded) {
@@ -1829,7 +1877,7 @@ async function handleOpenFolder() {
     const snapshot = await invoke("pick_folder");
     if (snapshot) {
       clearConflictBanner();
-      imageCache.clear();
+      imageCacheClear();
       state.currentFile = null;
       state.currentFolderView = null;
       sidebar.setActiveFolder(null);
@@ -2007,7 +2055,7 @@ async function promptRenameEntry(node) {
     if (isAsset) {
       for (const k of Array.from(imageCache.keys())) {
         if (k.endsWith(`/${node.name}`) || k.endsWith(`::${node.rel_path}`)) {
-          imageCache.delete(k);
+          imageCacheForget(k);
         }
       }
       if (activePreviewRelPath === node.rel_path) {
@@ -2246,14 +2294,14 @@ async function promptDeleteEntry(node) {
     if (isAsset) {
       for (const k of Array.from(imageCache.keys())) {
         if (k.endsWith(`/${node.name}`) || k.endsWith(`::${node.rel_path}`)) {
-          imageCache.delete(k);
+          imageCacheForget(k);
         }
       }
       if (activePreviewRelPath === node.rel_path) {
         closeAssetPreview();
       }
     } else if (node.is_dir && node.name.toLowerCase() === "assets") {
-      imageCache.clear();
+      imageCacheClear();
       closeAssetPreview();
     }
     const deletingCurrent =
@@ -2848,6 +2896,7 @@ async function init() {
     applyTheme(state.prefs.theme);
     sidebar.setWidth(state.prefs.sidebar_width);
     sidebar.setCollapsed(state.prefs.sidebar_collapsed);
+    docOutline.setWidth(state.prefs.outline_width);
     terminal.setHeight(state.prefs.terminal_height);
     setRightDrawerWidth(state.prefs.ai_panel_width);
     await applyVaultSnapshot(startup.vault, true, startup.initial_note || null);

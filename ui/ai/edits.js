@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { displayNameForLink, escapeHtml } from "../inline.js";
+import { streamRecovery } from "./recovery.js";
 
 export const EDIT_FENCE_REGEX_SOURCE = "```skillweaver-edits[^\\n]*\\r?\\n([\\s\\S]*?)```";
 export const SKILL_FENCE_REGEX_SOURCE = "```skillweaver-skill[^\\n]*\\r?\\n([\\s\\S]*?)```";
@@ -55,10 +56,8 @@ export function stripEditFences(text) {
 
 export const stripProposalFences = stripEditFences;
 
-export function isTruncatedFinishReason(reason) {
-  if (!reason) return false;
-  const lower = String(reason).trim().toLowerCase();
-  return lower === "length" || lower === "max_tokens";
+export function isTruncatedFinishReason(reason, hasVisibleText = false) {
+  return streamRecovery(reason, hasVisibleText === true).showBanner;
 }
 
 export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
@@ -777,6 +776,28 @@ function renderSkillProposalCard(proposal, msg, sIdx) {
     `;
 }
 
+function recoveryBannerHtml(msg) {
+  const visible = stripEditFences(msg.content || "").trim().length > 0;
+  const recovery = streamRecovery(msg.finishReason, visible);
+  if (!isTruncatedFinishReason(msg.finishReason, visible) || !recovery.showBanner) return "";
+  const id = escapeHtml(msg.id || "");
+  const buttons = [];
+  if (recovery.canContinue) {
+    buttons.push(
+      `<button class="ai-mini-btn" data-stream-continue="${id}" type="button">Continue</button>`
+    );
+  }
+  if (recovery.canRetry) {
+    buttons.push(
+      `<button class="ai-mini-btn" data-stream-retry="${id}" type="button">Retry</button>`
+    );
+  }
+  const actions = buttons.length
+    ? `<span class="ai-recovery-actions">${buttons.join("")}</span>`
+    : "";
+  return `<div class="ai-recovery-banner"><span>${escapeHtml(recovery.message)}</span>${actions}</div>`;
+}
+
 export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
   const text = msg.content || "";
   const parts = [];
@@ -842,10 +863,9 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
     parts.push(
       `<div class="ai-truncation-warn">Reached the maximum Vault Tools round limit.</div>`
     );
-  } else if (!isStreamingThisMsg && isTruncatedFinishReason(msg.finishReason)) {
-    parts.push(
-      `<div class="ai-truncation-warn">Response stopped early (max output limit reached). Text or proposed edits may be incomplete.</div>`
-    );
+  } else if (!isStreamingThisMsg) {
+    const banner = recoveryBannerHtml(msg);
+    if (banner) parts.push(banner);
   }
 
   return parts.join("") || `<span class="ai-thinking">Thinking…</span>`;

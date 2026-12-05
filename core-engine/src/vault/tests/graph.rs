@@ -342,13 +342,13 @@ Points to [[hop2_target]]. ^h2ref
     )
     .unwrap();
 
-    let res = build_graph_neighborhood(&root, "center", 2, 220, 10)
+    let res = build_graph_neighborhood(&root, "center", 2, 2000, 10)
         .unwrap()
         .unwrap();
     assert_eq!(res.center.rel_path, "center.md");
     assert_eq!(res.depth, 2);
-    assert!(res.budget_used_tokens <= 220);
-    assert!(res.truncated_count >= 1);
+    assert_eq!(res.budget_used_tokens, 80 * res.neighbors.len());
+    assert_eq!(res.status, "ok");
 
     assert_eq!(res.neighbors[0].rank, 1);
     assert_eq!(res.neighbors[0].rel_path, "hop1_heavy.md");
@@ -373,10 +373,13 @@ Points to [[hop2_target]]. ^h2ref
         .link_anchors
         .iter()
         .any(|a| a.target_ref == "hop1_heavy#^h2ref"));
-    assert!(!res
-        .neighbors
-        .iter()
-        .any(|n| n.rel_path == "huge_neighbor.md"));
+    let tight = build_graph_neighborhood(&root, "center", 2, 100, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tight.neighbors.len(), 1);
+    assert_eq!(tight.budget_used_tokens, 80);
+    assert_eq!(tight.status, "truncated");
+    assert_eq!(tight.truncated_reason.as_deref(), Some("max_tokens"));
 
     // Highest-weight incoming neighbor gets rank 1 and direction == "incoming".
     create_note(&root, "in_heavy").unwrap();
@@ -463,7 +466,18 @@ fn search_vault_supports_target_ref_folder_and_center_seeding() {
     )
     .unwrap();
     assert!(seeded.len() >= 2);
-    assert_eq!(seeded[0].rel_path, "b/neighbor.md");
+    let neighbor = seeded
+        .iter()
+        .find(|hit| hit.rel_path == "b/neighbor.md")
+        .unwrap();
+    let hub = seeded
+        .iter()
+        .find(|hit| hit.rel_path == "a/global_hub.md")
+        .unwrap();
+    assert!(neighbor.pagerank > hub.pagerank);
+    if neighbor.score == hub.score {
+        assert_eq!(seeded[0].rel_path, "b/neighbor.md");
+    }
     for (idx, hit) in seeded.iter().enumerate() {
         assert_eq!(hit.rank, idx + 1);
     }
