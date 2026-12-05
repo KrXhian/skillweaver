@@ -70,6 +70,15 @@ pub(super) enum RoundHttpError {
     Transport(String),
 }
 
+/// Maps provider stop tokens onto the small set the UI and recovery logic understand.
+pub(crate) fn normalize_finish_reason(reason: Option<String>) -> Option<String> {
+    reason.map(|raw| match raw.as_str() {
+        "length" | "max_tokens" | "MAX_TOKENS" => "length".to_string(),
+        "STOP" => "stop".to_string(),
+        _ => raw,
+    })
+}
+
 fn anthropic_max_tokens(model: &str) -> u32 {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("claude-3-")
@@ -123,7 +132,7 @@ fn sanitize_schema_for_gemini(schema: &Value) -> Value {
     }
 }
 
-/// Builds Google Gemini `tools: [{ functionDeclarations }]` payload for the 7 read-only vault tools.
+/// Builds Google Gemini `tools: [{ functionDeclarations }]` payload for the 8 read-only vault tools.
 pub fn build_gemini_tools() -> Value {
     let declarations: Vec<Value> = read_only_tool_definitions()
         .into_iter()
@@ -144,7 +153,7 @@ pub fn build_gemini_tools() -> Value {
     json!([{ "functionDeclarations": declarations }])
 }
 
-/// Builds OpenAI / OpenRouter / Ollama / Custom `tools` array for the 7 read-only vault tools.
+/// Builds OpenAI / OpenRouter / Ollama / Custom `tools` array for the 8 read-only vault tools.
 pub fn build_openai_tools() -> Value {
     let tools: Vec<Value> = read_only_tool_definitions()
         .into_iter()
@@ -168,7 +177,7 @@ pub fn build_openai_tools() -> Value {
     Value::Array(tools)
 }
 
-/// Builds Anthropic Claude `tools` array for the 7 read-only vault tools.
+/// Builds Anthropic Claude `tools` array for the 8 read-only vault tools.
 pub fn build_anthropic_tools() -> Value {
     let tools: Vec<Value> = read_only_tool_definitions()
         .into_iter()
@@ -737,7 +746,10 @@ pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
         }
 
         if !tools_enabled || turn.tool_calls.is_empty() {
-            on_event(AiStreamEvent::done(request_id, turn.finish_reason));
+            on_event(AiStreamEvent::done(
+                request_id,
+                normalize_finish_reason(turn.finish_reason),
+            ));
             return;
         }
 

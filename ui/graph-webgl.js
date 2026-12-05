@@ -128,10 +128,10 @@ export class GraphWebGLRenderer {
 
     if (!canvasEl) return;
     const gl = canvasEl.getContext("webgl2", {
-      antialias: true,
+      antialias: false,
       alpha: true,
       premultipliedAlpha: true,
-      powerPreference: "high-performance",
+      powerPreference: "default",
     });
     if (!gl) return;
 
@@ -255,5 +255,27 @@ export class GraphWebGLRenderer {
     if (!this.supported || !this.gl) return;
     this.gl.clearColor(0, 0, 0, 0);
     this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+  }
+
+  dispose() {
+    const gl = this.gl;
+    if (!gl) {
+      this.supported = false;
+      return;
+    }
+    if (this.edgeVbo) gl.deleteBuffer(this.edgeVbo);
+    if (this.nodeVbo) gl.deleteBuffer(this.nodeVbo);
+    if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
+    if (this.edgeVao) gl.deleteVertexArray(this.edgeVao);
+    if (this.nodeVao) gl.deleteVertexArray(this.nodeVao);
+    if (this.edgeProgram) gl.deleteProgram(this.edgeProgram);
+    if (this.nodeProgram) gl.deleteProgram(this.nodeProgram);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.gl = null;
+    this.supported = false;
+    this.edgeCount = 0;
+    this.nodeCount = 0;
+    this._edgeCapFloats = 0;
+    this._nodeCapFloats = 0;
   }
 }

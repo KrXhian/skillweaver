@@ -326,13 +326,26 @@ fn tool_graph_neighborhood(vault_root: &Path, args: &Value) -> Value {
         .get("max_tokens")
         .and_then(Value::as_u64)
         .map(|t| t.clamp(100, 32_000) as usize)
-        .unwrap_or(2000);
+        .unwrap_or(12_000);
     let max_nodes = args
         .get("max_nodes")
         .and_then(Value::as_u64)
         .map(|n| n.clamp(1, 100) as usize)
         .unwrap_or(24);
-    match vault::build_graph_neighborhood(vault_root, &safe_center, depth, max_tokens, max_nodes) {
+    let direction = args
+        .get("direction_filter")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
+    let cursor = args.get("cursor").and_then(Value::as_str);
+    match vault::build_graph_neighborhood_page(
+        vault_root,
+        &safe_center,
+        depth,
+        max_tokens,
+        max_nodes,
+        direction,
+        cursor,
+    ) {
         Ok(Some(res)) => {
             if let Err(e) = verify_mcp_canonical_path(vault_root, &res.center.rel_path, true) {
                 return tool_err_text(&e);
@@ -340,6 +353,48 @@ fn tool_graph_neighborhood(vault_root: &Path, args: &Value) -> Value {
             tool_ok_json(&json!(res))
         }
         Ok(None) => tool_err_text(&format!("Note not found in graph: {center}")),
+        Err(e) => tool_err_text(&e),
+    }
+}
+
+fn tool_find_graph_paths(vault_root: &Path, args: &Value) -> Value {
+    let Some(source) = args.get("source").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: source");
+    };
+    let Some(target) = args.get("target").and_then(Value::as_str) else {
+        return tool_err_text("Missing required string argument: target");
+    };
+    let safe_source = match validate_mcp_note_ref_arg(vault_root, source) {
+        Ok(value) => value,
+        Err(e) => return tool_err_text(&e),
+    };
+    let safe_target = match validate_mcp_note_ref_arg(vault_root, target) {
+        Ok(value) => value,
+        Err(e) => return tool_err_text(&e),
+    };
+    let max_hops = args
+        .get("max_hops")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 6) as u8)
+        .unwrap_or(4);
+    let max_paths = args
+        .get("max_paths")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 10) as usize)
+        .unwrap_or(5);
+    let directed = args
+        .get("directed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match vault::find_graph_paths(
+        vault_root,
+        &safe_source,
+        &safe_target,
+        max_hops,
+        max_paths,
+        directed,
+    ) {
+        Ok(result) => tool_ok_json(&serde_json::json!(result)),
         Err(e) => tool_err_text(&e),
     }
 }
@@ -497,7 +552,7 @@ fn escape_tool_result_delimiters(text: &str) -> String {
     out
 }
 
-/// Executes one of the 7 read-only vault/graph tools in-process for the AI assistant,
+/// Executes one of the 8 read-only vault/graph tools in-process for the AI assistant,
 /// capping output size and wrapping it in `<tool_result>` delimiters.
 pub fn execute_read_only_tool(
     vault_root: &Path,
@@ -512,6 +567,7 @@ pub fn execute_read_only_tool(
             | "search_vault"
             | "resolve_block"
             | "graph_neighborhood"
+            | "find_graph_paths"
             | "get_vault_graph"
     );
     if !allowed {
@@ -568,6 +624,7 @@ pub(super) fn call_tool(vault_root: &Path, name: &str, args: &Value, options: Mc
         "search_vault" => tool_search_vault(vault_root, args),
         "resolve_block" => tool_resolve_block(vault_root, args),
         "graph_neighborhood" => tool_graph_neighborhood(vault_root, args),
+        "find_graph_paths" => tool_find_graph_paths(vault_root, args),
         "get_vault_graph" => tool_get_vault_graph(vault_root, args),
         "create_note" => tool_create_note(vault_root, args),
         "append_to_note" => tool_append_to_note(vault_root, args),

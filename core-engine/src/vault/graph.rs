@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::cache::{ensure_vault_state, vault_cache_map, CachedNoteEntry, DerivedVaultIndex};
+use super::cache::{
+    ensure_vault_state, vault_cache_map, vault_test_guard, CachedNoteEntry, DerivedVaultIndex,
+};
 use super::community::assign_top_communities;
 use super::links::resolve_in_lookup_maps_fast;
 use super::neighborhood::note_node_kind_and_label;
@@ -29,9 +31,37 @@ use std::sync::Arc;
 pub(super) const MAX_GRAPH_GHOST_NODES: usize = 4_000;
 
 pub(super) struct CachedFullGraph {
-    pub graph: VaultGraph,
+    pub nodes: Vec<GraphNode>,
+    pub communities: Vec<super::types::GraphCommunitySummary>,
     pub edge_triples: Vec<u32>,
     pub omitted_ghost_count: usize,
+}
+
+impl CachedFullGraph {
+    fn materialize_edges(&self) -> Vec<GraphEdge> {
+        let mut edges = Vec::with_capacity(self.edge_triples.len() / 3);
+        for triple in self.edge_triples.as_chunks::<3>().0 {
+            let src = triple[0] as usize;
+            let dst = triple[1] as usize;
+            if src >= self.nodes.len() || dst >= self.nodes.len() {
+                continue;
+            }
+            edges.push(GraphEdge {
+                source: self.nodes[src].id.clone(),
+                target: self.nodes[dst].id.clone(),
+                weight: triple[2] as usize,
+            });
+        }
+        edges
+    }
+
+    fn to_vault_graph(&self) -> VaultGraph {
+        VaultGraph {
+            nodes: self.nodes.clone(),
+            edges: self.materialize_edges(),
+            communities: self.communities.clone(),
+        }
+    }
 }
 
 pub(super) struct CollectedVaultEdges {
@@ -156,7 +186,12 @@ fn collect_edges_for_slice(
         targets.clear();
         local_ghosts.clear();
 
-        for base_target in &cached.raw_links {
+        let pool = cached
+            .pool
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for &link_id in cached.raw_links.iter() {
+            let base_target = pool.get(link_id);
             if let Some(dst_idx) = resolve_in_lookup_maps_fast(
                 all_pages,
                 by_link_target,
@@ -310,18 +345,34 @@ pub(super) fn collect_note_and_ghost_edges_by_maps(
                 .map(|(chunk_idx, cached_chunk)| {
                     let start = chunk_idx * chunk_size;
                     scope.spawn(move || {
-                        collect_edges_for_slice(
-                            pages,
-                            cached_chunk,
-                            start,
-                            by_link_target,
-                            by_title,
-                        )
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            collect_edges_for_slice(
+                                pages,
+                                cached_chunk,
+                                start,
+                                by_link_target,
+                                by_title,
+                            )
+                        }))
                     })
                 })
                 .collect();
 
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(Ok(slice)) => slice,
+                    _ => {
+                        eprintln!(
+                            "warning: vault graph worker chunk panicked; using an empty edge slice"
+                        );
+                        SliceCollectedEdges {
+                            note_edges: Vec::new(),
+                            ghost_links: Vec::new(),
+                        }
+                    }
+                })
+                .collect()
         })
     };
 
@@ -330,10 +381,11 @@ pub(super) fn collect_note_and_ghost_edges_by_maps(
 
 /// Scans all `.md` files and wikilinks to produce nodes (notes, `@skills`, and top unresolved ghosts) and directed edges.
 pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
+    let _test_guard = vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let (full, _) = build_vault_graph_arc_with_gen(&canon_root)?;
-    Ok(full.graph.clone())
+    Ok(full.to_vault_graph())
 }
 
 /// Returns the vault graph only when `known_generation` differs from the current cached generation.
@@ -341,6 +393,7 @@ pub fn build_vault_graph_if_changed(
     root: &Path,
     known_generation: Option<u64>,
 ) -> Result<VersionedVaultGraph, String> {
+    let _test_guard = vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
 
@@ -368,9 +421,9 @@ pub fn build_vault_graph_if_changed(
     Ok(VersionedVaultGraph {
         generation: gen_now,
         unchanged: false,
-        nodes: Some(full.graph.nodes.clone()),
-        edges: Some(full.graph.edges.clone()),
-        communities: Some(full.graph.communities.clone()),
+        nodes: Some(full.nodes.clone()),
+        edges: Some(full.materialize_edges()),
+        communities: Some(full.communities.clone()),
     })
 }
 
@@ -379,6 +432,7 @@ pub fn build_compact_vault_graph_if_changed(
     root: &Path,
     known_generation: Option<u64>,
 ) -> Result<CompactVersionedVaultGraph, String> {
+    let _test_guard = vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
 
@@ -408,9 +462,9 @@ pub fn build_compact_vault_graph_if_changed(
     Ok(CompactVersionedVaultGraph {
         generation: gen_now,
         unchanged: false,
-        nodes: Some(full.graph.nodes.clone()),
+        nodes: Some(full.nodes.clone()),
         edge_triples: Some(full.edge_triples.clone()),
-        communities: Some(full.graph.communities.clone()),
+        communities: Some(full.communities.clone()),
         omitted_ghost_count: full.omitted_ghost_count,
     })
 }
@@ -484,7 +538,6 @@ fn materialize_full_graph(
         });
     }
 
-    let mut edges: Vec<GraphEdge> = Vec::with_capacity(total_edges);
     let mut pr_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(total_edges);
     let mut edge_triples: Vec<u32> = Vec::with_capacity(total_edges * 3);
 
@@ -496,11 +549,6 @@ fn materialize_full_graph(
         nodes[src_idx].degree += 1;
         nodes[dst_idx].in_degree += 1;
         nodes[dst_idx].degree += 1;
-        edges.push(GraphEdge {
-            source: nodes[src_idx].id.clone(),
-            target: nodes[dst_idx].id.clone(),
-            weight,
-        });
         pr_edges.push((src_idx, dst_idx, weight));
         edge_triples.push(src_idx as u32);
         edge_triples.push(dst_idx as u32);
@@ -517,11 +565,6 @@ fn materialize_full_graph(
         nodes[src_idx].degree += 1;
         nodes[dst_idx].in_degree += 1;
         nodes[dst_idx].degree += 1;
-        edges.push(GraphEdge {
-            source: nodes[src_idx].id.clone(),
-            target: nodes[dst_idx].id.clone(),
-            weight,
-        });
         pr_edges.push((src_idx, dst_idx, weight));
         edge_triples.push(src_idx as u32);
         edge_triples.push(dst_idx as u32);
@@ -536,14 +579,20 @@ fn materialize_full_graph(
     let communities = assign_top_communities(&mut nodes, &pr_edges);
 
     CachedFullGraph {
-        graph: VaultGraph {
-            nodes,
-            edges,
-            communities,
-        },
+        nodes,
+        communities,
         edge_triples,
         omitted_ghost_count: derived.omitted_ghost_count,
     }
+}
+
+pub(super) fn prewarm_full_graph(canon_root: &Path) -> Result<(), String> {
+    let _test_guard = vault_test_guard();
+    let (derived, cached_notes, _) = ensure_vault_state(canon_root, false)?;
+    let _ = derived
+        .full_graph
+        .get_or_init(|| Arc::new(materialize_full_graph(&derived, &cached_notes)));
+    Ok(())
 }
 
 fn build_vault_graph_arc_with_gen(

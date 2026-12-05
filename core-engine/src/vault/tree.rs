@@ -367,6 +367,7 @@ pub fn snapshot_vault_with_known(
     root: &Path,
     remembered_file: Option<&str>,
 ) -> Result<VaultScan, String> {
+    let _test_guard = super::cache::vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Failed to open folder {}: {e}", root.display()))?;
     let assets_dir = resolve_vault_assets_dir(&canon_root);

@@ -22,7 +22,7 @@ use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter};
 
 use super::http::{
-    apply_headers, build_http_client, extract_http_error_message, sanitize_error_text,
+    apply_headers, build_streaming_http_client, extract_http_error_message, sanitize_error_text,
 };
 use super::prefs::{load_ai_prefs, AiPrefs};
 use super::sse_tools::SseTurnAccumulator;
@@ -308,31 +308,180 @@ impl Drop for StreamCompletionGuard {
     }
 }
 
-fn drain_sse_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
-    pending.extend_from_slice(chunk);
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    while let Some(rel_pos) = pending[start..].iter().position(|&b| b == b'\n') {
-        let end = start + rel_pos;
-        let line_bytes = &pending[start..end];
-        let trimmed_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-        lines.push(String::from_utf8_lossy(trimmed_bytes).into_owned());
-        start = end + 1;
-    }
-    if start > 0 {
-        pending.drain(..start);
-    }
-    lines
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_SSE_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RAW_NON_SSE_BYTES: usize = 16 * 1024;
+
+/// Incomplete SSE line plus a scan cursor so each byte is examined once.
+struct SsePending {
+    buf: Vec<u8>,
+    line_start: usize,
+    scanned: usize,
 }
 
-fn flush_sse_remainder(pending: &mut Vec<u8>) -> Option<String> {
-    if pending.is_empty() {
-        return None;
+impl SsePending {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            line_start: 0,
+            scanned: 0,
+        }
     }
-    let raw = std::mem::take(pending);
-    let trimmed_bytes = raw.strip_suffix(b"\n").unwrap_or(&raw);
-    let trimmed_bytes = trimmed_bytes.strip_suffix(b"\r").unwrap_or(trimmed_bytes);
-    Some(String::from_utf8_lossy(trimmed_bytes).into_owned())
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<String>, String> {
+        self.buf.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        loop {
+            if self.scanned >= self.buf.len() {
+                break;
+            }
+            if let Some(rel) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+                let end = self.scanned + rel;
+                let line_bytes = &self.buf[self.line_start..end];
+                let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                lines.push(String::from_utf8_lossy(trimmed).into_owned());
+                self.line_start = end + 1;
+                self.scanned = self.line_start;
+            } else {
+                self.scanned = self.buf.len();
+                break;
+            }
+        }
+        let incomplete = self.buf.len().saturating_sub(self.line_start);
+        if incomplete > MAX_SSE_PENDING_BYTES {
+            return Err("SSE protocol error: stream exceeded 2 MiB without a newline".to_string());
+        }
+        if self.line_start > 0 {
+            self.buf.drain(..self.line_start);
+            self.scanned = self.scanned.saturating_sub(self.line_start);
+            self.line_start = 0;
+        }
+        Ok(lines)
+    }
+
+    fn flush_remainder(&mut self) -> Option<String> {
+        if self.line_start >= self.buf.len() {
+            self.buf.clear();
+            self.line_start = 0;
+            self.scanned = 0;
+            return None;
+        }
+        let raw = self.buf.split_off(self.line_start);
+        self.buf.clear();
+        self.line_start = 0;
+        self.scanned = 0;
+        if raw.is_empty() {
+            return None;
+        }
+        let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        Some(String::from_utf8_lossy(trimmed).into_owned())
+    }
+}
+
+fn push_raw_non_sse(raw_non_sse: &mut String, line: &str) {
+    if raw_non_sse.len() >= MAX_RAW_NON_SSE_BYTES {
+        return;
+    }
+    let sep = usize::from(!raw_non_sse.is_empty());
+    let room = MAX_RAW_NON_SSE_BYTES.saturating_sub(raw_non_sse.len());
+    if sep >= room {
+        return;
+    }
+    if sep == 1 {
+        raw_non_sse.push('\n');
+    }
+    let budget = room - sep;
+    if line.len() <= budget {
+        raw_non_sse.push_str(line);
+        return;
+    }
+    let mut end = budget;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw_non_sse.push_str(&line[..end]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StreamCloseClass {
+    Cancelled,
+    Transport(String),
+    Completed {
+        finish_reason: Option<String>,
+        drop_tool_calls: bool,
+    },
+}
+
+struct StreamCloseFacts<'a> {
+    cancelled: bool,
+    transport_error: Option<&'a str>,
+    saw_visible_text: bool,
+    provider_reason: Option<&'a str>,
+    complete_tool_calls: usize,
+    truncated_tool_json: bool,
+}
+
+fn is_explicit_provider_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "stop"
+            | "end_turn"
+            | "STOP"
+            | "tool_calls"
+            | "tool_use"
+            | "length"
+            | "max_tokens"
+            | "MAX_TOKENS"
+            | "content_filter"
+            | "SAFETY"
+    )
+}
+
+fn classify_stream_close(facts: &StreamCloseFacts<'_>) -> StreamCloseClass {
+    if facts.cancelled {
+        return StreamCloseClass::Cancelled;
+    }
+    let explicit = facts
+        .provider_reason
+        .is_some_and(is_explicit_provider_reason);
+    if explicit {
+        return StreamCloseClass::Completed {
+            finish_reason: facts.provider_reason.map(str::to_string),
+            drop_tool_calls: false,
+        };
+    }
+    if facts.truncated_tool_json {
+        return StreamCloseClass::Completed {
+            finish_reason: Some("stream_interrupted".to_string()),
+            drop_tool_calls: true,
+        };
+    }
+    if let Some(msg) = facts.transport_error {
+        if !facts.saw_visible_text && facts.complete_tool_calls == 0 {
+            return StreamCloseClass::Transport(msg.to_string());
+        }
+        if facts.saw_visible_text && facts.complete_tool_calls == 0 {
+            return StreamCloseClass::Completed {
+                finish_reason: Some("stream_interrupted".to_string()),
+                drop_tool_calls: false,
+            };
+        }
+        return StreamCloseClass::Completed {
+            finish_reason: facts.provider_reason.map(str::to_string),
+            drop_tool_calls: false,
+        };
+    }
+    if facts.complete_tool_calls > 0 {
+        return StreamCloseClass::Completed {
+            finish_reason: None,
+            drop_tool_calls: false,
+        };
+    }
+    StreamCloseClass::Completed {
+        finish_reason: Some("stream_interrupted".to_string()),
+        drop_tool_calls: false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,11 +511,8 @@ fn process_sse_line(
             *last_delta_ended_with_nl = delta.ends_with('\n');
             let _ = app.emit("ai-stream", AiStreamEvent::delta(request_id, delta));
         }
-    } else if !line.trim().is_empty() && raw_non_sse.len() < 16384 {
-        if !raw_non_sse.is_empty() {
-            raw_non_sse.push('\n');
-        }
-        raw_non_sse.push_str(line);
+    } else if !line.trim().is_empty() {
+        push_raw_non_sse(raw_non_sse, line);
     }
 }
 
@@ -393,7 +539,7 @@ async fn execute_http_sse_round(
 
     let status = resp.status().as_u16();
     if status >= 400 {
-        let err_body = resp.text().await.unwrap_or_default();
+        let err_body = read_body_prefix(&mut resp, MAX_HTTP_ERROR_BODY_BYTES).await;
         let display_message = sanitize_error_text(&extract_http_error_message(&err_body), &api_key);
         return Err(RoundHttpError::HttpStatus {
             status,
@@ -403,7 +549,7 @@ async fn execute_http_sse_round(
     }
 
     let mut acc = SseTurnAccumulator::new(&provider, round);
-    let mut pending = Vec::new();
+    let mut pending = SsePending::new();
     let mut saw_sse_data = false;
     let mut emitted_round_delta = false;
     let mut need_round_separator = round > 0
@@ -411,41 +557,54 @@ async fn execute_http_sse_round(
         && !last_delta_ended_with_nl.load(Ordering::Relaxed);
     let mut last_nl = last_delta_ended_with_nl.load(Ordering::Relaxed);
     let mut raw_non_sse = String::new();
+    let mut transport_error: Option<String> = None;
 
     loop {
         if cancelled.load(Ordering::SeqCst) {
             break;
         }
         match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                for line in drain_sse_lines(&mut pending, chunk.as_ref()) {
-                    process_sse_line(
-                        &line,
-                        &request_id,
-                        &app,
-                        &mut acc,
-                        &mut saw_sse_data,
-                        &mut emitted_round_delta,
-                        &mut need_round_separator,
-                        &mut last_nl,
-                        &mut raw_non_sse,
-                    );
+            Ok(Some(chunk)) => match pending.push_chunk(chunk.as_ref()) {
+                Ok(lines) => {
+                    for line in lines {
+                        process_sse_line(
+                            &line,
+                            &request_id,
+                            &app,
+                            &mut acc,
+                            &mut saw_sse_data,
+                            &mut emitted_round_delta,
+                            &mut need_round_separator,
+                            &mut last_nl,
+                            &mut raw_non_sse,
+                        );
+                    }
                 }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                if !cancelled.load(Ordering::SeqCst) && !emitted_round_delta {
+                Err(protocol) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Ok(acc.finish());
+                    }
                     return Err(RoundHttpError::Transport(sanitize_error_text(
-                        &err.to_string(),
-                        &api_key,
+                        &protocol, &api_key,
                     )));
                 }
+            },
+            Ok(None) => break,
+            Err(err) => {
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                transport_error = Some(sanitize_error_text(&err.to_string(), &api_key));
                 break;
             }
         }
     }
 
-    if let Some(line) = flush_sse_remainder(&mut pending) {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(acc.finish());
+    }
+
+    if let Some(line) = pending.flush_remainder() {
         process_sse_line(
             &line,
             &request_id,
@@ -478,7 +637,54 @@ async fn execute_http_sse_round(
         last_delta_ended_with_nl.store(last_nl, Ordering::Relaxed);
     }
 
-    Ok(acc.finish())
+    let truncated_tool_json = acc.has_truncated_tool_json();
+    let mut output = acc.finish();
+    let complete_tool_calls = output
+        .tool_calls
+        .iter()
+        .filter(|call| call.args_parse_error.is_none())
+        .count();
+    let class = classify_stream_close(&StreamCloseFacts {
+        cancelled: false,
+        transport_error: transport_error.as_deref(),
+        saw_visible_text: emitted_round_delta,
+        provider_reason: output.finish_reason.as_deref(),
+        complete_tool_calls,
+        truncated_tool_json,
+    });
+    match class {
+        StreamCloseClass::Cancelled => Ok(output),
+        StreamCloseClass::Transport(msg) => Err(RoundHttpError::Transport(msg)),
+        StreamCloseClass::Completed {
+            finish_reason,
+            drop_tool_calls,
+        } => {
+            output.finish_reason = finish_reason;
+            if drop_tool_calls {
+                output.tool_calls.clear();
+            }
+            Ok(output)
+        }
+    }
+}
+
+async fn read_body_prefix(resp: &mut reqwest::Response, cap: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < cap {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = cap - buf.len();
+                if chunk.len() <= room {
+                    buf.extend_from_slice(&chunk);
+                } else {
+                    buf.extend_from_slice(&chunk[..room]);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Starts a background streaming chat request using native Rust HTTP/TLS (`reqwest`),
@@ -498,7 +704,7 @@ pub fn start_chat_stream(
     let provider = prefs.provider.clone();
     let request_id = req.request_id.clone();
 
-    let client = build_http_client(Duration::from_secs(20), Duration::from_secs(180))?;
+    let client = build_streaming_http_client(Duration::from_secs(20), Duration::from_secs(120))?;
 
     let stream_id = ai_state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -571,13 +777,23 @@ pub fn start_chat_stream(
         completion_guard.finished = true;
     });
 
-    *guard = Some(ActiveStream {
-        id: stream_id,
-        handle,
-        cancelled,
-    });
+    install_active_stream(
+        &mut guard,
+        ActiveStream {
+            id: stream_id,
+            handle,
+            cancelled,
+        },
+    );
 
     Ok(())
+}
+
+fn install_active_stream(slot: &mut Option<ActiveStream>, stream: ActiveStream) {
+    if let Some(prev) = slot.replace(stream) {
+        prev.cancelled.store(true, Ordering::SeqCst);
+        prev.handle.abort();
+    }
 }
 
 /// Cancels any active streaming AI request.
@@ -832,17 +1048,17 @@ mod tests {
 
     #[test]
     fn sse_chunk_framing_handles_split_crlf_utf8_and_trailing_lines() {
-        let mut pending = Vec::new();
+        let mut pending = SsePending::new();
         let emoji_bytes = "\u{1F680}\u{65E5}\u{672C}\u{8A9E}".as_bytes();
         let mut part1 = b"data: {\"text\":\"hi ".to_vec();
-        part1.extend_from_slice(&emoji_bytes[..2]); // split multi-byte UTF-8 char across chunks
+        part1.extend_from_slice(&emoji_bytes[..2]);
 
-        let lines1 = drain_sse_lines(&mut pending, &part1);
+        let lines1 = pending.push_chunk(&part1).unwrap();
         assert!(lines1.is_empty());
 
         let mut part2 = emoji_bytes[2..].to_vec();
         part2.extend_from_slice(b"\"}\r\ndata: [DONE]\r\n{\"fallback\":true");
-        let lines2 = drain_sse_lines(&mut pending, &part2);
+        let lines2 = pending.push_chunk(&part2).unwrap();
         assert_eq!(
             lines2,
             vec![
@@ -851,8 +1067,187 @@ mod tests {
             ]
         );
 
-        let rem = flush_sse_remainder(&mut pending);
+        let rem = pending.flush_remainder();
         assert_eq!(rem.as_deref(), Some("{\"fallback\":true"));
-        assert!(flush_sse_remainder(&mut pending).is_none());
+        assert!(pending.flush_remainder().is_none());
+    }
+
+    #[test]
+    fn stream_close_table_matches_cutoff_rules() {
+        let interrupted = StreamCloseClass::Completed {
+            finish_reason: Some("stream_interrupted".to_string()),
+            drop_tool_calls: false,
+        };
+        let interrupted_drop = StreamCloseClass::Completed {
+            finish_reason: Some("stream_interrupted".to_string()),
+            drop_tool_calls: true,
+        };
+
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: true,
+                transport_error: Some("reset"),
+                saw_visible_text: true,
+                provider_reason: None,
+                complete_tool_calls: 0,
+                truncated_tool_json: true,
+            }),
+            StreamCloseClass::Cancelled
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: Some("reset"),
+                saw_visible_text: false,
+                provider_reason: None,
+                complete_tool_calls: 0,
+                truncated_tool_json: false,
+            }),
+            StreamCloseClass::Transport("reset".to_string())
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: Some("reset"),
+                saw_visible_text: true,
+                provider_reason: None,
+                complete_tool_calls: 0,
+                truncated_tool_json: false,
+            }),
+            interrupted
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: None,
+                saw_visible_text: true,
+                provider_reason: None,
+                complete_tool_calls: 0,
+                truncated_tool_json: false,
+            }),
+            interrupted
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: None,
+                saw_visible_text: false,
+                provider_reason: None,
+                complete_tool_calls: 0,
+                truncated_tool_json: false,
+            }),
+            interrupted
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: None,
+                saw_visible_text: false,
+                provider_reason: Some("stop"),
+                complete_tool_calls: 0,
+                truncated_tool_json: false,
+            }),
+            StreamCloseClass::Completed {
+                finish_reason: Some("stop".to_string()),
+                drop_tool_calls: false,
+            }
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: Some("reset"),
+                saw_visible_text: true,
+                provider_reason: None,
+                complete_tool_calls: 1,
+                truncated_tool_json: true,
+            }),
+            interrupted_drop
+        );
+        assert_eq!(
+            classify_stream_close(&StreamCloseFacts {
+                cancelled: false,
+                transport_error: None,
+                saw_visible_text: false,
+                provider_reason: None,
+                complete_tool_calls: 1,
+                truncated_tool_json: false,
+            }),
+            StreamCloseClass::Completed {
+                finish_reason: None,
+                drop_tool_calls: false,
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_sse_line_returns_protocol_error_without_growing_forever() {
+        let mut pending = SsePending::new();
+        let chunk = vec![b'a'; MAX_SSE_PENDING_BYTES + 1];
+        let err = pending.push_chunk(&chunk).unwrap_err();
+        assert!(err.contains("2 MiB"));
+        assert!(pending.buf.len() <= MAX_SSE_PENDING_BYTES + 1);
+    }
+
+    #[test]
+    fn raw_non_sse_cap_applies_to_a_single_long_line() {
+        let mut raw = String::new();
+        let long = "x".repeat(20_000);
+        push_raw_non_sse(&mut raw, &long);
+        assert_eq!(raw.len(), MAX_RAW_NON_SSE_BYTES);
+    }
+
+    #[test]
+    fn displaced_stream_is_cancelled_and_aborted() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let first_cancelled = Arc::new(AtomicBool::new(false));
+        let mut slot = None;
+        struct PendingFlag(Arc<AtomicBool>);
+        impl Drop for PendingFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl std::future::Future for PendingFlag {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                std::task::Poll::Pending
+            }
+        }
+        let handle = tauri::async_runtime::spawn(PendingFlag(Arc::clone(&dropped)));
+        install_active_stream(
+            &mut slot,
+            ActiveStream {
+                id: 1,
+                handle,
+                cancelled: Arc::clone(&first_cancelled),
+            },
+        );
+        let second_cancelled = Arc::new(AtomicBool::new(false));
+        let second = tauri::async_runtime::spawn(async { std::future::pending::<()>().await });
+        install_active_stream(
+            &mut slot,
+            ActiveStream {
+                id: 2,
+                handle: second,
+                cancelled: Arc::clone(&second_cancelled),
+            },
+        );
+        assert!(first_cancelled.load(Ordering::SeqCst));
+        assert!(!second_cancelled.load(Ordering::SeqCst));
+        assert!(slot.as_ref().is_some_and(|s| s.id == 2));
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+        if let Some(stream) = slot.take() {
+            stream.cancelled.store(true, Ordering::SeqCst);
+            stream.handle.abort();
+        }
     }
 }

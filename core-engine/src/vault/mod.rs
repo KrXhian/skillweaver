@@ -24,7 +24,9 @@ mod links;
 mod neighborhood;
 mod notes;
 mod paths;
+mod paths_graph;
 mod search;
+mod search_index;
 mod tree;
 mod types;
 
@@ -32,7 +34,7 @@ pub const DEFAULT_ASSETS_DIR: &str = "_assets";
 pub(super) const LEGACY_ASSETS_DIR: &str = "assets";
 pub(super) const VAULT_CONFIG_REL: &str = ".skillweaver/config.yml";
 pub(super) const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
-pub(super) const MAX_CACHED_TEXT_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const MAX_CACHED_TEXT_BYTES: usize = 0;
 
 pub use assets::{
     classify_asset_rel_path, invalidate_asset_index, purge_asset_trash, read_image_data_url,
@@ -48,7 +50,7 @@ pub use graph::{
     cap_vault_graph,
 };
 pub use links::{find_backlinks, resolve_link};
-pub use neighborhood::build_graph_neighborhood;
+pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
 pub use notes::{
     content_hash, create_folder, create_note, delete_entry, read_note, read_note_mtime_ms,
     rename_entry, rename_entry_tracked, write_note,
@@ -58,6 +60,7 @@ pub use paths::{
     canonical_rel_path, display_path_string, normalize_folder_filter, normalize_rel_path,
     read_git_branch, resolve_vault_path,
 };
+pub use paths_graph::find_graph_paths;
 pub use search::{
     get_note_outline, list_notes_paginated, resolve_block_reference, search_vault,
     search_vault_with_options,

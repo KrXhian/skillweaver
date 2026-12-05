@@ -118,6 +118,20 @@ fn legacy_details_summary_maps_to_heading() {
 }
 
 #[test]
+fn extract_links_strips_titles_and_resolves_reference_links() {
+    let md = "\
+[Guide](./note.md \"Title\")
+[Alias][id]
+[id]: folder/note.md \"optional title\"
+";
+    let targets = extract_link_targets(md);
+    assert_eq!(
+        targets,
+        vec!["note.md".to_string(), "folder/note.md".to_string()]
+    );
+}
+
+#[test]
 fn extract_links_skips_code_blocks_and_inline_code() {
     let md = "\
 See [[hero]] and [[folder/plan|My Plan]] and [Guide](docs/guide.md).

@@ -333,7 +333,15 @@ export class GraphView {
     this.communities = [];
     this.nodes = [];
     this.nodesByPriority = [];
-    this.displayEdges = [];
+    this.edgeCount = 0;
+    this.edgeSrc = new Int32Array(0);
+    this.edgeDst = new Int32Array(0);
+    this.edgeFwdW = new Uint16Array(0);
+    this.edgeBwdW = new Uint16Array(0);
+    this.edgeSpringK = new Float32Array(0);
+    this.edgeTargetLen = new Float32Array(0);
+    this.edgeBias = new Float32Array(0);
+    this.edgeFlags = new Uint8Array(0);
     this.nodeMap = new Map();
     this.rawToActiveIdx = new Int32Array(0);
     this.outOffsets = new Int32Array(0);
@@ -347,7 +355,9 @@ export class GraphView {
     this.communityAnchors = new Map();
     this.relevanceMap = null;
 
-    this.glRenderer = this.glCanvasEl ? new GraphWebGLRenderer(this.glCanvasEl) : null;
+    this.glRenderer = null;
+    this._settledPositions = null;
+    this._gpuReleaseTimer = null;
     this._glEdgeBuf = new Float32Array(0);
     this._glNodeBuf = new Float32Array(0);
     this._glEdgesDirty = true;
@@ -578,7 +588,7 @@ export class GraphView {
       this.glRenderer?.clear();
       this.nodes = [];
       this.nodesByPriority = [];
-      this.displayEdges = [];
+      this.clearDisplayEdges();
       this.nodeMap.clear();
       this.rawToActiveIdx = new Int32Array(0);
       this.outOffsets = new Int32Array(0);
@@ -916,13 +926,58 @@ export class GraphView {
     this.loadAndRender(false, { background: true });
   }
 
+  ensureGlRenderer() {
+    if (this.glRenderer?.supported) return this.glRenderer;
+    if (!this.glCanvasEl || !this.isOpen) return null;
+    this.glRenderer = new GraphWebGLRenderer(this.glCanvasEl);
+    return this.glRenderer.supported ? this.glRenderer : null;
+  }
+
+  scheduleClosedGraphRelease() {
+    if (this._gpuReleaseTimer) clearTimeout(this._gpuReleaseTimer);
+    this._gpuReleaseTimer = setTimeout(() => {
+      this._gpuReleaseTimer = null;
+      if (!this.isOpen) this.releaseClosedGraphMemory();
+    }, 15000);
+  }
+
+  releaseClosedGraphMemory() {
+    if (this.isOpen) return;
+    const positions = new Map();
+    for (const node of this.nodes) {
+      if (node?.id) positions.set(node.id, [node.x, node.y]);
+    }
+    this._settledPositions = positions.size ? positions : this._settledPositions;
+    this.glRenderer?.dispose();
+    this.glRenderer = null;
+    this.rawNodes = [];
+    this.rawEdges = [];
+    this.rawEdgeTriples = new Int32Array(0);
+    this.rawIdxById = new Map();
+    this.rawIdxByNormId = new Map();
+    this.clearDisplayEdges();
+    this.nodes = [];
+    this.nodesByPriority = [];
+    this.nodeMap = new Map();
+    this.outOffsets = new Int32Array(0);
+    this.outTargets = new Int32Array(0);
+    this.outWeights = new Int32Array(0);
+    this.inOffsets = new Int32Array(0);
+    this.inTargets = new Int32Array(0);
+    this.inWeights = new Int32Array(0);
+    this._glEdgeBuf = new Float32Array(0);
+    this._glNodeBuf = new Float32Array(0);
+    this.hasBuiltGraph = false;
+    this.loadedGeneration = null;
+  }
+
   setVisible(open) {
     const wasOpen = this.isOpen;
     this.isOpen = Boolean(open);
     if (!this.isOpen) {
-      // Preserve nodes, edges, settled (x, y) layout, and generation in RAM for instant reopen.
       this.stopSimulation();
       this.cancelIdleWarmup();
+      this.scheduleClosedGraphRelease();
       this.draggedNode = null;
       this.isPanning = false;
       this.panButton = -1;
@@ -938,6 +993,10 @@ export class GraphView {
     if (this._prewarmTimer) {
       clearTimeout(this._prewarmTimer);
       this._prewarmTimer = null;
+    }
+    if (this._gpuReleaseTimer) {
+      clearTimeout(this._gpuReleaseTimer);
+      this._gpuReleaseTimer = null;
     }
     this.cancelIdleWarmup();
     this.resizeCanvas();
@@ -1418,6 +1477,12 @@ export class GraphView {
   rebuildActiveGraph(resetPositions = false, { deferWarmup = false } = {}) {
     this.hasBuiltGraph = true;
     const prevPositions = new Map();
+    if (this._settledPositions) {
+      for (const [id, pos] of this._settledPositions) {
+        prevPositions.set(id, { x: pos[0], y: pos[1], vx: 0, vy: 0 });
+      }
+      this._settledPositions = null;
+    }
     if (!resetPositions) {
       for (const n of this.nodes) {
         prevPositions.set(n.id, { x: n.x, y: n.y, vx: n.vx, vy: n.vy });
@@ -1513,7 +1578,7 @@ export class GraphView {
     const nodeCountAll = Math.max(1, rawCount);
     const spacing = count > 1000 ? 22 : count > 200 ? 34 : 58;
     const prevNodeCount = this.nodes.length;
-    const prevEdgeCount = this.displayEdges.length;
+    const prevEdgeCount = this.edgeCount;
 
     const preparedNodes = new Array(count);
     for (let i = 0; i < count; i++) {
@@ -1645,12 +1710,14 @@ export class GraphView {
     }
 
     const pairIndexByKey = new Map();
-    this.displayEdges = [];
+    this.ensureEdgeCapacity(Math.max(1, (triples.length / 3) | 0));
+    this.edgeCount = 0;
     for (let k = 0; k < triples.length; k += 3) {
       const sIdx = rawToActive[triples[k]];
       const tIdx = rawToActive[triples[k + 1]];
       if (sIdx < 0 || tIdx < 0 || sIdx === tIdx) continue;
-      const w = Math.max(1, triples[k + 2]);
+      const w = Math.max(1, triples[k + 2] | 0);
+      const storedW = w > 65535 ? 65535 : w;
 
       const oPos = outCursor[sIdx]++;
       outTargets[oPos] = tIdx;
@@ -1664,38 +1731,22 @@ export class GraphView {
       const pKey = lo * count + hi;
       let deIdx = pairIndexByKey.get(pKey);
       if (deIdx === undefined) {
-        deIdx = this.displayEdges.length;
+        deIdx = this.edgeCount;
+        if (deIdx >= this.edgeSrc.length) this.ensureEdgeCapacity(deIdx + 1);
         pairIndexByKey.set(pKey, deIdx);
-        const srcNode = preparedNodes[sIdx];
-        const dstNode = preparedNodes[tIdx];
-        this.displayEdges.push({
-          srcIdx: sIdx,
-          dstIdx: tIdx,
-          source: srcNode.id,
-          target: dstNode.id,
-          srcNode,
-          dstNode,
-          bidirectional: false,
-          forwardWeight: w,
-          backwardWeight: 0,
-          totalWeight: w,
-          shared: 0,
-          tieScore: w,
-          strength: "weak",
-          bias: 0.5,
-          crossCommunity: false,
-          springK: 0.1,
-          targetLen: 80,
-        });
+        this.edgeSrc[deIdx] = sIdx;
+        this.edgeDst[deIdx] = tIdx;
+        this.edgeFwdW[deIdx] = storedW;
+        this.edgeBwdW[deIdx] = 0;
+        this.edgeFlags[deIdx] = 0;
+        this.edgeCount = deIdx + 1;
+      } else if (this.edgeSrc[deIdx] === sIdx) {
+        const sum = this.edgeFwdW[deIdx] + storedW;
+        this.edgeFwdW[deIdx] = sum > 65535 ? 65535 : sum;
       } else {
-        const dEdge = this.displayEdges[deIdx];
-        if (dEdge.srcIdx === sIdx) {
-          dEdge.forwardWeight += w;
-        } else {
-          dEdge.backwardWeight += w;
-          dEdge.bidirectional = true;
-        }
-        dEdge.totalWeight = dEdge.forwardWeight + dEdge.backwardWeight;
+        const sum = this.edgeBwdW[deIdx] + storedW;
+        this.edgeBwdW[deIdx] = sum > 65535 ? 65535 : sum;
+        this.edgeFlags[deIdx] |= 8;
       }
     }
 
@@ -1703,18 +1754,19 @@ export class GraphView {
     const skipSharedAnalysis = activeEdgeCount > 4000;
     const neighborScratch = skipSharedAnalysis ? null : new Set();
 
-    for (let i = 0; i < this.displayEdges.length; i++) {
-      const dEdge = this.displayEdges[i];
-      const srcNode = dEdge.srcNode;
-      const dstNode = dEdge.dstNode;
+    const edgeN = this.edgeCount;
+    for (let i = 0; i < edgeN; i++) {
+      const sIdx = this.edgeSrc[i];
+      const tIdx = this.edgeDst[i];
+      const srcNode = preparedNodes[sIdx];
+      const dstNode = preparedNodes[tIdx];
       const degS = Math.max(1, srcNode.visDegree || 1);
       const degT = Math.max(1, dstNode.visDegree || 1);
+      const bidirectional = (this.edgeFlags[i] & 8) !== 0;
 
       let shared = 0;
       if (!skipSharedAnalysis && degS <= 80 && degT <= 80) {
         neighborScratch.clear();
-        const sIdx = dEdge.srcIdx;
-        const tIdx = dEdge.dstIdx;
         for (let k = outOffsets[sIdx]; k < outOffsets[sIdx + 1]; k++) {
           const nb = outTargets[k];
           if (nb !== tIdx) neighborScratch.add(nb);
@@ -1740,11 +1792,8 @@ export class GraphView {
         }
       }
 
-      const totalWeight = dEdge.totalWeight;
-      const tieScore = totalWeight + (dEdge.bidirectional ? 1.5 : 0) + Math.min(2, shared * 0.45);
-      dEdge.shared = shared;
-      dEdge.tieScore = tieScore;
-      dEdge.strength = tieScore >= 4.0 ? "strong" : tieScore >= 2.5 ? "medium" : "weak";
+      const totalWeight = this.edgeFwdW[i] + this.edgeBwdW[i];
+      const tieScore = totalWeight + (bidirectional ? 1.5 : 0) + Math.min(2, shared * 0.45);
 
       const bias = degS / (degS + degT);
       const degNorm = 1 / Math.min(degS, degT);
@@ -1752,11 +1801,11 @@ export class GraphView {
         1 +
         Math.min(
           0.6,
-          Math.log2(Math.max(1, totalWeight)) * 0.25 + (dEdge.bidirectional ? 0.15 : 0)
+          Math.log2(Math.max(1, totalWeight)) * 0.25 + (bidirectional ? 0.15 : 0)
         );
       const weightPull = Math.min(
         48,
-        Math.log2(Math.max(1, totalWeight)) * 22 + (dEdge.bidirectional ? 12 : 0)
+        Math.log2(Math.max(1, totalWeight)) * 22 + (bidirectional ? 12 : 0)
       );
       const sameTopicCluster =
         this.clusterMode &&
@@ -1767,10 +1816,14 @@ export class GraphView {
         count > 1000
           ? Math.max(36, 62 - Math.min(20, Math.log2(Math.max(1, totalWeight)) * 10))
           : Math.max(96, 155 + Math.min(60, (degS + degT) * 2.5) - weightPull);
-      dEdge.bias = bias;
-      dEdge.crossCommunity = crossCommunity;
-      dEdge.targetLen = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
-      dEdge.springK = Math.min(
+      let flags = bidirectional ? 8 : 0;
+      if (crossCommunity) flags |= 4;
+      if (tieScore >= 4.0) flags |= 2;
+      else if (tieScore >= 2.5) flags |= 1;
+      this.edgeFlags[i] = flags;
+      this.edgeBias[i] = bias;
+      this.edgeTargetLen[i] = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
+      this.edgeSpringK[i] = Math.min(
         0.45,
         baseSpringRate * degNorm * wMult * (crossCommunity ? 0.28 : 1.0)
       );
@@ -1786,7 +1839,7 @@ export class GraphView {
 
     this.computeCurrentRelevance();
 
-    const statsText = `${this.nodes.length} ${this.nodes.length === 1 ? "node" : "nodes"} · ${this.displayEdges.length} ${this.displayEdges.length === 1 ? "link" : "links"}`;
+    const statsText = `${this.nodes.length} ${this.nodes.length === 1 ? "node" : "nodes"} · ${this.edgeCount} ${this.edgeCount === 1 ? "link" : "links"}`;
     if (this.statsEl) this.statsEl.textContent = statsText;
     if (this.sideStatsEl) this.sideStatsEl.textContent = statsText;
     this.renderLegend();
@@ -1829,7 +1882,7 @@ export class GraphView {
     }
 
     const topologyChanged =
-      this.nodes.length !== prevNodeCount || this.displayEdges.length !== prevEdgeCount;
+      this.nodes.length !== prevNodeCount || this.edgeCount !== prevEdgeCount;
     if (topologyChanged) {
       this.wakeSimulation(0.10);
     } else {
@@ -2111,33 +2164,71 @@ export class GraphView {
     this.applySpringAndIntegrate(alpha, damping, nLen, alphaOverride);
   }
 
+  clearDisplayEdges() {
+    this.edgeCount = 0;
+    this.edgeSrc = new Int32Array(0);
+    this.edgeDst = new Int32Array(0);
+    this.edgeFwdW = new Uint16Array(0);
+    this.edgeBwdW = new Uint16Array(0);
+    this.edgeSpringK = new Float32Array(0);
+    this.edgeTargetLen = new Float32Array(0);
+    this.edgeBias = new Float32Array(0);
+    this.edgeFlags = new Uint8Array(0);
+  }
+
+  ensureEdgeCapacity(needed) {
+    const cap = this.edgeSrc.length;
+    if (needed <= cap) return;
+    let next = cap > 0 ? cap : 1024;
+    while (next < needed) next *= 2;
+    const grow = (prev, Ctor) => {
+      const arr = new Ctor(next);
+      if (prev.length) arr.set(prev);
+      return arr;
+    };
+    this.edgeSrc = grow(this.edgeSrc, Int32Array);
+    this.edgeDst = grow(this.edgeDst, Int32Array);
+    this.edgeFwdW = grow(this.edgeFwdW, Uint16Array);
+    this.edgeBwdW = grow(this.edgeBwdW, Uint16Array);
+    this.edgeSpringK = grow(this.edgeSpringK, Float32Array);
+    this.edgeTargetLen = grow(this.edgeTargetLen, Float32Array);
+    this.edgeBias = grow(this.edgeBias, Float32Array);
+    this.edgeFlags = grow(this.edgeFlags, Uint8Array);
+  }
+
   applySpringAndIntegrate(alpha, damping, nLen, alphaOverride) {
-    const dEdges = this.displayEdges;
-    for (let i = 0; i < dEdges.length; i++) {
-      const dEdge = dEdges[i];
-      const src = dEdge.srcNode;
-      const dst = dEdge.dstNode;
+    const nodes = this.nodes;
+    const n = this.edgeCount;
+    const edgeSrc = this.edgeSrc;
+    const edgeDst = this.edgeDst;
+    const edgeSpringK = this.edgeSpringK;
+    const edgeTargetLen = this.edgeTargetLen;
+    const edgeBias = this.edgeBias;
+    const dragged = this.draggedNode;
+    for (let i = 0; i < n; i++) {
+      const src = nodes[edgeSrc[i]];
+      const dst = nodes[edgeDst[i]];
       if (!src || !dst) continue;
 
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-      const k = ((dist - dEdge.targetLen) / dist) * dEdge.springK * alpha;
+      const k = ((dist - edgeTargetLen[i]) / dist) * edgeSpringK[i] * alpha;
       const fx = dx * k;
       const fy = dy * k;
+      const bias = edgeBias[i];
 
-      if (src !== this.draggedNode) {
-        src.vx += fx * (1 - dEdge.bias);
-        src.vy += fy * (1 - dEdge.bias);
+      if (src !== dragged) {
+        src.vx += fx * (1 - bias);
+        src.vy += fy * (1 - bias);
       }
-      if (dst !== this.draggedNode) {
-        dst.vx -= fx * dEdge.bias;
-        dst.vy -= fy * dEdge.bias;
+      if (dst !== dragged) {
+        dst.vx -= fx * bias;
+        dst.vy -= fy * bias;
       }
     }
 
     const maxSpeed = Math.max(1.2, 28 * alpha);
-    const nodes = this.nodes;
     for (let i = 0; i < nLen; i++) {
       const node = nodes[i];
       if (node === this.draggedNode) {
@@ -2795,7 +2886,7 @@ export class GraphView {
       return;
     }
 
-    const useWebGL = Boolean(this.glRenderer?.supported && this.nodes.length > 1500);
+    const useWebGL = Boolean(this.nodes.length > 1500 && this.ensureGlRenderer()?.supported);
     if (!useWebGL) {
       this.glRenderer?.clear();
     } else {
@@ -2817,7 +2908,8 @@ export class GraphView {
       };
 
       if (this._glEdgesDirty) {
-        const needed = this.displayEdges.length * 12;
+        const edgeN = this.edgeCount;
+        const needed = edgeN * 12;
         if (this._glEdgeBuf.length < needed) {
           this._glEdgeBuf = new Float32Array(needed);
         }
@@ -2827,18 +2919,21 @@ export class GraphView {
         const baseRgb = getRgb(colors.edgeBase);
         const strongRgb = getRgb(colors.strongEdge);
         const mediumRgb = getRgb(colors.mediumEdge);
+        const nodes = this.nodes;
+        const edgeSrc = this.edgeSrc;
+        const edgeDst = this.edgeDst;
+        const edgeFlags = this.edgeFlags;
 
-        for (let i = 0; i < this.displayEdges.length; i++) {
-          const dEdge = this.displayEdges[i];
-          const src = dEdge.srcNode;
-          const dst = dEdge.dstNode;
+        for (let i = 0; i < edgeN; i++) {
+          const src = nodes[edgeSrc[i]];
+          const dst = nodes[edgeDst[i]];
           if (!src || !dst) continue;
-          const touchesFocus = Boolean(
-            focusId && (dEdge.source === focusId || dEdge.target === focusId)
-          );
+          const flags = edgeFlags[i];
+          const srcId = src.id;
+          const dstId = dst.id;
+          const touchesFocus = Boolean(focusId && (srcId === focusId || dstId === focusId));
           const touchesCurrent = Boolean(
-            activeCurrentId &&
-              (dEdge.source === activeCurrentId || dEdge.target === activeCurrentId)
+            activeCurrentId && (srcId === activeCurrentId || dstId === activeCurrentId)
           );
           const isFolderEdge =
             folderHover && (src.groupKey === folderHover || dst.groupKey === folderHover);
@@ -2848,19 +2943,21 @@ export class GraphView {
 
           let rgb = baseRgb;
           let a = 0.24;
+          const strength = flags & 3;
+          const crossCommunity = (flags & 4) !== 0;
           if (focusId || folderHover || hasActiveRest) {
             a = dimAlpha;
           } else if (this.clusterMode) {
-            if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+            if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
               rgb = getRgb(this.groupColor(src.groupKey, colors));
               a = 0.30;
             } else {
               a = 0.09;
             }
-          } else if (dEdge.strength === "strong") {
+          } else if (strength === 2) {
             rgb = strongRgb;
             a = 0.52;
-          } else if (dEdge.strength === "medium") {
+          } else if (strength === 1) {
             rgb = mediumRgb;
             a = 0.40;
           }
@@ -2995,11 +3092,24 @@ export class GraphView {
       arr.push(x1, y1, x2, y2);
     };
 
-    for (let i = 0; i < this.displayEdges.length; i++) {
-      const dEdge = this.displayEdges[i];
-      const src = dEdge.srcNode;
-      const dst = dEdge.dstNode;
+    const edgeN = this.edgeCount;
+    const nodes = this.nodes;
+    const edgeSrc = this.edgeSrc;
+    const edgeDst = this.edgeDst;
+    const edgeFwdW = this.edgeFwdW;
+    const edgeBwdW = this.edgeBwdW;
+    const edgeFlags = this.edgeFlags;
+    for (let i = 0; i < edgeN; i++) {
+      const src = nodes[edgeSrc[i]];
+      const dst = nodes[edgeDst[i]];
       if (!src || !dst) continue;
+      const flags = edgeFlags[i];
+      const bidirectional = (flags & 8) !== 0;
+      const crossCommunity = (flags & 4) !== 0;
+      const strength = flags & 3;
+      const totalWeight = edgeFwdW[i] + edgeBwdW[i];
+      const source = src.id;
+      const target = dst.id;
 
       if (
         (src.x < viewMinX && dst.x < viewMinX) ||
@@ -3013,10 +3123,10 @@ export class GraphView {
       const dx = dst.x - src.x;
       const dy = dst.y - src.y;
       const touchesFocus = Boolean(
-        focusId && (dEdge.source === focusId || dEdge.target === focusId)
+        focusId && (source === focusId || target === focusId)
       );
       const touchesCurrent = Boolean(
-        activeCurrentId && (dEdge.source === activeCurrentId || dEdge.target === activeCurrentId)
+        activeCurrentId && (source === activeCurrentId || target === activeCurrentId)
       );
       const isFolderEdge =
         folderHover && (src.groupKey === folderHover || dst.groupKey === folderHover);
@@ -3030,14 +3140,14 @@ export class GraphView {
         if (focusId || folderHover || hasActiveRest) {
           bgDimBatch.push(src.x, src.y, dst.x, dst.y);
         } else if (this.clusterMode) {
-          if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+          if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
             pushClusterBatch(src.groupKey, src.x, src.y, dst.x, dst.y);
           } else {
             clusterBridgeBatch.push(src.x, src.y, dst.x, dst.y);
           }
-        } else if (dEdge.strength === "strong") {
+        } else if (strength === 2) {
           bgStrongBatch.push(src.x, src.y, dst.x, dst.y);
-        } else if (dEdge.strength === "medium") {
+        } else if (strength === 1) {
           bgMediumBatch.push(src.x, src.y, dst.x, dst.y);
         } else {
           bgWeakBatch.push(src.x, src.y, dst.x, dst.y);
@@ -3065,16 +3175,16 @@ export class GraphView {
       const endTipY = dst.y - uy * dstTrim;
 
       const strengthColor =
-        dEdge.strength === "strong"
+        strength === 2
           ? colors.strongEdge
-          : dEdge.strength === "medium"
+          : strength === 1
             ? colors.mediumEdge
             : colors.weakEdge;
       const weightWidthMult =
         1 +
         Math.min(
           1.05,
-          Math.log2(Math.max(1, dEdge.totalWeight)) * 0.42 + (dEdge.bidirectional ? 0.14 : 0)
+          Math.log2(Math.max(1, totalWeight)) * 0.42 + (bidirectional ? 0.14 : 0)
         );
 
       let strokeColor = colors.edgeBase;
@@ -3105,7 +3215,7 @@ export class GraphView {
         if (touchesCurrent) {
           strokeColor = strengthColor;
           alpha =
-            dEdge.strength === "strong" ? 0.72 : dEdge.strength === "medium" ? 0.50 : 0.30;
+            strength === 2 ? 0.72 : strength === 1 ? 0.50 : 0.30;
           lineWidth = baseLineWidth * 1.12 * weightWidthMult;
         } else {
           const srcHop = this.relevanceMap?.get(src.id)?.hop ?? 3;
@@ -3121,21 +3231,21 @@ export class GraphView {
           }
         }
       } else if (this.clusterMode) {
-        if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+        if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
           strokeColor = this.groupColor(src.groupKey, colors);
-          alpha = dEdge.strength === "strong" ? 0.56 : dEdge.strength === "medium" ? 0.44 : 0.30;
+          alpha = strength === 2 ? 0.56 : strength === 1 ? 0.44 : 0.30;
         } else {
           strokeColor = colors.edgeBase;
-          alpha = dEdge.strength === "strong" ? 0.24 : 0.12;
+          alpha = strength === 2 ? 0.24 : 0.12;
           lineWidth = baseLineWidth * 0.9;
         }
       } else {
         strokeColor =
-          dEdge.strength === "strong" || dEdge.strength === "medium"
+          strength === 2 || strength === 1
             ? strengthColor
             : colors.edgeBase;
         alpha =
-          dEdge.strength === "strong" ? 0.58 : dEdge.strength === "medium" ? 0.44 : 0.38;
+          strength === 2 ? 0.58 : strength === 1 ? 0.44 : 0.38;
       }
 
       const drawArrow =
@@ -3143,14 +3253,14 @@ export class GraphView {
         (alpha >= 0.20 || touchesFocus) &&
         (!largeGraph || touchesFocus || touchesCurrent || zoom >= 0.35);
       const arrowInset = drawArrow ? arrowSize * 0.65 : 0;
-      const lineStartX = dEdge.bidirectional ? startTipX + ux * arrowInset : startTipX;
-      const lineStartY = dEdge.bidirectional ? startTipY + uy * arrowInset : startTipY;
+      const lineStartX = bidirectional ? startTipX + ux * arrowInset : startTipX;
+      const lineStartY = bidirectional ? startTipY + uy * arrowInset : startTipY;
       const lineEndX = endTipX - ux * arrowInset;
       const lineEndY = endTipY - uy * arrowInset;
 
       if (largeGraph && !touchesFocus && !touchesCurrent && !isFolderEdge && !drawArrow) {
         if (this.clusterMode && !focusId && !folderHover) {
-          if (!dEdge.crossCommunity && src.groupKey?.startsWith("topic:")) {
+          if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
             pushClusterBatch(src.groupKey, lineStartX, lineStartY, lineEndX, lineEndY);
           } else {
             clusterBridgeBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
@@ -3162,7 +3272,7 @@ export class GraphView {
             bgDimBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
             continue;
           }
-          if (dEdge.totalWeight === 1) {
+          if (totalWeight === 1) {
             bgWeakBatch.push(lineStartX, lineStartY, lineEndX, lineEndY);
             continue;
           }
@@ -3182,17 +3292,17 @@ export class GraphView {
       if (drawArrow) {
         ctx.fillStyle = strokeColor;
         this.drawArrowhead(ctx, endTipX, endTipY, angle, arrowSize);
-        if (dEdge.bidirectional) {
+        if (bidirectional) {
           this.drawArrowhead(ctx, startTipX, startTipY, angle + Math.PI, arrowSize);
         }
       }
       ctx.restore();
 
-      if (focusId && touchesFocus && dEdge.totalWeight >= 2) {
+      if (focusId && touchesFocus && totalWeight >= 2) {
         weightBadges.push({
           x: (src.x + dst.x) * 0.5,
           y: (src.y + dst.y) * 0.5,
-          text: `×${dEdge.totalWeight}`,
+          text: `×${totalWeight}`,
           color: strengthColor,
         });
       }

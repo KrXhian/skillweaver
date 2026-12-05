@@ -26,7 +26,7 @@ use super::types::{
 };
 use crate::markdown::{self, Block};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -230,9 +230,15 @@ fn score_search_candidate(
     let title_lower = page.title.to_ascii_lowercase();
     let path_lower = page.rel_path.to_ascii_lowercase();
     links_buf.clear();
-    for link in &cached.raw_links {
-        links_buf.push_str(link);
-        links_buf.push('\n');
+    {
+        let pool = cached
+            .pool
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for &link_id in cached.raw_links.iter() {
+            links_buf.push_str(pool.get(link_id));
+            links_buf.push('\n');
+        }
     }
     let links_lower = links_buf.to_ascii_lowercase();
 
@@ -360,8 +366,20 @@ pub fn search_vault_with_options(
     let exclude_norm = options.exclude_rel.and_then(|r| normalize_rel_path(r).ok());
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
-    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, true)?;
+    let (derived, cached_notes, _) = ensure_vault_state(&canon_root, false)?;
+    let index =
+        super::search_index::get_or_build_search_index(&derived, &canon_root, &cached_notes);
     let pages = &derived.pages;
+    let query_terms = super::search_index::tokenize_stemmed(query);
+    let mut deduped = Vec::new();
+    for term in query_terms {
+        if !deduped.contains(&term) {
+            deduped.push(term);
+        }
+    }
+    if deduped.is_empty() || options.max_files == 0 {
+        return Ok(Vec::new());
+    }
 
     let center_idx = options.center.and_then(|raw| {
         let trimmed = raw.trim();
@@ -376,69 +394,9 @@ pub fn search_vault_with_options(
         derived.resolve_idx(None, trimmed)
     });
 
-    let scan_ctx = SearchScanContext {
-        canon_root: &canon_root,
-        terms: &terms,
-        folder_filter: folder_filter.as_deref(),
-        exclude_norm: exclude_norm.as_deref(),
-    };
-
-    let raw_hits: Vec<(usize, VaultSearchHit)> = if pages.len() >= 512 {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 12)
-            .min(pages.len());
-        let chunk_size = pages.len().div_ceil(num_threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = pages
-                .chunks(chunk_size)
-                .zip(cached_notes.chunks(chunk_size))
-                .enumerate()
-                .map(|(chunk_idx, (page_chunk, cached_chunk))| {
-                    let start = chunk_idx * chunk_size;
-                    scope.spawn(move || {
-                        let mut links_buf = String::new();
-                        let mut hits = Vec::new();
-                        for (local_i, (page, cached_opt)) in
-                            page_chunk.iter().zip(cached_chunk.iter()).enumerate()
-                        {
-                            if let Some(hit) = score_search_candidate(
-                                scan_ctx,
-                                start + local_i,
-                                page,
-                                cached_opt.as_ref(),
-                                &mut links_buf,
-                            ) {
-                                hits.push(hit);
-                            }
-                        }
-                        hits
-                    })
-                })
-                .collect();
-            let mut merged = Vec::new();
-            for h in handles {
-                if let Ok(chunk_hits) = h.join() {
-                    merged.extend(chunk_hits);
-                }
-            }
-            merged
-        })
-    } else {
-        let mut raw = Vec::new();
-        let mut links_buf = String::new();
-        for (src_idx, (page, cached_opt)) in pages.iter().zip(cached_notes.iter()).enumerate() {
-            if let Some(hit) =
-                score_search_candidate(scan_ctx, src_idx, page, cached_opt.as_ref(), &mut links_buf)
-            {
-                raw.push(hit);
-            }
-        }
-        raw
-    };
-
-    if raw_hits.is_empty() {
+    let _ = terms;
+    let ranked = bm25_rank_notes(&index, &deduped);
+    if ranked.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -449,21 +407,39 @@ pub fn search_vault_with_options(
     } else {
         &derived.global_pagerank
     };
-
     let n_f64 = pages.len() as f64;
-    let mut hits: Vec<VaultSearchHit> = raw_hits
-        .into_iter()
-        .map(|(page_idx, mut hit)| {
-            let pr = ranks.get(page_idx).copied().unwrap_or(0.0);
-            hit.pagerank = pr;
-            let pr_ratio = pr * n_f64;
-            if pr_ratio > 1.0 {
-                hit.score += ((pr_ratio - 1.0).sqrt() * 2.5).round().min(6.0) as u32;
-            }
-            hit
-        })
-        .collect();
-
+    let scan_ctx = SearchScanContext {
+        canon_root: &canon_root,
+        terms: &deduped,
+        folder_filter: folder_filter.as_deref(),
+        exclude_norm: exclude_norm.as_deref(),
+    };
+    let mut hits = Vec::new();
+    let mut links_buf = String::new();
+    for (note_idx, bm25, coverage) in ranked.into_iter().take(40) {
+        let Some(page) = pages.get(note_idx) else {
+            continue;
+        };
+        let Some((_, mut hit)) = score_search_candidate(
+            scan_ctx,
+            note_idx,
+            page,
+            cached_notes.get(note_idx).and_then(|entry| entry.as_ref()),
+            &mut links_buf,
+        ) else {
+            continue;
+        };
+        let pr = ranks.get(note_idx).copied().unwrap_or(0.0);
+        hit.pagerank = pr;
+        let mut score = (bm25 * 1000.0) as u32;
+        let pr_ratio = pr * n_f64;
+        if pr_ratio > 1.0 {
+            score = score.saturating_add(((pr_ratio - 1.0).sqrt() * 2.5).round().min(6.0) as u32);
+        }
+        hit.score = score;
+        let _ = coverage;
+        hits.push(hit);
+    }
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -479,6 +455,139 @@ pub fn search_vault_with_options(
         hit.rank = idx + 1;
     }
     Ok(hits)
+}
+
+fn bm25_rank_notes(
+    index: &super::search_index::SearchPostingsIndex,
+    terms: &[String],
+) -> Vec<(usize, f32, u8)> {
+    if terms.is_empty() || index.doc_count == 0 {
+        return Vec::new();
+    }
+    let n = index.doc_count as f32;
+    let mut lists: Vec<Vec<(u32, f32)>> = Vec::new();
+    for term in terms {
+        let mut rows = Vec::new();
+        if let Some(postings) = index.posting_exact(term) {
+            let df = postings.len() as f32;
+            for posting in postings {
+                let score = bm25_term(index, posting, 1.0, n, df);
+                rows.push((posting.note_idx, score));
+            }
+        }
+        if term.len() >= 5 {
+            let (start, end) = index.prefix_range(term);
+            for idx in start..end {
+                if index.terms[idx] == *term {
+                    continue;
+                }
+                let df = index.postings[idx].len() as f32;
+                for posting in &index.postings[idx] {
+                    rows.push((posting.note_idx, bm25_term(index, posting, 0.5, n, df)));
+                }
+            }
+        }
+        rows.sort_by_key(|row| row.0);
+        lists.push(rows);
+    }
+    if lists.iter().all(|list| list.is_empty()) {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..lists.len()).collect();
+    order.sort_by_key(|&idx| lists[idx].len());
+    let mut intersection: Vec<u32> = lists[order[0]].iter().map(|row| row.0).collect();
+    for &idx in order.iter().skip(1) {
+        let next: Vec<u32> = lists[idx].iter().map(|row| row.0).collect();
+        intersection.retain(|note| next.binary_search(note).is_ok());
+    }
+    let mut scores: HashMap<u32, (f32, u8)> = HashMap::new();
+    let use_partial = intersection.len() < 40;
+    let intersection_set: HashSet<u32> = intersection.iter().copied().collect();
+    for list in &lists {
+        for (note, score) in list {
+            if !use_partial && !intersection_set.contains(note) {
+                continue;
+            }
+            if !use_partial || !intersection_set.contains(note) || true {
+                let slot = scores.entry(*note).or_insert((0.0, 0));
+                slot.0 += *score;
+                slot.1 = slot.1.saturating_add(1);
+            }
+        }
+    }
+    if !use_partial {
+        scores.retain(|note, _| intersection_set.contains(note));
+    }
+    let mut ranked: Vec<(usize, f32, u8)> = scores
+        .into_iter()
+        .map(|(note, (score, coverage))| (note as usize, score, coverage))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if use_partial && intersection.len() < 40 {
+        let mut kept = Vec::new();
+        for note in &intersection {
+            if let Some(found) = ranked.iter().find(|row| row.0 == *note as usize) {
+                kept.push(*found);
+            }
+        }
+        for row in &ranked {
+            if kept.len() >= 40 {
+                break;
+            }
+            if !intersection_set.contains(&(row.0 as u32)) {
+                kept.push(*row);
+            }
+        }
+        kept.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
+        });
+        return kept;
+    }
+    ranked.truncate(40);
+    ranked
+}
+
+fn bm25_term(
+    index: &super::search_index::SearchPostingsIndex,
+    posting: &super::search_index::Posting,
+    weight: f32,
+    doc_count: f32,
+    df: f32,
+) -> f32 {
+    let idf = (1.0 + (doc_count - df + 0.5) / (df + 0.5)).ln();
+    let body_len = index
+        .body_token_len
+        .get(posting.note_idx as usize)
+        .copied()
+        .unwrap_or(0) as f32;
+    let title_len = index
+        .title_token_len
+        .get(posting.note_idx as usize)
+        .copied()
+        .unwrap_or(0) as f32;
+    let body = if posting.body_tf > 0 {
+        bm25_field(posting.body_tf as f32, body_len, index.avg_body_len, idf)
+    } else {
+        0.0
+    };
+    let title = if posting.title_tf > 0 {
+        bm25_field(posting.title_tf as f32, title_len, index.avg_title_len, idf)
+    } else {
+        0.0
+    };
+    weight * (4.0 * title + body)
+}
+
+fn bm25_field(tf: f32, len: f32, avg: f32, idf: f32) -> f32 {
+    let k1 = 1.2_f32;
+    let b = 0.75_f32;
+    let avg = avg.max(1.0);
+    idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * len / avg))
 }
 
 /// Searches all `.md` files in the vault and returns top matching excerpts for AI context.
