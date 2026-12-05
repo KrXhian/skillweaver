@@ -104,13 +104,18 @@ impl SseTurnAccumulator {
 
         for part in parts {
             if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
-                self.gemini_model_parts.push(part.clone());
                 let name = fc
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                // Unnamed calls and calls past the round cap must not enter
+                // `gemini_model_parts`, or the next turn's functionResponse count mismatches.
+                if name.is_empty() || self.gemini_calls.len() >= MAX_TOOL_CALLS_PER_ROUND {
+                    continue;
+                }
+                self.gemini_model_parts.push(part.clone());
                 let args = fc
                     .get("args")
                     .cloned()
@@ -130,16 +135,14 @@ impl SseTurnAccumulator {
                     .or_else(|| part.get("thought_signature"))
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                if !name.is_empty() {
-                    self.gemini_calls.push(PendingToolCall {
-                        id,
-                        name,
-                        args,
-                        args_parse_error: None,
-                        thought_signature,
-                        gemini_has_id,
-                    });
-                }
+                self.gemini_calls.push(PendingToolCall {
+                    id,
+                    name,
+                    args,
+                    args_parse_error: None,
+                    thought_signature,
+                    gemini_has_id,
+                });
                 continue;
             }
 
@@ -287,7 +290,7 @@ impl SseTurnAccumulator {
                 if let Some(func) = tc.get("function") {
                     if let Some(name) = func.get("name").and_then(Value::as_str) {
                         if !name.is_empty() {
-                            entry.name.push_str(name);
+                            merge_openai_tool_name(&mut entry.name, name);
                         }
                     }
                     if let Some(args_str) = func.get("arguments").and_then(Value::as_str) {
@@ -343,6 +346,22 @@ impl SseTurnAccumulator {
             .filter(|s| !s.is_empty())?;
         self.text.push_str(delta_text);
         Some(delta_text.to_string())
+    }
+
+    /// True when a tool-call arguments buffer is non-empty and not a JSON object.
+    /// Those calls are incomplete because the socket closed mid-argument.
+    pub fn has_truncated_tool_json(&self) -> bool {
+        match self.provider.as_str() {
+            "gemini" => false,
+            "anthropic" => self.anthropic_calls.values().any(|call| {
+                let raw = call.partial_json.trim();
+                !raw.is_empty() && parse_tool_args_json(raw).1.is_some()
+            }),
+            _ => self.openai_calls.values().any(|call| {
+                let raw = call.arguments_raw.trim();
+                !raw.is_empty() && parse_tool_args_json(raw).1.is_some()
+            }),
+        }
     }
 
     /// Finalizes accumulated tool calls for the round.
@@ -417,6 +436,20 @@ impl SseTurnAccumulator {
             tool_calls,
             gemini_model_parts: self.gemini_model_parts,
         }
+    }
+}
+
+fn merge_openai_tool_name(entry_name: &mut String, name: &str) {
+    if entry_name.is_empty() {
+        *entry_name = name.to_string();
+    } else if entry_name == name {
+        // Proxy repeated the full name ("read_note" then "read_note"): ignore.
+    } else if name.starts_with(&*entry_name) {
+        // Cumulative chunk ("read" then "read_note"): replace with the longer name.
+        *entry_name = name.to_string();
+    } else {
+        // Standard OpenAI delta fragment ("read" then "_note"): append.
+        entry_name.push_str(name);
     }
 }
 
