@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::cache::{ensure_vault_state, vault_cache_map, CachedNoteEntry, DerivedVaultIndex};
+use super::cache::{
+    ensure_vault_state, vault_cache_map, vault_test_guard, CachedNoteEntry, DerivedVaultIndex,
+};
 use super::community::assign_top_communities;
 use super::links::resolve_in_lookup_maps_fast;
 use super::neighborhood::note_node_kind_and_label;
@@ -379,6 +381,7 @@ pub(super) fn collect_note_and_ghost_edges_by_maps(
 
 /// Scans all `.md` files and wikilinks to produce nodes (notes, `@skills`, and top unresolved ghosts) and directed edges.
 pub fn build_vault_graph(root: &Path) -> Result<VaultGraph, String> {
+    let _test_guard = vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let (full, _) = build_vault_graph_arc_with_gen(&canon_root)?;
@@ -390,6 +393,7 @@ pub fn build_vault_graph_if_changed(
     root: &Path,
     known_generation: Option<u64>,
 ) -> Result<VersionedVaultGraph, String> {
+    let _test_guard = vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
 
@@ -428,6 +432,7 @@ pub fn build_compact_vault_graph_if_changed(
     root: &Path,
     known_generation: Option<u64>,
 ) -> Result<CompactVersionedVaultGraph, String> {
+    let _test_guard = vault_test_guard();
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
 
@@ -582,6 +587,7 @@ fn materialize_full_graph(
 }
 
 pub(super) fn prewarm_full_graph(canon_root: &Path) -> Result<(), String> {
+    let _test_guard = vault_test_guard();
     let (derived, cached_notes, _) = ensure_vault_state(canon_root, false)?;
     let _ = derived
         .full_graph

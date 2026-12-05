@@ -128,10 +128,52 @@ pub(super) struct CsrGraph {
 pub(super) static PANIC_ON_MARKER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-pub(super) static BUMP_GENERATION_BEFORE_STORE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static BUMP_GENERATION_BEFORE_STORE: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[cfg(test)]
 pub(super) static MERGE_INVALIDATE_REL: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static VAULT_TEST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+static VAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+pub(super) struct VaultTestGuard {
+    #[cfg(test)]
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+pub(super) fn vault_test_guard() -> VaultTestGuard {
+    #[cfg(test)]
+    {
+        let depth = VAULT_TEST_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current + 1);
+            current
+        });
+        let guard = if depth == 0 {
+            Some(
+                VAULT_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        } else {
+            None
+        };
+        return VaultTestGuard { _guard: guard };
+    }
+    #[cfg(not(test))]
+    VaultTestGuard {}
+}
+
+impl Drop for VaultTestGuard {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        VAULT_TEST_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 impl DerivedVaultIndex {
     pub fn resolve_idx(&self, current_rel: Option<&str>, raw_target: &str) -> Option<usize> {
@@ -219,6 +261,7 @@ fn remove_cached_entry(cache: &mut VaultIndexCache, rel_path: &str) {
 
 /// Invalidates a single cached note entry for `root` after a write, create, or delete.
 pub fn invalidate_vault_cache_entry(root: &Path, rel_path: &str) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -234,6 +277,7 @@ pub fn invalidate_vault_cache_entry(root: &Path, rel_path: &str) {
 }
 
 pub(super) fn invalidate_vault_structure_and_entry(root: &Path, rel_path: &str) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -251,6 +295,7 @@ pub(super) fn invalidate_vault_structure_and_entry(root: &Path, rel_path: &str) 
 
 /// Marks whether an active OS filesystem watcher keeps the cached vault list fresh for `root`.
 pub fn set_vault_watcher_active(root: &Path, active: bool) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -266,6 +311,7 @@ pub fn set_vault_watcher_active(root: &Path, active: bool) {
 
 /// Marks the cached page list for `root` stale so the next access rescans disk cleanly.
 pub fn mark_vault_needs_rescan(root: &Path) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -280,6 +326,7 @@ pub fn mark_vault_needs_rescan(root: &Path) {
 
 /// Updates the persistent cache immediately when the OS watcher detects external filesystem changes.
 pub fn notify_vault_fs_changes(root: &Path, tree_changed: bool, changed_rels: &[String]) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -330,6 +377,7 @@ pub fn prewarm_vault_index_with_progress<F>(root: &Path, on_progress: F)
 where
     F: Fn(VaultIndexProgress) + Sync + Send + 'static,
 {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -351,6 +399,7 @@ pub fn prewarm_vault_index(root: &Path) {
 
 #[cfg(test)]
 pub(super) fn clear_memory_vault_cache(root: &Path) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -361,6 +410,7 @@ pub(super) fn clear_memory_vault_cache(root: &Path) {
 
 /// Clears all cached note entries for `root` (in memory and `.swidx` disk cache).
 pub fn invalidate_vault_cache(root: &Path) {
+    let _test_guard = vault_test_guard();
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
@@ -398,7 +448,11 @@ fn build_cached_note_entry(
     string_pool: &Arc<RwLock<VaultStringPool>>,
 ) -> NoteBuild {
     let full_path = canon_root.join(&page.rel_path);
-    let stamp_opt = known_stamp.or_else(|| note_file_stamp(&full_path));
+    let stamp_opt = if trust_clean {
+        known_stamp.or_else(|| note_file_stamp(&full_path))
+    } else {
+        note_file_stamp(&full_path).or(known_stamp)
+    };
 
     if let (Some(cached), Some((mtime_nanos, byte_len))) = (cached_opt, stamp_opt) {
         if cached.mtime_nanos == mtime_nanos
@@ -821,11 +875,13 @@ fn collect_cached_notes_with_change(
     let mut disk_snapshot: Option<HashMap<String, Arc<CachedNoteEntry>>> = None;
 
     #[cfg(test)]
-    if let Some((root, rel)) = MERGE_INVALIDATE_REL
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take())
-    {
+    if let Some((root, rel)) = MERGE_INVALIDATE_REL.lock().ok().and_then(|mut guard| {
+        if guard.as_ref().is_some_and(|(root, _)| root == canon_root) {
+            guard.take()
+        } else {
+            None
+        }
+    }) {
         invalidate_vault_cache_entry(&root, &rel);
     }
 
@@ -887,6 +943,9 @@ fn collect_cached_notes_with_change(
                         content: None,
                     });
                 }
+                cache
+                    .page_stamps
+                    .insert(rel.clone(), (entry.mtime_nanos, entry.byte_len));
                 cache.entries.insert(rel, entry);
                 refreshed.insert(rel_lower);
             }
@@ -1075,6 +1134,7 @@ fn ensure_vault_state_with_progress(
     need_content: bool,
     progress: ProgressCb<'_>,
 ) -> Result<VaultStateTuple, String> {
+    let _test_guard = vault_test_guard();
     // Lock-free fast path when OS watcher guarantees everything is up to date.
     if let Ok(map) = vault_cache_map().lock() {
         if let Some(cache) = map.get(canon_root) {
@@ -1206,7 +1266,18 @@ fn ensure_vault_state_with_progress(
     }
 
     #[cfg(test)]
-    if BUMP_GENERATION_BEFORE_STORE.swap(false, Ordering::SeqCst) {
+    if BUMP_GENERATION_BEFORE_STORE
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            if guard.as_ref().is_some_and(|root| root == canon_root) {
+                guard.take()
+            } else {
+                None
+            }
+        })
+        .is_some()
+    {
         if let Ok(mut map) = vault_cache_map().lock() {
             if let Some(cache) = map.get_mut(canon_root) {
                 cache.generation = cache.generation.saturating_add(1);
@@ -1262,13 +1333,16 @@ mod tests {
         let canon = fs::canonicalize(&root).unwrap();
         let (_, _, gen0) = ensure_vault_state(&canon, false).unwrap();
         invalidate_vault_cache_entry(&canon, "a.md");
-        BUMP_GENERATION_BEFORE_STORE.store(true, Ordering::SeqCst);
+        *BUMP_GENERATION_BEFORE_STORE.lock().unwrap() = Some(canon.clone());
         let (_, _, reported) = ensure_vault_state(&canon, false).unwrap();
-        let map = vault_cache_map().lock().unwrap();
-        let cache = map.get(&canon).unwrap();
+        let (generation, derived_is_none) = {
+            let map = vault_cache_map().lock().unwrap();
+            let cache = map.get(&canon).unwrap();
+            (cache.generation, cache.derived.is_none())
+        };
         assert_eq!(reported, gen0 + 1);
-        assert!(cache.generation > reported);
-        assert!(cache.derived.is_none());
+        assert!(generation > reported);
+        assert!(derived_is_none);
     }
 
     #[test]
@@ -1281,10 +1355,16 @@ mod tests {
         *MERGE_INVALIDATE_REL.lock().unwrap() = Some((canon.clone(), "a.md".to_string()));
         fs::write(root.join("a.md"), "two [[b]]\n").unwrap();
         ensure_vault_state(&canon, false).unwrap();
-        let map = vault_cache_map().lock().unwrap();
-        let cache = map.get(&canon).unwrap();
-        assert!(cache.dirty_entries.contains("a.md"));
-        assert!(!cache.entries.contains_key("a.md"));
+        let (dirty, has_entry) = {
+            let map = vault_cache_map().lock().unwrap();
+            let cache = map.get(&canon).unwrap();
+            (
+                cache.dirty_entries.contains("a.md"),
+                cache.entries.contains_key("a.md"),
+            )
+        };
+        assert!(dirty);
+        assert!(!has_entry);
     }
 
     #[test]

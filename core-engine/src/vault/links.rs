@@ -184,6 +184,7 @@ pub fn resolve_link(
     current_rel: Option<&str>,
     raw_target: &str,
 ) -> Result<Option<String>, String> {
+    let _test_guard = super::cache::vault_test_guard();
     if clean_link_target(raw_target).is_empty() {
         return Ok(None);
     }
