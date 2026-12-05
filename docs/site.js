@@ -205,7 +205,7 @@
   const primaryLabel = document.getElementById("primary-download-label");
   if (primaryBtn && primaryLabel) {
     const ARM64_URL =
-      "https://github.com/KrXhian/skillweaver/releases/latest/download/skillweaver-windows-arm64.exe";
+      "https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/skillweaver-windows-arm64.exe";
     if (
       navigator.userAgentData &&
       typeof navigator.userAgentData.getHighEntropyValues === "function"
@@ -225,7 +225,7 @@
   }
 
   const versionEl = document.getElementById("release-version");
-  if (versionEl && typeof fetch === "function") {
+  if (typeof fetch === "function") {
     fetch("https://api.github.com/repos/KrXhian/skillweaver/releases/latest", {
       headers: { Accept: "application/vnd.github+json" }
     })
@@ -233,9 +233,53 @@
         return res.ok ? res.json() : null;
       })
       .then(function (data) {
-        if (data && typeof data.tag_name === "string" && data.tag_name.trim()) {
-          versionEl.textContent = "Latest release: " + data.tag_name.trim();
+        if (!data || typeof data.tag_name !== "string" || !data.tag_name.trim()) return;
+        const tag = data.tag_name.trim();
+        if (versionEl) {
+          versionEl.textContent = "Latest release: " + tag;
           versionEl.hidden = false;
+        }
+        const assets = Array.isArray(data.assets) ? data.assets : [];
+        function assetUrl(name) {
+          const found = assets.find(function (asset) {
+            return asset && asset.name === name && typeof asset.browser_download_url === "string";
+          });
+          return found
+            ? found.browser_download_url
+            : "https://github.com/KrXhian/skillweaver/releases/download/" +
+                encodeURIComponent(tag) +
+                "/" +
+                name;
+        }
+        const x64 = assetUrl("skillweaver-windows-x64.exe");
+        const arm64 = assetUrl("skillweaver-windows-arm64.exe");
+        const sha = assetUrl("SHA256SUMS.txt");
+        const x64Link = document.getElementById("download-x64");
+        const armLink = document.getElementById("download-arm64");
+        const shaLink = document.getElementById("download-sha");
+        if (x64Link) x64Link.href = x64;
+        if (armLink) armLink.href = arm64;
+        if (shaLink) shaLink.href = sha;
+        if (primaryBtn && primaryLabel) {
+          const onArm = primaryLabel.textContent.indexOf("ARM64") !== -1;
+          primaryBtn.href = onArm ? arm64 : x64;
+          primaryLabel.textContent = onArm
+            ? "Download " + tag + " for Windows (ARM64)"
+            : "Download " + tag + " for Windows (x64)";
+        }
+        const releaseHref =
+          typeof data.html_url === "string" && data.html_url
+            ? data.html_url
+            : "https://github.com/KrXhian/skillweaver/releases/tag/" + encodeURIComponent(tag);
+        const releaseLink = document.getElementById("release-page-link");
+        const releaseList = document.getElementById("release-page-list");
+        if (releaseLink) {
+          releaseLink.href = releaseHref;
+          releaseLink.textContent = "GitHub release " + tag;
+        }
+        if (releaseList) {
+          releaseList.href = releaseHref;
+          releaseList.textContent = tag + " release page";
         }
       })
       .catch(function () {});
