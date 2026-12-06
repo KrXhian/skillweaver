@@ -58,6 +58,8 @@ pub struct FileTreeNode {
     pub name: String,
     pub rel_path: String,
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_children: bool,
     pub children: Vec<FileTreeNode>,
 }
 
@@ -381,6 +383,10 @@ pub struct VaultSnapshot {
     pub git_branch: Option<String>,
     #[serde(default)]
     pub assets_dir: String,
+    #[serde(default)]
+    pub tree_lazy: bool,
+    #[serde(default)]
+    pub total_pages: usize,
 }
 
 /// Result of a single-pass vault traversal pairing the UI snapshot with watcher index maps.

@@ -18,7 +18,7 @@ use super::assets::{
 };
 use super::disk_cache::{load_vault_disk_cache, remove_vault_disk_cache, save_vault_disk_cache};
 use super::graph::{
-    collect_note_and_ghost_edges_by_maps, compute_weighted_pagerank, prewarm_full_graph,
+    collect_note_and_ghost_edges_by_maps, compute_weighted_authority_csr, prewarm_full_graph,
     CachedFullGraph,
 };
 use super::links::resolve_in_lookup_maps;
@@ -46,10 +46,22 @@ pub(super) struct CachedNoteEntry {
     pub content: Option<Arc<String>>,
 }
 
-#[derive(Default)]
 pub(super) struct VaultStringPool {
-    strings: Vec<Box<str>>,
-    buckets: HashMap<u64, Vec<u32>>,
+    data: String,
+    offsets: Vec<u32>,
+    dedup: Option<HashMap<u64, Vec<u32>>>,
+    recent_dedup: HashMap<u64, u32>,
+}
+
+impl Default for VaultStringPool {
+    fn default() -> Self {
+        Self {
+            data: String::new(),
+            offsets: Vec::new(),
+            dedup: Some(HashMap::new()),
+            recent_dedup: HashMap::new(),
+        }
+    }
 }
 
 fn fnv_str(value: &str) -> u64 {
@@ -62,26 +74,93 @@ fn fnv_str(value: &str) -> u64 {
 }
 
 impl VaultStringPool {
+    pub(super) fn from_arena(data: String, offsets: Vec<u32>) -> Self {
+        Self {
+            data,
+            offsets,
+            dedup: None,
+            recent_dedup: HashMap::new(),
+        }
+    }
+
+    pub(super) fn freeze(&mut self) {
+        self.dedup = None;
+        self.recent_dedup.clear();
+        self.recent_dedup.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_frozen(&self) -> bool {
+        self.dedup.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn arena_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    pub(super) fn get(&self, id: u32) -> &str {
+        let idx = id as usize;
+        let Some(&start) = self.offsets.get(idx) else {
+            return "";
+        };
+        let Some(&end) = self.offsets.get(idx + 1) else {
+            return "";
+        };
+        self.data.get(start as usize..end as usize).unwrap_or("")
+    }
+
     pub(super) fn intern(&mut self, value: &str) -> u32 {
         let hash = fnv_str(value);
-        if let Some(ids) = self.buckets.get(&hash) {
-            for &id in ids {
-                if self.strings[id as usize].as_ref() == value {
+        if let Some(ref buckets) = self.dedup {
+            if let Some(ids) = buckets.get(&hash) {
+                for &id in ids {
+                    let idx = id as usize;
+                    if let (Some(&s), Some(&e)) = (self.offsets.get(idx), self.offsets.get(idx + 1))
+                    {
+                        if self.data.get(s as usize..e as usize) == Some(value) {
+                            return id;
+                        }
+                    }
+                }
+            }
+        } else if let Some(&id) = self.recent_dedup.get(&hash) {
+            let idx = id as usize;
+            if let (Some(&s), Some(&e)) = (self.offsets.get(idx), self.offsets.get(idx + 1)) {
+                if self.data.get(s as usize..e as usize) == Some(value) {
                     return id;
                 }
             }
         }
-        let id = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
-        if id as usize != self.strings.len() {
-            return id;
-        }
-        self.strings.push(Box::from(value));
-        self.buckets.entry(hash).or_default().push(id);
-        id
-    }
 
-    pub(super) fn get(&self, id: u32) -> &str {
-        self.strings.get(id as usize).map(Box::as_ref).unwrap_or("")
+        if self.data.len().saturating_add(value.len()) > u32::MAX as usize {
+            return u32::MAX;
+        }
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let id = u32::try_from(self.offsets.len() - 1).unwrap_or(u32::MAX);
+        if id as usize != self.offsets.len() - 1 {
+            return u32::MAX;
+        }
+        self.data.push_str(value);
+        let end_u32 = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+        self.offsets.push(end_u32);
+
+        if let Some(ref mut buckets) = self.dedup {
+            buckets.entry(hash).or_default().push(id);
+        } else {
+            if self.recent_dedup.len() >= 4096 {
+                self.recent_dedup.clear();
+            }
+            self.recent_dedup.insert(hash, id);
+        }
+        id
     }
 
     pub(super) fn intern_all(
@@ -96,17 +175,13 @@ impl VaultStringPool {
 }
 
 pub(super) struct DerivedVaultIndex {
-    pub pages: Vec<PageEntry>,
+    pub pages: Arc<[PageEntry]>,
     pub by_link_target: HashMap<String, usize>,
     pub by_title: HashMap<String, Vec<usize>>,
     pub index_by_rel_lower: HashMap<String, usize>,
-    pub note_edges: Vec<(usize, usize, usize)>,
     pub ghost_nodes: Vec<(String, String)>,
     pub ghost_edges: Vec<(usize, usize, usize)>,
     pub omitted_ghost_count: usize,
-    pub in_deg: Vec<usize>,
-    pub out_deg: Vec<usize>,
-    pub reverse_links: Vec<Vec<usize>>,
     pub global_pagerank: Vec<f64>,
     pub asset_ref_notes_by_name: HashMap<String, Vec<usize>>,
     pub full_graph: OnceLock<Arc<CachedFullGraph>>,
@@ -122,6 +197,61 @@ pub(super) struct CsrGraph {
     pub in_off: Vec<u32>,
     pub in_to: Vec<u32>,
     pub in_w: Vec<u32>,
+}
+
+impl CsrGraph {
+    pub fn node_count(&self) -> usize {
+        self.out_off.len().saturating_sub(1)
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.out_to.len()
+    }
+
+    pub fn out_degree(&self, idx: usize) -> usize {
+        let Some(&start) = self.out_off.get(idx) else {
+            return 0;
+        };
+        let Some(&end) = self.out_off.get(idx + 1) else {
+            return 0;
+        };
+        (end as usize).saturating_sub(start as usize)
+    }
+
+    pub fn in_degree(&self, idx: usize) -> usize {
+        let Some(&start) = self.in_off.get(idx) else {
+            return 0;
+        };
+        let Some(&end) = self.in_off.get(idx + 1) else {
+            return 0;
+        };
+        (end as usize).saturating_sub(start as usize)
+    }
+
+    pub fn in_neighbors(&self, idx: usize) -> &[u32] {
+        let Some(&start) = self.in_off.get(idx) else {
+            return &[];
+        };
+        let Some(&end) = self.in_off.get(idx + 1) else {
+            return &[];
+        };
+        self.in_to.get(start as usize..end as usize).unwrap_or(&[])
+    }
+
+    pub fn out_neighbors_weighted(&self, idx: usize) -> (&[u32], &[u32]) {
+        let Some(&start) = self.out_off.get(idx) else {
+            return (&[], &[]);
+        };
+        let Some(&end) = self.out_off.get(idx + 1) else {
+            return (&[], &[]);
+        };
+        let s = start as usize;
+        let e = end as usize;
+        (
+            self.out_to.get(s..e).unwrap_or(&[]),
+            self.out_w.get(s..e).unwrap_or(&[]),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -192,14 +322,13 @@ impl DerivedVaultIndex {
     }
 }
 
-#[derive(Default)]
 pub(super) struct VaultIndexCache {
     pub generation: u64,
     pub watcher_active: bool,
     pub pages_valid: bool,
     pub disk_cache_loaded: bool,
     pub disk_cache_verified: bool,
-    pub pages: Vec<PageEntry>,
+    pub pages: Arc<[PageEntry]>,
     pub page_stamps: HashMap<String, (u128, u64)>,
     pub entries: HashMap<String, Arc<CachedNoteEntry>>,
     pub string_pool: Arc<RwLock<VaultStringPool>>,
@@ -207,6 +336,26 @@ pub(super) struct VaultIndexCache {
     pub cached_text_bytes: usize,
     pub derived: Option<Arc<DerivedVaultIndex>>,
     pub asset_index: Option<Arc<AssetIndex>>,
+}
+
+impl Default for VaultIndexCache {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            watcher_active: false,
+            pages_valid: false,
+            disk_cache_loaded: false,
+            disk_cache_verified: false,
+            pages: Arc::from([]),
+            page_stamps: HashMap::new(),
+            entries: HashMap::new(),
+            string_pool: Arc::new(RwLock::new(VaultStringPool::default())),
+            dirty_entries: HashSet::new(),
+            cached_text_bytes: 0,
+            derived: None,
+            asset_index: None,
+        }
+    }
 }
 
 static VAULT_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, VaultIndexCache>>> = OnceLock::new();
@@ -871,6 +1020,13 @@ fn collect_cached_notes_with_change(
         }
     }
 
+    if !updates.is_empty() {
+        string_pool
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .freeze();
+    }
+
     let updates_len = updates.len();
     let mut disk_snapshot: Option<HashMap<String, Arc<CachedNoteEntry>>> = None;
 
@@ -1054,7 +1210,7 @@ fn build_csr_graph(node_count: usize, edges: &[(usize, usize, usize)]) -> CsrGra
 }
 
 fn build_derived_index(
-    pages: Vec<PageEntry>,
+    pages: Arc<[PageEntry]>,
     cached_notes: &[Option<Arc<CachedNoteEntry>>],
     generation: u64,
 ) -> DerivedVaultIndex {
@@ -1088,31 +1244,17 @@ fn build_derived_index(
 
     let collected =
         collect_note_and_ghost_edges_by_maps(&pages, cached_notes, &by_link_target, &by_title);
-    let mut in_deg = vec![0usize; pages.len()];
-    let mut out_deg = vec![0usize; pages.len()];
-    let mut reverse_links = vec![Vec::new(); pages.len()];
-
-    for &(src, dst, _) in &collected.note_edges {
-        out_deg[src] += 1;
-        in_deg[dst] += 1;
-        reverse_links[dst].push(src);
-    }
-
-    let global_pagerank = compute_weighted_pagerank(pages.len(), &collected.note_edges);
     let csr = build_csr_graph(pages.len(), &collected.note_edges);
+    let global_pagerank = compute_weighted_authority_csr(&csr, None);
 
     DerivedVaultIndex {
         pages,
         by_link_target,
         by_title,
         index_by_rel_lower,
-        note_edges: collected.note_edges,
         ghost_nodes: collected.ghost_nodes,
         ghost_edges: collected.ghost_edges,
         omitted_ghost_count: collected.omitted_ghost_count,
-        in_deg,
-        out_deg,
-        reverse_links,
         global_pagerank,
         asset_ref_notes_by_name,
         full_graph: OnceLock::new(),
@@ -1165,7 +1307,7 @@ fn ensure_vault_state_with_progress(
 
     struct CacheStateSnapshot {
         need_disk_load: bool,
-        cached_pages: Option<(Vec<PageEntry>, PageStampMap)>,
+        cached_pages: Option<(Arc<[PageEntry]>, PageStampMap)>,
         existing_derived: Option<Arc<DerivedVaultIndex>>,
         gen_before: u64,
     }
@@ -1175,7 +1317,7 @@ fn ensure_vault_state_with_progress(
             if let Some(cache) = map.get(canon_root) {
                 let p_opt =
                     (cache.watcher_active && cache.pages_valid && !cache.page_stamps.is_empty())
-                        .then(|| (cache.pages.clone(), cache.page_stamps.clone()));
+                        .then(|| (Arc::clone(&cache.pages), cache.page_stamps.clone()));
                 CacheStateSnapshot {
                     need_disk_load: !cache.disk_cache_loaded && cache.entries.is_empty(),
                     cached_pages: p_opt,
@@ -1205,35 +1347,37 @@ fn ensure_vault_state_with_progress(
     let gen_before = snapshot.gen_before;
 
     if need_disk_load {
-        let loaded = load_vault_disk_cache(canon_root);
+        let (loaded, loaded_pool) = load_vault_disk_cache(canon_root);
         if let Ok(mut map) = vault_cache_map().lock() {
             let cache = map.entry(canon_root.to_path_buf()).or_default();
             if !cache.disk_cache_loaded && cache.entries.is_empty() && !loaded.is_empty() {
                 cache.entries = loaded;
+                cache.string_pool = loaded_pool;
             }
             cache.disk_cache_loaded = true;
         }
     }
 
-    let (pages, page_stamps, pages_changed) = match cached_pages_opt {
-        Some((p, s)) => (p, s, false),
-        None => {
-            if let Some(cb) = progress {
-                cb(VaultIndexProgress {
-                    phase: "scanning".to_string(),
-                    done: 0,
-                    total: 1,
-                    detail: "Scanning Markdown files...".to_string(),
-                });
+    let (pages, page_stamps, pages_changed): (Arc<[PageEntry]>, PageStampMap, bool) =
+        match cached_pages_opt {
+            Some((p, s)) => (p, s, false),
+            None => {
+                if let Some(cb) = progress {
+                    cb(VaultIndexProgress {
+                        phase: "scanning".to_string(),
+                        done: 0,
+                        total: 1,
+                        detail: "Scanning Markdown files...".to_string(),
+                    });
+                }
+                let (fresh_pages, fresh_stamps) = list_pages_with_stamps(canon_root)?;
+                let changed = existing_derived
+                    .as_ref()
+                    .map(|d| d.pages.as_ref() != fresh_pages.as_slice())
+                    .unwrap_or(true);
+                (Arc::from(fresh_pages), fresh_stamps, changed)
             }
-            let (fresh_pages, fresh_stamps) = list_pages_with_stamps(canon_root)?;
-            let changed = existing_derived
-                .as_ref()
-                .map(|d| d.pages != fresh_pages)
-                .unwrap_or(true);
-            (fresh_pages, fresh_stamps, changed)
-        }
-    };
+        };
 
     let (cached_notes, entries_changed) =
         collect_cached_notes_with_change(canon_root, &pages, &page_stamps, need_content, progress);
@@ -1286,7 +1430,7 @@ fn ensure_vault_state_with_progress(
     }
 
     let derived = Arc::new(build_derived_index(
-        pages.clone(),
+        Arc::clone(&pages),
         &cached_notes,
         gen_before,
     ));
@@ -1458,5 +1602,95 @@ mod tests {
         assert!(notes[b_idx].is_none());
         assert!(notes[a_idx].is_some());
         assert!(!derived.csr.out_off.is_empty());
+    }
+
+    #[test]
+    fn vault_string_pool_flat_arena_freeze_and_csr_queries_work() {
+        let mut pool = VaultStringPool::default();
+        let a1 = pool.intern("Alpha");
+        let a2 = pool.intern("Alpha");
+        let b1 = pool.intern("Beta");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b1);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.arena_bytes(), "AlphaBeta".len());
+        assert!(!pool.is_frozen());
+
+        pool.freeze();
+        assert!(pool.is_frozen());
+        assert_eq!(pool.get(a1), "Alpha");
+        assert_eq!(pool.get(b1), "Beta");
+        // Frozen pool dedupes within recent_dedup window without unbounded full-arena map.
+        let c1 = pool.intern("Gamma");
+        let c2 = pool.intern("Gamma");
+        assert_eq!(c1, c2);
+        assert_eq!(pool.get(c1), "Gamma");
+        assert_eq!(pool.len(), 3);
+
+        let raw_pool = VaultStringPool::from_arena("OneTwo".to_string(), vec![0, 3, 6]);
+        assert_eq!(raw_pool.get(0), "One");
+        assert_eq!(raw_pool.get(1), "Two");
+
+        let root = temp_vault("csr_arc");
+        fs::write(root.join("hub.md"), "# Hub\nTarget.\n").unwrap();
+        fs::write(root.join("leaf1.md"), "[[hub]]\n[[hub]]\n").unwrap();
+        fs::write(root.join("leaf2.md"), "[[hub]]\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+        let (derived, _, _) = ensure_vault_state(&canon, false).unwrap();
+
+        let hub_idx = derived
+            .pages
+            .iter()
+            .position(|p| p.rel_path == "hub.md")
+            .unwrap();
+        let leaf1_idx = derived
+            .pages
+            .iter()
+            .position(|p| p.rel_path == "leaf1.md")
+            .unwrap();
+        assert_eq!(derived.csr.node_count(), 3);
+        assert_eq!(derived.csr.edge_count(), 2);
+        assert_eq!(derived.csr.in_degree(hub_idx), 2);
+        assert_eq!(derived.csr.out_degree(leaf1_idx), 1);
+        assert_eq!(derived.csr.in_neighbors(hub_idx).len(), 2);
+        assert_eq!(
+            derived.csr.out_neighbors_weighted(leaf1_idx),
+            (&[hub_idx as u32][..], &[2u32][..])
+        );
+
+        let snap_pages_ptr = {
+            let map = vault_cache_map().lock().unwrap();
+            Arc::as_ptr(&map.get(&canon).unwrap().derived.as_ref().unwrap().pages)
+        };
+        assert_eq!(snap_pages_ptr, Arc::as_ptr(&derived.pages));
+        assert!(derived.search_index.get().is_none());
+
+        invalidate_vault_cache(&canon);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_search_index_builds_once_on_first_search() {
+        let root = temp_vault("lazy_search");
+        fs::write(root.join("alpha.md"), "# Alpha\nUnique quantum token.\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+
+        let _ = super::super::graph::build_vault_graph(&canon).unwrap();
+        {
+            let map = vault_cache_map().lock().unwrap();
+            let derived = map.get(&canon).unwrap().derived.as_ref().unwrap();
+            assert!(derived.search_index.get().is_none());
+        }
+
+        let hits = super::super::search::search_vault(&canon, "quantum", None, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        {
+            let map = vault_cache_map().lock().unwrap();
+            let derived = map.get(&canon).unwrap().derived.as_ref().unwrap();
+            assert!(derived.search_index.get().is_some());
+        }
+
+        invalidate_vault_cache(&canon);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -29,6 +29,7 @@ fn sample_req(enable_vault_tools: bool) -> AiChatRequest {
             content: "Summarize the graph.".into(),
         }],
         enable_vault_tools,
+        context_paths: Vec::new(),
     }
 }
 
@@ -677,4 +678,148 @@ fn finish_reason_normalization_maps_length_and_stop_aliases() {
         events.last().unwrap().finish_reason.as_deref(),
         Some("length")
     );
+}
+
+#[test]
+fn evidence_guard_tool_status_and_evidence_paths_work() {
+    assert_eq!(
+        classify_tool_result(
+            "find_graph_paths",
+            false,
+            r#"<tool_result name="find_graph_paths">{"status":"no_path_within_max_hops","paths":[]}</tool_result>"#
+        ),
+        ("empty", true)
+    );
+    assert_eq!(
+        classify_tool_result(
+            "search_vault",
+            false,
+            r#"<tool_result name="search_vault">{"hits":[{"rel_path":"a.md","status":"partial_matches_only"}]}</tool_result>"#
+        ),
+        ("partial", false)
+    );
+    assert_eq!(
+        classify_tool_result(
+            "list_notes",
+            false,
+            r#"<tool_result name="list_notes">{"notes":["a.md"],"total":12,"next_cursor":"1"}</tool_result>"#
+        ),
+        ("partial", false)
+    );
+    assert_eq!(
+        classify_tool_result("read_note", true, "boom"),
+        ("error", false)
+    );
+
+    let prefs = AiPrefs {
+        provider: "openai".into(),
+        api_key: "sk-test".into(),
+        model: "gpt-4o-mini".into(),
+        ..AiPrefs::default()
+    };
+
+    // Zero tool calls still seeds evidence_paths from context_paths.
+    let mut conv_zero = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut zero_events = Vec::new();
+    tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
+        "r-zero",
+        &mut conv_zero,
+        true,
+        &["notes/open.md".to_string()],
+        &cancelled,
+        |_round, _req| async {
+            Ok(SseTurnOutput {
+                text: "Answered from open note".into(),
+                finish_reason: Some("stop".into()),
+                tool_calls: Vec::new(),
+                gemini_model_parts: Vec::new(),
+            })
+        },
+        |_name, _args| async { (Ok("{}".into()), 0) },
+        |ev| zero_events.push(ev),
+    ));
+    assert_eq!(
+        zero_events.last().unwrap().evidence_paths.as_deref(),
+        Some(&["notes/open.md".to_string()][..])
+    );
+
+    // Empty search attaches [EVIDENCE GUARD], while found rel_paths join evidence_paths.
+    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut events = Vec::new();
+    tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
+        "r-ev",
+        &mut conv,
+        true,
+        &["notes/open.md".to_string()],
+        &cancelled,
+        |round, req| {
+            let body = req.body_json;
+            async move {
+                if round == 0 {
+                    Ok(SseTurnOutput {
+                        text: String::new(),
+                        finish_reason: Some("tool_calls".into()),
+                        tool_calls: vec![
+                            PendingToolCall {
+                                id: "c-empty".into(),
+                                name: "find_graph_paths".into(),
+                                args: json!({"source":"a.md","target":"b.md"}),
+                                args_parse_error: None,
+                                gemini_has_id: false,
+                                thought_signature: None,
+                            },
+                            PendingToolCall {
+                                id: "c-hit".into(),
+                                name: "read_note".into(),
+                                args: json!({"rel_path":"found/Target.md"}),
+                                args_parse_error: None,
+                                gemini_has_id: false,
+                                thought_signature: None,
+                            },
+                        ],
+                        gemini_model_parts: Vec::new(),
+                    })
+                } else {
+                    assert!(body.contains("[EVIDENCE GUARD]"));
+                    Ok(SseTurnOutput {
+                        text: "Done".into(),
+                        finish_reason: Some("stop".into()),
+                        tool_calls: Vec::new(),
+                        gemini_model_parts: Vec::new(),
+                    })
+                }
+            }
+        },
+        |name, _args| async move {
+            if name == "find_graph_paths" {
+                (
+                    Ok(r#"<tool_result name="find_graph_paths">{"status":"no_path_within_max_hops","paths":[]}</tool_result>"#.to_string()),
+                    4,
+                )
+            } else {
+                (
+                    Ok(r#"<tool_result name="read_note">{"rel_path":"found/Target.md","content":"hello"}</tool_result>"#.to_string()),
+                    3,
+                )
+            }
+        },
+        |ev| events.push(ev),
+    ));
+
+    let empty_ev = events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.tool_call_id.as_deref() == Some("c-empty"))
+        .unwrap();
+    assert_eq!(empty_ev.tool_status.as_deref(), Some("empty"));
+
+    let hit_ev = events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.tool_call_id.as_deref() == Some("c-hit"))
+        .unwrap();
+    assert_eq!(hit_ev.tool_status.as_deref(), Some("ok"));
+
+    let done_paths = events.last().unwrap().evidence_paths.as_ref().unwrap();
+    assert!(done_paths.contains(&"notes/open.md".to_string()));
+    assert!(done_paths.contains(&"found/Target.md".to_string()));
 }

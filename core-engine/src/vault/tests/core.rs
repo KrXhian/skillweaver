@@ -490,3 +490,97 @@ fn persistent_index_serves_backlinks_and_tracks_external_and_watcher_updates() {
     invalidate_vault_cache(&root);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn lazy_tree_list_dir_children_and_quick_search_work() {
+    let root = temp_vault("lazy_tree_quick");
+    create_folder(&root, "alpha/nested").unwrap();
+    create_folder(&root, "empty_dir").unwrap();
+    create_note(&root, "alpha/first").unwrap();
+    create_note(&root, "alpha/nested/deep").unwrap();
+    create_note(&root, "zeta").unwrap();
+    write_note(&root, "alpha/first.md", "# Alpha First\nDetails.\n").unwrap();
+    write_note(&root, "alpha/nested/deep.md", "# Deep Thought\nContent.\n").unwrap();
+    write_note(&root, "zeta.md", "# Zeta Note\nContent.\n").unwrap();
+
+    let top = list_dir_children(&root, "").unwrap();
+    let top_names: Vec<&str> = top.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(top_names, vec!["alpha", "empty_dir", "zeta.md"]);
+    assert!(top[0].is_dir && top[0].has_children);
+    assert!(top[1].is_dir && !top[1].has_children);
+    assert!(!top[2].is_dir && !top[2].has_children);
+
+    let sub = list_dir_children(&root, "alpha").unwrap();
+    let sub_names: Vec<&str> = sub.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(sub_names, vec!["nested", "first.md"]);
+    assert!(sub[0].has_children);
+
+    let hits_deep = search_pages_quick(&root, "deep", 5).unwrap();
+    assert_eq!(hits_deep.len(), 1);
+    assert_eq!(hits_deep[0].rel_path, "alpha/nested/deep.md");
+
+    let hits_all = search_pages_quick(&root, "", 2).unwrap();
+    assert_eq!(hits_all.len(), 2);
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn search_vault_bm25_phrase_and_stemmer_cases_pass() {
+    let root = temp_vault("search_bm25");
+    for i in 0..520usize {
+        fs::write(
+            root.join(format!("john_{i:03}.md")),
+            format!("# John Topic {i:03}\n\nGeneral note mentioning john only.\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("Saint John.md"),
+        "# Saint John\n\nHistorical note about Saint John.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("John McCarthy.md"),
+        "# John McCarthy\n\nComputer scientist who coined artificial intelligence.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Recognition.md"),
+        "# Recognition\n\nPattern recognition overview only.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cognitive Science.md"),
+        "# Cognitive Science\n\nStudy of cognitive processes.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Code Only.md"),
+        "# Code Only\n\n```rust\nlet hidden_phrase = \"john mccarthy lisp\";\n```\n",
+    )
+    .unwrap();
+    fs::write(root.join("Lisp Only.md"), "# Lisp Only\n\nLisp dialects.\n").unwrap();
+
+    let mc = search_vault(&root, "John McCarthy", None, 10).unwrap();
+    assert!(!mc.is_empty());
+    assert_eq!(mc[0].rel_path, "John McCarthy.md");
+
+    let cog = search_vault(&root, "cognition", None, 10).unwrap();
+    assert!(cog.iter().any(|h| h.rel_path == "Cognitive Science.md"));
+    assert!(!cog.iter().any(|h| h.rel_path == "Recognition.md"));
+
+    // 2-of-3 coverage beats 1-of-3 coverage when no 3-term doc exists; fenced code skipped.
+    let partial = search_vault(&root, "john mccarthy lisp", None, 10).unwrap();
+    assert_eq!(partial[0].rel_path, "John McCarthy.md");
+    let lisp_pos = partial
+        .iter()
+        .position(|h| h.rel_path == "Lisp Only.md")
+        .unwrap_or(partial.len());
+    assert!(lisp_pos > 0);
+    assert!(!partial.iter().any(|h| h.rel_path == "Code Only.md"));
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}

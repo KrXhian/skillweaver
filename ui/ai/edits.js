@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { displayNameForLink, escapeHtml } from "../inline.js";
-import { streamRecovery } from "./recovery.js";
+import { streamRecovery, ungroundedTargets } from "./recovery.js";
 
 export const EDIT_FENCE_REGEX_SOURCE = "```skillweaver-edits[^\\n]*\\r?\\n([\\s\\S]*?)```";
 export const SKILL_FENCE_REGEX_SOURCE = "```skillweaver-skill[^\\n]*\\r?\\n([\\s\\S]*?)```";
@@ -82,22 +82,50 @@ export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
   const expandedMap = msg?._expandedTools || {};
   const pillsHtml = calls
     .map((c, idx) => {
-      const statusCls =
-        c.status === "running" ? "is-running" : c.status === "error" ? "is-error" : "is-done";
+      const statusKind =
+        c.status === "running"
+          ? "running"
+          : c.toolStatus === "error" || c.status === "error"
+            ? "error"
+            : c.toolStatus === "empty"
+              ? "empty"
+              : c.toolStatus === "partial"
+                ? "partial"
+                : "done";
+      const statusCls = `is-${statusKind}`;
       const isExpanded = Boolean(expandedMap[idx]);
       const argsHtml = c.args
         ? `<span class="ai-tool-args">(${escapeHtml(c.args)})</span>`
         : "";
       let metaHtml = "";
-      if (c.status === "running") {
+      const msPart =
+        c.durationMs !== undefined && c.durationMs !== null ? ` &middot; ${Number(c.durationMs)} ms` : "";
+      if (statusKind === "running") {
         metaHtml = `<span class="ai-tool-ms">...</span>`;
-      } else if (c.status === "error") {
+      } else if (statusKind === "error") {
         metaHtml = `<span class="ai-tool-ms">error</span>`;
+      } else if (statusKind === "empty") {
+        const emptyTag =
+          c.name === "find_graph_paths"
+            ? "no path"
+            : c.name === "graph_neighborhood"
+              ? "0 neighbors"
+              : c.name === "search_vault"
+                ? "no matches"
+                : "empty";
+        metaHtml = `<span class="ai-tool-ms">&middot; ${emptyTag}${msPart}</span>`;
+      } else if (statusKind === "partial") {
+        const previewStr = String(c.outputPreview || "");
+        const partialTag = previewStr.includes('"truncated": true') || previewStr.includes('"truncated":true')
+          ? "truncated"
+          : "partial";
+        metaHtml = `<span class="ai-tool-ms">&middot; ${partialTag}${msPart}</span>`;
       } else if (c.durationMs !== undefined && c.durationMs !== null) {
         metaHtml = `<span class="ai-tool-ms">&middot; ${Number(c.durationMs)} ms</span>`;
       }
       const titleParts = [c.name];
       if (c.args) titleParts.push(`(${c.args})`);
+      if (statusKind === "empty" || statusKind === "partial") titleParts.push(`[${statusKind}]`);
       if (c.error) titleParts.push(`- ${c.error}`);
       titleParts.push("(Click to inspect output)");
       const titleAttr = ` title="${escapeHtml(titleParts.join(" "))}"`;
@@ -338,10 +366,27 @@ export function compactAssistantHistoryContent(msg) {
   return out.trim();
 }
 
-function renderInlineLinkButtonHtml(target, label = "") {
+function normalizeCitationTarget(raw) {
+  let target = String(raw || "").trim();
+  const pipe = target.indexOf("|");
+  if (pipe >= 0) target = target.slice(0, pipe).trim();
+  const hash = target.indexOf("#");
+  if (hash >= 0) target = target.slice(0, hash).trim();
+  target = target.replace(/\\/g, "/");
+  if (target.startsWith("./")) target = target.slice(2);
+  return target.toLowerCase();
+}
+
+function renderInlineLinkButtonHtml(target, label = "", ungroundedSet = null) {
   const display = escapeHtml(displayNameForLink(target, label));
   const escTarget = escapeHtml(target);
-  return `<button class="ai-ref-link ai-inline-link-btn" data-target="${escTarget}" type="button" title="${escTarget}">${PAGE_LINK_ICON_SVG}<span class="ai-inline-link-label">${display}</span></button>`;
+  const isUngrounded =
+    Boolean(ungroundedSet && ungroundedSet.size > 0 && ungroundedSet.has(normalizeCitationTarget(target)));
+  const cls = isUngrounded
+    ? "ai-ref-link ai-inline-link-btn is-ungrounded"
+    : "ai-ref-link ai-inline-link-btn";
+  const titleAttr = isUngrounded ? ` title="Not in tool results"` : ` title="${escTarget}"`;
+  return `<button class="${cls}" data-target="${escTarget}" type="button"${titleAttr}>${PAGE_LINK_ICON_SVG}<span class="ai-inline-link-label">${display}</span></button>`;
 }
 
 function renderInlineSkillButtonHtml(slug) {
@@ -413,7 +458,7 @@ function applyInlineDecorations(escaped) {
     .replace(/==([^=\n]+)==/g, '<mark class="ai-md-mark">$1</mark>');
 }
 
-export function renderInlineFormattedText(text) {
+export function renderInlineFormattedText(text, ungroundedSet = null) {
   const tokens = [];
   const pushToken = (html) => {
     const idx = tokens.length;
@@ -431,7 +476,7 @@ export function renderInlineFormattedText(text) {
     const target = rawTarget.trim();
     const label = (rawLabel || "").trim();
     if (!target) return full;
-    return pushToken(renderInlineLinkButtonHtml(target, label));
+    return pushToken(renderInlineLinkButtonHtml(target, label, ungroundedSet));
   });
 
   // Extract safe http(s) Markdown links [label](url).
@@ -445,6 +490,15 @@ export function renderInlineFormattedText(text) {
       `<a class="ai-md-link" href="${safeUrl}" data-external-url="${safeUrl}" rel="noopener noreferrer">${labelHtml}</a>`
     );
   });
+
+  if (ungroundedSet && ungroundedSet.size > 0) {
+    staged = staged.replace(/(^|[\s"'`(])((?:[\w.-]+\/)*[\w.-]+\.md)\b/gi, (full, lead, mdPath) => {
+      if (!ungroundedSet.has(normalizeCitationTarget(mdPath))) return full;
+      return `${lead}${pushToken(
+        `<span class="ai-md-ungrounded-ref" title="Not in tool results">${escapeHtml(mdPath)}</span>`
+      )}`;
+    });
+  }
 
   const formatted = applyInlineDecorations(escapeHtml(staged)).replace(/\n/g, "<br>");
   return formatted.replace(/\uE000SWTOK(\d+)\uE001/g, (_, i) => tokens[Number(i)] || "");
@@ -493,7 +547,7 @@ function parseListLine(line) {
   return { indent, ordered, text: m[3] };
 }
 
-function renderListBlock(items) {
+function renderListBlock(items, ungroundedSet = null) {
   if (!items.length) return "";
   const buildLevel = (startIdx, baseIndent, isOrdered) => {
     const tag = isOrdered ? "ol" : "ul";
@@ -518,9 +572,9 @@ function renderListBlock(items) {
       const checkMatch = item.text.match(/^\[([ xX])\]\s*(.*)$/);
       if (checkMatch) {
         const checked = checkMatch[1].toLowerCase() === "x";
-        bodyHtml = `<span class="ai-md-check${checked ? " checked" : ""}" aria-hidden="true">${checked ? "✓" : ""}</span>${renderInlineFormattedText(checkMatch[2])}`;
+        bodyHtml = `<span class="ai-md-check${checked ? " checked" : ""}" aria-hidden="true">${checked ? "✓" : ""}</span>${renderInlineFormattedText(checkMatch[2], ungroundedSet)}`;
       } else {
-        bodyHtml = renderInlineFormattedText(item.text);
+        bodyHtml = renderInlineFormattedText(item.text, ungroundedSet);
       }
       out.push(`<li>${bodyHtml}</li>`);
       i += 1;
@@ -539,7 +593,7 @@ function renderListBlock(items) {
   return html;
 }
 
-export function renderAssistantMarkdown(text) {
+export function renderAssistantMarkdown(text, ungroundedSet = null) {
   const normalized = String(text || "").replace(/\r\n?/g, "\n");
   if (!normalized.trim()) return "";
   const lines = normalized.split("\n");
@@ -587,7 +641,7 @@ export function renderAssistantMarkdown(text) {
     const heading = parseAtxHeading(line);
     if (heading) {
       blocks.push(
-        `<h${heading.level} class="ai-md-h ai-md-h${heading.level}">${renderInlineFormattedText(heading.text)}</h${heading.level}>`
+        `<h${heading.level} class="ai-md-h ai-md-h${heading.level}">${renderInlineFormattedText(heading.text, ungroundedSet)}</h${heading.level}>`
       );
       i += 1;
       continue;
@@ -601,7 +655,7 @@ export function renderAssistantMarkdown(text) {
         i += 1;
       }
       blocks.push(
-        `<blockquote class="ai-md-quote">${renderAssistantMarkdown(quoteLines.join("\n"))}</blockquote>`
+        `<blockquote class="ai-md-quote">${renderAssistantMarkdown(quoteLines.join("\n"), ungroundedSet)}</blockquote>`
       );
       continue;
     }
@@ -613,7 +667,7 @@ export function renderAssistantMarkdown(text) {
       const colCount = Math.max(headers.length, aligns.length);
       const theadCells = Array.from({ length: colCount }, (_, cIdx) => {
         const align = aligns[cIdx] || "left";
-        return `<th style="text-align:${align}">${renderInlineFormattedText(headers[cIdx] || "")}</th>`;
+        return `<th style="text-align:${align}">${renderInlineFormattedText(headers[cIdx] || "", ungroundedSet)}</th>`;
       }).join("");
       i += 2;
       const bodyRows = [];
@@ -626,7 +680,7 @@ export function renderAssistantMarkdown(text) {
         const cells = splitTableRow(lines[i]);
         const rowHtml = Array.from({ length: colCount }, (_, cIdx) => {
           const align = aligns[cIdx] || "left";
-          return `<td style="text-align:${align}">${renderInlineFormattedText(cells[cIdx] || "")}</td>`;
+          return `<td style="text-align:${align}">${renderInlineFormattedText(cells[cIdx] || "", ungroundedSet)}</td>`;
         }).join("");
         bodyRows.push(`<tr>${rowHtml}</tr>`);
         i += 1;
@@ -667,7 +721,7 @@ export function renderAssistantMarkdown(text) {
         items[items.length - 1].text += `\n${cur.trim()}`;
         i += 1;
       }
-      blocks.push(renderListBlock(items));
+      blocks.push(renderListBlock(items, ungroundedSet));
       continue;
     }
 
@@ -688,7 +742,7 @@ export function renderAssistantMarkdown(text) {
       paraLines.push(cur);
       i += 1;
     }
-    blocks.push(`<p class="ai-md-p">${renderInlineFormattedText(paraLines.join("\n"))}</p>`);
+    blocks.push(`<p class="ai-md-p">${renderInlineFormattedText(paraLines.join("\n"), ungroundedSet)}</p>`);
   }
 
   return blocks.join("");
@@ -805,6 +859,12 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
   if (toolTraceHtml) {
     parts.push(toolTraceHtml);
   }
+  const ungroundedSet =
+    !isStreamingThisMsg && Array.isArray(msg?.evidencePaths)
+      ? new Set(
+          ungroundedTargets(text, msg.evidencePaths).map((t) => normalizeCitationTarget(t))
+        )
+      : null;
   const allFences = [
     ...extractEditFences(text).map((f, idx) => ({ ...f, kind: "edit", idx })),
     ...extractSkillFences(text).map((f, idx) => ({ ...f, kind: "skill", idx })),
@@ -817,7 +877,7 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
 
   for (const fence of allFences) {
     if (fence.start > lastIdx) {
-      parts.push(`<div class="ai-text">${renderAssistantMarkdown(text.slice(lastIdx, fence.start))}</div>`);
+      parts.push(`<div class="ai-text">${renderAssistantMarkdown(text.slice(lastIdx, fence.start), ungroundedSet)}</div>`);
     }
 
     if (fence.kind === "edit") {
@@ -845,7 +905,7 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
     if (openMatch) {
       const before = remainder.slice(0, openMatch.index);
       if (before.trim()) {
-        parts.push(`<div class="ai-text">${renderAssistantMarkdown(before)}</div>`);
+        parts.push(`<div class="ai-text">${renderAssistantMarkdown(before, ungroundedSet)}</div>`);
       }
       const isSkill = openMatch[1].toLowerCase() === "skill";
       parts.push(`
@@ -855,7 +915,7 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
           </div>
         `);
     } else {
-      parts.push(`<div class="ai-text">${renderAssistantMarkdown(remainder)}</div>`);
+      parts.push(`<div class="ai-text">${renderAssistantMarkdown(remainder, ungroundedSet)}</div>`);
     }
   }
 

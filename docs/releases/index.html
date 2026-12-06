@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.5.0 Changelog &amp; 10k-Note Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.5.1 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.5.0: honest streams, .swidx v2, find_graph_paths, word-boundary search, and a leaner graph."
+    content="Every shipped Skillweaver capability through v1.5.1: parallel Rust graph layout, SWG1 binary IPC, WebGL2 RG32F crisp rendering, CSR-only index, lazy tree, and grounded AI Vault Tools."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.0.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.1.
       </p>
-      <div class="hero-meta">Latest: v1.5.0 (2026-12-05) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.0">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.5.1 (2026-12-06) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.1">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -115,29 +115,29 @@
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.77 ms</div>
+          <div class="bench-val">0.63 ms</div>
           <div class="bench-lbl">PageRank Authority Solver</div>
-          <div class="bench-sub">10.43 ms weighted Leiden communities (10k / 49,975 links)</div>
+          <div class="bench-sub">11.90 ms weighted Leiden communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">52.18 ms</div>
+          <div class="bench-val">234.75 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
-          <div class="bench-sub">Token-budgeted traversal + link anchors</div>
+          <div class="bench-sub">315.89 ms bidirectional BFS path walk on 20k SimpleWiki</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">57.22 ms</div>
+          <div class="bench-val">250.46 ms</div>
           <div class="bench-lbl">Authority Search</div>
-          <div class="bench-sub">With folder + center seeding</div>
+          <div class="bench-sub">273.70 ms warm BM25 search on 20k articles</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">56.76 ms</div>
+          <div class="bench-val">240.04 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">121.83 ms .swidx restart / 121.68 ms 1-edit rebuild</div>
+          <div class="bench-sub">284.88 ms .swidx restart / 307.37 ms 1-edit rebuild</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">50.80 ms</div>
-          <div class="bench-lbl">Paginated 10k List</div>
-          <div class="bench-sub">335.51 ms cold full-vault pre-index</div>
+          <div class="bench-val">59.88 ms</div>
+          <div class="bench-lbl">20k Cold Vault Open</div>
+          <div class="bench-sub">53.84 ms warm restart / 588.02 ms 10k cold graph build</div>
         </div>
       </div>
 
@@ -236,6 +236,24 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-5-1">
+          <div class="release-meta">
+            <span class="release-ver">v1.5.1</span>
+            <span class="release-date">2026-12-06</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.1">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Parallel Rust graph layout, crisp WebGL2 RG32F textures, lower RAM, and grounded AI citations</h3>
+            <ul>
+              <li><strong>Crisp WebGL2 &amp; Reopen Fix:</strong> Sampled live coordinates from an <code>RG32F</code> texture via <code>texelFetch</code> with MSAA <code>antialias: true</code>, zoom-adaptive LOD, resized initial canvas backing (fixing zoomed blur), and replaced `#graph-gl-canvas` on 15s close so reopening never falls back to CPU Canvas 2D.</li>
+              <li><strong>Multi-Threaded Rust Layout &amp; <code>SWG1</code> IPC:</strong> Computed deterministic force layouts in Rust (<code>OnceLock</code> cached), streamed nodes, <code>u32</code> edge triples, and <code>f32</code> positions in one zero-clone binary buffer (<code>11.73 MiB</code> at 20k notes), and materialized hub-only edges on <code>build_capped_vault_graph</code>.</li>
+              <li><strong>CSR-Only Memory Cuts &amp; WebView2 Idle Target:</strong> Moved to contiguous flat-arena <code>VaultStringPool</code> with <code>freeze()</code>, removed duplicate edge vectors, shared <code>Arc&lt;[PageEntry]&gt;</code>, lazy-pruned trees above 1,500 notes (<code>59.88 ms</code> cold open on 20k articles), and called <code>ICoreWebView2_19::SetMemoryUsageTargetLevel</code> on focus loss/gain.</li>
+              <li><strong>Grounded AI Citations &amp; Search:</strong> Structured 32 KB JSON shrinking, <code>ok</code>/<code>partial</code>/<code>empty</code>/<code>error</code> tool pills, <code>[EVIDENCE GUARD]</code> trailers, <code>context_paths</code> to <code>evidence_paths</code> amber underlines, and coverage-preserving BM25 search.</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.1">v1.5.1 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-5-0">
           <div class="release-meta">
             <span class="release-ver">v1.5.0</span>

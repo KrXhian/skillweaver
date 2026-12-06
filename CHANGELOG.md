@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.5.1] - 2026-12-06
+
+### Knowledge Graph & Native Renderer
+- **Crisp WebGL2 `RG32F` `texelFetch` & Reopen Fix (`ui/graph-webgl.js`, `ui/graph.js`)**: Rewrote WebGL2 node/edge shaders to sample live coordinates from an `RG32F` position texture via `texelFetch`, added `antialias: true` and zoom-adaptive SDF edge/node feathering, fixed zoomed-in blur by calling `glRenderer.resize()` inside lazy `ensureGlRenderer()` init, and replaced the `#graph-gl-canvas` element on 15s close (`cloneNode(false)`) with `_hasFramedView` reset so reopening the graph stays on WebGL2 instead of falling back to CPU 2D.
+- **Parallel Rust Graph Layout & Zero-Clone `SWG1` Binary IPC (`core-engine/src/vault/layout.rs`, `graph.rs`, `commands/vault.rs`)**: Added deterministic multi-threaded spatial-grid force layout (`compute_graph_layout`) cached lazily via `OnceLock`, binary `SWG1` IPC commands (`get_vault_graph_binary`, `get_graph_layout_binary`) streaming header JSON + `u32` edge triples + `f32` layout positions directly to typed arrays, and hub-only edge materialization in `build_capped_vault_graph`.
+
+### Memory Footprint & Large-Vault Responsiveness
+- **CSR-Only Graph Index & Flat-Arena String Pool (`core-engine/src/vault/cache.rs`, `disk_cache.rs`, `links.rs`, `neighborhood.rs`, `search.rs`, `tree.rs`)**: Consolidated `VaultStringPool` into a contiguous arena with droppable `dedup` (`freeze()`), decoded `.swidx` v2 strings straight into one shared pool (`MAX_STRING_TABLE_BYTES = 64 MiB`, `MAX_DECODED_LINK_IDS = 16M`), removed duplicate `note_edges`, `reverse_links`, `in_deg`, and `out_deg` vectors in favor of CSR queries, and shared `Arc<[PageEntry]>` across cache and derived snapshots.
+- **WebView2 Idle Memory Targeting & Lazy `>1,500`-Note Sidebar Tree (`core-engine/src/lib.rs`, `tree.rs`, `ui/sidebar.js`, `ui/links.js`, `ui/editor.js`, `ui/ai/mentions.js`, `ui/app.js`)**: Wired Windows `ICoreWebView2_19::SetMemoryUsageTargetLevel` (`LOW` on window blur, `NORMAL` on focus), added `tree_lazy` pruning on large vaults (`> 1,500` notes) with on-demand `list_dir_children`, and routed quick switcher / `@@` mention search through Rust `search_pages_quick`.
+
+### AI Vault Tools, Evidence Guards & Search Fixes
+- **Structured 32 KB JSON Shrink, `tool_status` & `[EVIDENCE GUARD]` (`core-engine/src/mcp/tools.rs`, `core-engine/src/ai/{stream.rs, chats.rs, tools.rs}`, `ui/ai/{context.js, edits.js, panel.js}`, `ui/styles.css`)**: Replaced mid-string slicing with `shrink_tool_json_to_budget` (preserving valid JSON with `truncated: true`), classified tool results as `ok`/`partial`/`empty`/`error` with amber status pills and persisted `StoredToolCall.status`, appended `[EVIDENCE GUARD]` after empty/no-path tool outputs, seeded `evidence_paths` from `context_paths`, underlined ungrounded citations in amber (`ungroundedTargets`), and updated `STATIC_SYSTEM_PROMPT` to cover all 8 tools.
+- **BM25 Coverage Ranking & Folder Scope (`core-engine/src/vault/search.rs`)**: Deduplicated per-term postings per note, applied `folder` / `exclude_rel` filtering before the 40-file read cap, and preserved primary `coverage desc` sorting across partial matches.
+
+### Measured Release Benchmarks (`--release --locked`)
+- **10,000-Note Synthetic Vault (`bench_10k_vault_disk_and_cache`, 49,975 links)**: `pagerank_only_ms = 0.63 ms`, `leiden_only_ms = 11.90 ms`, `neighborhood_2hop_ms = 234.75 ms`, `warm_graph_ms = 240.04 ms`, `list_paginated_ms = 248.20 ms`, `center_folder_search_ms = 250.46 ms`, `warm_restart_swidx_ms = 284.88 ms`, `incremental_1edit_ms = 307.37 ms`, `warm_search_ms = 474.27 ms`, `cold_graph_ms = 588.02 ms`.
+- **20,001-Article SimpleWiki Vault (`bench_simplewiki_vault_v151`)**: `cold_open_ms = 59.88 ms`, `warm_restart_snap_ms = 53.84 ms`, `cold_graph_layout_ms = 1,963.27 ms`, `warm_swg1_ms = 873.48 ms`, `.swidx` cache `10,157,052` bytes (`9.69 MiB`), `SWG1` payload `12,299,660` bytes (`11.73 MiB`), first lazy BM25 `search_vault` `2,418.44 ms`, warm `search_vault` `273.70 ms`, `find_graph_paths` (`Artificial intelligence` -> `Philosophy`) `315.89 ms`.
+
 ## [1.5.0] - 2026-12-05
 
 Shipped on 2026-12-05. Installers are on the [v1.5.0 GitHub release](https://github.com/KrXhian/skillweaver/releases/tag/v1.5.0). Numbers below are the behavior in this tree, not a new `simplewiki-vault` timing pass.

@@ -12,21 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const POS_TEX_WIDTH = 256;
+
 const EDGE_VS = `#version 300 es
 precision highp float;
-layout(location = 0) in vec2 a_pos;
+layout(location = 0) in float a_nodeIdx;
 layout(location = 1) in vec4 a_color;
+uniform sampler2D u_posTex;
 uniform vec4 u_cam;
 uniform vec2 u_res;
+uniform float u_edgeAlphaScale;
 out vec4 v_color;
 void main() {
+  int idx = int(a_nodeIdx + 0.5);
+  vec2 a_pos = texelFetch(u_posTex, ivec2(idx & 255, idx >> 8), 0).rg;
   vec2 screen = (a_pos + u_cam.xy) * u_cam.z + u_res * 0.5;
   vec2 clip = vec2(
     (screen.x / max(1.0, u_res.x)) * 2.0 - 1.0,
     1.0 - (screen.y / max(1.0, u_res.y)) * 2.0
   );
   gl_Position = vec4(clip, 0.0, 1.0);
-  v_color = a_color;
+  v_color = vec4(a_color.rgb, clamp(a_color.a * u_edgeAlphaScale, 0.0, 1.0));
 }`;
 
 const EDGE_FS = `#version 300 es
@@ -40,15 +46,18 @@ void main() {
 const NODE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_quad;
-layout(location = 1) in vec2 a_pos;
+layout(location = 1) in float a_nodeIdx;
 layout(location = 2) in float a_radius;
 layout(location = 3) in vec4 a_color;
+uniform sampler2D u_posTex;
 uniform vec4 u_cam;
 uniform vec2 u_res;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_pxRadius;
 void main() {
+  int idx = int(a_nodeIdx + 0.5);
+  vec2 a_pos = texelFetch(u_posTex, ivec2(idx & 255, idx >> 8), 0).rg;
   float pxRadius = max(0.85, a_radius * u_cam.z);
   vec2 worldCenter = (a_pos + u_cam.xy) * u_cam.z + u_res * 0.5;
   float pad = pxRadius + 1.0;
@@ -71,7 +80,7 @@ in float v_pxRadius;
 out vec4 outColor;
 void main() {
   float d = length(v_uv);
-  float feather = 1.25 / max(1.0, v_pxRadius);
+  float feather = clamp(0.85 / max(1.0, v_pxRadius), 0.015, 0.45);
   float cov = 1.0 - smoothstep(1.0 - feather, 1.0 + feather, d);
   if (cov <= 0.001) discard;
   float a = v_color.a * cov;
@@ -113,8 +122,8 @@ function linkProgram(gl, vsSrc, fsSrc) {
 }
 
 /**
- * Zero-dependency WebGL2 renderer for thousands of edges and instanced SDF circles.
- * Camera pan and zoom only update GPU uniforms without re-uploading geometry buffers.
+ * Zero-dependency WebGL2 renderer using an RG32F GPU position texture (`texelFetch`)
+ * so static edge/node topology stays cached on GPU while position updates stream only 8 bytes/node.
  */
 export class GraphWebGLRenderer {
   constructor(canvasEl) {
@@ -125,10 +134,12 @@ export class GraphWebGLRenderer {
     this.nodeCount = 0;
     this._edgeCapFloats = 0;
     this._nodeCapFloats = 0;
+    this._posTexH = 0;
+    this._posScratch = new Float32Array(0);
 
     if (!canvasEl) return;
     const gl = canvasEl.getContext("webgl2", {
-      antialias: false,
+      antialias: true,
       alpha: true,
       premultipliedAlpha: true,
       powerPreference: "default",
@@ -142,21 +153,46 @@ export class GraphWebGLRenderer {
     this.gl = gl;
     this.uEdgeCam = gl.getUniformLocation(this.edgeProgram, "u_cam");
     this.uEdgeRes = gl.getUniformLocation(this.edgeProgram, "u_res");
+    this.uEdgePosTex = gl.getUniformLocation(this.edgeProgram, "u_posTex");
+    this.uEdgeAlphaScale = gl.getUniformLocation(this.edgeProgram, "u_edgeAlphaScale");
+
     this.uNodeCam = gl.getUniformLocation(this.nodeProgram, "u_cam");
     this.uNodeRes = gl.getUniformLocation(this.nodeProgram, "u_res");
+    this.uNodePosTex = gl.getUniformLocation(this.nodeProgram, "u_posTex");
 
-    // Edge VAO + dynamic vertex buffer (stride 6 floats: x, y, r, g, b, a)
+    // RG32F position texture (256 x ceil(N / 256))
+    this.posTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RG32F,
+      POS_TEX_WIDTH,
+      1,
+      0,
+      gl.RG,
+      gl.FLOAT,
+      new Float32Array(POS_TEX_WIDTH * 2)
+    );
+    this._posTexH = 1;
+
+    // Edge VAO + static topology/color buffer (stride 5 floats / 20 bytes: nodeIdx, r, g, b, a)
     this.edgeVao = gl.createVertexArray();
     this.edgeVbo = gl.createBuffer();
     gl.bindVertexArray(this.edgeVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeVbo);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 24, 0);
+    gl.vertexAttribPointer(0, 1, gl.FLOAT, false, 20, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 24, 8);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 20, 4);
     gl.bindVertexArray(null);
 
-    // Instanced node VAO: static unit quad + per-instance buffer (stride 7 floats: x, y, rad, r, g, b, a)
+    // Instanced node VAO: unit quad + per-instance buffer (stride 6 floats / 24 bytes: nodeIdx, rad, r, g, b, a)
     this.nodeVao = gl.createVertexArray();
     this.quadVbo = gl.createBuffer();
     this.nodeVbo = gl.createBuffer();
@@ -172,13 +208,13 @@ export class GraphWebGLRenderer {
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeVbo);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 28, 0);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 0);
     gl.vertexAttribDivisor(1, 1);
     gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 8);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 4);
     gl.vertexAttribDivisor(2, 1);
     gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 12);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 24, 8);
     gl.vertexAttribDivisor(3, 1);
     gl.bindVertexArray(null);
 
@@ -198,16 +234,38 @@ export class GraphWebGLRenderer {
     this.gl.viewport(0, 0, w, h);
   }
 
+  uploadPositions(posFloat32, nodeCount) {
+    if (!this.supported || !this.gl || nodeCount <= 0) return;
+    const gl = this.gl;
+    const texH = Math.max(1, Math.ceil(nodeCount / POS_TEX_WIDTH));
+    const needed = POS_TEX_WIDTH * texH * 2;
+    if (this._posScratch.length < needed) {
+      this._posScratch = new Float32Array(needed);
+    }
+    const copyLen = Math.min(posFloat32.length, nodeCount * 2);
+    this._posScratch.set(posFloat32.subarray(0, copyLen), 0);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    const view = this._posScratch.subarray(0, needed);
+    if (texH !== this._posTexH) {
+      this._posTexH = texH;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, POS_TEX_WIDTH, texH, 0, gl.RG, gl.FLOAT, view);
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, POS_TEX_WIDTH, texH, gl.RG, gl.FLOAT, view);
+    }
+  }
+
   uploadEdges(float32Data, floatLen) {
     if (!this.supported || !this.gl) return;
     const gl = this.gl;
-    this.edgeCount = Math.floor(floatLen / 6);
+    this.edgeCount = Math.floor(floatLen / 5);
     if (this.edgeCount === 0) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeVbo);
     const view = float32Data.subarray(0, floatLen);
     if (floatLen > this._edgeCapFloats) {
       this._edgeCapFloats = Math.max(floatLen, Math.ceil(this._edgeCapFloats * 1.5));
-      gl.bufferData(gl.ARRAY_BUFFER, this._edgeCapFloats * 4, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, this._edgeCapFloats * 4, gl.STATIC_DRAW);
     }
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
   }
@@ -215,33 +273,40 @@ export class GraphWebGLRenderer {
   uploadNodes(float32Data, floatLen) {
     if (!this.supported || !this.gl) return;
     const gl = this.gl;
-    this.nodeCount = Math.floor(floatLen / 7);
+    this.nodeCount = Math.floor(floatLen / 6);
     if (this.nodeCount === 0) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeVbo);
     const view = float32Data.subarray(0, floatLen);
     if (floatLen > this._nodeCapFloats) {
       this._nodeCapFloats = Math.max(floatLen, Math.ceil(this._nodeCapFloats * 1.5));
-      gl.bufferData(gl.ARRAY_BUFFER, this._nodeCapFloats * 4, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, this._nodeCapFloats * 4, gl.STATIC_DRAW);
     }
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
   }
 
-  render(camX, camY, zoom, width, height) {
+  render(camX, camY, zoom, width, height, maxEdgeVerts = this.edgeCount, edgeAlphaScale = 1.0) {
     if (!this.supported || !this.gl) return;
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    if (this.edgeCount > 0) {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+
+    const drawVerts = Math.min(this.edgeCount, Math.max(0, maxEdgeVerts | 0));
+    if (drawVerts > 0) {
       gl.useProgram(this.edgeProgram);
+      gl.uniform1i(this.uEdgePosTex, 0);
       gl.uniform4f(this.uEdgeCam, camX, camY, zoom, 0);
       gl.uniform2f(this.uEdgeRes, width, height);
+      gl.uniform1f(this.uEdgeAlphaScale, edgeAlphaScale);
       gl.bindVertexArray(this.edgeVao);
-      gl.drawArrays(gl.LINES, 0, this.edgeCount);
+      gl.drawArrays(gl.LINES, 0, drawVerts);
     }
 
     if (this.nodeCount > 0) {
       gl.useProgram(this.nodeProgram);
+      gl.uniform1i(this.uNodePosTex, 0);
       gl.uniform4f(this.uNodeCam, camX, camY, zoom, 0);
       gl.uniform2f(this.uNodeRes, width, height);
       gl.bindVertexArray(this.nodeVao);
@@ -268,8 +333,13 @@ export class GraphWebGLRenderer {
     if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
     if (this.edgeVao) gl.deleteVertexArray(this.edgeVao);
     if (this.nodeVao) gl.deleteVertexArray(this.nodeVao);
+    if (this.posTex) gl.deleteTexture(this.posTex);
     if (this.edgeProgram) gl.deleteProgram(this.edgeProgram);
     if (this.nodeProgram) gl.deleteProgram(this.nodeProgram);
+    if (this.canvasEl) {
+      this.canvasEl.width = 1;
+      this.canvasEl.height = 1;
+    }
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     this.gl = null;
     this.supported = false;
@@ -277,5 +347,7 @@ export class GraphWebGLRenderer {
     this.nodeCount = 0;
     this._edgeCapFloats = 0;
     this._nodeCapFloats = 0;
+    this._posTexH = 0;
+    this._posScratch = new Float32Array(0);
   }
 }

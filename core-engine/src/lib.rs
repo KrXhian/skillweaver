@@ -106,19 +106,52 @@ pub fn run() {
                 commands::vault::search_vault,
                 commands::vault::resolve_block_reference,
                 commands::vault::get_vault_graph,
+                commands::vault::get_vault_graph_binary,
+                commands::vault::get_graph_layout_binary,
                 commands::vault::open_external_url,
                 commands::vault::get_git_branch,
                 commands::vault::get_backlinks,
+                commands::vault::list_dir_children,
+                commands::vault::search_pages_quick,
                 commands::folders::get_folder_overview,
                 commands::folders::save_folder_properties,
                 commands::folders::save_folder_template,
                 commands::folders::delete_folder_template,
                 commands::folders::create_note_from_template,
             ])
-            .on_window_event(|window, event| {
-                if matches!(event, tauri::WindowEvent::Destroyed) {
+            .on_window_event(|window, event| match event {
+                tauri::WindowEvent::Destroyed => {
                     commands::purge_active_vault_trash(window.app_handle());
                 }
+                #[cfg(windows)]
+                tauri::WindowEvent::Focused(focused) => {
+                    let is_focused = *focused;
+                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                        let _ = wv_win.with_webview(move |wv| {
+                            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                            };
+                            use windows_core::Interface;
+                            // SAFETY: `wv.controller()` returns a valid `ICoreWebView2Controller` owned by WebView2
+                            // on the UI thread inside `with_webview`. Querying `ICoreWebView2_19` via COM `cast`
+                            // gracefully returns `Err` on older WebView2 runtimes and sets the memory target level.
+                            unsafe {
+                                if let Ok(core) = wv.controller().CoreWebView2() {
+                                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                                        let level = if is_focused {
+                                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                                        } else {
+                                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                                        };
+                                        let _ = core19.SetMemoryUsageTargetLevel(level);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                _ => {}
             })
             .build(tauri::generate_context!())
             .expect("error while running Skillweaver")

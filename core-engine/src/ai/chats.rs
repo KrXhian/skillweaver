@@ -17,6 +17,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn default_tool_status_ok() -> String {
+    "ok".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct StoredToolCall {
@@ -25,6 +29,8 @@ pub struct StoredToolCall {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub args: String,
     pub ok: bool,
+    #[serde(default = "default_tool_status_ok")]
+    pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +56,8 @@ pub struct StoredChatMessage {
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<StoredToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -313,6 +321,7 @@ mod tests {
                 source_file: None,
                 finish_reason: None,
                 tool_calls: Vec::new(),
+                evidence_paths: Vec::new(),
             }],
         };
         let c2 = AiChatSession {
@@ -392,10 +401,12 @@ mod tests {
                 name: "get_vault_graph".into(),
                 args: "top 200".into(),
                 ok: true,
+                status: "ok".into(),
                 duration_ms: Some(12),
                 error: None,
                 output_preview: Some("{\"total_nodes\":24001}".into()),
             }],
+            evidence_paths: vec!["notes/plan.md".into()],
         };
         let encoded = serde_json::to_string(&modern).unwrap();
         let round_trip: StoredChatMessage = serde_json::from_str(&encoded).unwrap();
