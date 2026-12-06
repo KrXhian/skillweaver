@@ -291,6 +291,7 @@ export class AiPanel {
       inputEl,
       mentionPopoverEl,
       getPages: () => this.getCurrentContext?.().pages || [],
+      searchPagesRemote: (q) => this.invoke("search_pages_quick", { query: q, limit: 25 }),
       getCurrentFile: () => this.getCurrentContext?.().currentFile || "",
       getSkills: () => this.skills,
       getPinnedSkillIds: () => this.pinnedSkillIds,
@@ -555,6 +556,7 @@ export class AiPanel {
           name: payload.tool_name || "tool",
           args: payload.tool_args || "",
           status: "running",
+          toolStatus: "running",
           durationMs: null,
           error: null,
           outputPreview: null,
@@ -574,6 +576,7 @@ export class AiPanel {
         }
         if (target) {
           target.status = payload.tool_ok === false ? "error" : "done";
+          target.toolStatus = payload.tool_status || (payload.tool_ok === false ? "error" : "ok");
           target.durationMs = payload.duration_ms ?? null;
           target.outputPreview = payload.output_preview ?? null;
           if (payload.tool_ok === false && payload.text) {
@@ -585,6 +588,7 @@ export class AiPanel {
             name: payload.tool_name || "tool",
             args: payload.tool_args || "",
             status: payload.tool_ok === false ? "error" : "done",
+            toolStatus: payload.tool_status || (payload.tool_ok === false ? "error" : "ok"),
             durationMs: payload.duration_ms ?? null,
             error: payload.tool_ok === false ? payload.text || "Error" : null,
             outputPreview: payload.output_preview ?? null,
@@ -599,6 +603,9 @@ export class AiPanel {
         this.cancelPendingStreamRender();
         if (payload.finish_reason) {
           msg.finishReason = payload.finish_reason;
+        }
+        if (Array.isArray(payload.evidence_paths)) {
+          msg.evidencePaths = payload.evidence_paths;
         }
         this.finishStreaming();
       }
@@ -1090,6 +1097,7 @@ export class AiPanel {
               name: tc.name || "tool",
               args: tc.args || "",
               status: tc.ok === false ? "error" : "done",
+              toolStatus: tc.status || (tc.ok === false ? "error" : "ok"),
               durationMs: tc.duration_ms ?? null,
               error: tc.error || null,
               outputPreview: tc.output_preview || null,
@@ -1103,6 +1111,9 @@ export class AiPanel {
           ...(m.error ? { error: m.error } : {}),
           ...(m.source_file ? { sourceFile: m.source_file } : {}),
           ...(m.finish_reason ? { finishReason: m.finish_reason } : {}),
+          ...(Array.isArray(m.evidence_paths) && m.evidence_paths.length
+            ? { evidencePaths: m.evidence_paths }
+            : {}),
           ...(toolCalls.length ? { toolCalls, _toolsCollapsed: true } : {}),
           proposalStates,
         };
@@ -1161,12 +1172,14 @@ export class AiPanel {
           proposal_states,
           source_file: m.sourceFile || null,
           finish_reason: m.finishReason || null,
+          evidence_paths: Array.isArray(m.evidencePaths) ? m.evidencePaths : [],
           tool_calls: Array.isArray(m.toolCalls)
             ? m.toolCalls.map((tc) => ({
                 id: String(tc.id || ""),
                 name: String(tc.name || "tool"),
                 args: String(tc.args || ""),
                 ok: tc.status !== "error",
+                status: String(tc.toolStatus || (tc.status === "error" ? "error" : "ok")),
                 duration_ms:
                   tc.durationMs !== null && tc.durationMs !== undefined
                     ? Number(tc.durationMs)
@@ -1458,6 +1471,7 @@ export class AiPanel {
           stable_context: ctxPayload.stableContext || null,
           messages: historyMsgs,
           enable_vault_tools: useVaultTools,
+          context_paths: Array.isArray(ctxPayload.contextPaths) ? ctxPayload.contextPaths : [],
         },
       });
     } catch (err) {

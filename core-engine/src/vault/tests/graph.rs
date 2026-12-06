@@ -814,3 +814,68 @@ fn top_k_ghost_cap_and_compact_versioned_graph_work() {
     invalidate_vault_cache(&root);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn swg1_binary_ipc_and_hub_only_cap_match_compact_graph() {
+    let root = temp_vault("swg1_binary");
+    for name in ["hub", "spoke_a", "spoke_b", "spoke_c", "outer"] {
+        create_note(&root, name).unwrap();
+    }
+    write_note(&root, "hub.md", "# Hub\n[[spoke_a]] [[spoke_b]]\n").unwrap();
+    write_note(&root, "spoke_a.md", "[[hub]] [[spoke_b]]\n").unwrap();
+    write_note(&root, "spoke_b.md", "[[hub]]\n").unwrap();
+    write_note(&root, "spoke_c.md", "[[hub]] [[outer]]\n").unwrap();
+    write_note(&root, "outer.md", "Leaf.\n").unwrap();
+
+    let compact = build_compact_vault_graph_if_changed(&root, None).unwrap();
+    let compact_nodes = compact.nodes.unwrap();
+    let compact_triples = compact.edge_triples.unwrap();
+
+    let bin = encode_compact_vault_graph_binary(&root, None, false).unwrap();
+    assert!(bin.len() > 8);
+    assert_eq!(&bin[0..4], b"SWG1");
+    let header_len = u32::from_le_bytes(bin[4..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bin[8..8 + header_len]).unwrap();
+    assert_eq!(header["unchanged"], false);
+    assert_eq!(
+        header["nodes"].as_array().unwrap().len(),
+        compact_nodes.len()
+    );
+    let edge_triple_count = header["edge_triple_count"].as_u64().unwrap() as usize;
+    let pos_count = header["pos_count"].as_u64().unwrap() as usize;
+    assert_eq!(edge_triple_count, compact_triples.len());
+    assert_eq!(pos_count, compact_nodes.len() * 2);
+
+    let body_start = 8 + header_len;
+    let pad = (4 - (body_start & 3)) & 3;
+    let offset = body_start + pad;
+    assert_eq!(bin.len(), offset + edge_triple_count * 4 + pos_count * 4);
+
+    let mut decoded_triples = Vec::with_capacity(edge_triple_count);
+    for idx in 0..edge_triple_count {
+        let s = offset + idx * 4;
+        decoded_triples.push(u32::from_le_bytes(bin[s..s + 4].try_into().unwrap()));
+    }
+    assert_eq!(decoded_triples, compact_triples);
+
+    let layout_raw = encode_graph_layout_binary(&root, false).unwrap();
+    let layout_start = offset + edge_triple_count * 4;
+    assert_eq!(layout_raw, &bin[layout_start..]);
+
+    let gen = header["generation"].as_u64().unwrap();
+    let unchanged = encode_compact_vault_graph_binary(&root, Some(gen), false).unwrap();
+    assert_eq!(&unchanged[0..4], b"SWG1");
+    let u_len = u32::from_le_bytes(unchanged[4..8].try_into().unwrap()) as usize;
+    let u_hdr: serde_json::Value = serde_json::from_slice(&unchanged[8..8 + u_len]).unwrap();
+    assert_eq!(u_hdr["unchanged"], true);
+
+    let capped_fast = build_capped_vault_graph(&root, 2).unwrap();
+    let full = build_vault_graph(&root).unwrap();
+    let capped_slow = cap_vault_graph(full, 2);
+    assert_eq!(capped_fast.nodes.len(), 2);
+    assert_eq!(capped_fast.nodes, capped_slow.nodes);
+    assert_eq!(capped_fast.edges.len(), capped_slow.edges.len());
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -875,6 +875,7 @@ export class BlockEditor {
       onBlockSelectionChange,
       onImagesRemoved,
       onImagesRestored,
+      searchPagesRemote = null,
     }
   ) {
     this.containerEl = containerEl;
@@ -1034,6 +1035,7 @@ export class BlockEditor {
 
     this.linkAutocomplete = new LinkAutocomplete(linkPopoverEl, {
       getPages: this.getPages,
+      searchPagesRemote,
       onCreatePage: this.onCreatePage,
       onInserted: (editableEl) => {
         const idx = this.findBlockIndexByEl(editableEl);

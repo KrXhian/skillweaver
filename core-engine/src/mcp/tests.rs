@@ -719,11 +719,81 @@ fn in_process_read_only_tool_registry_sandbox_truncation_and_delimiters() {
     let graph_res = execute_read_only_tool(&root, "get_vault_graph", &json!({})).unwrap();
     assert!(graph_res.contains("<tool_result name=\"get_vault_graph\">"));
 
-    // Huge output is cleanly capped at MAX_TOOL_RESULT_BYTES on a valid UTF-8 boundary.
+    // Huge output is cleanly shrunk as valid JSON under MAX_TOOL_RESULT_BYTES with truncated: true.
     let huge_res =
         execute_read_only_tool(&root, "read_note", &json!({ "rel_path": "huge.md" })).unwrap();
-    assert!(huge_res.contains("[truncated: tool output exceeded 32768 bytes"));
+    let huge_inner = huge_res
+        .strip_prefix("<tool_result name=\"read_note\">\n")
+        .and_then(|s| s.strip_suffix("\n</tool_result>"))
+        .unwrap();
+    let huge_json: Value = serde_json::from_str(huge_inner).unwrap();
+    assert_eq!(huge_json["truncated"], Value::Bool(true));
+    assert!(huge_json["content_hash"]
+        .as_str()
+        .is_some_and(|h| !h.is_empty()));
     assert!(huge_res.len() <= MAX_TOOL_RESULT_BYTES + 256);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shrink_tool_json_to_budget_preserves_valid_json_for_all_tools() {
+    let budget = 1024usize;
+
+    let read_val = json!({
+        "rel_path": "long.md",
+        "content": "Line 1\n".repeat(400),
+        "content_hash": "hash123",
+        "est_tokens": 900,
+        "backlinks": [{ "source_rel_path": "ref.md" }],
+    });
+    let shrunk_read = super::tools::shrink_tool_json_to_budget("read_note", read_val, budget);
+    assert!(shrunk_read.to_string().len() <= budget);
+    assert_eq!(shrunk_read["truncated"], Value::Bool(true));
+    assert_eq!(shrunk_read["content_hash"], "hash123");
+    assert!(shrunk_read.get("backlinks").is_none());
+
+    let neighbors: Vec<Value> = (0..30)
+        .map(|i| {
+            json!({
+                "rel_path": format!("nbr_{i}.md"),
+                "link_anchors": ["very long anchor snippet that inflates payload size"],
+            })
+        })
+        .collect();
+    let nbr_val = json!({
+        "center": { "rel_path": "hub.md" },
+        "returned_neighbors": 30,
+        "neighbors": neighbors,
+    });
+    let shrunk_nbr =
+        super::tools::shrink_tool_json_to_budget("graph_neighborhood", nbr_val, budget);
+    assert!(shrunk_nbr.to_string().len() <= budget);
+    assert_eq!(shrunk_nbr["truncated"], Value::Bool(true));
+    let kept_n = shrunk_nbr["neighbors"].as_array().unwrap().len();
+    assert_eq!(shrunk_nbr["returned_neighbors"], Value::from(kept_n as u64));
+
+    let paths: Vec<Value> = (0..10)
+        .map(|i| {
+            json!({
+                "rank": i + 1,
+                "hops": 1,
+                "steps": [{ "from": "a.md", "to": format!("b_{i}.md"), "link_anchors": ["x".repeat(120)] }]
+            })
+        })
+        .collect();
+    let paths_val = json!({ "status": "connected", "paths": paths });
+    let shrunk_paths =
+        super::tools::shrink_tool_json_to_budget("find_graph_paths", paths_val, budget);
+    assert!(shrunk_paths.to_string().len() <= budget);
+    assert_eq!(shrunk_paths["truncated"], Value::Bool(true));
+
+    let hits: Vec<Value> = (0..12)
+        .map(|i| json!({ "rel_path": format!("hit_{i}.md"), "excerpt": "word ".repeat(80) }))
+        .collect();
+    let search_val = json!({ "hits": hits });
+    let shrunk_search =
+        super::tools::shrink_tool_json_to_budget("search_vault", search_val, budget);
+    assert!(shrunk_search.to_string().len() <= budget);
+    assert_eq!(shrunk_search["truncated"], Value::Bool(true));
 }

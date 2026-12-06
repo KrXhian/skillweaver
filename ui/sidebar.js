@@ -158,6 +158,7 @@ export class SidebarController {
       onCopyPath,
       onPasteEntry,
       onClipboardNotice,
+      onLoadDirChildren,
     }
   ) {
     this.treeEl = treeEl;
@@ -179,7 +180,9 @@ export class SidebarController {
     this.onCopyPath = onCopyPath;
     this.onPasteEntry = onPasteEntry;
     this.onClipboardNotice = onClipboardNotice;
+    this.onLoadDirChildren = onLoadDirChildren;
     this.entryClipboard = null;
+    this._loadingDirs = new Set();
 
     this.tree = [];
     this.flatRows = [];
@@ -374,6 +377,7 @@ export class SidebarController {
           this.expandedDirs.add(dir);
           expandedChanged = true;
         }
+        this.ensureDirLoaded(dir);
       }
     }
     if (forceRebuild || expandedChanged || !this._viewportEl) {
@@ -467,9 +471,52 @@ export class SidebarController {
     this.rowIndexByRel = byRel;
   }
 
+  findNodeByRel(relPath, nodes = this.tree) {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.rel_path === relPath) return node;
+      if (node.is_dir && node.children?.length) {
+        const found = this.findNodeByRel(relPath, node.children);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  ensureDirLoaded(relPath) {
+    if (!relPath || !this.onLoadDirChildren || this._loadingDirs.has(relPath)) return;
+    const node = this.findNodeByRel(relPath);
+    if (!node || !node.is_dir || !node.has_children || (node.children && node.children.length > 0)) {
+      return;
+    }
+    this._loadingDirs.add(relPath);
+    Promise.resolve(this.onLoadDirChildren(relPath))
+      .then((children) => {
+        node.children = Array.isArray(children) ? children : [];
+        node.has_children = node.children.length > 0;
+        if (this.expandedDirs.has(relPath)) {
+          for (const child of node.children) {
+            if (child.is_dir && child.has_children && this.expandedDirs.has(child.rel_path)) {
+              this.ensureDirLoaded(child.rel_path);
+            }
+          }
+          this.rebuildFlatRows();
+          this.render(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this._loadingDirs.delete(relPath);
+      });
+  }
+
   toggleDir(relPath) {
-    if (this.expandedDirs.has(relPath)) this.expandedDirs.delete(relPath);
-    else this.expandedDirs.add(relPath);
+    if (this.expandedDirs.has(relPath)) {
+      this.expandedDirs.delete(relPath);
+    } else {
+      this.expandedDirs.add(relPath);
+      this.ensureDirLoaded(relPath);
+    }
     this.rebuildFlatRows();
     this.render(true);
   }

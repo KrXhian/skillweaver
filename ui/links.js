@@ -113,11 +113,13 @@ function clampPopoverPosition(popoverEl, rect) {
  * Caret-anchored `@@` page link autocomplete controller.
  */
 export class LinkAutocomplete {
-  constructor(popoverEl, { getPages, onCreatePage, onInserted }) {
+  constructor(popoverEl, { getPages, searchPagesRemote = null, onCreatePage, onInserted }) {
     this.popoverEl = popoverEl;
     this.getPages = getPages;
+    this.searchPagesRemote = searchPagesRemote;
     this.onCreatePage = onCreatePage;
     this.onInserted = onInserted;
+    this._searchSeq = 0;
 
     this.active = false;
     this.selectedIndex = 0;
@@ -173,6 +175,38 @@ export class LinkAutocomplete {
     const query = match[2];
     const matchStart = before.length - match[1].length;
     const pages = this.getPages();
+    if ((!pages || pages.length === 0) && this.searchPagesRemote) {
+      const seq = ++this._searchSeq;
+      this.context = {
+        editableEl,
+        textNode,
+        matchStart,
+        matchEnd: offset,
+        query,
+      };
+      Promise.resolve(this.searchPagesRemote(query))
+        .then((matches) => {
+          if (seq !== this._searchSeq || !this.context || this.context.textNode !== textNode) return;
+          const items = (matches || []).map((p) => ({ kind: "page", page: p }));
+          const trimmedQuery = query.trim();
+          if (trimmedQuery.length > 0) {
+            const qLow = trimmedQuery.toLowerCase();
+            const hasExact = (matches || []).some(
+              (p) =>
+                (p.title || "").toLowerCase() === qLow ||
+                (p.link_target || "").toLowerCase() === qLow
+            );
+            if (!hasExact) items.push({ kind: "create", query: trimmedQuery });
+          }
+          this.items = items;
+          this.selectedIndex = 0;
+          this.active = true;
+          this.render(range);
+        })
+        .catch(() => {});
+      return;
+    }
+
     const matches = filterPages(pages, query);
 
     const items = matches.map((p) => ({
@@ -352,14 +386,16 @@ export class LinkAutocomplete {
  * Ctrl+P quick switcher modal.
  */
 export class QuickSwitcher {
-  constructor(backdropEl, inputEl, listEl, { getPages, onSelect }) {
+  constructor(backdropEl, inputEl, listEl, { getPages, searchPagesRemote = null, onSelect }) {
     this.backdropEl = backdropEl;
     this.inputEl = inputEl;
     this.listEl = listEl;
     this.getPages = getPages;
+    this.searchPagesRemote = searchPagesRemote;
     this.onSelect = onSelect;
     this.selectedIndex = 0;
     this.filtered = [];
+    this._searchSeq = 0;
 
     this.backdropEl.addEventListener("mousedown", (e) => {
       if (e.target === this.backdropEl) this.close();
@@ -414,7 +450,21 @@ export class QuickSwitcher {
   }
 
   updateList() {
-    this.filtered = filterPages(this.getPages(), this.inputEl.value);
+    const pages = this.getPages();
+    const query = this.inputEl.value;
+    if ((!pages || pages.length === 0) && this.searchPagesRemote) {
+      const seq = ++this._searchSeq;
+      Promise.resolve(this.searchPagesRemote(query))
+        .then((remotePages) => {
+          if (seq !== this._searchSeq || !this.isOpen()) return;
+          this.filtered = Array.isArray(remotePages) ? remotePages : [];
+          this.selectedIndex = 0;
+          this.renderList();
+        })
+        .catch(() => {});
+      return;
+    }
+    this.filtered = filterPages(pages, query);
     this.renderList();
   }
 
