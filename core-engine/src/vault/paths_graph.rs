@@ -582,4 +582,124 @@ mod tests {
         assert!(same.paths[0].steps.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn paths_graph_handles_cycles_10k_chain_and_5k_star_visit_cap() {
+        let root = temp_vault("paths_edge_cases");
+        create_note(&root, "cyc_a").unwrap();
+        create_note(&root, "cyc_b").unwrap();
+        create_note(&root, "iso").unwrap();
+        write_note(&root, "cyc_a.md", "[[cyc_b]]\n").unwrap();
+        write_note(&root, "cyc_b.md", "[[cyc_a]]\n").unwrap();
+        write_note(&root, "iso.md", "Isolated.\n").unwrap();
+
+        let no_path = find_graph_paths(&root, "cyc_a", "iso", 4, 5, false).unwrap();
+        assert_eq!(no_path.status, "no_path_within_max_hops");
+        assert!(no_path.paths.is_empty());
+
+        let cyc = find_graph_paths(&root, "cyc_a", "cyc_b", 4, 5, false).unwrap();
+        assert_eq!(cyc.status, "connected");
+        assert_eq!(cyc.shortest_hops, Some(1));
+
+        // 10k-node synthetic CSR chain: bidirectional shortest respects max_hops cleanly.
+        let chain_len = 10_000usize;
+        let mut out_off: Vec<u32> = Vec::with_capacity(chain_len + 1);
+        let mut out_to: Vec<u32> = Vec::with_capacity(chain_len);
+        let mut out_w: Vec<u32> = Vec::with_capacity(chain_len);
+        let mut in_off: Vec<u32> = Vec::with_capacity(chain_len + 1);
+        let mut in_to: Vec<u32> = Vec::with_capacity(chain_len);
+        let mut in_w: Vec<u32> = Vec::with_capacity(chain_len);
+        out_off.push(0);
+        in_off.push(0);
+        for i in 0..chain_len {
+            if i + 1 < chain_len {
+                out_to.push((i + 1) as u32);
+                out_w.push(1);
+            }
+            if i > 0 {
+                in_to.push((i - 1) as u32);
+                in_w.push(1);
+            }
+            out_off.push(out_to.len() as u32);
+            in_off.push(in_to.len() as u32);
+        }
+        let chain_csr = CsrGraph {
+            out_off,
+            out_to,
+            out_w,
+            in_off,
+            in_to,
+            in_w,
+        };
+        assert_eq!(
+            bidirectional_shortest(&chain_csr, 0, chain_len - 1, 4, false),
+            None
+        );
+        assert_eq!(bidirectional_shortest(&chain_csr, 0, 3, 4, false), Some(3));
+
+        // 5k-degree star: shortest path succeeds rapidly and VISIT_CAP stops runaway deepen safely.
+        let star_n = 5_002usize;
+        let mut s_out_off: Vec<u32> = Vec::with_capacity(star_n + 1);
+        let mut s_out_to: Vec<u32> = Vec::with_capacity(10_000);
+        let mut s_out_w: Vec<u32> = Vec::with_capacity(10_000);
+        let mut s_in_off: Vec<u32> = Vec::with_capacity(star_n + 1);
+        let mut s_in_to: Vec<u32> = Vec::with_capacity(10_000);
+        let mut s_in_w: Vec<u32> = Vec::with_capacity(10_000);
+        s_out_off.push(0);
+        s_in_off.push(0);
+        for leaf in 1..=5000u32 {
+            s_out_to.push(leaf);
+            s_out_w.push(1);
+        }
+        s_out_off.push(s_out_to.len() as u32);
+        for _leaf in 1..=5000usize {
+            s_out_to.push(5001u32);
+            s_out_w.push(1);
+            s_out_off.push(s_out_to.len() as u32);
+            s_in_to.push(0u32);
+            s_in_w.push(1);
+            s_in_off.push(s_in_to.len() as u32);
+        }
+        // Node 5001 has 5000 incoming edges from 1..=5000
+        s_out_off.push(s_out_to.len() as u32);
+        for leaf in 1..=5000u32 {
+            s_in_to.push(leaf);
+            s_in_w.push(1);
+        }
+        s_in_off.push(s_in_to.len() as u32);
+        let star_csr = CsrGraph {
+            out_off: s_out_off,
+            out_to: s_out_to,
+            out_w: s_out_w,
+            in_off: s_in_off,
+            in_to: s_in_to,
+            in_w: s_in_w,
+        };
+        assert_eq!(
+            bidirectional_shortest(&star_csr, 0, 5001, 4, false),
+            Some(2)
+        );
+        let dist = backward_distances(&star_csr, 5001, 2, false);
+        let mut stack = vec![0usize];
+        let mut steps = Vec::new();
+        let mut found = Vec::new();
+        let mut visits = VISIT_CAP;
+        let mut cap_hit = false;
+        deepen(
+            &star_csr,
+            5001,
+            2,
+            5,
+            &dist,
+            false,
+            &mut stack,
+            &mut steps,
+            &mut found,
+            &mut visits,
+            &mut cap_hit,
+        );
+        assert!(cap_hit);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

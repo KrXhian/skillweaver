@@ -3753,6 +3753,20 @@ html[data-theme="light"] .ai-tool-pill.is-done {
   color: var(--danger);
 }
 
+.ai-tool-pill.is-partial,
+.ai-tool-pill.is-empty {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.10);
+  color: #fcd34d;
+}
+
+html[data-theme="light"] .ai-tool-pill.is-partial,
+html[data-theme="light"] .ai-tool-pill.is-empty {
+  border-color: rgba(217, 119, 6, 0.36);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
 .ai-tool-dot {
   width: 5px;
   height: 5px;
@@ -4019,6 +4033,19 @@ html[data-theme="light"] .ai-tool-pill.is-done {
 .ai-inline-link:hover .ai-inline-link-label,
 .ai-ref-link.ai-inline-link-btn:hover .ai-inline-link-label {
   text-decoration-color: var(--text-primary);
+}
+
+.ai-ref-link.ai-inline-link-btn.is-ungrounded .ai-inline-link-label,
+.ai-md-ungrounded-ref {
+  text-decoration: underline wavy #f59e0b;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+  color: #fcd34d;
+}
+
+html[data-theme="light"] .ai-ref-link.ai-inline-link-btn.is-ungrounded .ai-inline-link-label,
+html[data-theme="light"] .ai-md-ungrounded-ref {
+  color: #b45309;
 }
 
 .ai-inline-skill,

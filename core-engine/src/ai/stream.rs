@@ -26,7 +26,7 @@ use super::http::{
 };
 use super::prefs::{load_ai_prefs, AiPrefs};
 use super::sse_tools::SseTurnAccumulator;
-use super::tools::{run_tool_agent_loop, ProviderConversation, RoundHttpError, SseTurnOutput};
+use super::tools::{ProviderConversation, RoundHttpError, SseTurnOutput};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiChatMessage {
@@ -43,6 +43,8 @@ pub struct AiChatRequest {
     pub messages: Vec<AiChatMessage>,
     #[serde(default)]
     pub enable_vault_tools: bool,
+    #[serde(default)]
+    pub context_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,9 +63,13 @@ pub struct AiStreamEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_ok: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_paths: Option<Vec<String>>,
 }
 
 impl AiStreamEvent {
@@ -77,12 +83,18 @@ impl AiStreamEvent {
             tool_name: None,
             tool_args: None,
             tool_ok: None,
+            tool_status: None,
             duration_ms: None,
             output_preview: None,
+            evidence_paths: None,
         }
     }
 
-    pub fn done(request_id: impl Into<String>, finish_reason: Option<String>) -> Self {
+    pub fn done(
+        request_id: impl Into<String>,
+        finish_reason: Option<String>,
+        evidence_paths: Option<Vec<String>>,
+    ) -> Self {
         Self {
             request_id: request_id.into(),
             kind: "done".to_string(),
@@ -92,8 +104,10 @@ impl AiStreamEvent {
             tool_name: None,
             tool_args: None,
             tool_ok: None,
+            tool_status: None,
             duration_ms: None,
             output_preview: None,
+            evidence_paths,
         }
     }
 
@@ -107,8 +121,10 @@ impl AiStreamEvent {
             tool_name: None,
             tool_args: None,
             tool_ok: None,
+            tool_status: None,
             duration_ms: None,
             output_preview: None,
+            evidence_paths: None,
         }
     }
 
@@ -127,8 +143,10 @@ impl AiStreamEvent {
             tool_name: Some(name.into()),
             tool_args: Some(args_summary.into()),
             tool_ok: None,
+            tool_status: None,
             duration_ms: None,
             output_preview: None,
+            evidence_paths: None,
         }
     }
 
@@ -139,6 +157,7 @@ impl AiStreamEvent {
         name: impl Into<String>,
         args_summary: impl Into<String>,
         ok: bool,
+        tool_status: impl Into<String>,
         duration_ms: u64,
         err_text: impl Into<String>,
         output_preview: Option<String>,
@@ -152,8 +171,10 @@ impl AiStreamEvent {
             tool_name: Some(name.into()),
             tool_args: Some(args_summary.into()),
             tool_ok: Some(ok),
+            tool_status: Some(tool_status.into()),
             duration_ms: Some(duration_ms),
             output_preview,
+            evidence_paths: None,
         }
     }
 }
@@ -703,6 +724,7 @@ pub fn start_chat_stream(
     let mut conversation = ProviderConversation::new(&prefs, req, tools_enabled)?;
     let provider = prefs.provider.clone();
     let request_id = req.request_id.clone();
+    let initial_context_paths = req.context_paths.clone();
 
     let client = build_streaming_http_client(Duration::from_secs(20), Duration::from_secs(120))?;
 
@@ -731,10 +753,11 @@ pub fn start_chat_stream(
         let emitted_any_visible_text = Arc::new(AtomicBool::new(false));
         let last_delta_ended_with_nl = Arc::new(AtomicBool::new(false));
 
-        run_tool_agent_loop(
+        super::tools::run_tool_agent_loop_with_context(
             &request_id,
             &mut conversation,
             tools_enabled,
+            &initial_context_paths,
             &cancelled_task,
             |round, http_req| {
                 execute_http_sse_round(
@@ -821,6 +844,7 @@ mod tests {
                 content: "Hi".into(),
             }],
             enable_vault_tools: false,
+            context_paths: Vec::new(),
         };
 
         // OpenAI
@@ -924,6 +948,7 @@ mod tests {
                 },
             ],
             enable_vault_tools: false,
+            context_paths: Vec::new(),
         };
 
         // Anthropic: 2 ephemeral cache blocks, 8192 max_tokens for modern model, coalesced roles

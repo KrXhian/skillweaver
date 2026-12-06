@@ -16,28 +16,40 @@ use super::cache::{
     ensure_vault_state, vault_cache_map, vault_test_guard, CachedNoteEntry, DerivedVaultIndex,
 };
 use super::community::assign_top_communities;
+use super::layout::compute_graph_layout;
 use super::links::resolve_in_lookup_maps_fast;
 use super::neighborhood::note_node_kind_and_label;
 use super::types::{
-    CappedVaultGraph, CompactVersionedVaultGraph, GraphEdge, GraphNode, PageEntry, VaultGraph,
-    VersionedVaultGraph,
+    CappedVaultGraph, CompactVersionedVaultGraph, GraphCommunitySummary, GraphEdge, GraphNode,
+    PageEntry, VaultGraph, VersionedVaultGraph,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(super) const MAX_GRAPH_GHOST_NODES: usize = 4_000;
 
 pub(super) struct CachedFullGraph {
     pub nodes: Vec<GraphNode>,
-    pub communities: Vec<super::types::GraphCommunitySummary>,
+    pub communities: Vec<GraphCommunitySummary>,
     pub edge_triples: Vec<u32>,
     pub omitted_ghost_count: usize,
+    pub default_layout: OnceLock<Vec<f32>>,
+    pub cluster_layout: OnceLock<Vec<f32>>,
 }
 
 impl CachedFullGraph {
+    pub fn get_or_compute_layout(&self, cluster_mode: bool) -> &[f32] {
+        let slot = if cluster_mode {
+            &self.cluster_layout
+        } else {
+            &self.default_layout
+        };
+        slot.get_or_init(|| compute_graph_layout(&self.nodes, &self.edge_triples, cluster_mode, 0))
+    }
+
     fn materialize_edges(&self) -> Vec<GraphEdge> {
         let mut edges = Vec::with_capacity(self.edge_triples.len() / 3);
         for triple in self.edge_triples.as_chunks::<3>().0 {
@@ -120,6 +132,77 @@ pub(super) fn compute_weighted_authority(
             let total_out = out_weight_sum[src];
             if total_out > 0.0 {
                 next[dst] += DAMPING * ranks[src] * (w / total_out);
+            }
+        }
+
+        let mut diff = 0.0_f64;
+        for i in 0..node_count {
+            diff += (next[i] - ranks[i]).abs();
+        }
+        std::mem::swap(&mut ranks, &mut next);
+        if diff < EPSILON {
+            break;
+        }
+    }
+
+    for r in &mut ranks {
+        *r = (*r * 1_000_000.0).round() / 1_000_000.0;
+    }
+    ranks
+}
+
+pub(super) fn compute_weighted_authority_csr(
+    csr: &super::cache::CsrGraph,
+    center_seed: Option<usize>,
+) -> Vec<f64> {
+    let node_count = csr.node_count();
+    if node_count == 0 {
+        return Vec::new();
+    }
+    const DAMPING: f64 = 0.85;
+    const MAX_ITERS: usize = 100;
+    const EPSILON: f64 = 1e-7;
+
+    let n = node_count as f64;
+    let seed = center_seed.filter(|&s| s < node_count);
+    let mut out_weight_sum = vec![0.0_f64; node_count];
+    for (src, sum) in out_weight_sum.iter_mut().enumerate() {
+        let (_, weights) = csr.out_neighbors_weighted(src);
+        let total: u64 = weights.iter().map(|&w| u64::from(w)).sum();
+        *sum = total as f64;
+    }
+
+    let mut ranks = vec![1.0 / n; node_count];
+    let mut next = vec![0.0_f64; node_count];
+
+    for _ in 0..MAX_ITERS {
+        let mut dangling_sum = 0.0_f64;
+        for i in 0..node_count {
+            if out_weight_sum[i] <= 0.0 {
+                dangling_sum += ranks[i];
+            }
+        }
+
+        let restart_mass = (1.0 - DAMPING) + DAMPING * dangling_sum;
+        let uniform_share = if seed.is_some() { 0.25 } else { 1.0 };
+        let base = (restart_mass * uniform_share) / n;
+        next.fill(base);
+        if let Some(s) = seed {
+            next[s] += restart_mass * 0.75;
+        }
+
+        for src in 0..node_count {
+            let total_out = out_weight_sum[src];
+            if total_out <= 0.0 {
+                continue;
+            }
+            let contrib_scale = DAMPING * ranks[src] / total_out;
+            let (dsts, weights) = csr.out_neighbors_weighted(src);
+            for (&dst_u, &w_u) in dsts.iter().zip(weights.iter()) {
+                let dst = dst_u as usize;
+                if dst < node_count && w_u > 0 {
+                    next[dst] += contrib_scale * f64::from(w_u);
+                }
             }
         }
 
@@ -495,7 +578,7 @@ fn materialize_full_graph(
 ) -> CachedFullGraph {
     let pages = &derived.pages;
     let total_nodes = pages.len() + derived.ghost_nodes.len();
-    let total_edges = derived.note_edges.len() + derived.ghost_edges.len();
+    let total_edges = derived.csr.edge_count() + derived.ghost_edges.len();
     let mut nodes: Vec<GraphNode> = Vec::with_capacity(total_nodes);
 
     for (idx, page) in pages.iter().enumerate() {
@@ -541,18 +624,24 @@ fn materialize_full_graph(
     let mut pr_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(total_edges);
     let mut edge_triples: Vec<u32> = Vec::with_capacity(total_edges * 3);
 
-    for &(src_idx, dst_idx, weight) in &derived.note_edges {
-        if src_idx >= total_nodes || dst_idx >= total_nodes || src_idx == dst_idx || weight == 0 {
-            continue;
+    for src_idx in 0..pages.len() {
+        let (dsts, weights) = derived.csr.out_neighbors_weighted(src_idx);
+        for (&dst_u, &w_u) in dsts.iter().zip(weights.iter()) {
+            let dst_idx = dst_u as usize;
+            let weight = w_u as usize;
+            if src_idx >= total_nodes || dst_idx >= total_nodes || src_idx == dst_idx || weight == 0
+            {
+                continue;
+            }
+            nodes[src_idx].out_degree += 1;
+            nodes[src_idx].degree += 1;
+            nodes[dst_idx].in_degree += 1;
+            nodes[dst_idx].degree += 1;
+            pr_edges.push((src_idx, dst_idx, weight));
+            edge_triples.push(src_idx as u32);
+            edge_triples.push(dst_u);
+            edge_triples.push(w_u);
         }
-        nodes[src_idx].out_degree += 1;
-        nodes[src_idx].degree += 1;
-        nodes[dst_idx].in_degree += 1;
-        nodes[dst_idx].degree += 1;
-        pr_edges.push((src_idx, dst_idx, weight));
-        edge_triples.push(src_idx as u32);
-        edge_triples.push(dst_idx as u32);
-        edge_triples.push(weight as u32);
     }
 
     let ghost_offset = pages.len();
@@ -583,7 +672,163 @@ fn materialize_full_graph(
         communities,
         edge_triples,
         omitted_ghost_count: derived.omitted_ghost_count,
+        default_layout: OnceLock::new(),
+        cluster_layout: OnceLock::new(),
     }
+}
+
+#[derive(serde::Serialize)]
+struct Swg1HeaderRef<'a> {
+    generation: u64,
+    unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_ghost_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge_triple_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pos_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<&'a [GraphNode]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    communities: Option<&'a [GraphCommunitySummary]>,
+}
+
+fn encode_swg1_unchanged(generation: u64) -> Result<Vec<u8>, String> {
+    let header = Swg1HeaderRef {
+        generation,
+        unchanged: true,
+        omitted_ghost_count: None,
+        edge_triple_count: None,
+        pos_count: None,
+        nodes: None,
+        communities: None,
+    };
+    let json_bytes =
+        serde_json::to_vec(&header).map_err(|e| format!("Failed to serialize SWG1 header: {e}"))?;
+    let header_len = u32::try_from(json_bytes.len()).map_err(|_| "SWG1 header overflow")?;
+    let mut out = Vec::with_capacity(8 + json_bytes.len());
+    out.extend_from_slice(b"SWG1");
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    Ok(out)
+}
+
+/// Zero-clone binary IPC encoder (`SWG1`) streaming nodes metadata, raw `u32` edge triples, and pre-settled `f32` layout positions.
+pub fn encode_compact_vault_graph_binary(
+    root: &Path,
+    known_generation: Option<u64>,
+    cluster_mode: bool,
+) -> Result<Vec<u8>, String> {
+    let _test_guard = vault_test_guard();
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+
+    if is_graph_generation_unchanged(&canon_root, known_generation) {
+        return encode_swg1_unchanged(known_generation.unwrap_or(0));
+    }
+
+    let (full, gen_now) = build_vault_graph_arc_with_gen(&canon_root)?;
+    if known_generation == Some(gen_now) {
+        return encode_swg1_unchanged(gen_now);
+    }
+
+    let positions = full.get_or_compute_layout(cluster_mode);
+    let header = Swg1HeaderRef {
+        generation: gen_now,
+        unchanged: false,
+        omitted_ghost_count: Some(full.omitted_ghost_count),
+        edge_triple_count: Some(full.edge_triples.len()),
+        pos_count: Some(positions.len()),
+        nodes: Some(&full.nodes),
+        communities: Some(&full.communities),
+    };
+    let json_bytes =
+        serde_json::to_vec(&header).map_err(|e| format!("Failed to serialize SWG1 header: {e}"))?;
+    let header_len = u32::try_from(json_bytes.len()).map_err(|_| "SWG1 header overflow")?;
+    let body_start = 8 + json_bytes.len();
+    let pad = (4 - (body_start & 3)) & 3;
+    let total_bytes = body_start + pad + full.edge_triples.len() * 4 + positions.len() * 4;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(b"SWG1");
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.resize(body_start + pad, 0);
+    for &v in &full.edge_triples {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &p in positions {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Returns raw little-endian `f32` coordinates `[x0, y0, x1, y1, ...]` for the requested layout mode.
+pub fn encode_graph_layout_binary(root: &Path, cluster_mode: bool) -> Result<Vec<u8>, String> {
+    let _test_guard = vault_test_guard();
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let (full, _) = build_vault_graph_arc_with_gen(&canon_root)?;
+    let positions = full.get_or_compute_layout(cluster_mode);
+    let mut out = Vec::with_capacity(positions.len() * 4);
+    for &p in positions {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Caps the cached full vault graph to the top `max_nodes` hubs without materializing unused edges.
+pub fn build_capped_vault_graph(root: &Path, max_nodes: usize) -> Result<CappedVaultGraph, String> {
+    let _test_guard = vault_test_guard();
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let (full, _) = build_vault_graph_arc_with_gen(&canon_root)?;
+    let total_nodes = full.nodes.len();
+    let total_edges = full.edge_triples.len() / 3;
+    let cap = max_nodes.clamp(1, 2000);
+    if total_nodes <= cap {
+        return Ok(CappedVaultGraph {
+            nodes: full.nodes.clone(),
+            edges: full.materialize_edges(),
+            communities: full.communities.clone(),
+            total_nodes,
+            total_edges,
+            truncated: false,
+        });
+    }
+
+    let mut ranked: Vec<usize> = (0..total_nodes).collect();
+    ranked.sort_by(|&a, &b| {
+        full.nodes[b]
+            .pagerank
+            .partial_cmp(&full.nodes[a].pagerank)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| full.nodes[b].degree.cmp(&full.nodes[a].degree))
+            .then_with(|| full.nodes[a].id.cmp(&full.nodes[b].id))
+    });
+    ranked.truncate(cap);
+    let kept_set: HashSet<usize> = ranked.iter().copied().collect();
+    let kept_nodes: Vec<GraphNode> = ranked.iter().map(|&idx| full.nodes[idx].clone()).collect();
+    let mut kept_edges = Vec::new();
+    for triple in full.edge_triples.as_chunks::<3>().0 {
+        let src = triple[0] as usize;
+        let dst = triple[1] as usize;
+        if kept_set.contains(&src) && kept_set.contains(&dst) {
+            kept_edges.push(GraphEdge {
+                source: full.nodes[src].id.clone(),
+                target: full.nodes[dst].id.clone(),
+                weight: triple[2] as usize,
+            });
+        }
+    }
+
+    Ok(CappedVaultGraph {
+        nodes: kept_nodes,
+        edges: kept_edges,
+        communities: full.communities.clone(),
+        total_nodes,
+        total_edges,
+        truncated: true,
+    })
 }
 
 pub(super) fn prewarm_full_graph(canon_root: &Path) -> Result<(), String> {

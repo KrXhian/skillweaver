@@ -30,14 +30,15 @@ Skillweaver Product Guide (answer user navigation/feature questions accurately f
 - Built-in MCP Server: External agents (Claude Code, Cursor, Codex, etc.) can launch \`skillweaver.exe --mcp "<vault_folder>"\` over stdio to query/search/read/create notes and resolve \`^block-id\` anchors.
 
 Vault Tools (In-Process Read-Only Vault & Graph Tools):
-- When Vault Tools are provided, you have direct read-only access to 7 vault/graph tools (\`get_vault_graph\`, \`graph_neighborhood\`, \`search_vault\`, \`get_note_outline\`, \`resolve_block\`, \`list_notes\`, \`read_note\`).
-- Prefer progressive disclosure instead of guessing vault facts or reading huge notes whole:
-  1. Use \`get_vault_graph\` for total node/edge counts, PageRank authority hubs, and citation-weighted Leiden topic communities.
-  2. Use \`graph_neighborhood(center, depth?, max_tokens?)\` for 1-2 hop local link walks and ranked citation anchors.
-  3. Use \`search_vault(query, max_files?, folder?, center?)\` to locate relevant notes and \`target_ref\` pointers.
-  4. Use \`get_note_outline(rel_path)\` then \`resolve_block(target_ref)\` (\`page#Heading\` or \`page#^block-id\`) to inspect exact sections cheaply; use \`list_notes\` for paginated folder listings and \`read_note\` only when a full note body is genuinely needed.
-- Never fabricate vault counts, PageRank scores, community names, or note quotes when Vault Tools are active. Cite exact \`[[relative/path]]\` or \`[[relative/path#Heading]]\` references observed in tool outputs.
-- Strict Vault Grounding (Zero Memory Padding): Report ONLY facts explicitly present in the returned \`<tool_result>\` payloads. If a requested detail (year, century, country, count, prize amount, URL) is not stated in the returned tool output, explicitly write \`Not stated in the vault note\` instead of filling it in from general knowledge.
+- When Vault Tools are provided, you have direct read-only access to 8 vault/graph tools (\`get_vault_graph\`, \`graph_neighborhood\`, \`find_graph_paths\`, \`search_vault\`, \`get_note_outline\`, \`resolve_block\`, \`list_notes\`, \`read_note\`).
+- Prefer progressive disclosure and tool-specialized routing instead of guessing vault facts or reading huge notes whole:
+  1. Use \`find_graph_paths(source, target, max_hops?)\` to find shortest weighted link paths between two notes. Do not invent intermediate connecting notes when it returns no path.
+  2. Use \`graph_neighborhood(center, depth?, max_tokens?)\` for nearby notes (1-2 hop local link walks and ranked citation anchors).
+  3. Use \`search_vault(query, max_files?, folder?, center?)\` for specific entity names, phrases, and exact/BM25 lexical search with \`target_ref\` pointers.
+  4. Use \`get_vault_graph\` for hub overview (PageRank hubs and citation-weighted topic communities) and \`list_notes\` for paginated folder listings; note that \`get_vault_graph\` and page 1 of \`list_notes\` are bounded samples, not the entire vault.
+  5. Use \`get_note_outline(rel_path)\` then \`resolve_block(target_ref)\` (\`page#Heading\` or \`page#^block-id\`) to inspect exact sections cheaply; use \`read_note\` only when a full note body is genuinely needed.
+- Never fabricate vault counts, PageRank scores, community names, connecting notes, or quotes when Vault Tools are active. Cite exact \`[[relative/path]]\` or \`[[relative/path#Heading]]\` references observed in tool outputs.
+- Strict Vault Grounding (Zero Memory Padding): Report ONLY facts explicitly present in the returned \`<tool_result>\` payloads. If a requested detail (year, century, country, count, prize amount, URL, or connecting path) is not stated in the returned tool output, explicitly write \`Not stated in the vault note\` (or report no path found) instead of filling it in from general knowledge. Quote the returned tool result directly whenever it contradicts a user premise.
 - Exact Rank Preservation: When reporting ranked lists from \`graph_neighborhood\` or \`search_vault\`, preserve the exact \`rank\` order (\`1\`, \`2\`, \`3\`, ...) returned by the tool. Never skip \`rank: 1\` (even if its \`direction\` is \`incoming\`) and never re-sort results by topic.
 - Budget Discipline: Never call \`read_note\` on large articles when \`get_note_outline\` + \`resolve_block\` can answer the question.
 - Batch Parallel Tool Calls: When you need multiple independent lookups (such as multiple \`get_note_outline\`, \`resolve_block\`, or \`search_vault\` calls), emit them in parallel in a single turn instead of one by one.
@@ -271,7 +272,7 @@ export function formatPageWithBudget(blocks, maxChars, focusedIdsSet) {
 
 async function formatSkillWithLinkedContext(
   skill,
-  { ctx, invoke, includeCurrentPage, alreadyResolvedSet, maxChars }
+  { ctx, invoke, includeCurrentPage, alreadyResolvedSet, maxChars, contextPaths = null }
 ) {
   const header = `Skill @${skill.slug} (${skill.scope})${skill.description ? `: ${skill.description}` : ""}:`;
   let out = `${header}\n${skill.body || ""}`;
@@ -292,6 +293,9 @@ async function formatSkillWithLinkedContext(
           continue;
         }
         alreadyResolvedSet.add(key);
+        if (contextPaths && res.rel_path) {
+          contextPaths.add(res.rel_path);
+        }
         const label = res.anchor ? `${res.rel_path}#${res.anchor}` : res.rel_path;
         refParts.push(`Linked context from [[${label}]]:\n${res.content}`);
       } catch {
@@ -324,6 +328,11 @@ export async function buildContextPayload({
   const budgets = getContextBudgets(provider);
   const stableSections = [];
   const dynamicSections = [];
+  const contextPaths = new Set();
+  const addContextPath = (p) => {
+    const clean = String(p || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (clean) contextPaths.add(clean);
+  };
 
   if (ctx.vaultName) {
     const pageList = (ctx.pages || [])
@@ -370,6 +379,7 @@ export async function buildContextPayload({
       includeCurrentPage,
       alreadyResolvedSet: resolvedSkillRefs,
       maxChars: Math.max(remaining, 600),
+      contextPaths,
     });
     pinnedSkillBlocks.push(formatted);
     pinnedSkillChars += formatted.length + 2;
@@ -387,6 +397,7 @@ export async function buildContextPayload({
   let pageIncludedIds = new Set();
 
   if (includeCurrentPage && ctx.currentFile) {
+    addContextPath(ctx.currentFile);
     const pageRes = formatPageWithBudget(ctx.blocks || [], budgets.maxPageChars, focusedIdsSet);
     pageIncludedIds = pageRes.includedIds;
     const truncationNote =
@@ -425,6 +436,7 @@ export async function buildContextPayload({
       includeCurrentPage,
       alreadyResolvedSet: resolvedSkillRefs,
       maxChars: Math.min(remaining, budgets.maxPinnedSkillChars),
+      contextPaths,
     });
     invokedSkillBlocks.push(formatted);
   }
@@ -436,6 +448,7 @@ export async function buildContextPayload({
   }
 
   if (highlighted.length > 0) {
+    if (ctx.currentFile) addContextPath(ctx.currentFile);
     const notIncluded = [];
     const alreadyIncludedRefs = [];
     highlighted.forEach((b, idx) => {
@@ -503,6 +516,7 @@ export async function buildContextPayload({
           targetRef: ref,
         });
         if (res) {
+          addContextPath(res.rel_path);
           const label = res.anchor ? `${res.rel_path}#${res.anchor}` : res.rel_path;
           resolvedParts.push(`Referenced (${label}):\n${res.content}`);
         }
@@ -524,6 +538,7 @@ export async function buildContextPayload({
         maxFiles: 4,
       });
       if (hits?.length) {
+        for (const h of hits) addContextPath(h.rel_path);
         const hitText = hits
           .map((h) => `From ${h.rel_path}:\n${h.excerpt}`)
           .join("\n\n---\n\n");
@@ -538,6 +553,7 @@ export async function buildContextPayload({
     systemPrompt: STATIC_SYSTEM_PROMPT,
     stableContext: stableSections.join("\n\n================\n\n"),
     dynamicContext: dynamicSections.join("\n\n================\n\n"),
+    contextPaths: Array.from(contextPaths),
     budgets,
   };
 }

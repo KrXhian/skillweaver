@@ -20,6 +20,7 @@ mod cache;
 mod community;
 mod disk_cache;
 mod graph;
+mod layout;
 mod links;
 mod neighborhood;
 mod notes;
@@ -46,8 +47,9 @@ pub use cache::{
     prewarm_vault_index_with_progress, set_vault_watcher_active,
 };
 pub use graph::{
-    build_compact_vault_graph_if_changed, build_vault_graph, build_vault_graph_if_changed,
-    cap_vault_graph,
+    build_capped_vault_graph, build_compact_vault_graph_if_changed, build_vault_graph,
+    build_vault_graph_if_changed, cap_vault_graph, encode_compact_vault_graph_binary,
+    encode_graph_layout_binary,
 };
 pub use links::{find_backlinks, resolve_link};
 pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
@@ -66,7 +68,8 @@ pub use search::{
     search_vault_with_options,
 };
 pub use tree::{
-    build_tree, list_pages, pick_initial_file, snapshot_vault, snapshot_vault_with_known,
+    build_tree, list_dir_children, list_pages, pick_initial_file, search_pages_quick,
+    snapshot_vault, snapshot_vault_with_known,
 };
 pub use types::{
     AssetKind, BacklinkEntry, CappedVaultGraph, CompactVersionedVaultGraph, FileTreeNode,

@@ -405,9 +405,8 @@ fn tool_get_vault_graph(vault_root: &Path, args: &Value) -> Value {
         .and_then(Value::as_u64)
         .map(|n| n.clamp(1, 2000) as usize)
         .unwrap_or(200);
-    match vault::build_vault_graph(vault_root) {
-        Ok(graph) => {
-            let capped = vault::cap_vault_graph(graph, max_nodes);
+    match vault::build_capped_vault_graph(vault_root, max_nodes) {
+        Ok(capped) => {
             let mut payload = json!(capped);
             if capped.truncated {
                 if let Some(obj) = payload.as_object_mut() {
@@ -525,6 +524,186 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
+fn escaped_json_len(val: &Value) -> usize {
+    escape_tool_result_delimiters(&val.to_string()).len()
+}
+
+fn clip_utf8_line_boundary(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &s[..end];
+    if let Some(nl) = head.rfind('\n') {
+        if nl > end / 4 {
+            return head[..nl].to_string();
+        }
+    }
+    head.to_string()
+}
+
+fn clip_utf8_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}...")
+    } else {
+        taken
+    }
+}
+
+/// Structurally shrinks a serialized tool JSON payload to fit within `max_bytes`
+/// without ever slicing JSON syntax mid-string.
+pub(crate) fn shrink_tool_json_to_budget(
+    tool_name: &str,
+    mut val: Value,
+    max_bytes: usize,
+) -> Value {
+    if escaped_json_len(&val) <= max_bytes {
+        return val;
+    }
+
+    if let Some(obj) = val.as_object_mut() {
+        if obj.remove("backlinks").is_some() && escaped_json_len(&val) <= max_bytes {
+            return val;
+        }
+    }
+
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("truncated".to_string(), Value::Bool(true));
+    }
+
+    match tool_name {
+        "read_note" => {
+            for _ in 0..8 {
+                let len_now = escaped_json_len(&val);
+                if len_now <= max_bytes {
+                    break;
+                }
+                let excess = len_now - max_bytes;
+                let Some(cur) = val
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    break;
+                };
+                if cur.is_empty() {
+                    break;
+                }
+                let budget = cur.len().saturating_sub(excess + 64);
+                let next = clip_utf8_line_boundary(&cur, budget);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("content".to_string(), Value::String(next));
+                }
+            }
+        }
+        "graph_neighborhood" => {
+            if let Some(neighbors) = val.get_mut("neighbors").and_then(Value::as_array_mut) {
+                for item in neighbors.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("link_anchors");
+                    }
+                }
+            }
+            while escaped_json_len(&val) > max_bytes {
+                let empty_after = {
+                    let Some(neighbors) = val.get_mut("neighbors").and_then(Value::as_array_mut)
+                    else {
+                        break;
+                    };
+                    if neighbors.pop().is_none() {
+                        break;
+                    }
+                    neighbors.len()
+                };
+                if let Some(obj) = val.as_object_mut() {
+                    if obj.contains_key("returned_neighbors") {
+                        obj.insert(
+                            "returned_neighbors".to_string(),
+                            Value::from(empty_after as u64),
+                        );
+                    }
+                }
+            }
+        }
+        "find_graph_paths" => {
+            if let Some(paths) = val.get_mut("paths").and_then(Value::as_array_mut) {
+                for path in paths.iter_mut() {
+                    if let Some(steps) = path.get_mut("steps").and_then(Value::as_array_mut) {
+                        for step in steps.iter_mut() {
+                            if let Some(obj) = step.as_object_mut() {
+                                obj.insert("link_anchors".to_string(), Value::Array(Vec::new()));
+                            }
+                        }
+                    }
+                }
+            }
+            while escaped_json_len(&val) > max_bytes {
+                let Some(paths) = val.get_mut("paths").and_then(Value::as_array_mut) else {
+                    break;
+                };
+                if paths.pop().is_none() {
+                    break;
+                }
+            }
+        }
+        "search_vault" => {
+            for cap in [240usize, 100, 0] {
+                if escaped_json_len(&val) <= max_bytes {
+                    break;
+                }
+                if let Some(hits) = val.get_mut("hits").and_then(Value::as_array_mut) {
+                    for hit in hits.iter_mut() {
+                        if let Some(excerpt) = hit.get("excerpt").and_then(Value::as_str) {
+                            let clipped = clip_utf8_chars(excerpt, cap);
+                            if let Some(obj) = hit.as_object_mut() {
+                                obj.insert("excerpt".to_string(), Value::String(clipped));
+                            }
+                        }
+                    }
+                }
+            }
+            while escaped_json_len(&val) > max_bytes {
+                let Some(hits) = val.get_mut("hits").and_then(Value::as_array_mut) else {
+                    break;
+                };
+                if hits.pop().is_none() {
+                    break;
+                }
+            }
+        }
+        _ => {
+            for key in [
+                "edges",
+                "nodes",
+                "notes",
+                "communities",
+                "hits",
+                "paths",
+                "neighbors",
+            ] {
+                while escaped_json_len(&val) > max_bytes {
+                    let Some(arr) = val.get_mut(key).and_then(Value::as_array_mut) else {
+                        break;
+                    };
+                    if arr.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    val
+}
+
 fn escape_tool_result_delimiters(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
@@ -597,16 +776,33 @@ pub fn execute_read_only_tool(
         });
     }
 
-    let (capped, truncated) = truncate_utf8_bytes(text, MAX_TOOL_RESULT_BYTES);
-    let escaped = escape_tool_result_delimiters(capped);
-    let suffix = if truncated {
-        "\n... [truncated: tool output exceeded 32768 bytes; narrow your query, max_nodes, or use get_note_outline + resolve_block]"
+    let escaped = if let Ok(val) = serde_json::from_str::<Value>(text) {
+        let pretty_escaped = escape_tool_result_delimiters(text);
+        if pretty_escaped.len() <= MAX_TOOL_RESULT_BYTES {
+            pretty_escaped
+        } else {
+            let compact_escaped = escape_tool_result_delimiters(&val.to_string());
+            if compact_escaped.len() <= MAX_TOOL_RESULT_BYTES {
+                compact_escaped
+            } else {
+                let shrunk = shrink_tool_json_to_budget(name, val, MAX_TOOL_RESULT_BYTES);
+                escape_tool_result_delimiters(&shrunk.to_string())
+            }
+        }
     } else {
-        ""
+        let (capped, truncated) = truncate_utf8_bytes(text, MAX_TOOL_RESULT_BYTES);
+        let esc = escape_tool_result_delimiters(capped);
+        if truncated {
+            format!(
+                "{esc}\n... [truncated: tool output exceeded {MAX_TOOL_RESULT_BYTES} bytes; narrow your query, max_nodes, or use get_note_outline + resolve_block]"
+            )
+        } else {
+            esc
+        }
     };
 
     Ok(format!(
-        "<tool_result name=\"{name}\">\n{escaped}{suffix}\n</tool_result>"
+        "<tool_result name=\"{name}\">\n{escaped}\n</tool_result>"
     ))
 }
 

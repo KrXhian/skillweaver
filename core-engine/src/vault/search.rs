@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::cache::{ensure_vault_state, CachedNoteEntry};
-use super::graph::compute_weighted_authority;
+use super::graph::compute_weighted_authority_csr;
 use super::links::resolve_link;
 use super::notes::read_note;
 use super::paths::{
@@ -174,8 +174,8 @@ pub fn list_notes_paginated(
                 link_target: p.link_target.clone(),
                 folder: p.folder.clone(),
                 est_tokens,
-                in_degree: derived.in_deg[idx],
-                out_degree: derived.out_deg[idx],
+                in_degree: derived.csr.in_degree(idx),
+                out_degree: derived.csr.out_degree(idx),
             }
         })
         .collect();
@@ -395,14 +395,20 @@ pub fn search_vault_with_options(
     });
 
     let _ = terms;
-    let ranked = bm25_rank_notes(&index, &deduped);
+    let ranked = bm25_rank_notes(
+        &index,
+        &deduped,
+        pages,
+        folder_filter.as_deref(),
+        exclude_norm.as_deref(),
+    );
     if ranked.is_empty() {
         return Ok(Vec::new());
     }
 
     let computed_ranks;
     let ranks: &[f64] = if center_idx.is_some() {
-        computed_ranks = compute_weighted_authority(pages.len(), &derived.note_edges, center_idx);
+        computed_ranks = compute_weighted_authority_csr(&derived.csr, center_idx);
         &computed_ranks
     } else {
         &derived.global_pagerank
@@ -414,12 +420,27 @@ pub fn search_vault_with_options(
         folder_filter: folder_filter.as_deref(),
         exclude_norm: exclude_norm.as_deref(),
     };
-    let mut hits = Vec::new();
+    let mut hits: Vec<(u8, VaultSearchHit)> = Vec::new();
     let mut links_buf = String::new();
-    for (note_idx, bm25, coverage) in ranked.into_iter().take(40) {
+    let mut inspected = 0usize;
+    for (note_idx, bm25, coverage) in ranked {
+        if inspected >= 40 {
+            break;
+        }
         let Some(page) = pages.get(note_idx) else {
             continue;
         };
+        if let Some(excl) = exclude_norm.as_deref() {
+            if page.rel_path.eq_ignore_ascii_case(excl) {
+                continue;
+            }
+        }
+        if let Some(f_low) = folder_filter.as_deref() {
+            if !folder_matches_filter(&page.folder, f_low) {
+                continue;
+            }
+        }
+        inspected += 1;
         let Some((_, mut hit)) = score_search_candidate(
             scan_ctx,
             note_idx,
@@ -437,33 +458,60 @@ pub fn search_vault_with_options(
             score = score.saturating_add(((pr_ratio - 1.0).sqrt() * 2.5).round().min(6.0) as u32);
         }
         hit.score = score;
-        let _ = coverage;
-        hits.push(hit);
+        hits.push((coverage, hit));
     }
     hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.score.cmp(&a.1.score))
             .then_with(|| {
-                b.pagerank
-                    .partial_cmp(&a.pagerank)
+                b.1.pagerank
+                    .partial_cmp(&a.1.pagerank)
                     .unwrap_or(Ordering::Equal)
             })
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
+            .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
     });
     hits.truncate(options.max_files);
-    for (idx, hit) in hits.iter_mut().enumerate() {
+    let mut out = Vec::with_capacity(hits.len());
+    for (idx, (_, mut hit)) in hits.into_iter().enumerate() {
         hit.rank = idx + 1;
+        out.push(hit);
     }
-    Ok(hits)
+    Ok(out)
+}
+
+fn note_matches_scope(
+    pages: &[PageEntry],
+    note_idx: usize,
+    folder_filter: Option<&str>,
+    exclude_norm: Option<&str>,
+) -> bool {
+    let Some(page) = pages.get(note_idx) else {
+        return false;
+    };
+    if let Some(excl) = exclude_norm {
+        if page.rel_path.eq_ignore_ascii_case(excl) {
+            return false;
+        }
+    }
+    if let Some(f_low) = folder_filter {
+        if !folder_matches_filter(&page.folder, f_low) {
+            return false;
+        }
+    }
+    true
 }
 
 fn bm25_rank_notes(
     index: &super::search_index::SearchPostingsIndex,
     terms: &[String],
+    pages: &[PageEntry],
+    folder_filter: Option<&str>,
+    exclude_norm: Option<&str>,
 ) -> Vec<(usize, f32, u8)> {
     if terms.is_empty() || index.doc_count == 0 {
         return Vec::new();
     }
+    let has_scope = folder_filter.is_some() || exclude_norm.is_some();
     let n = index.doc_count as f32;
     let mut lists: Vec<Vec<(u32, f32)>> = Vec::new();
     for term in terms {
@@ -471,6 +519,16 @@ fn bm25_rank_notes(
         if let Some(postings) = index.posting_exact(term) {
             let df = postings.len() as f32;
             for posting in postings {
+                if has_scope
+                    && !note_matches_scope(
+                        pages,
+                        posting.note_idx as usize,
+                        folder_filter,
+                        exclude_norm,
+                    )
+                {
+                    continue;
+                }
                 let score = bm25_term(index, posting, 1.0, n, df);
                 rows.push((posting.note_idx, score));
             }
@@ -483,12 +541,34 @@ fn bm25_rank_notes(
                 }
                 let df = index.postings[idx].len() as f32;
                 for posting in &index.postings[idx] {
+                    if has_scope
+                        && !note_matches_scope(
+                            pages,
+                            posting.note_idx as usize,
+                            folder_filter,
+                            exclude_norm,
+                        )
+                    {
+                        continue;
+                    }
                     rows.push((posting.note_idx, bm25_term(index, posting, 0.5, n, df)));
                 }
             }
         }
         rows.sort_by_key(|row| row.0);
-        lists.push(rows);
+        let mut dedup_rows: Vec<(u32, f32)> = Vec::with_capacity(rows.len());
+        for (note_idx, sc) in rows {
+            if let Some(last) = dedup_rows.last_mut() {
+                if last.0 == note_idx {
+                    if sc > last.1 {
+                        last.1 = sc;
+                    }
+                    continue;
+                }
+            }
+            dedup_rows.push((note_idx, sc));
+        }
+        lists.push(dedup_rows);
     }
     if lists.iter().all(|list| list.is_empty()) {
         return Vec::new();
