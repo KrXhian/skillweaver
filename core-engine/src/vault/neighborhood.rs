@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::cache::{ensure_vault_state, CachedNoteEntry, DerivedVaultIndex};
-use super::graph::compute_weighted_authority;
+use super::graph::compute_weighted_authority_csr;
 use super::paths::{is_ignored_name, normalize_rel_path};
 use super::search::{is_external_or_asset_target, parse_heading_line_text, update_fence_state};
 use super::types::{
@@ -177,8 +177,7 @@ pub fn build_graph_neighborhood_page(
         "bidirectional" | "outgoing" | "incoming" => direction_filter,
         _ => "all",
     };
-    let pr_edges = &derived.note_edges;
-    let authorities = compute_weighted_authority(pages.len(), pr_edges, Some(center_idx));
+    let authorities = compute_weighted_authority_csr(&derived.csr, Some(center_idx));
     let mut cursor_stale = false;
     let mut page_offset = 0usize;
     if let Some(raw) = cursor.map(str::trim).filter(|value| !value.is_empty()) {

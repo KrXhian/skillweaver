@@ -18,8 +18,8 @@ use super::assets::{
 };
 use super::cache::vault_cache_map;
 use super::paths::{
-    display_path_string, is_ignored_name, is_markdown_file, normalize_rel_path, read_git_branch,
-    strip_md_ext,
+    canonical_rel_path, display_path_string, is_ignored_name, is_markdown_file, normalize_rel_path,
+    read_git_branch, resolve_vault_path, strip_md_ext,
 };
 use super::types::{FileTreeNode, PageEntry, VaultScan, VaultSnapshot};
 use super::LEGACY_ASSETS_DIR;
@@ -29,6 +29,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use walkdir::{DirEntry, WalkDir};
+
+const LAZY_TREE_THRESHOLD: usize = 1_500;
 
 fn build_tree_dir(
     canon_root: &Path,
@@ -90,6 +92,7 @@ fn build_tree_dir(
                 name: file_name,
                 rel_path,
                 is_dir: true,
+                has_children: !children.is_empty(),
                 children,
             });
         } else if entry_path.is_file() {
@@ -101,6 +104,7 @@ fn build_tree_dir(
                     name: file_name,
                     rel_path,
                     is_dir: false,
+                    has_children: false,
                     children: Vec::new(),
                 });
             }
@@ -308,6 +312,7 @@ fn scan_vault_dir(
                 name,
                 rel_path,
                 is_dir: true,
+                has_children: !children.is_empty(),
                 children,
             });
         } else if file_type.is_file() && !in_assets && is_markdown_file(&path) {
@@ -335,6 +340,7 @@ fn scan_vault_dir(
                 name,
                 rel_path,
                 is_dir: false,
+                has_children: false,
                 children: Vec::new(),
             });
         } else if file_type.is_file()
@@ -346,6 +352,7 @@ fn scan_vault_dir(
                 name,
                 rel_path,
                 is_dir: false,
+                has_children: false,
                 children: Vec::new(),
             });
         }
@@ -387,10 +394,10 @@ pub fn snapshot_vault_with_known(
 
     if let Ok(mut map) = vault_cache_map().lock() {
         let cache = map.entry(canon_root.clone()).or_default();
-        if !cache.pages_valid || cache.pages != acc.pages {
+        if !cache.pages_valid || cache.pages.as_ref() != acc.pages.as_slice() {
             cache.generation = cache.generation.saturating_add(1);
             cache.derived = None;
-            cache.pages.clone_from(&acc.pages);
+            cache.pages = Arc::from(acc.pages.as_slice());
             cache.pages_valid = true;
         }
         cache.page_stamps = acc.page_stamps;
@@ -398,6 +405,20 @@ pub fn snapshot_vault_with_known(
     }
 
     let initial_file = pick_initial_file(&canon_root, &acc.pages, remembered_file);
+    let total_pages = acc.pages.len();
+    let tree_lazy = total_pages > LAZY_TREE_THRESHOLD;
+    let (tree_out, pages_out) = if tree_lazy {
+        let mut keep_expanded = HashSet::new();
+        if let Some(ref init_rel) = initial_file {
+            let parts: Vec<&str> = init_rel.split('/').collect();
+            for i in 1..parts.len() {
+                keep_expanded.insert(parts[..i].join("/").to_ascii_lowercase());
+            }
+        }
+        (prune_lazy_tree(tree, &keep_expanded), Vec::new())
+    } else {
+        (tree, acc.pages)
+    };
     let root_name = canon_root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -408,15 +429,232 @@ pub fn snapshot_vault_with_known(
         snapshot: VaultSnapshot {
             root_path: display_path_string(&canon_root),
             root_name,
-            tree,
-            pages: acc.pages,
+            tree: tree_out,
+            pages: pages_out,
             initial_file,
             git_branch,
             assets_dir,
+            tree_lazy,
+            total_pages,
         },
         known_pages: acc.known_pages,
         known_dirs: acc.known_dirs,
     })
+}
+
+fn prune_lazy_tree(nodes: Vec<FileTreeNode>, keep_expanded: &HashSet<String>) -> Vec<FileTreeNode> {
+    nodes
+        .into_iter()
+        .map(|mut node| {
+            if node.is_dir {
+                let has_children = !node.children.is_empty();
+                node.has_children = has_children;
+                if keep_expanded.contains(&node.rel_path.to_ascii_lowercase()) {
+                    node.children = prune_lazy_tree(node.children, keep_expanded);
+                } else {
+                    node.children = Vec::new();
+                }
+            }
+            node
+        })
+        .collect()
+}
+
+fn dir_has_visible_child(dir: &Path, rel_prefix: &str, assets_dir: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_ignored_name(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let rel_path = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if ft.is_dir() {
+            return true;
+        }
+        if ft.is_file() {
+            let in_assets = is_under_configured_or_legacy_assets(&rel_path, assets_dir);
+            if (!in_assets && is_markdown_file(&path))
+                || (in_assets && should_index_asset_file(&rel_path, &path, assets_dir))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Lists immediate sorted children of a vault directory for lazy sidebar expansion.
+pub fn list_dir_children(root: &Path, rel_dir: &str) -> Result<Vec<FileTreeNode>, String> {
+    if !root.is_dir() {
+        return Err(format!("Folder does not exist: {}", root.display()));
+    }
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let trimmed = rel_dir.trim().replace('\\', "/");
+    let clean_rel = trimmed.trim_matches('/');
+    let (target_dir, prefix) = if clean_rel.is_empty() {
+        (canon_root.clone(), String::new())
+    } else {
+        let canon_rel = canonical_rel_path(&canon_root, clean_rel)?;
+        let dir_path = resolve_vault_path(&canon_root, &canon_rel)?;
+        if !dir_path.is_dir() {
+            return Err(format!("Directory not found: {canon_rel}"));
+        }
+        (dir_path, canon_rel)
+    };
+
+    let assets_dir = resolve_vault_assets_dir(&canon_root);
+    let entries = fs::read_dir(&target_dir)
+        .map_err(|e| format!("Failed to read directory {}: {e}", target_dir.display()))?;
+    let mut nodes = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_ignored_name(&name) {
+            continue;
+        }
+        let rel_path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let in_assets = is_under_configured_or_legacy_assets(&rel_path, &assets_dir);
+        if ft.is_dir() {
+            let has_children = dir_has_visible_child(&path, &rel_path, &assets_dir);
+            if !has_children
+                && ((prefix.is_empty()
+                    && (name.eq_ignore_ascii_case(LEGACY_ASSETS_DIR)
+                        || rel_path.eq_ignore_ascii_case(&assets_dir)))
+                    || is_under_dir_prefix(&rel_path, &assets_dir))
+            {
+                continue;
+            }
+            nodes.push(FileTreeNode {
+                name,
+                rel_path,
+                is_dir: true,
+                has_children,
+                children: Vec::new(),
+            });
+        } else if ft.is_file()
+            && ((!in_assets && is_markdown_file(&path))
+                || (in_assets && should_index_asset_file(&rel_path, &path, &assets_dir)))
+        {
+            nodes.push(FileTreeNode {
+                name,
+                rel_path,
+                is_dir: false,
+                has_children: false,
+                children: Vec::new(),
+            });
+        }
+    }
+    nodes.sort_by(|a, b| {
+        (!a.is_dir).cmp(&!b.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    Ok(nodes)
+}
+
+fn fuzzy_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
+    let mut ni = 0usize;
+    for &hb in haystack {
+        if ni < needle.len() && hb == needle[ni] {
+            ni += 1;
+        }
+    }
+    ni == needle.len()
+}
+
+/// Fast Rust-side quick-switcher search over cached vault pages (`Ctrl+P` / `@@` autocomplete).
+pub fn search_pages_quick(
+    root: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<PageEntry>, String> {
+    let cap = limit.clamp(1, 100);
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let pages: Arc<[PageEntry]> = {
+        let cached = vault_cache_map().lock().ok().and_then(|map| {
+            map.get(&canon_root)
+                .filter(|c| !c.pages.is_empty())
+                .map(|c| Arc::clone(&c.pages))
+        });
+        match cached {
+            Some(p) => p,
+            None => Arc::from(list_pages(&canon_root)?),
+        }
+    };
+
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Ok(pages.iter().take(cap).cloned().collect());
+    }
+
+    let mut b100: Vec<usize> = Vec::new();
+    let mut b80: Vec<usize> = Vec::new();
+    let mut b60: Vec<usize> = Vec::new();
+    let mut b40: Vec<usize> = Vec::new();
+    let mut b20: Vec<usize> = Vec::new();
+    let q_bytes = q.as_bytes();
+
+    for (idx, p) in pages.iter().enumerate() {
+        let title_low = p.title.to_ascii_lowercase();
+        let rel_low = p.rel_path.to_ascii_lowercase();
+        if title_low == q {
+            b100.push(idx);
+        } else if title_low.starts_with(&q) {
+            b80.push(idx);
+        } else if title_low.contains(&q) {
+            b60.push(idx);
+        } else if rel_low.contains(&q) {
+            b40.push(idx);
+        } else if b100.len() + b80.len() + b60.len() + b40.len() < cap
+            && fuzzy_subsequence(q_bytes, rel_low.as_bytes())
+        {
+            b20.push(idx);
+        }
+    }
+
+    let mut out = Vec::with_capacity(cap);
+    for bucket in [b100, b80, b60, b40, b20] {
+        for idx in bucket {
+            if out.len() >= cap {
+                return Ok(out);
+            }
+            out.push(pages[idx].clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Builds a complete `VaultSnapshot` for an opened folder.

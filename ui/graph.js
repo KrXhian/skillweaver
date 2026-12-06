@@ -261,6 +261,37 @@ class QuadTreeNode {
   }
 }
 
+function parseSwg1Buffer(buf) {
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 8) return null;
+  const view = new DataView(buf);
+  if (
+    view.getUint8(0) !== 0x53 || // S
+    view.getUint8(1) !== 0x57 || // W
+    view.getUint8(2) !== 0x47 || // G
+    view.getUint8(3) !== 0x31 // 1
+  ) {
+    return null;
+  }
+  const headerLen = view.getUint32(4, true);
+  if (8 + headerLen > buf.byteLength) return null;
+  const headerJson = new TextDecoder().decode(new Uint8Array(buf, 8, headerLen));
+  const header = JSON.parse(headerJson);
+  if (header.unchanged) return header;
+
+  let off = 8 + headerLen;
+  const pad = (4 - (off & 3)) & 3;
+  off += pad;
+  const edgeCount3 = Number(header.edge_triple_count) || 0;
+  const posCount = Number(header.pos_count) || 0;
+  const edgeBytes = edgeCount3 * 4;
+  const posBytes = posCount * 4;
+  if (off + edgeBytes + posBytes > buf.byteLength) return null;
+
+  header.edge_triples = new Int32Array(buf, off, edgeCount3);
+  header.positions = new Float32Array(buf, off + edgeBytes, posCount);
+  return header;
+}
+
 /**
  * Interactive force-directed knowledge graph supporting both side-docked live exploration
  * and fullscreen mode with folder clusters, active note highlighting, and AI integration.
@@ -358,10 +389,13 @@ export class GraphView {
     this.glRenderer = null;
     this._settledPositions = null;
     this._gpuReleaseTimer = null;
+    this._rawPositions = new Float32Array(0);
     this._glEdgeBuf = new Float32Array(0);
     this._glNodeBuf = new Float32Array(0);
+    this._glPosBuf = new Float32Array(0);
     this._glEdgesDirty = true;
     this._glNodesDirty = true;
+    this._glPosDirty = true;
     this._lastGlVisualKey = "";
     this._spatialGrid = null;
     this._spatialCellSize = 80;
@@ -601,6 +635,7 @@ export class GraphView {
       this._spatialGridDirty = true;
       this._glEdgesDirty = true;
       this._glNodesDirty = true;
+      this._glPosDirty = true;
       this.relevanceMap = null;
       if (this.legendEl) this.legendEl.innerHTML = "";
       this.renderInspector();
@@ -848,6 +883,23 @@ export class GraphView {
       this.communityAnchors.clear();
     }
     this.syncControlStates();
+    if (this.rawNodes.length > 1500) {
+      this.invoke("get_graph_layout_binary", { clusterMode: this.clusterMode })
+        .then((buf) => {
+          if (buf instanceof ArrayBuffer && buf.byteLength >= 8) {
+            this._rawPositions = new Float32Array(buf);
+          }
+          if (this.rawNodes.length > 0) {
+            this.rebuildActiveGraph(true);
+          }
+        })
+        .catch(() => {
+          if (this.rawNodes.length > 0) {
+            this.rebuildActiveGraph(true);
+          }
+        });
+      return;
+    }
     if (this.rawNodes.length > 0) {
       this.rebuildActiveGraph(true);
     }
@@ -929,8 +981,18 @@ export class GraphView {
   ensureGlRenderer() {
     if (this.glRenderer?.supported) return this.glRenderer;
     if (!this.glCanvasEl || !this.isOpen) return null;
+    if (!this.width || !this.height) {
+      this.resizeCanvas();
+    }
     this.glRenderer = new GraphWebGLRenderer(this.glCanvasEl);
-    return this.glRenderer.supported ? this.glRenderer : null;
+    if (this.glRenderer.supported) {
+      this.glRenderer.resize(this.width, this.height, this.dpr);
+      this._glEdgesDirty = true;
+      this._glNodesDirty = true;
+      this._glPosDirty = true;
+      return this.glRenderer;
+    }
+    return null;
   }
 
   scheduleClosedGraphRelease() {
@@ -950,9 +1012,15 @@ export class GraphView {
     this._settledPositions = positions.size ? positions : this._settledPositions;
     this.glRenderer?.dispose();
     this.glRenderer = null;
+    if (this.glCanvasEl && this.glCanvasEl.parentNode) {
+      const freshCanvas = this.glCanvasEl.cloneNode(false);
+      this.glCanvasEl.replaceWith(freshCanvas);
+      this.glCanvasEl = freshCanvas;
+    }
     this.rawNodes = [];
     this.rawEdges = [];
     this.rawEdgeTriples = new Int32Array(0);
+    this._rawPositions = new Float32Array(0);
     this.rawIdxById = new Map();
     this.rawIdxByNormId = new Map();
     this.clearDisplayEdges();
@@ -967,7 +1035,9 @@ export class GraphView {
     this.inWeights = new Int32Array(0);
     this._glEdgeBuf = new Float32Array(0);
     this._glNodeBuf = new Float32Array(0);
+    this._glPosBuf = new Float32Array(0);
     this.hasBuiltGraph = false;
+    this._hasFramedView = false;
     this.loadedGeneration = null;
   }
 
@@ -1044,7 +1114,12 @@ export class GraphView {
     }
 
     const knownGeneration = resetPositions ? null : this.loadedGeneration;
-    const reqPromise = this.invoke("get_vault_graph", { knownGeneration });
+    const reqPromise = this.invoke("get_vault_graph_binary", {
+      knownGeneration,
+      clusterMode: this.clusterMode,
+    })
+      .then((res) => parseSwg1Buffer(res) || this.invoke("get_vault_graph", { knownGeneration }))
+      .catch(() => this.invoke("get_vault_graph", { knownGeneration }));
     this._loadInFlight = reqPromise;
     if (this.isOpen && this.rawNodes.length === 0) {
       this.scheduleDraw();
@@ -1080,7 +1155,10 @@ export class GraphView {
         if (!n.exists || n.kind === "ghost") ghostCount++;
       }
 
-      if (Array.isArray(data?.edge_triples)) {
+      if (data?.edge_triples instanceof Int32Array) {
+        this.rawEdgeTriples = data.edge_triples;
+        this.rawEdges = [];
+      } else if (Array.isArray(data?.edge_triples)) {
         this.rawEdgeTriples = Int32Array.from(data.edge_triples);
         this.rawEdges = [];
       } else {
@@ -1098,6 +1176,8 @@ export class GraphView {
         }
         this.rawEdgeTriples = tmp.subarray(0, write);
       }
+      this._rawPositions =
+        data?.positions instanceof Float32Array ? data.positions : new Float32Array(0);
 
       if (!this._userToggledGhosts) {
         this.showGhosts = ghostCount <= 1500 && this.omittedGhostCount === 0;
@@ -1603,6 +1683,7 @@ export class GraphView {
         (n.exists ? 1 : 0);
 
       const prev = prevPositions.get(n.id);
+      const rawIdx = candidateRawIdx[i];
       if (prev) {
         preparedNodes[i] = {
           ...n,
@@ -1626,6 +1707,19 @@ export class GraphView {
           _labelScore: labelScore,
           x: 0,
           y: 0,
+          vx: 0,
+          vy: 0,
+        };
+      } else if (!localFocusNorm && this._rawPositions.length >= rawIdx * 2 + 2) {
+        preparedNodes[i] = {
+          ...n,
+          _idx: i,
+          groupKey,
+          visDegree,
+          _baseRadius: baseRadius,
+          _labelScore: labelScore,
+          x: this._rawPositions[rawIdx * 2],
+          y: this._rawPositions[rawIdx * 2 + 1],
           vx: 0,
           vy: 0,
         };
@@ -1831,6 +1925,7 @@ export class GraphView {
 
     this._glEdgesDirty = true;
     this._glNodesDirty = true;
+    this._glPosDirty = true;
     this._spatialGridDirty = true;
 
     if (this.selectedNodeId && !this.findNodeById(this.selectedNodeId)) {
@@ -1845,6 +1940,18 @@ export class GraphView {
     this.renderLegend();
     this.renderInspector();
     this.renderSideFooter();
+
+    const usedRustLayout =
+      !localFocusNorm &&
+      this._rawPositions.length >= rawCount * 2 &&
+      (resetPositions || prevPositions.size === 0);
+    if (usedRustLayout && count > 1500 && this.isOpen) {
+      this.energy = 0;
+      this.fitToView(false);
+      this._hasFramedView = true;
+      this.scheduleDraw();
+      return;
+    }
 
     // Background prewarm settles physics in small idle slices; interactive large graphs render Frame 1 immediately
     const needsWarmup = resetPositions || prevPositions.size === 0;
@@ -2248,8 +2355,7 @@ export class GraphView {
       node.x += node.vx;
       node.y += node.vy;
     }
-    this._glEdgesDirty = true;
-    this._glNodesDirty = true;
+    this._glPosDirty = true;
     this._spatialGridDirty = true;
 
     // Strict monotonic cooling prevents jitter from re-energizing the simulation forever
@@ -2907,14 +3013,29 @@ export class GraphView {
         return parsed;
       };
 
+      if (this._glPosDirty) {
+        const nLen = this.nodes.length;
+        const needed = nLen * 2;
+        if (this._glPosBuf.length < needed) {
+          this._glPosBuf = new Float32Array(needed);
+        }
+        const pBuf = this._glPosBuf;
+        for (let i = 0; i < nLen; i++) {
+          const node = this.nodes[i];
+          pBuf[i * 2] = node.x;
+          pBuf[i * 2 + 1] = node.y;
+        }
+        this.glRenderer.uploadPositions(pBuf, nLen);
+        this._glPosDirty = false;
+      }
+
       if (this._glEdgesDirty) {
         const edgeN = this.edgeCount;
-        const needed = edgeN * 12;
+        const needed = edgeN * 10; // 2 endpoints * 5 floats (nodeIdx, r, g, b, a)
         if (this._glEdgeBuf.length < needed) {
           this._glEdgeBuf = new Float32Array(needed);
         }
         const buf = this._glEdgeBuf;
-        let ptr = 0;
         const dimAlpha = focusId ? 0.06 : folderHover ? 0.10 : 0.05;
         const baseRgb = getRgb(colors.edgeBase);
         const strongRgb = getRgb(colors.strongEdge);
@@ -2924,9 +3045,16 @@ export class GraphView {
         const edgeDst = this.edgeDst;
         const edgeFlags = this.edgeFlags;
 
+        // Pack edges in 3 priority tiers so zoom-adaptive LOD renders backbone edges first.
+        const hi = [];
+        const med = [];
+        const lo = [];
+
         for (let i = 0; i < edgeN; i++) {
-          const src = nodes[edgeSrc[i]];
-          const dst = nodes[edgeDst[i]];
+          const sIdx = edgeSrc[i];
+          const tIdx = edgeDst[i];
+          const src = nodes[sIdx];
+          const dst = nodes[tIdx];
           if (!src || !dst) continue;
           const flags = edgeFlags[i];
           const srcId = src.id;
@@ -2943,6 +3071,7 @@ export class GraphView {
 
           let rgb = baseRgb;
           let a = 0.24;
+          let tier = 2;
           const strength = flags & 3;
           const crossCommunity = (flags & 4) !== 0;
           if (focusId || folderHover || hasActiveRest) {
@@ -2951,37 +3080,39 @@ export class GraphView {
             if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
               rgb = getRgb(this.groupColor(src.groupKey, colors));
               a = 0.30;
+              tier = strength >= 1 ? 0 : 1;
             } else {
               a = 0.09;
+              tier = 2;
             }
           } else if (strength === 2) {
             rgb = strongRgb;
             a = 0.52;
+            tier = 0;
           } else if (strength === 1) {
             rgb = mediumRgb;
             a = 0.40;
+            tier = 1;
           }
 
-          buf[ptr++] = src.x;
-          buf[ptr++] = src.y;
-          buf[ptr++] = rgb[0];
-          buf[ptr++] = rgb[1];
-          buf[ptr++] = rgb[2];
-          buf[ptr++] = a;
+          const targetArr = tier === 0 ? hi : tier === 1 ? med : lo;
+          targetArr.push(sIdx, rgb[0], rgb[1], rgb[2], a, tIdx, rgb[0], rgb[1], rgb[2], a);
+        }
 
-          buf[ptr++] = dst.x;
-          buf[ptr++] = dst.y;
-          buf[ptr++] = rgb[0];
-          buf[ptr++] = rgb[1];
-          buf[ptr++] = rgb[2];
-          buf[ptr++] = a;
+        let ptr = 0;
+        const tiers = [hi, med, lo];
+        for (let t = 0; t < tiers.length; t++) {
+          const arr = tiers[t];
+          for (let k = 0; k < arr.length; k++) {
+            buf[ptr++] = arr[k];
+          }
         }
         this.glRenderer.uploadEdges(buf, ptr);
         this._glEdgesDirty = false;
       }
 
       if (this._glNodesDirty) {
-        const needed = this.nodes.length * 7;
+        const needed = this.nodes.length * 6; // nodeIdx, radius, r, g, b, a
         if (this._glNodeBuf.length < needed) {
           this._glNodeBuf = new Float32Array(needed);
         }
@@ -3033,8 +3164,7 @@ export class GraphView {
             a = isDimmed ? 0.16 : isGhost ? 0.45 : 1.0;
           }
 
-          buf[ptr++] = node.x;
-          buf[ptr++] = node.y;
+          buf[ptr++] = i;
           buf[ptr++] = r;
           buf[ptr++] = rgb[0];
           buf[ptr++] = rgb[1];
@@ -3045,12 +3175,24 @@ export class GraphView {
         this._glNodesDirty = false;
       }
 
+      const z = this.camera.zoom;
+      let maxEdgeVerts = this.glRenderer.edgeCount;
+      let edgeAlphaScale = 1.0;
+      if (maxEdgeVerts > 60000 && z < 0.42) {
+        const t = Math.max(0, Math.min(1, (z - 0.08) / 0.34));
+        const frac = 0.22 + 0.78 * (t * t);
+        maxEdgeVerts = Math.max(40000, Math.floor((maxEdgeVerts * frac) / 2) * 2);
+        edgeAlphaScale = 0.58 + 0.42 * t;
+      }
+
       this.glRenderer.render(
         this.camera.x,
         this.camera.y,
         this.camera.zoom,
         this.width,
-        this.height
+        this.height,
+        maxEdgeVerts,
+        edgeAlphaScale
       );
     }
 
@@ -3973,8 +4115,7 @@ export class GraphView {
       this.draggedNode.y = world.y;
       this.draggedNode.vx = 0;
       this.draggedNode.vy = 0;
-      this._glEdgesDirty = true;
-      this._glNodesDirty = true;
+      this._glPosDirty = true;
       this._spatialGridDirty = true;
       this.wakeSimulation(this.nodes.length > 1500 ? 0.10 : 0.22);
       return;

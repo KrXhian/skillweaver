@@ -9,12 +9,19 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.5.0 (2026-12-05)
+## Latest Release: v1.5.1 (2026-12-06)
 
-Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.0
-Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/skillweaver-windows-x64.exe
-Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/skillweaver-windows-arm64.exe
-SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.0/SHA256SUMS.txt
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.1
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/SHA256SUMS.txt
+
+- **Crisp WebGL2 `RG32F` Graph & Multi-Threaded Rust Layout (`vault/layout.rs`, `graph.rs`, `ui/graph-webgl.js`, `ui/graph.js`)**: Deterministic force layout runs across threads in Rust, streams over zero-clone `SWG1` binary IPC, and samples live coordinates via WebGL2 `RG32F` `texelFetch` with `antialias: true`, zoom-adaptive LOD, resized initial canvas backing, and element replacement on reopen after 15s idle dispose.
+- **Rust RAM Cuts & Windows Idle Memory Targeting (`cache.rs`, `disk_cache.rs`, `tree.rs`, `lib.rs`)**: Contiguous flat-arena `VaultStringPool` with `freeze()`, CSR-only `DerivedVaultIndex`, shared `Arc<[PageEntry]>`, lazy `>1,500`-note tree pruning + `list_dir_children` / `search_pages_quick`, and `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW/NORMAL)` on focus loss/gain.
+- **Pillar 4 Grounded Vault Tools (`mcp/tools.rs`, `ai/{tools.rs, stream.rs, chats.rs}`, `ui/ai/`)**: Structured 32 KB JSON shrink (`shrink_tool_json_to_budget`), `tool_status` pills (`ok`/`partial`/`empty`/`error`), `[EVIDENCE GUARD]` trailers, `context_paths` -> `evidence_paths` allowlist with amber ungrounded citation underlines, and coverage-preserving BM25 search (`search.rs`).
+- **Measured `--release --locked` Benchmarks**: 10k vault (`bench_10k_vault_disk_and_cache`): `0.63 ms` PageRank, `11.90 ms` Leiden, `234.75 ms` 2-hop neighborhood, `284.88 ms` warm `.swidx` restart, `588.02 ms` cold graph. 20k SimpleWiki (`bench_simplewiki_vault_v151`): `59.88 ms` cold snapshot open, `53.84 ms` warm snapshot open, `1,963.27 ms` cold parse + layout + `.swidx` build (`10,157,052` bytes), `273.70 ms` warm BM25 search, `315.89 ms` bidirectional BFS `find_graph_paths`.
+
+## Previous Release: v1.5.0 (2026-12-05)
 
 - **Honest streams (`core-engine/src/ai/stream.rs`, `ui/ai/recovery.js`)**: Cutoffs after visible text become `stream_interrupted`. Chat uses a 20s connect timeout and a 120s idle read timeout. Gemini keeps accepted `functionCall` parts at or under 12. Continue and Retry are offered on a cut-off reply.
 - **`.swidx` v2 and a shared string pool (`core-engine/src/vault/`)**: Version 1 index files are rejected. Note bodies are not bulk-cached. `raw_links` are `u32` ids in one `VaultStringPool`. The hot graph keeps integer triples and does not keep a second `Vec<GraphEdge>`.

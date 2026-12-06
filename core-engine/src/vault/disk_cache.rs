@@ -21,6 +21,8 @@ use std::sync::{Arc, RwLock};
 
 const SWIDX_MAGIC: &[u8; 8] = b"SWIDX001";
 const SWIDX_VERSION: u32 = 2;
+const MAX_STRING_TABLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODED_LINK_IDS: usize = 16_000_000;
 const MAX_DECODED_LINK_BYTES: usize = 256 * 1024 * 1024;
 const SWIDX_HEADER_LEN: usize = 20;
 
@@ -161,16 +163,42 @@ impl<'a> Cursor<'a> {
         self.pos += len;
         std::str::from_utf8(bytes).ok().map(str::to_string)
     }
+    fn read_str_into(&mut self, arena: &mut String, max_total_bytes: usize) -> Option<()> {
+        let len = self.read_u32()? as usize;
+        if arena.len().saturating_add(len) > max_total_bytes {
+            return None;
+        }
+        let bytes = self.data.get(self.pos..self.pos + len)?;
+        self.pos += len;
+        let s = std::str::from_utf8(bytes).ok()?;
+        arena.push_str(s);
+        Some(())
+    }
 }
 
+#[cfg(test)]
 fn decode_entries(bytes: &[u8]) -> Option<HashMap<String, Arc<CachedNoteEntry>>> {
-    decode_entries_limited(bytes, MAX_DECODED_LINK_BYTES)
+    decode_entries_with_pool(bytes, MAX_DECODED_LINK_BYTES, MAX_DECODED_LINK_IDS).map(|(m, _)| m)
 }
 
+#[cfg(test)]
 fn decode_entries_limited(
     bytes: &[u8],
     max_decoded_bytes: usize,
 ) -> Option<HashMap<String, Arc<CachedNoteEntry>>> {
+    decode_entries_with_pool(bytes, max_decoded_bytes, MAX_DECODED_LINK_IDS).map(|(m, _)| m)
+}
+
+type DecodedDiskCache = (
+    HashMap<String, Arc<CachedNoteEntry>>,
+    Arc<RwLock<VaultStringPool>>,
+);
+
+fn decode_entries_with_pool(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+    max_id_count: usize,
+) -> Option<DecodedDiskCache> {
     if bytes.len() < SWIDX_HEADER_LEN || &bytes[..8] != SWIDX_MAGIC {
         return None;
     }
@@ -189,18 +217,29 @@ fn decode_entries_limited(
     if str_count > 2_000_000 {
         return None;
     }
-    let mut strings = Vec::with_capacity(str_count);
-    for _ in 0..str_count {
-        strings.push(cur.read_str()?);
+    let mut arena_data = String::new();
+    let mut arena_offsets = Vec::with_capacity(str_count.saturating_add(1));
+    if str_count > 0 {
+        arena_offsets.push(0);
     }
+    for _ in 0..str_count {
+        cur.read_str_into(&mut arena_data, MAX_STRING_TABLE_BYTES)?;
+        let end_u32 = u32::try_from(arena_data.len()).ok()?;
+        arena_offsets.push(end_u32);
+    }
+    let pool = Arc::new(RwLock::new(VaultStringPool::from_arena(
+        arena_data,
+        arena_offsets,
+    )));
 
     let entry_count = cur.read_u32()? as usize;
     if entry_count > 1_000_000 {
         return None;
     }
     let mut map = HashMap::with_capacity(entry_count);
-    let pool = Arc::new(RwLock::new(VaultStringPool::default()));
     let mut total_decoded_bytes = 0usize;
+    let mut total_id_count = 0usize;
+    let pool_read = pool.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     for _ in 0..entry_count {
         let rel_path = cur.read_str()?;
         let mtime_nanos = cur.read_u128()?;
@@ -217,36 +256,42 @@ fn decode_entries_limited(
         if links_len > 100_000 {
             return None;
         }
+        total_id_count = total_id_count.saturating_add(links_len);
+        if total_id_count > max_id_count {
+            return None;
+        }
         let mut raw_links = Vec::with_capacity(links_len);
-        let mut raw_asset_names = Vec::new();
-        {
-            let mut guard = pool
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for _ in 0..links_len {
-                let sid = cur.read_u32()? as usize;
-                let link = strings.get(sid)?;
-                total_decoded_bytes = total_decoded_bytes.saturating_add(link.len());
-                if total_decoded_bytes > max_decoded_bytes {
-                    return None;
-                }
-                raw_links.push(guard.intern(link));
-            }
-
-            let assets_len = cur.read_u32()? as usize;
-            if assets_len > 100_000 {
+        for _ in 0..links_len {
+            let sid = cur.read_u32()?;
+            if (sid as usize) >= str_count {
                 return None;
             }
-            raw_asset_names.reserve(assets_len);
-            for _ in 0..assets_len {
-                let sid = cur.read_u32()? as usize;
-                let asset = strings.get(sid)?;
-                total_decoded_bytes = total_decoded_bytes.saturating_add(asset.len());
-                if total_decoded_bytes > max_decoded_bytes {
-                    return None;
-                }
-                raw_asset_names.push(guard.intern(asset));
+            total_decoded_bytes = total_decoded_bytes.saturating_add(pool_read.get(sid).len());
+            if total_decoded_bytes > max_decoded_bytes {
+                return None;
             }
+            raw_links.push(sid);
+        }
+
+        let assets_len = cur.read_u32()? as usize;
+        if assets_len > 100_000 {
+            return None;
+        }
+        total_id_count = total_id_count.saturating_add(assets_len);
+        if total_id_count > max_id_count {
+            return None;
+        }
+        let mut raw_asset_names = Vec::with_capacity(assets_len);
+        for _ in 0..assets_len {
+            let sid = cur.read_u32()?;
+            if (sid as usize) >= str_count {
+                return None;
+            }
+            total_decoded_bytes = total_decoded_bytes.saturating_add(pool_read.get(sid).len());
+            if total_decoded_bytes > max_decoded_bytes {
+                return None;
+            }
+            raw_asset_names.push(sid);
         }
 
         map.insert(
@@ -263,18 +308,26 @@ fn decode_entries_limited(
             }),
         );
     }
+    drop(pool_read);
 
-    Some(map)
+    Some((map, pool))
 }
 
-pub(super) fn load_vault_disk_cache(canon_root: &Path) -> HashMap<String, Arc<CachedNoteEntry>> {
+pub(super) fn load_vault_disk_cache(canon_root: &Path) -> DecodedDiskCache {
+    let empty = || {
+        (
+            HashMap::new(),
+            Arc::new(RwLock::new(VaultStringPool::default())),
+        )
+    };
     let Some(path) = disk_cache_path(canon_root) else {
-        return HashMap::new();
+        return empty();
     };
     let Ok(bytes) = fs::read(&path) else {
-        return HashMap::new();
+        return empty();
     };
-    decode_entries(&bytes).unwrap_or_default()
+    decode_entries_with_pool(&bytes, MAX_DECODED_LINK_BYTES, MAX_DECODED_LINK_IDS)
+        .unwrap_or_else(empty)
 }
 
 pub(super) fn save_vault_disk_cache(
@@ -396,5 +449,33 @@ mod tests {
         let encoded = encode_entries(&entries);
         assert!(decode_entries_limited(&encoded, 8).is_none());
         assert!(decode_entries(&encoded).is_some());
+    }
+
+    #[test]
+    fn swidx_decode_entries_with_pool_shares_frozen_arena_and_enforces_caps() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            "One.md".to_string(),
+            pooled_entry(10, 20, 5, None, &["Shared", "Two"], &["img.png"], None),
+        );
+        entries.insert(
+            "Two.md".to_string(),
+            pooled_entry(11, 21, 6, Some("skill".into()), &["Shared"], &[], None),
+        );
+
+        let encoded = encode_entries(&entries);
+        let (decoded, shared_pool) =
+            decode_entries_with_pool(&encoded, MAX_DECODED_LINK_BYTES, MAX_DECODED_LINK_IDS)
+                .unwrap();
+        assert_eq!(decoded.len(), 2);
+        let one = decoded.get("One.md").unwrap();
+        let two = decoded.get("Two.md").unwrap();
+        assert_eq!(Arc::as_ptr(&one.pool), Arc::as_ptr(&shared_pool));
+        assert_eq!(Arc::as_ptr(&two.pool), Arc::as_ptr(&shared_pool));
+        assert!(shared_pool.read().unwrap().is_frozen());
+        assert_eq!(texts(one, &one.raw_links), vec!["Shared", "Two"]);
+        assert_eq!(texts(two, &two.raw_links), vec!["Shared"]);
+        assert_eq!(MAX_STRING_TABLE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_DECODED_LINK_IDS, 16_000_000);
     }
 }

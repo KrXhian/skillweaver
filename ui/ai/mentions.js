@@ -291,6 +291,7 @@ export class AiMentionPopover {
     inputEl,
     mentionPopoverEl,
     getPages,
+    searchPagesRemote = null,
     getCurrentFile,
     getSkills,
     getPinnedSkillIds,
@@ -300,11 +301,13 @@ export class AiMentionPopover {
     this.inputEl = inputEl;
     this.mentionPopoverEl = mentionPopoverEl;
     this.getPages = getPages;
+    this.searchPagesRemote = searchPagesRemote;
     this.getCurrentFile = getCurrentFile;
     this.getSkills = getSkills;
     this.getPinnedSkillIds = getPinnedSkillIds;
     this.onPinSkill = onPinSkill;
     this.onCreateSkill = onCreateSkill;
+    this._pageSearchSeq = 0;
 
     this.state = {
       active: false,
@@ -393,6 +396,55 @@ export class AiMentionPopover {
       const pages = this.getPages?.() || [];
       const currentFile = String(this.getCurrentFile?.() || "");
       const curLower = currentFile.toLowerCase();
+
+      if (pages.length === 0 && this.searchPagesRemote) {
+        const seq = ++this._pageSearchSeq;
+        Promise.resolve(this.searchPagesRemote(query))
+          .then((remotePages) => {
+            if (seq !== this._pageSearchSeq || !textNode.isConnected) return;
+            const list = Array.isArray(remotePages) ? remotePages : [];
+            const curPage = curLower
+              ? list.find((p) => (p.rel_path || "").toLowerCase() === curLower) ||
+                (currentFile
+                  ? {
+                      rel_path: currentFile,
+                      title: currentFile.split("/").pop().replace(/\.md$/i, ""),
+                      link_target: currentFile.replace(/\.md$/i, ""),
+                      folder: currentFile.includes("/")
+                        ? currentFile.slice(0, currentFile.lastIndexOf("/"))
+                        : "",
+                    }
+                  : null)
+              : null;
+            const showCurrent = Boolean(curPage && !query.trim());
+            const allOthers = curPage
+              ? list.filter((p) => (p.rel_path || "").toLowerCase() !== curLower)
+              : list;
+            const expanded = false;
+            const visibleOthers = allOthers.slice(0, DEFAULT_VISIBLE_OTHERS);
+            const hiddenCount = Math.max(0, allOthers.length - visibleOthers.length);
+            const items = [...(showCurrent ? [curPage] : []), ...visibleOthers];
+            this.state = {
+              active: true,
+              mode: "page",
+              textNode,
+              matchStart,
+              matchEnd: offset,
+              query,
+              currentPage: showCurrent ? curPage : null,
+              otherItems: visibleOthers,
+              allOthers,
+              hiddenCount,
+              expanded,
+              items,
+              selectedIndex: 0,
+            };
+            this.render();
+          })
+          .catch(() => {});
+        return;
+      }
+
       const curPage = curLower
         ? pages.find((p) => (p.rel_path || "").toLowerCase() === curLower) || null
         : null;

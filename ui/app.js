@@ -426,6 +426,7 @@ const sidebar = new SidebarController(
     onPasteEntry: (node) => pasteEntryInto(node),
     onClipboardNotice: (mode, node) =>
       showToast(mode === "cut" ? `Cut ${node.rel_path}` : `Copied ${node.rel_path}. Right-click empty space to paste.`),
+    onLoadDirChildren: (relDir) => invoke("list_dir_children", { relDir }),
     onResizeEnd: (width) => {
       state.prefs.sidebar_width = width;
       persistPrefs();
@@ -602,6 +603,7 @@ const editor = new BlockEditor(
         }
       });
     },
+    searchPagesRemote: (q) => invoke("search_pages_quick", { query: q, limit: 25 }),
     onAskAiBlock: (block) => aiPanel.attachBlock(block),
     onAskAiBlocks: (blocks) => aiPanel.focusOnHighlightedBlocks(blocks),
     onAskAiSelection: (selCtx) => aiPanel.attachSelection(selCtx),
@@ -699,9 +701,13 @@ const aiPanel = new AiPanel(
     onApplyEdits: async (ops, sourceFile = null) => {
       if (sourceFile && state.currentFile !== sourceFile) {
         const targetLower = sourceFile.toLowerCase();
-        const matchedPage = (state.vault?.pages || []).find(
+        let matchedPage = (state.vault?.pages || []).find(
           (p) => (p.rel_path || "").toLowerCase() === targetLower
         );
+        if (!matchedPage && state.vault?.tree_lazy) {
+          const candidates = await invoke("search_pages_quick", { query: sourceFile, limit: 10 }).catch(() => []);
+          matchedPage = candidates.find((p) => (p.rel_path || "").toLowerCase() === targetLower);
+        }
         if (!matchedPage) {
           showToast(`Target note "${sourceFile}" no longer exists`, true);
           return { ok: false };
@@ -789,6 +795,7 @@ const quickSwitcher = new QuickSwitcher(
   document.getElementById("quick-switcher-list"),
   {
     getPages: () => state.vault?.pages || [],
+    searchPagesRemote: (q) => invoke("search_pages_quick", { query: q, limit: 25 }),
     onSelect: (relPath) => openNote(relPath),
   }
 );

@@ -150,3 +150,74 @@ fn bench_10k_vault_disk_and_cache() {
     invalidate_vault_cache(&root);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[ignore]
+fn bench_simplewiki_vault_v151() {
+    let root = std::path::PathBuf::from(r"C:\Users\Krist\development-folder\simplewiki-vault");
+    if !root.is_dir() {
+        eprintln!("SKIP: simplewiki-vault not found at {}", root.display());
+        return;
+    }
+
+    invalidate_vault_cache(&root);
+    let canon = fs::canonicalize(&root).unwrap();
+    if let Some(p) = super::super::disk_cache::disk_cache_path(&canon) {
+        let _ = fs::remove_file(p);
+    }
+
+    let t_cold = std::time::Instant::now();
+    let _ = snapshot_vault(&root, None).unwrap();
+    let cold_open_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let t_cold_graph = std::time::Instant::now();
+    let swg1_cold = encode_compact_vault_graph_binary(&root, None, false).unwrap();
+    let cold_graph_layout_ms = t_cold_graph.elapsed().as_secs_f64() * 1000.0;
+
+    let swidx_bytes = super::super::disk_cache::disk_cache_path(&canon)
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    clear_memory_vault_cache(&root);
+    let t_warm_snap = std::time::Instant::now();
+    let snap = snapshot_vault(&root, None).unwrap();
+    let warm_restart_snap_ms = t_warm_snap.elapsed().as_secs_f64() * 1000.0;
+
+    let t_search1 = std::time::Instant::now();
+    let hits1 = search_vault(&root, "John McCarthy", None, 8).unwrap();
+    let search1_ms = t_search1.elapsed().as_secs_f64() * 1000.0;
+
+    let t_search2 = std::time::Instant::now();
+    let hits2 = search_vault(&root, "cognition", None, 8).unwrap();
+    let search2_ms = t_search2.elapsed().as_secs_f64() * 1000.0;
+
+    let t_paths = std::time::Instant::now();
+    let path_res =
+        find_graph_paths(&root, "Artificial intelligence", "Philosophy", 4, 5, false).unwrap();
+    let paths_ms = t_paths.elapsed().as_secs_f64() * 1000.0;
+
+    let t_warm_graph = std::time::Instant::now();
+    let swg1_warm = encode_compact_vault_graph_binary(&root, None, false).unwrap();
+    let warm_swg1_ms = t_warm_graph.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "SIMPLEWIKI_V151 total_pages={} tree_lazy={} swidx_bytes={} cold_open_ms={:.2} warm_restart_snap_ms={:.2} cold_graph_layout_ms={:.2} warm_swg1_ms={:.2} swg1_bytes={} search1_ms={:.2} search1_top={} search2_ms={:.2} search2_top={} paths_status={} paths_ms={:.2}",
+        snap.total_pages,
+        snap.tree_lazy,
+        swidx_bytes,
+        cold_open_ms,
+        warm_restart_snap_ms,
+        cold_graph_layout_ms,
+        warm_swg1_ms,
+        swg1_warm.len().max(swg1_cold.len()),
+        search1_ms,
+        hits1.first().map(|h| h.rel_path.as_str()).unwrap_or(""),
+        search2_ms,
+        hits2.first().map(|h| h.rel_path.as_str()).unwrap_or(""),
+        path_res.status,
+        paths_ms
+    );
+
+    invalidate_vault_cache(&root);
+}
