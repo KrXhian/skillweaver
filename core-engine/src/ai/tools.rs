@@ -15,6 +15,7 @@
 //! Multi-provider tool schemas, SSE tool-call accumulators, and bounded agent loop.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,6 +32,9 @@ pub const MAX_TOOL_CALLS_PER_ROUND: usize = 12;
 
 /// Maximum character length kept in `output_preview` telemetry and persisted chat history.
 pub const MAX_TOOL_PREVIEW_CHARS: usize = 2400;
+
+/// Maximum number of grounded file paths carried into citation verification.
+pub const MAX_EVIDENCE_PATHS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingToolCall {
@@ -620,6 +624,11 @@ pub fn summarize_tool_args(name: &str, args: &Value) -> String {
                 String::new()
             }
         }
+        "find_graph_paths" => {
+            let src = args.get("source").and_then(Value::as_str).unwrap_or("");
+            let dst = args.get("target").and_then(Value::as_str).unwrap_or("");
+            format!("{src} -> {dst}")
+        }
         "get_vault_graph" => match args.get("max_nodes").and_then(Value::as_u64) {
             Some(n) => format!("top {n}"),
             None => String::new(),
@@ -683,11 +692,204 @@ pub fn build_tool_output_preview(payload: &str) -> Option<String> {
     }
 }
 
+fn push_evidence_path(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if out.len() >= MAX_EVIDENCE_PATHS {
+        return;
+    }
+    let normalized = raw.trim().replace('\\', "/");
+    let clean = normalized.strip_prefix("./").unwrap_or(&normalized).trim();
+    if clean.is_empty() {
+        return;
+    }
+    let key = clean.to_ascii_lowercase();
+    if seen.insert(key) {
+        out.push(clean.to_string());
+    }
+}
+
+fn collect_evidence_from_value(val: &Value, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if out.len() >= MAX_EVIDENCE_PATHS {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if out.len() >= MAX_EVIDENCE_PATHS {
+                    break;
+                }
+                match k.as_str() {
+                    "rel_path" | "from" | "to" | "source" | "target" | "center" => {
+                        if let Some(s) = v.as_str() {
+                            push_evidence_path(s, out, seen);
+                        } else {
+                            collect_evidence_from_value(v, out, seen);
+                        }
+                    }
+                    "notes" | "backlinks" => {
+                        if let Some(arr) = v.as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    push_evidence_path(s, out, seen);
+                                } else {
+                                    collect_evidence_from_value(item, out, seen);
+                                }
+                            }
+                        }
+                    }
+                    _ => collect_evidence_from_value(v, out, seen),
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= MAX_EVIDENCE_PATHS {
+                    break;
+                }
+                collect_evidence_from_value(item, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_evidence_paths_from_payload(
+    raw_payload: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let inner = unwrap_tool_result_envelope(raw_payload);
+    if let Ok(val) = serde_json::from_str::<Value>(inner) {
+        collect_evidence_from_value(&val, out, seen);
+    }
+}
+
+/// Classifies tool execution outcomes for UI pill telemetry and evidence guard attachment.
+pub(crate) fn classify_tool_result(
+    tool_name: &str,
+    is_error: bool,
+    raw_payload: &str,
+) -> (&'static str, bool) {
+    if is_error {
+        return ("error", false);
+    }
+    let inner = unwrap_tool_result_envelope(raw_payload);
+    let Ok(v) = serde_json::from_str::<Value>(inner) else {
+        return ("ok", false);
+    };
+    let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+
+    match tool_name {
+        "find_graph_paths" => {
+            let status_str = v.get("status").and_then(Value::as_str).unwrap_or("");
+            let empty_paths = v
+                .get("paths")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            if status_str == "no_path_within_max_hops"
+                || status_str == "source_not_found"
+                || status_str == "target_not_found"
+                || empty_paths
+            {
+                return ("empty", true);
+            }
+            let visit_cap_hit = v
+                .get("visit_cap_hit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if truncated || visit_cap_hit {
+                return ("partial", false);
+            }
+        }
+        "graph_neighborhood" => {
+            let empty_neighbors = v
+                .get("neighbors")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            if empty_neighbors {
+                return ("empty", true);
+            }
+            let has_cursor = v.get("next_cursor").is_some_and(|c| !c.is_null());
+            if truncated || has_cursor {
+                return ("partial", false);
+            }
+        }
+        "search_vault" => {
+            let empty_hits = v
+                .get("hits")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            let top_status = v.get("status").and_then(Value::as_str).unwrap_or("");
+            if empty_hits || top_status == "no_matches" {
+                return ("empty", true);
+            }
+            let all_partial = v.get("hits").and_then(Value::as_array).is_some_and(|hits| {
+                !hits.is_empty()
+                    && hits.iter().all(|h| {
+                        h.get("status").and_then(Value::as_str) == Some("partial_matches_only")
+                    })
+            });
+            if truncated || all_partial || top_status == "partial_matches_only" {
+                return ("partial", false);
+            }
+        }
+        "list_notes" => {
+            let notes_len = v.get("notes").and_then(Value::as_array).map(Vec::len);
+            if notes_len == Some(0) {
+                return ("empty", true);
+            }
+            let total = v.get("total").and_then(Value::as_u64).map(|n| n as usize);
+            let has_cursor = v.get("next_cursor").is_some_and(|c| !c.is_null());
+            if truncated || has_cursor || notes_len.zip(total).is_some_and(|(len, tot)| len < tot) {
+                return ("partial", false);
+            }
+        }
+        _ => {
+            if truncated {
+                return ("partial", false);
+            }
+        }
+    }
+
+    ("ok", false)
+}
+
 /// Executes the bounded multi-round Vault Tools loop against injectable HTTP and tool executors.
+#[cfg(test)]
 pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
     request_id: &str,
     conversation: &mut ProviderConversation,
     initial_tools_enabled: bool,
+    cancelled: &Arc<AtomicBool>,
+    send_round: FSend,
+    exec_tool: FExec,
+    on_event: FEvent,
+) where
+    FSend: FnMut(usize, ProviderHttpRequest) -> FutSend,
+    FutSend: Future<Output = Result<SseTurnOutput, RoundHttpError>>,
+    FExec: FnMut(String, Value) -> FutExec,
+    FutExec: Future<Output = (Result<String, String>, u64)>,
+    FEvent: FnMut(AiStreamEvent),
+{
+    run_tool_agent_loop_with_context(
+        request_id,
+        conversation,
+        initial_tools_enabled,
+        &[],
+        cancelled,
+        send_round,
+        exec_tool,
+        on_event,
+    )
+    .await;
+}
+
+/// Executes the bounded multi-round Vault Tools loop while tracking grounded `evidence_paths`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_tool_agent_loop_with_context<FSend, FutSend, FExec, FutExec, FEvent>(
+    request_id: &str,
+    conversation: &mut ProviderConversation,
+    initial_tools_enabled: bool,
+    initial_context_paths: &[String],
     cancelled: &Arc<AtomicBool>,
     mut send_round: FSend,
     mut exec_tool: FExec,
@@ -702,6 +904,11 @@ pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
     let mut round = 0usize;
     let mut tools_enabled = initial_tools_enabled;
     let mut retried_without_tools = false;
+    let mut evidence_paths: Vec<String> = Vec::new();
+    let mut evidence_seen: HashSet<String> = HashSet::new();
+    for p in initial_context_paths {
+        push_evidence_path(p, &mut evidence_paths, &mut evidence_seen);
+    }
 
     loop {
         if cancelled.load(Ordering::SeqCst) {
@@ -749,6 +956,7 @@ pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
             on_event(AiStreamEvent::done(
                 request_id,
                 normalize_finish_reason(turn.finish_reason),
+                Some(evidence_paths),
             ));
             return;
         }
@@ -757,6 +965,7 @@ pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
             on_event(AiStreamEvent::done(
                 request_id,
                 Some("tool_round_limit".to_string()),
+                Some(evidence_paths),
             ));
             return;
         }
@@ -791,11 +1000,25 @@ pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
                 return;
             }
 
-            let (is_error, content, err_text) = match exec_res {
+            let (is_error, mut content, err_text) = match exec_res {
                 Ok(payload) => (false, payload, String::new()),
                 Err(err) => (true, err.clone(), clip_label(&err, 140)),
             };
             let output_preview = build_tool_output_preview(&content);
+            let (tool_status, needs_evidence_guard) =
+                classify_tool_result(&call.name, is_error, &content);
+            if !is_error {
+                collect_evidence_paths_from_payload(
+                    &content,
+                    &mut evidence_paths,
+                    &mut evidence_seen,
+                );
+            }
+            if needs_evidence_guard {
+                content.push_str(
+                    "\n[EVIDENCE GUARD] This tool returned empty results or no connecting path within max_hops. Do not invent missing paths, neighbors, note names, or facts. Report only what the tool returned.",
+                );
+            }
 
             on_event(AiStreamEvent::tool_result(
                 request_id,
@@ -803,6 +1026,7 @@ pub(super) async fn run_tool_agent_loop<FSend, FutSend, FExec, FutExec, FEvent>(
                 &call.name,
                 &args_summary,
                 !is_error,
+                tool_status,
                 duration_ms,
                 err_text,
                 output_preview,

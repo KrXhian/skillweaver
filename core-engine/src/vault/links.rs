@@ -225,7 +225,8 @@ pub fn find_backlinks(root: &Path, target_rel: &str) -> Result<Vec<BacklinkEntry
     let mut backlinks = Vec::new();
     let mut seen_sources = HashSet::new();
 
-    for &src_idx in &derived.reverse_links[target_idx] {
+    for &src_u in derived.csr.in_neighbors(target_idx) {
+        let src_idx = src_u as usize;
         if src_idx == target_idx {
             continue;
         }

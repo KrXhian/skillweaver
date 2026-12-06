@@ -291,6 +291,31 @@ pub fn get_vault_graph(
 }
 
 #[tauri::command(async)]
+pub fn get_vault_graph_binary(
+    state: State<'_, AppState>,
+    known_generation: Option<u64>,
+    cluster_mode: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    let root = active_root(&state)?;
+    let bytes = vault::encode_compact_vault_graph_binary(
+        &root,
+        known_generation,
+        cluster_mode.unwrap_or(false),
+    )?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command(async)]
+pub fn get_graph_layout_binary(
+    state: State<'_, AppState>,
+    cluster_mode: bool,
+) -> Result<tauri::ipc::Response, String> {
+    let root = active_root(&state)?;
+    let bytes = vault::encode_graph_layout_binary(&root, cluster_mode)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command(async)]
 pub fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -341,4 +366,23 @@ pub fn get_backlinks(
     let root = active_root(&state)?;
     let norm = vault::normalize_rel_path(&rel_path)?;
     vault::find_backlinks(&root, &norm)
+}
+
+#[tauri::command(async)]
+pub fn list_dir_children(
+    state: State<'_, AppState>,
+    rel_dir: String,
+) -> Result<Vec<vault::FileTreeNode>, String> {
+    let root = active_root(&state)?;
+    vault::list_dir_children(&root, &rel_dir)
+}
+
+#[tauri::command(async)]
+pub fn search_pages_quick(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<vault::PageEntry>, String> {
+    let root = active_root(&state)?;
+    vault::search_pages_quick(&root, &query, limit.unwrap_or(25))
 }
