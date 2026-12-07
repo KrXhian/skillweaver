@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.5.2 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.5.3 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.5.2: .swftx v2 incremental BM25 search, crash-safe fsync writes, lossless Markdown, durable block sidecars, parallel Rust graph layout, WebGL2 RG32F rendering, and token-lean AI Vault Tools."
+    content="Every shipped Skillweaver capability through v1.5.3: sticky formatting top-bar with live active sync, offline lazy-loaded KaTeX math, H1-H5 headings, lossless strikethrough, exact vault graph counts, .swftx v2 incremental BM25 search, and crash-safe fsync writes."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.2.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.3.
       </p>
-      <div class="hero-meta">Latest: v1.5.2 (2026-12-07) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.2">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.5.3 (2026-12-07) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.3">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -163,7 +163,7 @@
           <span class="matrix-tag">Block Editor</span>
           <h3>Structured Markdown &amp; lossless round-tripping</h3>
           <ul>
-            <li>Instant block editing for foldable headings (<code>#</code> to <code>###</code>), lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks with chunked mounting for giant notes.</li>
+            <li>Instant block editing for foldable headings (<code>#</code> to <code>#####</code>), sticky formatting top-bar (<code>Ctrl+Shift+T</code>) with live active-state sync, offline KaTeX math blocks &amp; currency-safe <code>$...$</code> inline math, lossless <code>~~strikethrough~~</code>, lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks.</li>
             <li>Draggable handles, multi-block selection, <code>Shift+Tab</code> outdenting, 9 semantic colors (<code>Ctrl+Shift+H</code>), and <code>Ctrl+Shift+M</code> raw <code>.md</code> toggle.</li>
             <li>Lazy <code>^block-id</code> anchors preserved across block dragging, reordering, <code>Turn Into</code> conversions, and vault file renames.</li>
             <li>Classified, indexed <code>_assets/</code> storage (<code>images/</code>, <code>audio/</code>, <code>video/</code>, <code>files/</code>; customizable via <code>.skillweaver/config.yml</code>) with legacy <code>assets/</code> fallback and undo-safe session trash (<code>.skillweaver/.trash/</code>).</li>
@@ -236,6 +236,24 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-5-3">
+          <div class="release-meta">
+            <span class="release-ver">v1.5.3</span>
+            <span class="release-date">2026-12-07</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.3">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Sticky formatting top-bar, live active-state sync, offline KaTeX math, H1-H5 headings, and exact graph counts</h3>
+            <ul>
+              <li><strong>Sticky Formatting Top-Bar &amp; Synced State:</strong> Added toggleable <code>#editor-format-bar</code> (<code>Ctrl+Shift+T</code>, persisted in <code>localStorage</code>) with Undo/Redo disabled states, <code>H1</code>-<code>H5</code> dropdown, inline marks, and block components synchronized live across both bars including nested list parent+child highlights.</li>
+              <li><strong>Offline Lazy-Loaded KaTeX &amp; Built-In Math UX:</strong> Vendored KaTeX 0.16.22 with <code>.woff2</code>-only fonts and lazy loading on first formula, first-class Rust <code>Block::Math</code> with durable <code>^block-id</code> sidecar &amp; BM25 indexing, currency-safe inline <code>$...$</code>, AI chat display/inline math, <code>\</code> command autocomplete with live previews, smart pair auto-close, and 1-click <code>Copy LaTeX</code>.</li>
+              <li><strong>H1-H5 Headings &amp; Lossless Strikethrough:</strong> Upgraded heading hierarchy from <code>H1</code>-<code>H3</code> to <code>H1</code>-<code>H5</code> across editor and outline, and added lossless <code>~~strikethrough~~</code> &lt;-&gt; <code>&lt;del&gt;</code> serialization and <code>Ctrl+Shift+X</code>.</li>
+              <li><strong>Exact Vault Graph Breakdown:</strong> Exposed <code>note_count</code>, <code>ghost_node_count</code>, <code>omitted_ghost_count</code>, <code>resolved_edge_count</code>, and <code>raw_wikilink_count</code> alongside <code>total_nodes</code> and <code>total_edges</code> in <code>get_vault_graph</code>.</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.3">v1.5.3 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-5-2">
           <div class="release-meta">
             <span class="release-ver">v1.5.2</span>

@@ -702,6 +702,7 @@ fn block_ref_id(block: &Block) -> Option<&str> {
         | Block::Quote { block_id, .. }
         | Block::Divider { block_id, .. }
         | Block::Code { block_id, .. }
+        | Block::Math { block_id, .. }
         | Block::Image { block_id, .. }
         | Block::Table { block_id, .. } => block_id.as_deref(),
     }
@@ -934,7 +935,8 @@ fn block_est_tokens(block: &Block) -> usize {
         | Block::NumberedList { content, .. }
         | Block::Todo { content, .. }
         | Block::Quote { content, .. }
-        | Block::Code { content, .. } => estimate_tokens_fast(content),
+        | Block::Code { content, .. }
+        | Block::Math { content, .. } => estimate_tokens_fast(content),
         Block::Image { alt, src, .. } => estimate_tokens_fast(alt) + estimate_tokens_fast(src),
         Block::Table { rows, .. } => rows
             .iter()
@@ -957,6 +959,7 @@ fn block_type_and_preview(block: &Block) -> (&'static str, String) {
         Block::Quote { content, .. } => ("quote", content.as_str()),
         Block::Divider { .. } => ("divider", "---"),
         Block::Code { content, .. } => ("code", content.as_str()),
+        Block::Math { content, .. } => ("math", content.as_str()),
         Block::Image { alt, src, .. } => {
             if alt.trim().is_empty() {
                 ("image", src.as_str())

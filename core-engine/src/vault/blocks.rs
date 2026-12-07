@@ -82,6 +82,7 @@ fn block_inline_id(block: &Block) -> Option<&str> {
         | Block::Quote { block_id, .. }
         | Block::Divider { block_id, .. }
         | Block::Code { block_id, .. }
+        | Block::Math { block_id, .. }
         | Block::Image { block_id, .. }
         | Block::Table { block_id, .. } => block_id.as_deref().filter(|s| !s.is_empty()),
     }
@@ -96,7 +97,8 @@ fn block_preview_text(block: &Block) -> String {
         | Block::NumberedList { content, .. }
         | Block::Todo { content, .. }
         | Block::Quote { content, .. }
-        | Block::Code { content, .. } => content.as_str(),
+        | Block::Code { content, .. }
+        | Block::Math { content, .. } => content.as_str(),
         Block::Divider { .. } => "---",
         Block::Image { alt, src, .. } => {
             if alt.trim().is_empty() {
@@ -167,6 +169,10 @@ pub fn block_content_hash(block: &Block) -> String {
             buf.push_str(language.trim());
             buf.push(':');
             buf.push_str(content);
+        }
+        Block::Math { content, .. } => {
+            buf.push_str("math:");
+            buf.push_str(content.trim());
         }
         Block::Image { src, alt, .. } => {
             buf.push_str("img:");

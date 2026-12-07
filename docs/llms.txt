@@ -9,12 +9,18 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.5.2 (2026-12-07)
+## Latest Release: v1.5.3 (2026-12-07)
 
-Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.2
-Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/skillweaver-windows-x64.exe
-Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/skillweaver-windows-arm64.exe
-SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/SHA256SUMS.txt
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.3
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/SHA256SUMS.txt
+
+- **Sticky Formatting Top-Bar, H1-H5 Headings & Active Sync (`ui/index.html`, `ui/editor.js`, `ui/inline.js`, `ui/outline.js`, `ui/app.js`)**: Toggleable `#editor-format-bar` (`Ctrl+Shift+T`, persisted in `localStorage`) with Undo/Redo disabled states, `H1`-`H5` dropdown, inline marks, and block components synchronized live across both bars (including nested list parent+child active highlights), upgraded `H1`-`H5` headings, and lossless `~~strikethrough~~` <-> `<del>`.
+- **Offline Lazy-Loaded KaTeX Math & Authoring UX (`ui/vendor/katex/`, `ui/math.js`, `markdown/`, `vault/{blocks.rs, search.rs}`, `ui/ai/`)**: Vendored KaTeX 0.16.22 with `.woff2`-only fonts (`~0 MB` overhead on math-free notes), first-class Rust `Block::Math` (`$$ ... $$`) with durable `^block-id` sidecars & BM25 search indexing, currency-safe inline `$...$`, AI chat math rendering, `\` LaTeX command autocomplete with live previews, smart pair auto-close/skip-over/backspace, and 1-click `Copy LaTeX`.
+- **Exact Vault Graph Breakdown (`vault/{types.rs, cache.rs, graph.rs}`, `mcp/schema.rs`, `ui/ai/context.js`)**: Added `note_count`, `ghost_node_count`, `omitted_ghost_count`, `resolved_edge_count`, and `raw_wikilink_count` alongside `total_nodes` and `total_edges` in `get_vault_graph`.
+
+## Previous Release: v1.5.2 (2026-12-07)
 
 - **`.swftx` v2 Flat-Arena Search & Incremental Updates (`vault/search_index.rs`, `search.rs`, `cache.rs`)**: Flat `term_data` + CSR postings, hard decode allocation caps, 4-lane 64-bit checksums, and `patch_swftx_delta` 1-edit updates (`32.09 ms` warm `.swftx` v2 load and `22.86 ms` 1-edit delta across 20,001 SimpleWiki articles; `5.19 ms` watcher-active BM25 search; `148.0 MB` 7-process Windows RAM baseline).
 - **Crash-Safe `fsync` Writes & Watcher Coalescing (`fs_util.rs`, `vault/notes.rs`, `watcher.rs`)**: `write_atomic_durable` (`sync_all` before rename), temp-stub filtering (`~$*`, `*.tmp`, `*.part`, `*.crdownload`, `*.swtmp-*`, `.skillweaver/`), and `>150`-file / `>40`-dir burst coalescing.

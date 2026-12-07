@@ -35,7 +35,11 @@ pub(super) struct CachedFullGraph {
     pub nodes: Vec<GraphNode>,
     pub communities: Vec<GraphCommunitySummary>,
     pub edge_triples: Vec<u32>,
+    pub note_count: usize,
+    pub ghost_node_count: usize,
     pub omitted_ghost_count: usize,
+    pub resolved_edge_count: usize,
+    pub raw_wikilink_count: usize,
     pub default_layout: OnceLock<Vec<f32>>,
     pub cluster_layout: OnceLock<Vec<f32>>,
 }
@@ -72,6 +76,8 @@ impl CachedFullGraph {
             nodes: self.nodes.clone(),
             edges: self.materialize_edges(),
             communities: self.communities.clone(),
+            omitted_ghost_count: self.omitted_ghost_count,
+            raw_wikilink_count: self.raw_wikilink_count,
         }
     }
 }
@@ -623,6 +629,7 @@ fn materialize_full_graph(
 
     let mut pr_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(total_edges);
     let mut edge_triples: Vec<u32> = Vec::with_capacity(total_edges * 3);
+    let mut resolved_edge_count = 0usize;
 
     for src_idx in 0..pages.len() {
         let (dsts, weights) = derived.csr.out_neighbors_weighted(src_idx);
@@ -641,6 +648,7 @@ fn materialize_full_graph(
             edge_triples.push(src_idx as u32);
             edge_triples.push(dst_u);
             edge_triples.push(w_u);
+            resolved_edge_count += 1;
         }
     }
 
@@ -671,7 +679,11 @@ fn materialize_full_graph(
         nodes,
         communities,
         edge_triples,
+        note_count: pages.len(),
+        ghost_node_count: derived.ghost_nodes.len(),
         omitted_ghost_count: derived.omitted_ghost_count,
+        resolved_edge_count,
+        raw_wikilink_count: derived.raw_wikilink_count,
         default_layout: OnceLock::new(),
         cluster_layout: OnceLock::new(),
     }
@@ -790,6 +802,11 @@ pub fn build_capped_vault_graph(root: &Path, max_nodes: usize) -> Result<CappedV
             nodes: full.nodes.clone(),
             edges: full.materialize_edges(),
             communities: full.communities.clone(),
+            note_count: full.note_count,
+            ghost_node_count: full.ghost_node_count,
+            omitted_ghost_count: full.omitted_ghost_count,
+            resolved_edge_count: full.resolved_edge_count,
+            raw_wikilink_count: full.raw_wikilink_count,
             total_nodes,
             total_edges,
             truncated: false,
@@ -825,6 +842,11 @@ pub fn build_capped_vault_graph(root: &Path, max_nodes: usize) -> Result<CappedV
         nodes: kept_nodes,
         edges: kept_edges,
         communities: full.communities.clone(),
+        note_count: full.note_count,
+        ghost_node_count: full.ghost_node_count,
+        omitted_ghost_count: full.omitted_ghost_count,
+        resolved_edge_count: full.resolved_edge_count,
+        raw_wikilink_count: full.raw_wikilink_count,
         total_nodes,
         total_edges,
         truncated: true,
@@ -854,12 +876,38 @@ fn build_vault_graph_arc_with_gen(
 pub fn cap_vault_graph(mut graph: VaultGraph, max_nodes: usize) -> CappedVaultGraph {
     let total_nodes = graph.nodes.len();
     let total_edges = graph.edges.len();
+    let existing_ids: HashSet<&str> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.exists)
+        .map(|n| n.id.as_str())
+        .collect();
+    let note_count = existing_ids.len();
+    let ghost_node_count = total_nodes.saturating_sub(note_count);
+    let omitted_ghost_count = graph.omitted_ghost_count;
+    let resolved_edge_count = graph
+        .edges
+        .iter()
+        .filter(|e| {
+            existing_ids.contains(e.source.as_str()) && existing_ids.contains(e.target.as_str())
+        })
+        .count();
+    let raw_wikilink_count = if graph.raw_wikilink_count > 0 {
+        graph.raw_wikilink_count
+    } else {
+        graph.edges.iter().map(|e| e.weight).sum()
+    };
     let cap = max_nodes.clamp(1, 2000);
     if total_nodes <= cap {
         return CappedVaultGraph {
             nodes: graph.nodes,
             edges: graph.edges,
             communities: graph.communities,
+            note_count,
+            ghost_node_count,
+            omitted_ghost_count,
+            resolved_edge_count,
+            raw_wikilink_count,
             total_nodes,
             total_edges,
             truncated: false,
@@ -883,6 +931,11 @@ pub fn cap_vault_graph(mut graph: VaultGraph, max_nodes: usize) -> CappedVaultGr
         nodes: graph.nodes,
         edges: graph.edges,
         communities: graph.communities,
+        note_count,
+        ghost_node_count,
+        omitted_ghost_count,
+        resolved_edge_count,
+        raw_wikilink_count,
         total_nodes,
         total_edges,
         truncated: true,
