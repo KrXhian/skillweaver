@@ -90,8 +90,9 @@ pub fn read_note_mtime_ms(root: &Path, rel_path: &str) -> Option<u64> {
 
 pub fn write_note(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
     let full = resolve_vault_path(root, rel_path)?;
-    crate::fs_util::write_atomic(&full, content.as_bytes())
+    crate::fs_util::write_atomic_durable(&full, content.as_bytes())
         .map_err(|e| format!("Failed to save {rel_path}: {e}"))?;
+    super::blocks::sync_note_block_sidecar_from_markdown(root, rel_path, content)?;
     invalidate_vault_cache_entry(root, rel_path);
     Ok(())
 }
@@ -242,6 +243,7 @@ pub fn rename_entry_tracked(
 
     let mut specs = Vec::new();
     if !is_dir && is_markdown_file(&new_full) {
+        super::blocks::migrate_sidecar_on_rename(root, &old_norm, &new_norm);
         let old_target = strip_md_ext(&old_norm);
         let new_target = strip_md_ext(&new_norm);
         let old_basename = old_target.rsplit('/').next().unwrap_or(&old_target);
@@ -265,6 +267,7 @@ pub fn rename_entry_tracked(
             if let Some(rest) = page.rel_path.strip_prefix(&prefix) {
                 let old_target = strip_md_ext(&page.rel_path);
                 let new_rel_child = format!("{new_norm}/{rest}");
+                super::blocks::migrate_sidecar_on_rename(root, &page.rel_path, &new_rel_child);
                 let new_target = strip_md_ext(&new_rel_child);
                 let old_basename = old_target.rsplit('/').next().unwrap_or(&old_target);
                 let basename_count = pages_before
@@ -310,12 +313,21 @@ pub fn delete_entry(root: &Path, rel_path: &str) -> Result<(), String> {
         return Err(format!("Path does not exist: {norm}"));
     }
     if full.is_dir() {
+        let prefix = format!("{norm}/");
+        let removed_md_rels: Vec<String> = list_pages(root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.rel_path.starts_with(&prefix))
+            .map(|p| p.rel_path)
+            .collect();
         fs::remove_dir_all(&full).map_err(|e| format!("Failed to delete folder {norm}: {e}"))?;
+        super::blocks::delete_sidecars_for_folder(root, &removed_md_rels);
         invalidate_vault_cache(root);
     } else {
         let was_md = is_markdown_file(&full);
         fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
         if was_md {
+            super::blocks::delete_sidecar_for_note(root, &norm);
             invalidate_vault_structure_and_entry(root, &norm);
         } else {
             invalidate_asset_index(root);

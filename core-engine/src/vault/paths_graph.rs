@@ -17,7 +17,7 @@
 use super::cache::{ensure_vault_state, CsrGraph};
 use super::types::PageEntry;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -25,8 +25,7 @@ const VISIT_CAP: usize = 50_000;
 const PATH_RESULT_BYTE_CAP: usize = 32_768;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct GraphPathNode {
-    pub rel_path: String,
+pub struct GraphPathNodeMeta {
     pub title: String,
     pub pagerank: f64,
 }
@@ -37,6 +36,7 @@ pub struct GraphPathStep {
     pub to: String,
     pub direction: String,
     pub edge_weight: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub link_anchors: Vec<String>,
 }
 
@@ -45,7 +45,7 @@ pub struct GraphPath {
     pub rank: usize,
     pub hops: u8,
     pub total_weight: u32,
-    pub nodes: Vec<GraphPathNode>,
+    pub nodes: Vec<String>,
     pub steps: Vec<GraphPathStep>,
 }
 
@@ -56,6 +56,8 @@ pub struct GraphPathsResult {
     pub shortest_hops: Option<u8>,
     pub visit_cap_hit: bool,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_meta: BTreeMap<String, GraphPathNodeMeta>,
     pub paths: Vec<GraphPath>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_title: Option<String>,
@@ -89,6 +91,7 @@ pub fn find_graph_paths(
             shortest_hops: None,
             visit_cap_hit: false,
             truncated: false,
+            node_meta: BTreeMap::new(),
             paths: Vec::new(),
             source_title: None,
             target_title: None,
@@ -100,6 +103,7 @@ pub fn find_graph_paths(
             shortest_hops: None,
             visit_cap_hit: false,
             truncated: false,
+            node_meta: BTreeMap::new(),
             paths: Vec::new(),
             source_title: Some(pages[source_idx].title.clone()),
             target_title: None,
@@ -129,6 +133,7 @@ pub fn find_graph_paths(
             shortest_hops: None,
             visit_cap_hit: false,
             truncated: false,
+            node_meta: BTreeMap::new(),
             paths: Vec::new(),
             source_title: Some(pages[source_idx].title.clone()),
             target_title: Some(pages[target_idx].title.clone()),
@@ -218,22 +223,25 @@ fn finish_result(
     pagerank: &[f64],
     canon_root: &Path,
 ) -> GraphPathsResult {
+    let mut node_meta: BTreeMap<String, GraphPathNodeMeta> = BTreeMap::new();
     let mut paths = Vec::new();
     for (rank, path) in found.into_iter().enumerate() {
-        let nodes = path
-            .nodes
-            .iter()
-            .map(|&idx| GraphPathNode {
-                rel_path: pages[idx].rel_path.clone(),
-                title: pages[idx].title.clone(),
-                pagerank: pagerank.get(idx).copied().unwrap_or(0.0),
-            })
-            .collect();
+        let mut nodes = Vec::with_capacity(path.nodes.len());
+        for &idx in &path.nodes {
+            let rel = &pages[idx].rel_path;
+            nodes.push(rel.clone());
+            node_meta
+                .entry(rel.clone())
+                .or_insert_with(|| GraphPathNodeMeta {
+                    title: pages[idx].title.clone(),
+                    pagerank: pagerank.get(idx).copied().unwrap_or(0.0),
+                });
+        }
         let steps = path
             .steps
             .iter()
             .map(|(from, to, direction, weight)| {
-                let anchor = one_anchor(canon_root, &pages[*from], &pages[*to].rel_path);
+                let anchor = one_anchor(canon_root, &pages[*from], &pages[*to], direction);
                 GraphPathStep {
                     from: pages[*from].rel_path.clone(),
                     to: pages[*to].rel_path.clone(),
@@ -256,6 +264,7 @@ fn finish_result(
         shortest_hops,
         visit_cap_hit,
         truncated: false,
+        node_meta,
         paths,
         source_title: None,
         target_title: None,
@@ -292,18 +301,169 @@ fn fit_result(result: &mut GraphPathsResult) {
             > PATH_RESULT_BYTE_CAP
     {
         result.paths.pop();
+        let active: HashSet<&str> = result
+            .paths
+            .iter()
+            .flat_map(|p| p.nodes.iter().map(String::as_str))
+            .collect();
+        result.node_meta.retain(|k, _| active.contains(k.as_str()));
         result.truncated = true;
     }
     result.truncated = true;
 }
 
-fn one_anchor(root: &Path, from: &PageEntry, to_rel: &str) -> Option<String> {
-    let text = fs::read_to_string(root.join(&from.rel_path)).ok()?;
-    let needle = to_rel.trim_end_matches(".md");
-    if text.contains(needle) {
-        Some(from.link_target.clone())
+fn normalize_candidate_target(raw: &str) -> String {
+    let no_alias = raw.split('|').next().unwrap_or(raw);
+    let no_anchor = no_alias.split('#').next().unwrap_or(no_alias);
+    let no_query = no_anchor.split('?').next().unwrap_or(no_anchor);
+    let clean = no_query
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .replace('\\', "/");
+    let stripped = clean.strip_prefix("./").unwrap_or(&clean).trim();
+    let no_ext = stripped
+        .strip_suffix(".md")
+        .or_else(|| stripped.strip_suffix(".MD"))
+        .unwrap_or(stripped);
+    no_ext.to_ascii_lowercase()
+}
+
+fn line_matches_target(line: &str, candidates: &[String]) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if let Some(rel_end) = line[i + 2..].find("]]") {
+                let inner = &line[i + 2..i + 2 + rel_end];
+                let norm = normalize_candidate_target(inner);
+                if candidates.iter().any(|c| c == &norm) {
+                    return Some((i, i + 2 + rel_end + 2));
+                }
+                i += 2 + rel_end + 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
+            if let Some(rel_mid) = line[i + 1..].find("](") {
+                let after_paren = i + 1 + rel_mid + 2;
+                if let Some(rel_close) = line[after_paren..].find(')') {
+                    let raw_dest = &line[after_paren..after_paren + rel_close];
+                    let dest = raw_dest.split_whitespace().next().unwrap_or(raw_dest);
+                    let norm = normalize_candidate_target(dest);
+                    if candidates.iter().any(|c| c == &norm) {
+                        return Some((i, after_paren + rel_close + 1));
+                    }
+                }
+            }
+        }
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+    None
+}
+
+fn clip_snippet_around_match(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    max_chars: usize,
+) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lead_trim = line.len().saturating_sub(line.trim_start().len());
+    let rel_mid = ((match_start + match_end) / 2).saturating_sub(lead_trim);
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    if chars.len() <= max_chars {
+        return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    let mid_char_idx = chars
+        .iter()
+        .position(|(b, _)| *b >= rel_mid)
+        .unwrap_or(chars.len() / 2);
+    let half = max_chars / 2;
+    let start_c = mid_char_idx.saturating_sub(half);
+    let end_c = (start_c + max_chars).min(chars.len());
+    let start_b = chars[start_c].0;
+    let end_b = if end_c < chars.len() {
+        chars[end_c].0
     } else {
-        None
+        trimmed.len()
+    };
+    let slice = trimmed[start_b..end_b]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match (start_c > 0, end_c < chars.len()) {
+        (true, true) => format!("...{slice}..."),
+        (true, false) => format!("...{slice}"),
+        (false, true) => format!("{slice}..."),
+        (false, false) => slice,
+    }
+}
+
+fn extract_connecting_snippet(
+    root: &Path,
+    source_page: &PageEntry,
+    target_page: &PageEntry,
+) -> Option<String> {
+    let text = fs::read_to_string(root.join(&source_page.rel_path)).ok()?;
+    let mut candidates = vec![
+        target_page.link_target.to_ascii_lowercase(),
+        target_page.title.to_ascii_lowercase(),
+    ];
+    if !source_page.folder.is_empty() {
+        let prefix = format!("{}/", source_page.folder.to_ascii_lowercase());
+        let target_lt = target_page.link_target.to_ascii_lowercase();
+        if let Some(rest) = target_lt.strip_prefix(&prefix) {
+            candidates.push(rest.to_string());
+        }
+    }
+
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut current_heading: Option<String> = None;
+    for line in text.lines() {
+        let trimmed_start = line.trim_start();
+        let is_fence = super::search::update_fence_state(trimmed_start, &mut in_fence);
+        if in_fence.is_some() || is_fence {
+            continue;
+        }
+        if let Some((_lvl, htxt)) = super::search::parse_heading_line_text(trimmed_start) {
+            let (clean_h, _) = crate::markdown::strip_trailing_block_id(htxt);
+            let hc = clean_h.trim();
+            if !hc.is_empty() {
+                current_heading = Some(hc.to_string());
+            }
+        }
+        if let Some((m_start, m_end)) = line_matches_target(line, &candidates) {
+            let body_max = if let Some(ref h) = current_heading {
+                120usize.saturating_sub(h.chars().count() + 3).max(48)
+            } else {
+                120usize
+            };
+            let snippet = clip_snippet_around_match(line, m_start, m_end, body_max);
+            if snippet.is_empty() {
+                continue;
+            }
+            let combined = match current_heading {
+                Some(h) => format!("#{h}: {snippet}"),
+                None => snippet,
+            };
+            let final_s: String = combined.chars().take(120).collect();
+            return Some(final_s);
+        }
+    }
+    None
+}
+
+fn one_anchor(root: &Path, from: &PageEntry, to: &PageEntry, direction: &str) -> Option<String> {
+    match direction {
+        "incoming" => extract_connecting_snippet(root, to, from),
+        "outgoing" => extract_connecting_snippet(root, from, to),
+        _ => extract_connecting_snippet(root, from, to)
+            .or_else(|| extract_connecting_snippet(root, to, from)),
     }
 }
 
@@ -699,6 +859,52 @@ mod tests {
             &mut cap_hit,
         );
         assert!(cap_hit);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_anchor_matches_basename_wikilink_and_dedups_node_meta() {
+        let root = temp_vault("one_anchor");
+        create_note(&root, "A/Astronomy").unwrap();
+        create_note(&root, "W/Water").unwrap();
+        create_note(&root, "P/Planet").unwrap();
+        write_note(
+            &root,
+            "A/Astronomy.md",
+            "# Exoplanets\n\nLiquid [[Water|water]] is essential for habitability.\n",
+        )
+        .unwrap();
+        write_note(&root, "W/Water.md", "# Water\n\nH2O molecule.\n").unwrap();
+        write_note(
+            &root,
+            "P/Planet.md",
+            "# Surface\n\nRocky worlds often retain [[Water]] in ice caps.\n",
+        )
+        .unwrap();
+
+        let res = find_graph_paths(&root, "A/Astronomy.md", "P/Planet.md", 4, 3, false).unwrap();
+        assert_eq!(res.status, "connected");
+        assert_eq!(res.paths[0].hops, 2);
+        assert_eq!(
+            res.paths[0].nodes,
+            vec!["A/Astronomy.md", "W/Water.md", "P/Planet.md"]
+        );
+        assert!(res.node_meta.contains_key("W/Water.md"));
+        assert_eq!(res.node_meta.len(), 3);
+        let step0_anchor = &res.paths[0].steps[0].link_anchors;
+        assert!(
+            !step0_anchor.is_empty(),
+            "expected non-empty snippet for [[Water|water]]"
+        );
+        assert!(step0_anchor[0].contains("#Exoplanets"));
+        assert!(step0_anchor[0].contains("[[Water|water]]"));
+        let step1_anchor = &res.paths[0].steps[1].link_anchors;
+        assert!(
+            !step1_anchor.is_empty(),
+            "expected non-empty snippet for incoming [[Water]]"
+        );
+        assert!(step1_anchor[0].contains("#Surface"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -335,6 +335,7 @@ pub(super) struct VaultIndexCache {
     pub dirty_entries: HashSet<String>,
     pub cached_text_bytes: usize,
     pub derived: Option<Arc<DerivedVaultIndex>>,
+    pub last_search_index: Option<Arc<super::search_index::SearchPostingsIndex>>,
     pub asset_index: Option<Arc<AssetIndex>>,
 }
 
@@ -353,9 +354,25 @@ impl Default for VaultIndexCache {
             dirty_entries: HashSet::new(),
             cached_text_bytes: 0,
             derived: None,
+            last_search_index: None,
             asset_index: None,
         }
     }
+}
+
+fn stash_derived_search_index(cache: &mut VaultIndexCache) {
+    if let Some(derived) = cache.derived.take() {
+        if let Some(si) = derived.search_index.get() {
+            cache.last_search_index = Some(Arc::clone(si));
+        }
+    }
+}
+
+pub(super) fn take_last_search_index(
+    canon_root: &Path,
+) -> Option<Arc<super::search_index::SearchPostingsIndex>> {
+    let mut map = vault_cache_map().lock().ok()?;
+    map.get_mut(canon_root)?.last_search_index.take()
 }
 
 static VAULT_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, VaultIndexCache>>> = OnceLock::new();
@@ -418,7 +435,7 @@ pub fn invalidate_vault_cache_entry(root: &Path, rel_path: &str) {
     if let Ok(mut map) = vault_cache_map().lock() {
         if let Some(cache) = map.get_mut(&canon_root) {
             cache.generation = cache.generation.saturating_add(1);
-            cache.derived = None;
+            stash_derived_search_index(cache);
             cache.dirty_entries.insert(norm.to_ascii_lowercase());
             remove_cached_entry(cache, &norm);
         }
@@ -435,7 +452,7 @@ pub(super) fn invalidate_vault_structure_and_entry(root: &Path, rel_path: &str) 
         if let Some(cache) = map.get_mut(&canon_root) {
             cache.generation = cache.generation.saturating_add(1);
             cache.pages_valid = false;
-            cache.derived = None;
+            stash_derived_search_index(cache);
             cache.dirty_entries.insert(norm.to_ascii_lowercase());
             remove_cached_entry(cache, &norm);
         }
@@ -468,7 +485,7 @@ pub fn mark_vault_needs_rescan(root: &Path) {
         if let Some(cache) = map.get_mut(&canon_root) {
             cache.generation = cache.generation.saturating_add(1);
             cache.pages_valid = false;
-            cache.derived = None;
+            stash_derived_search_index(cache);
         }
     }
 }
@@ -482,7 +499,7 @@ pub fn notify_vault_fs_changes(root: &Path, tree_changed: bool, changed_rels: &[
     if let Ok(mut map) = vault_cache_map().lock() {
         if let Some(cache) = map.get_mut(&canon_root) {
             cache.generation = cache.generation.saturating_add(1);
-            cache.derived = None;
+            stash_derived_search_index(cache);
             if tree_changed {
                 cache.pages_valid = false;
             }
@@ -567,6 +584,7 @@ pub fn invalidate_vault_cache(root: &Path) {
         map.remove(&canon_root);
     }
     remove_vault_disk_cache(&canon_root);
+    super::search_index::remove_swftx_cache(&canon_root);
 }
 
 struct NoteBuild {
