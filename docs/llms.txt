@@ -9,12 +9,21 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.5.1 (2026-12-06)
+## Latest Release: v1.5.2 (2026-12-07)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.2
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/SHA256SUMS.txt
+
+- **`.swftx` v2 Flat-Arena Search & Incremental Updates (`vault/search_index.rs`, `search.rs`, `cache.rs`)**: Flat `term_data` + CSR postings, hard decode allocation caps, 4-lane 64-bit checksums, and `patch_swftx_delta` 1-edit updates (`32.09 ms` warm `.swftx` v2 load and `22.86 ms` 1-edit delta across 20,001 SimpleWiki articles; `5.19 ms` watcher-active BM25 search; `148.0 MB` 7-process Windows RAM baseline).
+- **Crash-Safe `fsync` Writes & Watcher Coalescing (`fs_util.rs`, `vault/notes.rs`, `watcher.rs`)**: `write_atomic_durable` (`sync_all` before rename), temp-stub filtering (`~$*`, `*.tmp`, `*.part`, `*.crdownload`, `*.swtmp-*`, `.skillweaver/`), and `>150`-file / `>40`-dir burst coalescing.
+- **Lossless Markdown & Durable Block Sidecars (`markdown/`, `vault/blocks.rs`, `ui/editor.js`, `ui/app.js`)**: Verbatim YAML frontmatter, `Block::RawMarkdown` passthrough (`<details>`, HTML, `$$` math, footnotes, reference links), per-indent numbered-list preservation across indented sub-bullets, and content-hashed `.skillweaver/blocks/` sidecars with 3-tier block resolution.
+- **AI Token Economy & Grounded Path Snippets (`ui/ai/context.js`, `mcp/tools.rs`, `vault/paths_graph.rs`)**: Compact `STATIC_SYSTEM_PROMPT` with clickable `[[relative/path|Title]]` citation guidance, suppressed eager `searchFolder` and unselected active-note body in Vault Tools mode, compact tool JSON with deduplicated `node_meta`, and `#Heading: snippet` hop context in `find_graph_paths`.
+
+## Previous Release: v1.5.1 (2026-12-06)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.1
-Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/skillweaver-windows-x64.exe
-Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/skillweaver-windows-arm64.exe
-SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.1/SHA256SUMS.txt
 
 - **Crisp WebGL2 `RG32F` Graph & Multi-Threaded Rust Layout (`vault/layout.rs`, `graph.rs`, `ui/graph-webgl.js`, `ui/graph.js`)**: Deterministic force layout runs across threads in Rust, streams over zero-clone `SWG1` binary IPC, and samples live coordinates via WebGL2 `RG32F` `texelFetch` with `antialias: true`, zoom-adaptive LOD, resized initial canvas backing, and element replacement on reopen after 15s idle dispose.
 - **Rust RAM Cuts & Windows Idle Memory Targeting (`cache.rs`, `disk_cache.rs`, `tree.rs`, `lib.rs`)**: Contiguous flat-arena `VaultStringPool` with `freeze()`, CSR-only `DerivedVaultIndex`, shared `Arc<[PageEntry]>`, lazy `>1,500`-note tree pruning + `list_dir_children` / `search_pages_quick`, and `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW/NORMAL)` on focus loss/gain.

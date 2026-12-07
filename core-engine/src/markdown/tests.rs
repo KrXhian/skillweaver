@@ -65,6 +65,7 @@ fn code_block_containing_triple_backticks_uses_longer_fence() {
     let blocks = vec![Block::Code {
         id: "b-1".into(),
         block_id: None,
+        indent: None,
         outdent: None,
         color: None,
         bg: None,
@@ -82,6 +83,7 @@ fn code_block_containing_triple_backticks_uses_longer_fence() {
         Block::Code {
             id: "b-1".into(),
             block_id: None,
+            indent: None,
             outdent: None,
             color: None,
             bg: None,
@@ -103,18 +105,15 @@ fn empty_markdown_parses_to_single_empty_paragraph_and_serializes_empty() {
 }
 
 #[test]
-fn legacy_details_summary_maps_to_heading() {
+fn details_html_block_round_trips_losslessly_as_raw_markdown() {
     let md = "<details>\n<summary>Legacy Section</summary>\n\nBody text\n\n</details>\n";
     let blocks = parse_markdown(md);
-    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks.len(), 1);
     assert!(matches!(
         &blocks[0],
-        Block::Heading { level: 2, content, .. } if content == "Legacy Section"
+        Block::RawMarkdown { raw, .. } if raw.contains("<summary>Legacy Section</summary>") && raw.contains("Body text")
     ));
-    assert!(matches!(
-        &blocks[1],
-        Block::Paragraph { content, .. } if content == "Body text"
-    ));
+    assert_eq!(serialize_markdown(&blocks), md);
 }
 
 #[test]
@@ -660,6 +659,8 @@ fn corpus_idempotency_and_edge_cases_never_drift() {
         let canonical1: Vec<(&str, Option<&str>)> = b1
             .iter()
             .map(|b| match b {
+                Block::Frontmatter { raw, .. } => ("fm", Some(raw.as_str())),
+                Block::RawMarkdown { raw, .. } => ("raw", Some(raw.as_str())),
                 Block::Heading { content, .. } => ("h", Some(content.as_str())),
                 Block::Paragraph { content, .. } => ("p", Some(content.as_str())),
                 Block::BulletList { content, .. } => ("ul", Some(content.as_str())),
@@ -675,6 +676,8 @@ fn corpus_idempotency_and_edge_cases_never_drift() {
         let canonical2: Vec<(&str, Option<&str>)> = b2
             .iter()
             .map(|b| match b {
+                Block::Frontmatter { raw, .. } => ("fm", Some(raw.as_str())),
+                Block::RawMarkdown { raw, .. } => ("raw", Some(raw.as_str())),
                 Block::Heading { content, .. } => ("h", Some(content.as_str())),
                 Block::Paragraph { content, .. } => ("p", Some(content.as_str())),
                 Block::BulletList { content, .. } => ("ul", Some(content.as_str())),
@@ -692,4 +695,110 @@ fn corpus_idempotency_and_edge_cases_never_drift() {
             "block AST drifted after first round-trip at corpus sample #{idx}"
         );
     }
+}
+
+#[test]
+fn numbered_list_with_indented_sub_bullets_preserves_sequence_and_indent() {
+    let md = "\
+1. First major step
+  - Rank 1 detail
+  - Rank 2 detail
+2. Second major step
+  - [ ] Nested sub-task
+  - [x] Done sub-task
+3. Third major step
+";
+    let blocks = parse_markdown(md);
+    assert_eq!(blocks.len(), 7);
+    assert!(matches!(
+        &blocks[0],
+        Block::NumberedList { indent: None, start: None, content, .. } if content == "First major step"
+    ));
+    assert!(matches!(
+        &blocks[1],
+        Block::BulletList { indent: Some(2), content, .. } if content == "Rank 1 detail"
+    ));
+    assert!(matches!(
+        &blocks[3],
+        Block::NumberedList { indent: None, start: None, content, .. } if content == "Second major step"
+    ));
+    assert!(matches!(
+        &blocks[4],
+        Block::Todo { indent: Some(2), checked: false, content, .. } if content == "Nested sub-task"
+    ));
+    assert!(matches!(
+        &blocks[6],
+        Block::NumberedList { indent: None, start: None, content, .. } if content == "Third major step"
+    ));
+
+    let serialized = serialize_markdown(&blocks);
+    assert_eq!(serialized, md);
+    assert_eq!(serialize_markdown(&parse_markdown(&serialized)), md);
+}
+
+#[test]
+fn golden_lossless_markdown_round_trip_corpus() {
+    let md = "\
+---
+# YAML comment preserved verbatim
+title: Lossless Corpus
+tags: [rust, markdown, v152]
+
+nested:
+  enabled: true
+---
+
+# Golden Document ^gold1
+
+> [!NOTE]
+> Callout line one
+> > Nested quote continuation
+
+1. Step one
+  - Sub-bullet A
+    1. Deeply nested one
+    2. Deeply nested two
+  - Sub-bullet B
+2. Step two
+3. Step three
+
+5. Custom start five
+6. Six continues cleanly
+
+$$
+\\int_0^1 x^2 \\, dx = \\frac{1}{3}
+$$
+
+<details>
+<summary>Expand raw HTML</summary>
+<div>Inner HTML block</div>
+</details>
+
+<!-- custom user HTML comment -->
+
+| Col A | Col B |
+| :--- | ---: |
+| a \\| b | `code` |
+
+````md
+```inner
+nested fence
+```
+````
+
+Paragraph with footnote[^fn1] and reference [Guide][ref-guide]. ^parfn
+
+[^fn1]: Footnote text line 1
+  Indented footnote continuation line 2
+
+[ref-guide]: https://example.com/guide \"Reference Guide\"
+";
+    let b1 = parse_markdown(md);
+    assert!(
+        matches!(&b1[0], Block::Frontmatter { raw, .. } if raw.contains("# YAML comment preserved verbatim"))
+    );
+    let s1 = serialize_markdown(&b1);
+    assert_eq!(s1, md);
+    let b2 = parse_markdown(&s1);
+    assert_eq!(serialize_markdown(&b2), md);
 }

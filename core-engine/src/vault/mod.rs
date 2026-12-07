@@ -16,6 +16,7 @@
 //! authority search, neighborhood traversal, and graph clustering.
 
 mod assets;
+mod blocks;
 mod cache;
 mod community;
 mod disk_cache;
@@ -40,6 +41,10 @@ pub(super) const MAX_CACHED_TEXT_BYTES: usize = 0;
 pub use assets::{
     classify_asset_rel_path, invalidate_asset_index, purge_asset_trash, read_image_data_url,
     resolve_vault_assets_dir, restore_trashed_asset, save_pasted_image, trash_unused_asset,
+};
+pub use blocks::{
+    load_note_block_sidecar, resolve_sidecar_block, sync_note_block_sidecar,
+    sync_note_block_sidecar_from_markdown, DurableBlockAnchor, NoteBlockSidecar,
 };
 pub use cache::{
     get_cached_note_content, invalidate_vault_cache, invalidate_vault_cache_entry,

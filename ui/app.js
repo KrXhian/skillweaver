@@ -2362,7 +2362,19 @@ async function handleOpenLink(target) {
   const anchorPart = hashIdx === -1 ? "" : target.slice(hashIdx + 1).trim();
 
   if (!pagePart && anchorPart && state.currentFile) {
-    editor.scrollToAnchor(anchorPart);
+    if (!editor.scrollToAnchor(anchorPart) && anchorPart.startsWith("^")) {
+      try {
+        const res = await invoke("resolve_block_reference", {
+          currentRel: state.currentFile,
+          targetRef: `${state.currentFile}#${anchorPart}`,
+        });
+        if (typeof res?.block_index === "number") {
+          editor.scrollToBlockIndex(res.block_index);
+        }
+      } catch {
+        // Ignore unresolved sidecar block anchor
+      }
+    }
     return;
   }
 
@@ -2374,7 +2386,19 @@ async function handleOpenLink(target) {
     if (resolved) {
       await openNote(resolved);
       if (anchorPart) {
-        editor.scrollToAnchor(anchorPart);
+        if (!editor.scrollToAnchor(anchorPart) && anchorPart.startsWith("^")) {
+          try {
+            const res = await invoke("resolve_block_reference", {
+              currentRel: state.currentFile,
+              targetRef: `${resolved}#${anchorPart}`,
+            });
+            if (typeof res?.block_index === "number") {
+              editor.scrollToBlockIndex(res.block_index);
+            }
+          } catch {
+            // Ignore unresolved sidecar block anchor
+          }
+        }
       }
       return;
     }

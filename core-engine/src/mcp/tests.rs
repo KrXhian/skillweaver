@@ -797,3 +797,48 @@ fn shrink_tool_json_to_budget_preserves_valid_json_for_all_tools() {
     assert!(shrunk_search.to_string().len() <= budget);
     assert_eq!(shrunk_search["truncated"], Value::Bool(true));
 }
+
+#[test]
+fn in_process_find_graph_paths_emits_compact_json_and_deduped_node_meta() {
+    let root = temp_vault("compact_paths");
+    vault::create_note(&root, "A/Astronomy").unwrap();
+    vault::create_note(&root, "W/Water").unwrap();
+    vault::write_note(
+        &root,
+        "A/Astronomy.md",
+        "# Oceans\n\nSubsurface [[Water]] exists on Europa.\n",
+    )
+    .unwrap();
+    vault::write_note(&root, "W/Water.md", "# Water\n\nEssential solvent.\n").unwrap();
+
+    let wrapped = execute_read_only_tool(
+        &root,
+        "find_graph_paths",
+        &json!({ "source": "Astronomy", "target": "Water", "max_hops": 3 }),
+    )
+    .unwrap();
+    let inner = wrapped
+        .strip_prefix("<tool_result name=\"find_graph_paths\">\n")
+        .and_then(|s| s.strip_suffix("\n</tool_result>"))
+        .unwrap();
+    assert!(
+        !inner.contains("\n  "),
+        "expected compact unindented JSON: {inner}"
+    );
+    assert!(inner.len() < MAX_TOOL_RESULT_BYTES);
+    let parsed: Value = serde_json::from_str(inner).unwrap();
+    assert_eq!(parsed["status"], "connected");
+    assert!(parsed["node_meta"]["A/Astronomy.md"].is_object());
+    assert!(parsed["node_meta"]["W/Water.md"].is_object());
+    assert_eq!(
+        parsed["paths"][0]["nodes"],
+        json!(["A/Astronomy.md", "W/Water.md"])
+    );
+    let anchor = parsed["paths"][0]["steps"][0]["link_anchors"][0]
+        .as_str()
+        .unwrap();
+    assert!(anchor.contains("#Oceans"));
+    assert!(anchor.contains("[[Water]]"));
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1441,6 +1441,7 @@ export class AiPanel {
         provider: this.prefs?.provider,
         includeCurrentPage: this.includeCurrentPage,
         searchFolder: this.searchFolder,
+        useVaultTools,
         liveSelectedBlocks: this.liveSelectedBlocks,
         pinnedAttachments: this.pinnedAttachments,
         skills: this.skills,
