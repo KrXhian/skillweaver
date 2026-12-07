@@ -49,6 +49,11 @@ fn bench_10k_vault_disk_and_cache() {
 
     invalidate_vault_cache(&root);
 
+    let canon = fs::canonicalize(&root).unwrap();
+    if let Some(p) = super::super::search_index::swftx_path(&canon) {
+        let _ = fs::remove_file(p);
+    }
+
     let t_cold = std::time::Instant::now();
     let cold_graph = build_vault_graph(&root).unwrap();
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
@@ -86,6 +91,48 @@ fn bench_10k_vault_disk_and_cache() {
     let hits = search_vault(&root, "protocol benchmark", None, 10).unwrap();
     let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(hits.len(), 10);
+
+    // Wait for background .swftx v2 write, then measure isolated .swftx v2 load, watcher search, and 1-edit delta
+    if let Some(swftx_p) = super::super::search_index::swftx_path(&canon) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !swftx_p.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    clear_memory_vault_cache(&root);
+    let (derived_warm, notes_warm, _) =
+        super::super::cache::ensure_vault_state(&canon, false).unwrap();
+    let t_swftx_warm = std::time::Instant::now();
+    let warm_idx =
+        super::super::search_index::get_or_build_search_index(&derived_warm, &canon, &notes_warm);
+    let warm_swftx_v2_load_ms = t_swftx_warm.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(warm_idx.doc_count as usize, node_count);
+
+    set_vault_watcher_active(&root, true);
+    let t_watcher_search = std::time::Instant::now();
+    let warm_swftx_hits = search_vault(&root, "protocol benchmark", None, 10).unwrap();
+    let warm_search_watcher_ms = t_watcher_search.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(warm_swftx_hits.len(), 10);
+
+    write_note(
+        &root,
+        edited_rel,
+        "# Note 05005\n\nUpdated v152_delta_probe note.\n\nLinks: [[topic-00/note-00000]].\n",
+    )
+    .unwrap();
+    let (derived_inc, notes_inc, _) =
+        super::super::cache::ensure_vault_state(&canon, false).unwrap();
+    let t_swftx_inc = std::time::Instant::now();
+    let patched_10k = super::super::search_index::patch_swftx_delta(
+        &warm_idx,
+        &canon,
+        &derived_inc.pages,
+        &notes_inc,
+    )
+    .unwrap();
+    let incremental_1edit_swftx_ms = t_swftx_inc.elapsed().as_secs_f64() * 1000.0;
+    assert!(patched_10k.posting_exact("v152_delta_probe").is_some());
+    set_vault_watcher_active(&root, false);
 
     let t_center_search = std::time::Instant::now();
     let center_hits = search_vault_with_options(
@@ -132,7 +179,7 @@ fn bench_10k_vault_disk_and_cache() {
     let leiden_ms = t_ld.elapsed().as_secs_f64() * 1000.0;
 
     eprintln!(
-        "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} warm_restart_swidx_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} center_folder_search_ms={:.2} list_paginated_ms={:.2} neighborhood_2hop_ms={:.2} pagerank_only_ms={:.2} leiden_only_ms={:.2}",
+        "BENCH_10K nodes={} edges={} cold_graph_ms={:.2} warm_graph_ms={:.2} warm_restart_swidx_ms={:.2} incremental_1edit_ms={:.2} warm_search_ms={:.2} warm_search_watcher_ms={:.2} warm_swftx_v2_load_ms={:.2} incremental_1edit_swftx_ms={:.2} center_folder_search_ms={:.2} list_paginated_ms={:.2} neighborhood_2hop_ms={:.2} pagerank_only_ms={:.2} leiden_only_ms={:.2}",
         warm_graph.nodes.len(),
         warm_graph.edges.len(),
         cold_ms,
@@ -140,6 +187,9 @@ fn bench_10k_vault_disk_and_cache() {
         warm_restart_swidx_ms,
         inc_ms,
         search_ms,
+        warm_search_watcher_ms,
+        warm_swftx_v2_load_ms,
+        incremental_1edit_swftx_ms,
         center_search_ms,
         list_ms,
         nbr_ms,
@@ -163,6 +213,14 @@ fn bench_simplewiki_vault_v151() {
     invalidate_vault_cache(&root);
     let canon = fs::canonicalize(&root).unwrap();
     if let Some(p) = super::super::disk_cache::disk_cache_path(&canon) {
+        let _ = fs::remove_file(p);
+    }
+    if let Some(p) = super::super::search_index::swftx_path(&canon) {
+        let _ = fs::remove_file(p);
+    }
+
+    let canon = fs::canonicalize(&root).unwrap();
+    if let Some(p) = super::super::search_index::swftx_path(&canon) {
         let _ = fs::remove_file(p);
     }
 
@@ -201,11 +259,68 @@ fn bench_simplewiki_vault_v151() {
     let swg1_warm = encode_compact_vault_graph_binary(&root, None, false).unwrap();
     let warm_swg1_ms = t_warm_graph.elapsed().as_secs_f64() * 1000.0;
 
+    let swftx_bytes = if let Some(swftx_p) = super::super::search_index::swftx_path(&canon) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !swftx_p.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fs::metadata(&swftx_p).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
+    clear_memory_vault_cache(&root);
+    let (derived_warm, notes_warm, _) =
+        super::super::cache::ensure_vault_state(&canon, false).unwrap();
+    let t_swftx_warm = std::time::Instant::now();
+    let warm_idx =
+        super::super::search_index::get_or_build_search_index(&derived_warm, &canon, &notes_warm);
+    let warm_swftx_v2_load_ms = t_swftx_warm.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(warm_idx.doc_count as usize, snap.total_pages);
+
+    set_vault_watcher_active(&root, true);
+    let t_watcher_search = std::time::Instant::now();
+    let warm_swftx_hits = search_vault(&root, "cognition", None, 8).unwrap();
+    let warm_search_watcher_ms = t_watcher_search.elapsed().as_secs_f64() * 1000.0;
+    assert!(!warm_swftx_hits.is_empty());
+
+    struct ProbeCleanup<'a>(&'a std::path::Path);
+    impl Drop for ProbeCleanup<'_> {
+        fn drop(&mut self) {
+            set_vault_watcher_active(self.0, false);
+            let _ = fs::remove_file(self.0.join("Zz_v152_bench_probe.md"));
+            invalidate_vault_cache(self.0);
+        }
+    }
+    let _probe_guard = ProbeCleanup(&root);
+    create_note(&root, "Zz_v152_bench_probe").unwrap();
+    write_note(
+        &root,
+        "Zz_v152_bench_probe.md",
+        "# V152 Probe\n\nIncremental v152_simplewiki_delta_token check.\n",
+    )
+    .unwrap();
+    let (derived_inc, notes_inc, _) =
+        super::super::cache::ensure_vault_state(&canon, false).unwrap();
+    let t_swftx_inc = std::time::Instant::now();
+    let patched_sw = super::super::search_index::patch_swftx_delta(
+        &warm_idx,
+        &canon,
+        &derived_inc.pages,
+        &notes_inc,
+    )
+    .unwrap();
+    let incremental_1edit_swftx_ms = t_swftx_inc.elapsed().as_secs_f64() * 1000.0;
+    assert!(patched_sw
+        .posting_exact("v152_simplewiki_delta_token")
+        .is_some());
+
     eprintln!(
-        "SIMPLEWIKI_V151 total_pages={} tree_lazy={} swidx_bytes={} cold_open_ms={:.2} warm_restart_snap_ms={:.2} cold_graph_layout_ms={:.2} warm_swg1_ms={:.2} swg1_bytes={} search1_ms={:.2} search1_top={} search2_ms={:.2} search2_top={} paths_status={} paths_ms={:.2}",
+        "SIMPLEWIKI_V152 total_pages={} tree_lazy={} swidx_bytes={} swftx_bytes={} cold_open_ms={:.2} warm_restart_snap_ms={:.2} cold_graph_layout_ms={:.2} warm_swg1_ms={:.2} swg1_bytes={} search1_ms={:.2} search1_top={} search2_ms={:.2} search2_top={} warm_search_watcher_ms={:.2} warm_swftx_v2_load_ms={:.2} incremental_1edit_swftx_ms={:.2} paths_status={} paths_ms={:.2}",
         snap.total_pages,
         snap.tree_lazy,
         swidx_bytes,
+        swftx_bytes,
         cold_open_ms,
         warm_restart_snap_ms,
         cold_graph_layout_ms,
@@ -215,9 +330,12 @@ fn bench_simplewiki_vault_v151() {
         hits1.first().map(|h| h.rel_path.as_str()).unwrap_or(""),
         search2_ms,
         hits2.first().map(|h| h.rel_path.as_str()).unwrap_or(""),
+        warm_search_watcher_ms,
+        warm_swftx_v2_load_ms,
+        incremental_1edit_swftx_ms,
         path_res.status,
         paths_ms
     );
 
-    invalidate_vault_cache(&root);
+    drop(_probe_guard);
 }

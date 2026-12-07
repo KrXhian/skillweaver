@@ -69,7 +69,7 @@ impl Drop for TempCleanupGuard<'_> {
 
 /// Atomically writes `bytes` to `path` via a dot-prefixed sibling temporary
 /// file and `rename`, retrying transient Windows `PermissionDenied` lock errors.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomic_impl(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -93,6 +93,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
+        if durable {
+            file.sync_all()?;
+        }
     }
 
     const MAX_RENAME_RETRIES: usize = 5;
@@ -113,6 +116,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(err) => return Err(err),
         }
     }
+}
+
+/// Atomically writes `bytes` to `path` via a dot-prefixed sibling temporary
+/// file and `rename` (fast path for rebuildable caches).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_impl(path, bytes, false)
+}
+
+/// Atomically writes `bytes` to `path` with `sync_all` (`FlushFileBuffers` on Windows)
+/// before rename so notes and sidecars are crash-safe.
+pub fn write_atomic_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_impl(path, bytes, true)
 }
 
 #[cfg(test)]
@@ -140,6 +155,28 @@ mod tests {
 
         write_atomic(&target, b"second version").unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "second version");
+
+        let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".swtmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_durable_creates_overwrites_and_cleans_temp() {
+        let dir = unique_test_dir("durable");
+        let target = dir.join("nested").join("note.md");
+
+        write_atomic_durable(&target, b"durable first").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "durable first");
+
+        write_atomic_durable(&target, b"durable second").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "durable second");
 
         let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
             .unwrap()

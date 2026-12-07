@@ -261,6 +261,8 @@ pub struct ResolvedBlockRef {
     pub title: String,
     pub anchor: Option<String>,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_index: Option<usize>,
 }
 
 /// Node in the vault knowledge graph.

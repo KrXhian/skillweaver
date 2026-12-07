@@ -31,7 +31,7 @@ fn tool_ok_text(text: &str) -> Value {
 }
 
 fn tool_ok_json(val: &Value) -> Value {
-    let text = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+    let text = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
     tool_ok_text(&text)
 }
 
@@ -639,18 +639,34 @@ pub(crate) fn shrink_tool_json_to_budget(
                     if let Some(steps) = path.get_mut("steps").and_then(Value::as_array_mut) {
                         for step in steps.iter_mut() {
                             if let Some(obj) = step.as_object_mut() {
-                                obj.insert("link_anchors".to_string(), Value::Array(Vec::new()));
+                                obj.remove("link_anchors");
                             }
                         }
                     }
                 }
             }
             while escaped_json_len(&val) > max_bytes {
-                let Some(paths) = val.get_mut("paths").and_then(Value::as_array_mut) else {
-                    break;
+                let remaining_nodes: Option<Vec<String>> = {
+                    let Some(paths) = val.get_mut("paths").and_then(Value::as_array_mut) else {
+                        break;
+                    };
+                    if paths.pop().is_none() {
+                        break;
+                    }
+                    Some(
+                        paths
+                            .iter()
+                            .filter_map(|p| p.get("nodes").and_then(Value::as_array))
+                            .flat_map(|arr| {
+                                arr.iter().filter_map(Value::as_str).map(str::to_string)
+                            })
+                            .collect(),
+                    )
                 };
-                if paths.pop().is_none() {
-                    break;
+                if let Some(active) = remaining_nodes {
+                    if let Some(meta) = val.get_mut("node_meta").and_then(Value::as_object_mut) {
+                        meta.retain(|k, _| active.iter().any(|n| n == k));
+                    }
                 }
             }
         }
@@ -777,17 +793,12 @@ pub fn execute_read_only_tool(
     }
 
     let escaped = if let Ok(val) = serde_json::from_str::<Value>(text) {
-        let pretty_escaped = escape_tool_result_delimiters(text);
-        if pretty_escaped.len() <= MAX_TOOL_RESULT_BYTES {
-            pretty_escaped
+        let compact_escaped = escape_tool_result_delimiters(&val.to_string());
+        if compact_escaped.len() <= MAX_TOOL_RESULT_BYTES {
+            compact_escaped
         } else {
-            let compact_escaped = escape_tool_result_delimiters(&val.to_string());
-            if compact_escaped.len() <= MAX_TOOL_RESULT_BYTES {
-                compact_escaped
-            } else {
-                let shrunk = shrink_tool_json_to_budget(name, val, MAX_TOOL_RESULT_BYTES);
-                escape_tool_result_delimiters(&shrunk.to_string())
-            }
+            let shrunk = shrink_tool_json_to_budget(name, val, MAX_TOOL_RESULT_BYTES);
+            escape_tool_result_delimiters(&shrunk.to_string())
         }
     } else {
         let (capped, truncated) = truncate_utf8_bytes(text, MAX_TOOL_RESULT_BYTES);

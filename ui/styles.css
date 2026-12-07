@@ -737,7 +737,7 @@ html[data-theme="light"] .save-status.conflict {
   position: relative;
   border-radius: var(--radius-sm);
   padding: 2px 0;
-  padding-left: calc(var(--block-depth, 0) * 26px);
+  padding-left: calc(var(--block-depth, 0) * 26px + var(--block-indent, 0) * 22px);
   scroll-margin-top: 24px;
 }
 
@@ -1134,6 +1134,59 @@ html[data-theme="dark"] .inline-code {
   background: transparent;
   border-style: dashed;
   color: var(--text-secondary);
+}
+
+.block-row.block-callout > .block-main {
+  border-left: 3px solid var(--accent);
+  background: var(--accent-bg);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+}
+
+.block-raw-card {
+  flex: 1;
+  min-width: 0;
+  margin: 4px 0;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.block-frontmatter-card {
+  opacity: 0.92;
+}
+
+.raw-card-header {
+  height: 26px;
+  padding: 0 10px;
+  background: var(--bg-code-header);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  user-select: none;
+}
+
+.raw-card-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.raw-markdown-textarea {
+  display: block;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow: hidden;
 }
 
 /* Code Block */
