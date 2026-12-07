@@ -725,7 +725,7 @@ fn collect_evidence_from_value(val: &Value, out: &mut Vec<String>, seen: &mut Ha
                             collect_evidence_from_value(v, out, seen);
                         }
                     }
-                    "notes" | "backlinks" => {
+                    "notes" | "backlinks" | "nodes" => {
                         if let Some(arr) = v.as_array() {
                             for item in arr {
                                 if let Some(s) = item.as_str() {
@@ -733,6 +733,13 @@ fn collect_evidence_from_value(val: &Value, out: &mut Vec<String>, seen: &mut Ha
                                 } else {
                                     collect_evidence_from_value(item, out, seen);
                                 }
+                            }
+                        }
+                    }
+                    "node_meta" => {
+                        if let Some(meta_map) = v.as_object() {
+                            for rel in meta_map.keys() {
+                                push_evidence_path(rel, out, seen);
                             }
                         }
                     }

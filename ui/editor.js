@@ -1418,6 +1418,13 @@ export class BlockEditor {
             selectionStart: active.selectionStart ?? 0,
             selectionEnd: active.selectionEnd ?? 0,
           };
+        } else if (active.classList.contains("raw-markdown-textarea")) {
+          focus = {
+            ...base,
+            kind: "raw",
+            selectionStart: active.selectionStart ?? 0,
+            selectionEnd: active.selectionEnd ?? 0,
+          };
         } else if (active.classList.contains("table-cell-editable")) {
           focus = {
             ...base,
@@ -1538,6 +1545,14 @@ export class BlockEditor {
             }
           } else if (f.kind === "code") {
             const ta = row.querySelector(".code-textarea");
+            if (ta) {
+              ta.focus({ preventScroll: true });
+              const start = Math.min(f.selectionStart || 0, ta.value.length);
+              const end = Math.min(f.selectionEnd || 0, ta.value.length);
+              ta.setSelectionRange(start, end);
+            }
+          } else if (f.kind === "raw") {
+            const ta = row.querySelector(".raw-markdown-textarea");
             if (ta) {
               ta.focus({ preventScroll: true });
               const start = Math.min(f.selectionStart || 0, ta.value.length);
@@ -1741,6 +1756,14 @@ export class BlockEditor {
         b.content = domToInlineMarkdown(el);
       }
     });
+    this.containerEl.querySelectorAll(".raw-markdown-textarea").forEach((el) => {
+      const row = el.closest(".block-row");
+      const id = row?.dataset.id;
+      const b = blockById.get(id);
+      if (b && (b.type === "frontmatter" || b.type === "raw_markdown")) {
+        b.raw = el.value;
+      }
+    });
     this.containerEl.querySelectorAll(".table-cell-editable").forEach((el) => {
       const row = el.closest(".block-row");
       const id = row?.dataset.id;
@@ -1824,14 +1847,46 @@ export class BlockEditor {
     const { visible, hiddenCounts, depths } = this.computeVisibility();
 
     const visibleItems = [];
-    let numberedSeq = 0;
+    const numberedStack = [];
     let focusVisibleIdx = -1;
     for (let i = 0; i < this.blocks.length; i++) {
       const block = this.blocks[i];
+      const blkIndent = Math.max(0, Number(block.indent) || 0);
+      let numberedSeq = 0;
       if (block.type === "numbered_list") {
-        numberedSeq += 1;
+        while (numberedStack.length && numberedStack[numberedStack.length - 1].indent > blkIndent) {
+          numberedStack.pop();
+        }
+        const top = numberedStack[numberedStack.length - 1];
+        const explicitStart =
+          Number.isInteger(Number(block.start)) && Number(block.start) > 0
+            ? Number(block.start)
+            : null;
+        if (top && top.indent === blkIndent) {
+          numberedSeq = explicitStart ?? top.count + 1;
+          top.count = numberedSeq;
+        } else {
+          numberedSeq = explicitStart ?? 1;
+          numberedStack.push({ indent: blkIndent, count: numberedSeq });
+        }
+      } else if (
+        (block.type === "bullet_list" || block.type === "todo" || blkIndent > 0) &&
+        block.type !== "heading" &&
+        block.type !== "frontmatter" &&
+        block.type !== "raw_markdown" &&
+        block.type !== "divider" &&
+        block.type !== "table" &&
+        block.type !== "image"
+      ) {
+        if (blkIndent === 0) {
+          numberedStack.length = 0;
+        } else {
+          while (numberedStack.length && numberedStack[numberedStack.length - 1].indent >= blkIndent) {
+            numberedStack.pop();
+          }
+        }
       } else {
-        numberedSeq = 0;
+        numberedStack.length = 0;
       }
       if (!visible[i]) continue;
       if (focusBlockId && block.id === focusBlockId) {
@@ -1954,6 +2009,13 @@ export class BlockEditor {
         const pos = caretMode === "start" ? 0 : ta.value.length;
         ta.setSelectionRange(pos, pos);
       }
+    } else if (block.type === "frontmatter" || block.type === "raw_markdown") {
+      const ta = row.querySelector(".raw-markdown-textarea");
+      if (ta) {
+        ta.focus();
+        const pos = caretMode === "start" ? 0 : ta.value.length;
+        ta.setSelectionRange(pos, pos);
+      }
     } else if (block.type === "image") {
       const card = row.querySelector(".block-image-card");
       if (card) card.focus();
@@ -2010,6 +2072,10 @@ export class BlockEditor {
     row.dataset.idx = String(idx);
     row.dataset.depth = String(depth);
     row.style.setProperty("--block-depth", String(depth));
+    const indentSpaces = Math.max(0, Number(block.indent) || 0);
+    const indentLevel = Math.min(6, Math.ceil(indentSpaces / 2));
+    row.dataset.indent = String(indentSpaces);
+    row.style.setProperty("--block-indent", String(indentLevel));
 
     if (block.type === "heading") {
       row.classList.add("block-heading", `block-heading-${Math.min(3, Math.max(1, block.level))}`);
@@ -2022,8 +2088,15 @@ export class BlockEditor {
       if (block.checked) row.classList.add("block-todo-checked");
     } else if (block.type === "quote") {
       row.classList.add("block-quote");
+      if (/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test((block.content || "").trimStart())) {
+        row.classList.add("block-callout");
+      }
     } else if (block.type === "divider") {
       row.classList.add("block-divider");
+    } else if (block.type === "frontmatter") {
+      row.classList.add("block-frontmatter");
+    } else if (block.type === "raw_markdown") {
+      row.classList.add("block-raw-markdown");
     }
     if (isValidColorName(block.color)) {
       row.dataset.color = block.color;
@@ -2113,6 +2186,8 @@ export class BlockEditor {
 
     if (block.type === "code") {
       main.appendChild(this.createCodeCard(block, idx));
+    } else if (block.type === "frontmatter" || block.type === "raw_markdown") {
+      main.appendChild(this.createRawCard(block, idx));
     } else if (block.type === "image") {
       main.appendChild(this.createImageCard(block, idx));
     } else if (block.type === "table") {
@@ -2408,6 +2483,79 @@ export class BlockEditor {
     wrap.appendChild(pre);
     wrap.appendChild(ta);
     card.appendChild(wrap);
+    return card;
+  }
+
+  createRawCard(block, idx) {
+    const isFrontmatter = block.type === "frontmatter";
+    const card = document.createElement("div");
+    card.className = isFrontmatter ? "block-raw-card block-frontmatter-card" : "block-raw-card";
+
+    const header = document.createElement("div");
+    header.className = "raw-card-header";
+    const badge = document.createElement("span");
+    badge.className = "raw-card-badge";
+    badge.textContent = isFrontmatter ? "YAML Frontmatter" : "Raw Markdown";
+    header.appendChild(badge);
+    card.appendChild(header);
+
+    const ta = document.createElement("textarea");
+    ta.className = "raw-markdown-textarea";
+    ta.spellcheck = false;
+    ta.value = block.raw || "";
+    const autoResize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.max(38, ta.scrollHeight)}px`;
+    };
+    requestAnimationFrame(autoResize);
+
+    let typedSinceSnap = false;
+    ta.addEventListener("input", () => {
+      if (!typedSinceSnap) {
+        this.pushUndoSnapshot();
+        typedSinceSnap = true;
+      }
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (b) b.raw = ta.value;
+      autoResize();
+      this.onDirty();
+    });
+
+    ta.addEventListener("blur", () => {
+      typedSinceSnap = false;
+    });
+
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+        return;
+      }
+      if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const prev = this.findPreviousVisibleBlock(curIdx);
+        if (prev) {
+          e.preventDefault();
+          this.focusBlock(prev.id, "end");
+        }
+        return;
+      }
+      if (
+        e.key === "ArrowDown" &&
+        ta.selectionStart === ta.value.length &&
+        ta.selectionEnd === ta.value.length
+      ) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const next = this.findNextVisibleBlock(curIdx);
+        if (next) {
+          e.preventDefault();
+          this.focusBlock(next.id, "start");
+        }
+      }
+    });
+
+    card.appendChild(ta);
     return card;
   }
 
@@ -3989,10 +4137,28 @@ export class BlockEditor {
         return;
       }
 
-      // Shift+Tab -> Outdent block out of parent heading; Tab -> Re-indent previously outdented block
+      // Tab / Shift+Tab -> Nested list indent/unindent, or heading outdent/re-indent
       if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (block.type !== "heading") {
+          const isListBlock =
+            block.type === "bullet_list" ||
+            block.type === "numbered_list" ||
+            block.type === "todo";
           if (e.shiftKey) {
+            if (isListBlock && (Number(block.indent) || 0) > 0) {
+              e.preventDefault();
+              const caretOffset = getCaretOffsetInText(editable);
+              this.pushUndoSnapshot();
+              const nextIndent = Math.max(0, (Number(block.indent) || 0) - 2);
+              if (nextIndent > 0) {
+                block.indent = nextIndent;
+              } else {
+                delete block.indent;
+              }
+              this.render(block.id, "offset", caretOffset);
+              this.onDirty();
+              return;
+            }
             const { depths } = this.computeVisibility();
             if (depths[idx] > 0) {
               e.preventDefault();
@@ -4016,6 +4182,14 @@ export class BlockEditor {
             this.render(block.id, "offset", caretOffset);
             this.onDirty();
             this.onCollapseChange(this.getCollapsedIndices());
+            return;
+          } else if (isListBlock && idx > 0) {
+            e.preventDefault();
+            const caretOffset = getCaretOffsetInText(editable);
+            this.pushUndoSnapshot();
+            block.indent = Math.min(12, (Number(block.indent) || 0) + 2);
+            this.render(block.id, "offset", caretOffset);
+            this.onDirty();
             return;
           }
         }
@@ -4132,6 +4306,7 @@ export class BlockEditor {
             id: genBlockId(),
             type: block.type,
             ...(block.type === "todo" ? { checked: false } : {}),
+            ...(block.indent > 0 ? { indent: block.indent } : {}),
             ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
             content: after,
           };
@@ -5795,6 +5970,37 @@ export class BlockEditor {
             : null
         : null;
     if (outdent) base.outdent = outdent;
+    const rawIndent = Number(raw?.indent);
+    const fallbackIndent = Number(preserveStyle?.indent);
+    const indent =
+      type === "paragraph" ||
+      type === "bullet_list" ||
+      type === "numbered_list" ||
+      type === "todo" ||
+      type === "quote" ||
+      type === "code"
+        ? Number.isInteger(rawIndent) && rawIndent > 0
+          ? Math.min(24, rawIndent)
+          : Number.isInteger(fallbackIndent) && fallbackIndent > 0
+            ? Math.min(24, fallbackIndent)
+            : null
+        : null;
+    if (indent) base.indent = indent;
+    if (type === "frontmatter") {
+      return {
+        id,
+        type: "frontmatter",
+        raw: String(raw?.raw || ""),
+      };
+    }
+    if (type === "raw_markdown") {
+      return {
+        id,
+        ...(preserveAnchorId ? { block_id: preserveAnchorId } : {}),
+        type: "raw_markdown",
+        raw: String(raw?.raw || ""),
+      };
+    }
     if (type === "heading") {
       return {
         id,

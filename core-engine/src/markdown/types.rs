@@ -18,6 +18,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
+    Frontmatter {
+        id: String,
+        raw: String,
+    },
+    RawMarkdown {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+        raw: String,
+    },
     Heading {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +44,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
@@ -45,6 +57,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +72,10 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
@@ -69,6 +87,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +102,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +127,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

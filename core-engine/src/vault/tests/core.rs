@@ -584,3 +584,35 @@ fn search_vault_bm25_phrase_and_stemmer_cases_pass() {
     invalidate_vault_cache(&root);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn durable_block_sidecars_migrate_on_folder_rename_and_cleanup_on_folder_delete() {
+    let root = temp_vault("blocks_folder_lifecycle");
+    create_note(&root, "alpha/guide").unwrap();
+    write_note(
+        &root,
+        "alpha/guide.md",
+        "# Storage Layer\n\nPrimary persistence rule. ^rule77\n",
+    )
+    .unwrap();
+    assert!(load_note_block_sidecar(&root, "alpha/guide.md").is_some());
+
+    // Heading slug fallback when ^id does not match any inline or sidecar anchor
+    let slug_ref = resolve_block_reference(&root, None, "alpha/guide#^storage-layer")
+        .unwrap()
+        .unwrap();
+    assert!(slug_ref.content.contains("Storage Layer"));
+    assert_eq!(slug_ref.block_index, Some(0));
+
+    // Folder rename migrates sidecar
+    rename_entry(&root, "alpha", "beta").unwrap();
+    assert!(load_note_block_sidecar(&root, "alpha/guide.md").is_none());
+    assert!(load_note_block_sidecar(&root, "beta/guide.md").is_some());
+
+    // Folder delete cleans sidecar
+    delete_entry(&root, "beta").unwrap();
+    assert!(load_note_block_sidecar(&root, "beta/guide.md").is_none());
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}

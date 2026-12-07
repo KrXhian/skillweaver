@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.5.2] - 2026-12-07
+
+### Search Index & Core Reliability
+- **`.swftx` v2 Flat-Arena Search Cache & Incremental Delta Updates (`core-engine/src/vault/search_index.rs`, `search.rs`, `cache.rs`)**: Upgraded `SWFTX_VERSION` to `2` with flat `term_data` + `term_offsets` and CSR `posting_offsets` + `posting_data`, hard decode allocation caps (`MAX_SWFTX_DOCS`, `MAX_SWFTX_TERMS`, `MAX_SWFTX_TERM_BYTES`, `MAX_SWFTX_POSTINGS`), 4-lane 64-bit payload checksums, per-note `(rel_hash, mtime_nanos, byte_len)` stamps, and `patch_swftx_delta` incremental updates (falling back cleanly to full rebuild above 25% churn).
+- **Crash-Safe Atomic `fsync` Writes & Watcher Burst Coalescing (`core-engine/src/fs_util.rs`, `vault/notes.rs`, `watcher.rs`)**: Added `write_atomic_durable` calling `flush()` and `sync_all()` (`FlushFileBuffers` on Windows) before atomic rename for note saves and `.skillweaver/blocks/` sidecars, extended `should_ignore_rel_path` to skip temporary sync/editor stubs (`~$*`, `*.tmp`, `*.part`, `*.crdownload`, `*.swtmp-*`, `.DS_Store`, `Thumbs.db`, `.skillweaver/`), and added burst coalescing (`>150` files or `>40` directory changes) to collapse high-volume external churn into one clean structural rescan.
+
+### Lossless Markdown & Durable Block Anchors
+- **Lossless Markdown Round-Tripping & Numbered-List Fix (`core-engine/src/markdown/{types.rs, parser.rs, serializer.rs, tests.rs}`, `ui/editor.js`, `ui/styles.css`)**: Added verbatim `Block::Frontmatter` preservation, `Block::RawMarkdown` passthrough (raw HTML `<details>`/`<div>`/`<style>` blocks, custom HTML comments, `$$ ... $$` math blocks, footnote definitions, reference link definitions), `indent` and `start` preservation with per-indent-level numbered-list counters across parser, serializer, and editor (fixing nested sub-bullet numbering resets), callout (`> [!NOTE]`) styling, and `Tab`/`Shift+Tab` list indentation.
+- **Durable Block IDs & `.skillweaver/blocks/` Sidecars (`core-engine/src/vault/blocks.rs`, `notes.rs`, `search.rs`, `types.rs`, `ui/app.js`)**: Stored durable content-hashed block anchors under `<vault>/.skillweaver/blocks/<rel_hash>.json`, synced lifecycle updates across write/rename/delete/folder-rename, and upgraded `resolve_block_reference` with 3-tier resolution (inline `^id` -> `.skillweaver/blocks/` sidecar content-hash / heading-path / block-index match -> heading slug fallback).
+
+### AI Context Token Economy & Grounded Path Snippets
+- **AI Context & Compact Tool Output (`ui/ai/{context.js, panel.js}`, `core-engine/src/mcp/tools.rs`, `ai/tools.rs`, `vault/paths_graph.rs`)**: Compressed `STATIC_SYSTEM_PROMPT` to ~2.5 KB with explicit non-backtick clickable `[[relative/path|Title]]` citation guidance, skipped eager `searchFolder` and full active-note body injection when `Vault Tools` is active (unless highlighted, pinned, or `@@`-mentioned), switched in-process tool results to compact JSON, deduplicated `GraphPathsResult::node_meta` with omitted empty `link_anchors`, and upgraded `one_anchor` to match wikilink basenames/aliases and extract `#Heading: snippet` hop context.
+
+### Measured Release Benchmarks (`--release --locked`)
+- **10,000-Note Synthetic Vault (`bench_10k_vault_disk_and_cache`, 49,975 links)**: `warm_swftx_v2_load_ms = 3.50 ms`, `incremental_1edit_swftx_ms = 2.78 ms`, `warm_search_watcher_ms = 8.71 ms`, `pagerank_only_ms = 0.62 ms`, `leiden_only_ms = 10.75 ms`, `warm_restart_swidx_ms = 259.96 ms`, `cold_graph_ms = 750.43 ms`.
+- **20,001-Article SimpleWiki Vault (`bench_simplewiki_vault_v151`)**: `warm_swftx_v2_load_ms = 32.09 ms` (vs `2,418.44 ms` cold first-search in `v1.5.1`), `incremental_1edit_swftx_ms = 22.86 ms`, `warm_search_watcher_ms = 5.19 ms`, `.swftx` v2 size `35,147,496` bytes (`33.52 MiB`), `cold_open_ms = 116.31 ms`, `warm_restart_snap_ms = 124.65 ms`, `warm_swg1_ms = 882.57 ms`, `find_graph_paths` `566.19 ms`.
+
 ## [1.5.1] - 2026-12-06
 
 ### Knowledge Graph & Native Renderer
