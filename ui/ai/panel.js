@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { escapeHtml } from "../inline.js";
+import { hydrateMathElements } from "../math.js";
 import {
   STATIC_SYSTEM_PROMPT,
   buildContextPayload,
@@ -529,6 +530,7 @@ export class AiPanel {
       const bubbleEl = rowEl?.querySelector(".ai-bubble");
       if (bubbleEl) {
         bubbleEl.innerHTML = renderAssistantContentHtml(msg, true);
+        hydrateMathElements(bubbleEl);
         if (this._autoScrollLocked) {
           this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
         }
@@ -1638,6 +1640,22 @@ export class AiPanel {
       return;
     }
 
+    const copyLatexBtn = e.target.closest("[data-copy-latex]");
+    if (copyLatexBtn) {
+      const latex = copyLatexBtn.dataset.copyLatex || "";
+      try {
+        await navigator.clipboard.writeText(latex);
+        copyLatexBtn.textContent = "Copied!";
+        this.onToast?.("Copied LaTeX");
+        setTimeout(() => {
+          if (copyLatexBtn.isConnected) copyLatexBtn.textContent = "Copy LaTeX";
+        }, 1200);
+      } catch {
+        // Ignore clipboard error
+      }
+      return;
+    }
+
     const copyBtn = e.target.closest("[data-copy]");
     if (copyBtn) {
       const msg = this.messages.find((m) => m.id === copyBtn.dataset.copy);
@@ -1796,6 +1814,7 @@ export class AiPanel {
       .join("");
 
     this.turnRail.render(turns);
+    hydrateMathElements(this.messagesEl);
 
     if (scrollToBottom) {
       this.messagesEl.scrollTop = this.messagesEl.scrollHeight;

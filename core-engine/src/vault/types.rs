@@ -249,6 +249,11 @@ pub struct CappedVaultGraph {
     pub edges: Vec<GraphEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub communities: Vec<GraphCommunitySummary>,
+    pub note_count: usize,
+    pub ghost_node_count: usize,
+    pub omitted_ghost_count: usize,
+    pub resolved_edge_count: usize,
+    pub raw_wikilink_count: usize,
     pub total_nodes: usize,
     pub total_edges: usize,
     pub truncated: bool,
@@ -312,6 +317,10 @@ pub struct VaultGraph {
     pub edges: Vec<GraphEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub communities: Vec<GraphCommunitySummary>,
+    #[serde(default)]
+    pub omitted_ghost_count: usize,
+    #[serde(default)]
+    pub raw_wikilink_count: usize,
 }
 
 /// Generation-aware graph payload returned to the desktop UI to skip duplicate transfers.

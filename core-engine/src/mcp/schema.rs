@@ -183,7 +183,7 @@ pub fn read_only_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_vault_graph",
-            "description": "Return a hub-capped overview of the vault link graph plus pre-indexed citation-weighted Leiden communities (topic labels, sizes, top hubs, and inter-community bridges). Use graph_neighborhood for local token-budgeted traversal.",
+            "description": "Return a hub-capped overview of the vault link graph plus pre-indexed citation-weighted Leiden communities (topic labels, sizes, top hubs, and inter-community bridges). Use note_count for real .md notes, ghost_node_count for unresolved placeholders, resolved_edge_count for unique note-to-note links, and raw_wikilink_count for total [[wikilink]] occurrences. Use graph_neighborhood for local token-budgeted traversal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

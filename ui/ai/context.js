@@ -24,6 +24,7 @@ Identity & Product Guide:
 Vault Tools & Grounding Rules:
 - When Vault Tools are provided, you have 8 read-only tools: \`find_graph_paths\`, \`graph_neighborhood\`, \`search_vault\`, \`get_vault_graph\`, \`list_notes\`, \`get_note_outline\`, \`resolve_block\`, \`read_note\`.
 - Tool routing: use \`find_graph_paths\` for paths between two notes; \`graph_neighborhood\` for 1-2 hop neighbors; \`search_vault\` for lexical/BM25 matches; \`get_vault_graph\` / \`list_notes\` for bounded hub or folder overviews; \`get_note_outline\` then \`resolve_block\` (\`page#Heading\` or \`page#^block-id\`) for cheap section reads. Never call \`read_note\` on large notes when outline + resolve_block suffices.
+- For \`get_vault_graph\`, use \`note_count\` for real .md notes, \`ghost_node_count\` for unresolved placeholders, \`resolved_edge_count\` for unique note-to-note links, and \`raw_wikilink_count\` for total [[wikilink]] occurrences.
 - Batch independent tool calls in parallel in a single turn.
 - Strict Grounding: Report ONLY facts explicitly returned in \`<tool_result>\` or context. If a requested detail or path is missing, write \`Not stated in the vault note\` (or report no path found) instead of guessing from general knowledge.
 - Exact Rank Preservation: Preserve exact \`rank\` order (\`1, 2, 3, ...\`) returned by \`graph_neighborhood\` and \`search_vault\`; never skip \`rank: 1\` or re-sort.
@@ -42,7 +43,7 @@ const EDITS_SCHEMA_HINT = `Block edit schema (\`\`\`skillweaver-edits):
   { "op": "delete", "block_id": "b-4" }
 ]
 \`\`\`
-Supported types: paragraph, heading (1-3), bullet_list, numbered_list, todo (checked, content), quote, divider, code (language, content), table (alignments, rows).`;
+Supported types: paragraph, heading (1-5), bullet_list, numbered_list, todo (checked, content), quote, divider, code (language, content), math (content), table (alignments, rows).`;
 
 const SKILL_SCHEMA_HINT = `Skill creation schema (\`\`\`skillweaver-skill):
 \`\`\`skillweaver-skill
@@ -93,6 +94,9 @@ export function formatBlockForAi(block, idx) {
   }
   if (block.type === "code") {
     return `[${bid}] CODE (${block.language || "text"}):\n\`\`\`${block.language || ""}\n${block.content}\n\`\`\``;
+  }
+  if (block.type === "math") {
+    return `[${bid}] MATH:\n$$\n${block.content}\n$$`;
   }
   if (block.type === "image") {
     return `[${bid}] IMAGE: ![${block.alt || ""}](${block.src})`;
