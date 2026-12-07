@@ -822,4 +822,14 @@ fn evidence_guard_tool_status_and_evidence_paths_work() {
     let done_paths = events.last().unwrap().evidence_paths.as_ref().unwrap();
     assert!(done_paths.contains(&"notes/open.md".to_string()));
     assert!(done_paths.contains(&"found/Target.md".to_string()));
+
+    let mut path_evidence = Vec::new();
+    let mut path_seen = HashSet::new();
+    collect_evidence_paths_from_payload(
+        r#"<tool_result name="find_graph_paths">{"status":"connected","node_meta":{"A/Alan Turing.md":{"title":"Alan Turing","pagerank":0.1},"P/Prison.md":{"title":"Prison","pagerank":0.2}},"paths":[{"rank":1,"hops":1,"total_weight":1,"nodes":["A/Alan Turing.md","P/Prison.md"],"steps":[{"from":"A/Alan Turing.md","to":"P/Prison.md","direction":"outgoing","edge_weight":1}]}]}</tool_result>"#,
+        &mut path_evidence,
+        &mut path_seen,
+    );
+    assert!(path_evidence.contains(&"A/Alan Turing.md".to_string()));
+    assert!(path_evidence.contains(&"P/Prison.md".to_string()));
 }

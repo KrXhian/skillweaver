@@ -27,6 +27,9 @@ use walkdir::WalkDir;
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
 const SELF_WRITE_HASH_WINDOW: Duration = Duration::from_millis(1500);
 const SELF_WRITE_STRUCTURAL_WINDOW: Duration = Duration::from_millis(900);
+const BURST_FILE_THRESHOLD: usize = 150;
+const BURST_DIR_THRESHOLD: usize = 40;
+const MAX_COALESCED_CHANGES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct VaultFsChangeItem {
@@ -38,6 +41,8 @@ pub struct VaultFsChangeItem {
 pub struct VaultFsChangedEvent {
     pub changes: Vec<VaultFsChangeItem>,
     pub tree_changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coalesced: bool,
 }
 
 /// Categorizes an internal Skillweaver write or deletion for self-write suppression.
@@ -75,12 +80,14 @@ fn norm_lower_key(rel: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Returns true for paths ignored by the vault watcher (hidden/dot entries, `node_modules`, `target`, `_assets`, `assets`).
+/// Returns true for paths ignored by the vault watcher (hidden/dot entries, temp stubs,
+/// OS metadata files, `node_modules`, `target`, `_assets`, `assets`, `.skillweaver/`).
 pub fn should_ignore_rel_path(rel: &str) -> bool {
     let trimmed = rel.trim_matches('/');
     if trimmed.is_empty() {
         return true;
     }
+    let mut last_seg = "";
     for seg in trimmed.split('/') {
         if seg.is_empty()
             || seg.starts_with('.')
@@ -91,8 +98,16 @@ pub fn should_ignore_rel_path(rel: &str) -> bool {
         {
             return true;
         }
+        last_seg = seg;
     }
-    false
+    let lower_name = last_seg.to_ascii_lowercase();
+    lower_name.starts_with("~$")
+        || lower_name.ends_with(".tmp")
+        || lower_name.ends_with(".part")
+        || lower_name.ends_with(".crdownload")
+        || lower_name.contains(".swtmp-")
+        || lower_name == ".ds_store"
+        || lower_name == "thumbs.db"
 }
 
 /// Converts an OS path from `notify` into a normalized `/`-separated vault-relative path.
@@ -260,6 +275,36 @@ fn process_debounced_events(
         return None;
     }
 
+    let mut dir_candidate_count = 0usize;
+    for rel in &unique_rels {
+        let rel_lower = norm_lower_key(rel);
+        let full = canon_root.join(rel);
+        if !(rel_lower.ends_with(".md") && !full.is_dir()) {
+            let is_dir_now = full.is_dir();
+            let was_known_dir = known_dirs
+                .lock()
+                .map(|d| d.contains(&rel_lower))
+                .unwrap_or(false);
+            let dir_prefix = format!("{rel_lower}/");
+            let had_md_children = known_md_files
+                .lock()
+                .map(|m| m.keys().any(|k| k.starts_with(&dir_prefix)))
+                .unwrap_or(false);
+            if is_dir_now || was_known_dir || had_md_children {
+                dir_candidate_count += 1;
+            }
+        }
+    }
+
+    if unique_rels.len() > BURST_FILE_THRESHOLD || dir_candidate_count > BURST_DIR_THRESHOLD {
+        return Some(coalesce_burst_rescan(
+            canon_root,
+            suppressed,
+            known_md_files,
+            known_dirs,
+        ));
+    }
+
     let mut changes: Vec<VaultFsChangeItem> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     let mut tree_changed = false;
@@ -394,10 +439,65 @@ fn process_debounced_events(
         return None;
     }
 
+    let coalesced = changes.len() > BURST_FILE_THRESHOLD;
+    if coalesced {
+        changes.truncate(MAX_COALESCED_CHANGES);
+        tree_changed = true;
+    }
+
     Some(VaultFsChangedEvent {
         changes,
         tree_changed,
+        coalesced,
     })
+}
+
+fn coalesce_burst_rescan(
+    canon_root: &Path,
+    suppressed: &Arc<Mutex<HashMap<String, SuppressedWrite>>>,
+    known_md_files: &Arc<Mutex<HashMap<String, String>>>,
+    known_dirs: &Arc<Mutex<HashSet<String>>>,
+) -> VaultFsChangedEvent {
+    let fresh_pages = collect_known_pages(canon_root);
+    let fresh_dirs = collect_known_dirs(canon_root);
+    let mut changes = Vec::new();
+    let mut index_by_key = HashMap::new();
+
+    if let Ok(mut known_guard) = known_md_files.lock() {
+        let old_pages = std::mem::replace(&mut *known_guard, fresh_pages.clone());
+        for (old_key, old_rel) in &old_pages {
+            if !fresh_pages.contains_key(old_key) {
+                let suppressed_hit = suppressed
+                    .lock()
+                    .map(|mut s| is_self_write_suppressed(&mut s, old_key, None, true))
+                    .unwrap_or(false);
+                if !suppressed_hit && changes.len() < MAX_COALESCED_CHANGES {
+                    push_dedup_change(&mut changes, &mut index_by_key, old_rel.clone(), "remove");
+                }
+            }
+        }
+        for (new_key, new_rel) in &fresh_pages {
+            if !old_pages.contains_key(new_key) {
+                let suppressed_hit = suppressed
+                    .lock()
+                    .map(|mut s| is_self_write_suppressed(&mut s, new_key, None, false))
+                    .unwrap_or(false);
+                if !suppressed_hit && changes.len() < MAX_COALESCED_CHANGES {
+                    push_dedup_change(&mut changes, &mut index_by_key, new_rel.clone(), "create");
+                }
+            }
+        }
+    }
+
+    if let Ok(mut dirs_guard) = known_dirs.lock() {
+        *dirs_guard = fresh_dirs;
+    }
+
+    VaultFsChangedEvent {
+        changes,
+        tree_changed: true,
+        coalesced: true,
+    }
 }
 
 impl VaultWatcherState {
@@ -506,8 +606,11 @@ impl VaultWatcherState {
                         &known_md_cb,
                         &known_dirs_cb,
                     ) {
-                        let changed_rels: Vec<String> =
-                            payload.changes.iter().map(|c| c.rel_path.clone()).collect();
+                        let changed_rels: Vec<String> = if payload.coalesced {
+                            Vec::new()
+                        } else {
+                            payload.changes.iter().map(|c| c.rel_path.clone()).collect()
+                        };
                         vault::notify_vault_fs_changes(
                             &root_for_cb,
                             payload.tree_changed,
@@ -627,12 +730,50 @@ mod tests {
         assert!(should_ignore_rel_path(""));
         assert!(should_ignore_rel_path(".git/HEAD"));
         assert!(should_ignore_rel_path("sub/.obsidian/workspace.json"));
+        assert!(should_ignore_rel_path(".skillweaver/blocks/abc.json"));
         assert!(should_ignore_rel_path("node_modules/pkg/readme.md"));
         assert!(should_ignore_rel_path("core-engine/target/debug/out.md"));
         assert!(should_ignore_rel_path("_assets/images/pasted-1.png"));
         assert!(should_ignore_rel_path("assets/pasted-1.png"));
+        assert!(should_ignore_rel_path("~$doc.md"));
+        assert!(should_ignore_rel_path("notes/note.tmp"));
+        assert!(should_ignore_rel_path("notes/.hero.md.swtmp-123-0"));
+        assert!(should_ignore_rel_path("notes/download.crdownload"));
+        assert!(should_ignore_rel_path("notes/sync.part"));
+        assert!(should_ignore_rel_path("notes/Thumbs.db"));
+        assert!(should_ignore_rel_path("notes/.DS_Store"));
         assert!(!should_ignore_rel_path("notes/architecture.md"));
         assert!(!should_ignore_rel_path("hero.md"));
+    }
+
+    #[test]
+    fn process_debounced_events_coalesces_high_volume_bursts() {
+        use notify_debouncer_mini::DebouncedEventKind;
+
+        let root = temp_vault("burst_coalesce");
+        let suppressed = Arc::new(Mutex::new(HashMap::new()));
+        let known_md = Arc::new(Mutex::new(HashMap::new()));
+        let known_dirs = Arc::new(Mutex::new(HashSet::new()));
+
+        let mut events = Vec::new();
+        for i in 0..180 {
+            let rel = format!("note-{i:03}.md");
+            let path = root.join(&rel);
+            fs::write(&path, format!("# Note {i}\n")).unwrap();
+            events.push(DebouncedEvent {
+                path,
+                kind: DebouncedEventKind::Any,
+            });
+        }
+
+        let payload =
+            process_debounced_events(&root, events, &suppressed, &known_md, &known_dirs).unwrap();
+        assert!(payload.tree_changed);
+        assert!(payload.coalesced);
+        assert!(payload.changes.len() <= MAX_COALESCED_CHANGES);
+        assert_eq!(known_md.lock().unwrap().len(), 180);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

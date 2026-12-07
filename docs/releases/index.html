@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.5.1 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.5.2 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.5.1: parallel Rust graph layout, SWG1 binary IPC, WebGL2 RG32F crisp rendering, CSR-only index, lazy tree, and grounded AI Vault Tools."
+    content="Every shipped Skillweaver capability through v1.5.2: .swftx v2 incremental BM25 search, crash-safe fsync writes, lossless Markdown, durable block sidecars, parallel Rust graph layout, WebGL2 RG32F rendering, and token-lean AI Vault Tools."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.1.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.2.
       </p>
-      <div class="hero-meta">Latest: v1.5.1 (2026-12-06) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.1">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.5.2 (2026-12-07) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.2">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -125,14 +125,14 @@
           <div class="bench-sub">315.89 ms bidirectional BFS path walk on 20k SimpleWiki</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">250.46 ms</div>
-          <div class="bench-lbl">Authority Search</div>
-          <div class="bench-sub">273.70 ms warm BM25 search on 20k articles</div>
+          <div class="bench-val">32.09 ms</div>
+          <div class="bench-lbl">20k .swftx v2 Warm Load</div>
+          <div class="bench-sub">22.86 ms 1-edit delta / 5.19 ms watcher-active BM25 search (148.0 MB total RAM)</div>
         </div>
         <div class="bench-cell">
           <div class="bench-val">240.04 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">284.88 ms .swidx restart / 307.37 ms 1-edit rebuild</div>
+          <div class="bench-sub">259.96 ms .swidx restart / 265.39 ms 1-edit rebuild</div>
         </div>
         <div class="bench-cell">
           <div class="bench-val">59.88 ms</div>
@@ -236,6 +236,25 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-5-2">
+          <div class="release-meta">
+            <span class="release-ver">v1.5.2</span>
+            <span class="release-date">2026-12-07</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.2">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Instant .swftx v2 incremental search, crash-safe fsync writes, lossless Markdown, durable block sidecars, and leaner AI context</h3>
+            <ul>
+              <li><strong>.swftx v2 Flat-Arena Search &amp; Delta Updates:</strong> Replaced fragmented posting vectors with flat <code>term_data</code> + CSR postings, added hard decode allocation bounds and 4-lane payload checksums, and patched 1-note edits incrementally in <code>22.86 ms</code> (<code>32.09 ms</code> warm <code>.swftx</code> v2 load vs <code>2,418.44 ms</code> cold first-search in v1.5.1, keeping 7-process RAM at <code>148.0 MB</code> on 20,001 SimpleWiki articles).</li>
+              <li><strong>Durable <code>fsync</code> Writes &amp; Burst-Coalesced Watcher:</strong> Added <code>write_atomic_durable</code> (<code>flush</code> + <code>sync_all</code> before rename), filtered temporary sync/editor stubs (<code>~$*</code>, <code>*.tmp</code>, <code>*.part</code>, <code>*.crdownload</code>, <code>*.swtmp-*</code>, <code>.skillweaver/</code>), and coalesced <code>&gt;150</code>-file / <code>&gt;40</code>-dir watcher bursts into clean structural rescans.</li>
+              <li><strong>Lossless Markdown &amp; Numbered-List Fix:</strong> Preserved YAML frontmatter verbatim, added <code>Block::RawMarkdown</code> passthrough (<code>&lt;details&gt;</code>, HTML, <code>$$</code> math, footnotes, reference links), and fixed numbered-list resets around indented sub-bullets with per-indent counter stacks across Rust and <code>ui/editor.js</code>.</li>
+              <li><strong>Durable Block IDs (<code>.skillweaver/blocks/</code>):</strong> Synced content-hashed block anchor sidecars across note/folder lifecycle events with 3-tier fallback resolution (inline <code>^id</code> -&gt; sidecar -&gt; heading slug).</li>
+              <li><strong>AI Token Economy &amp; Grounded Path Snippets:</strong> Compressed <code>STATIC_SYSTEM_PROMPT</code>, skipped eager <code>searchFolder</code> and unselected open-note body injection in Vault Tools mode, switched tool JSON to compact format with deduplicated <code>node_meta</code>, and upgraded <code>one_anchor</code> to extract <code>#Heading: snippet</code> context.</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.2/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.2">v1.5.2 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-5-1">
           <div class="release-meta">
             <span class="release-ver">v1.5.1</span>

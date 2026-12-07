@@ -536,11 +536,12 @@ fn bm25_rank_notes(
         if term.len() >= 5 {
             let (start, end) = index.prefix_range(term);
             for idx in start..end {
-                if index.terms[idx] == *term {
+                if index.term_at(idx) == *term {
                     continue;
                 }
-                let df = index.postings[idx].len() as f32;
-                for posting in &index.postings[idx] {
+                let postings = index.postings_at(idx);
+                let df = postings.len() as f32;
+                for posting in postings {
                     if has_scope
                         && !note_matches_scope(
                             pages,
@@ -691,7 +692,9 @@ pub fn search_vault(
 
 fn block_ref_id(block: &Block) -> Option<&str> {
     match block {
-        Block::Heading { block_id, .. }
+        Block::Frontmatter { .. } => None,
+        Block::RawMarkdown { block_id, .. }
+        | Block::Heading { block_id, .. }
         | Block::Paragraph { block_id, .. }
         | Block::BulletList { block_id, .. }
         | Block::NumberedList { block_id, .. }
@@ -702,6 +705,21 @@ fn block_ref_id(block: &Block) -> Option<&str> {
         | Block::Image { block_id, .. }
         | Block::Table { block_id, .. } => block_id.as_deref(),
     }
+}
+
+fn slugify_heading_anchor(heading: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in heading.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
 }
 
 /// Resolves a page, heading section, or `^block-id` reference for AI context or previews.
@@ -746,22 +764,41 @@ pub fn resolve_block_reference(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| target_rel.clone());
 
+    let mut resolved_block_index: Option<usize> = None;
     let content = if let Some(ref anchor) = anchor_opt {
         let blocks = markdown::parse_markdown(&raw_md);
         if let Some(bid) = anchor.strip_prefix('^') {
-            if let Some(found) = blocks.into_iter().find(|b| {
+            if let Some((idx, found)) = blocks.iter().enumerate().find(|(_, b)| {
                 block_ref_id(b)
                     .map(|x| x.eq_ignore_ascii_case(bid))
                     .unwrap_or(false)
             }) {
-                markdown::serialize_markdown(&[found]).trim().to_string()
+                resolved_block_index = Some(idx);
+                markdown::serialize_markdown(std::slice::from_ref(found))
+                    .trim()
+                    .to_string()
+            } else if let Some((idx, found)) =
+                super::blocks::resolve_sidecar_block(root, &target_rel, &blocks, bid)
+            {
+                resolved_block_index = Some(idx);
+                markdown::serialize_markdown(std::slice::from_ref(found))
+                    .trim()
+                    .to_string()
+            } else if let Some((idx, found)) = blocks.iter().enumerate().find(|(_, b)| {
+                matches!(b, Block::Heading { content, .. } if slugify_heading_anchor(content).eq_ignore_ascii_case(bid))
+            }) {
+                resolved_block_index = Some(idx);
+                markdown::serialize_markdown(std::slice::from_ref(found))
+                    .trim()
+                    .to_string()
             } else {
                 return Ok(None);
             }
         } else {
+            let anchor_slug = slugify_heading_anchor(anchor);
             let mut section_blocks = Vec::new();
             let mut active_level: Option<u8> = None;
-            for b in blocks {
+            for (idx, b) in blocks.into_iter().enumerate() {
                 if let Some(lvl) = active_level {
                     if let Block::Heading { level, .. } = &b {
                         if *level <= lvl {
@@ -770,7 +807,11 @@ pub fn resolve_block_reference(
                     }
                     section_blocks.push(b);
                 } else if let Block::Heading { level, content, .. } = &b {
-                    if content.trim().eq_ignore_ascii_case(anchor) {
+                    if content.trim().eq_ignore_ascii_case(anchor)
+                        || (!anchor_slug.is_empty()
+                            && slugify_heading_anchor(content) == anchor_slug)
+                    {
+                        resolved_block_index = Some(idx);
                         active_level = Some(*level);
                         section_blocks.push(b);
                     }
@@ -790,6 +831,7 @@ pub fn resolve_block_reference(
         title,
         anchor: anchor_opt,
         content,
+        block_index: resolved_block_index,
     }))
 }
 
@@ -883,6 +925,9 @@ pub(super) fn detect_vault_skill_slug(rel_path: &str, raw_md: &str) -> Option<St
 
 fn block_est_tokens(block: &Block) -> usize {
     match block {
+        Block::Frontmatter { raw, .. } | Block::RawMarkdown { raw, .. } => {
+            estimate_tokens_fast(raw)
+        }
         Block::Heading { content, .. }
         | Block::Paragraph { content, .. }
         | Block::BulletList { content, .. }
@@ -902,6 +947,8 @@ fn block_est_tokens(block: &Block) -> usize {
 
 fn block_type_and_preview(block: &Block) -> (&'static str, String) {
     let (kind, raw) = match block {
+        Block::Frontmatter { raw, .. } => ("frontmatter", raw.as_str()),
+        Block::RawMarkdown { raw, .. } => ("raw_markdown", raw.as_str()),
         Block::Heading { content, .. } => ("heading", content.as_str()),
         Block::Paragraph { content, .. } => ("paragraph", content.as_str()),
         Block::BulletList { content, .. } => ("bullet_list", content.as_str()),
@@ -1010,6 +1057,31 @@ pub fn get_note_outline(root: &Path, raw_ref: &str) -> Result<Option<NoteOutline
                 preview,
                 target_ref: format!("{link_target}#^{bid}"),
             });
+        }
+    }
+
+    if let Some(sidecar) = super::blocks::load_note_block_sidecar(&canon_root, &rel_path) {
+        for anchor in sidecar.anchors {
+            if anchored_blocks
+                .iter()
+                .any(|a| a.block_id.eq_ignore_ascii_case(&anchor.block_id))
+            {
+                continue;
+            }
+            if let Some((_idx, resolved_block)) = super::blocks::resolve_sidecar_block(
+                &canon_root,
+                &rel_path,
+                &blocks,
+                &anchor.block_id,
+            ) {
+                let (block_type, preview) = block_type_and_preview(resolved_block);
+                anchored_blocks.push(OutlineAnchor {
+                    block_id: anchor.block_id.clone(),
+                    block_type: block_type.to_string(),
+                    preview,
+                    target_ref: format!("{link_target}#^{}", anchor.block_id),
+                });
+            }
         }
     }
 

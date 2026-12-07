@@ -302,6 +302,8 @@ export function parseSkillProposal(rawJson) {
 
 export function summarizeBlockPayload(block) {
   if (!block) return "";
+  if (block.type === "frontmatter") return "--- (YAML Frontmatter)";
+  if (block.type === "raw_markdown") return block.raw || "";
   if (block.type === "heading") return `${"#".repeat(block.level || 1)} ${block.content || ""}`;
   if (block.type === "bullet_list") return `• ${block.content || ""}`;
   if (block.type === "numbered_list") return `1. ${block.content || ""}`;

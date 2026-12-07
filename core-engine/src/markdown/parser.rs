@@ -15,7 +15,10 @@
 use super::table::{parse_table_delimiter_row, split_table_row};
 use super::types::Block;
 
+const MAX_BLOCK_INDENT: u8 = 24;
+
 pub(super) struct FenceStart {
+    pub indent: u8,
     pub ch: char,
     pub len: usize,
     pub language: String,
@@ -26,12 +29,57 @@ fn next_id(counter: &mut usize) -> String {
     format!("b-{}", *counter)
 }
 
+fn leading_indent(line: &str) -> (u8, usize) {
+    let mut spaces = 0usize;
+    let mut byte_idx = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => {
+                spaces += 1;
+                byte_idx += 1;
+            }
+            '\t' => {
+                spaces += 2;
+                byte_idx += 1;
+            }
+            _ => break,
+        }
+    }
+    (spaces.min(MAX_BLOCK_INDENT as usize) as u8, byte_idx)
+}
+
+fn strip_leading_spaces(line: &str, max_spaces: u8) -> &str {
+    let mut removed = 0u8;
+    let mut byte_idx = 0usize;
+    for ch in line.chars() {
+        if removed >= max_spaces {
+            break;
+        }
+        match ch {
+            ' ' => {
+                removed += 1;
+                byte_idx += 1;
+            }
+            '\t' => {
+                removed = removed.saturating_add(2);
+                byte_idx += 1;
+            }
+            _ => break,
+        }
+    }
+    &line[byte_idx..]
+}
+
 pub(super) fn parse_fence_open(line: &str) -> Option<FenceStart> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
+    parse_fence_open_with_max_indent(line, 3)
+}
+
+fn parse_fence_open_with_max_indent(line: &str, max_indent: u8) -> Option<FenceStart> {
+    let (indent, byte_idx) = leading_indent(line);
+    if indent > max_indent {
         return None;
     }
-    let rest = &line[leading_spaces..];
+    let rest = &line[byte_idx..];
     let first = rest.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -47,6 +95,7 @@ pub(super) fn parse_fence_open(line: &str) -> Option<FenceStart> {
     }
     let language = info.split_whitespace().next().unwrap_or("").to_string();
     Some(FenceStart {
+        indent,
         ch: first,
         len,
         language,
@@ -54,11 +103,20 @@ pub(super) fn parse_fence_open(line: &str) -> Option<FenceStart> {
 }
 
 pub(super) fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
+    is_fence_close_with_max_indent(line, fence_char, min_len, 3)
+}
+
+fn is_fence_close_with_max_indent(
+    line: &str,
+    fence_char: char,
+    min_len: usize,
+    max_indent: u8,
+) -> bool {
+    let (indent, byte_idx) = leading_indent(line);
+    if indent > max_indent {
         return false;
     }
-    let rest = &line[leading_spaces..];
+    let rest = &line[byte_idx..];
     let len = rest.chars().take_while(|&c| c == fence_char).count();
     if len < min_len {
         return false;
@@ -90,20 +148,6 @@ fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
         text = trimmed_end.trim_end();
     }
     Some((level as u8, text.to_string()))
-}
-
-fn parse_legacy_summary(trimmed: &str) -> Option<String> {
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("<summary") {
-        return None;
-    }
-    let open_end = trimmed.find('>')?;
-    let close_start = lower.rfind("</summary>")?;
-    if close_start <= open_end {
-        return None;
-    }
-    let inner = trimmed[open_end + 1..close_start].trim();
-    Some(inner.to_string())
 }
 
 pub(super) fn has_image_extension(path: &str) -> bool {
@@ -219,12 +263,9 @@ fn parse_divider_line(trimmed: &str) -> bool {
     (marker == '-' || marker == '*' || marker == '_') && chars.iter().all(|&c| c == marker)
 }
 
-fn parse_todo_line(line: &str) -> Option<(bool, String)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
+fn parse_todo_line(line: &str) -> Option<(u8, bool, String)> {
+    let (indent, byte_idx) = leading_indent(line);
+    let rest = &line[byte_idx..];
     let first = rest.as_bytes().first().copied()?;
     if first != b'-' && first != b'*' && first != b'+' {
         return None;
@@ -245,23 +286,20 @@ fn parse_todo_line(line: &str) -> Option<(bool, String)> {
     };
     let tail = &after_ws[3..];
     if tail.is_empty() {
-        return Some((checked, String::new()));
+        return Some((indent, checked, String::new()));
     }
     if tail.starts_with(' ') || tail.starts_with('\t') {
-        return Some((checked, tail[1..].to_string()));
+        return Some((indent, checked, tail[1..].to_string()));
     }
     None
 }
 
-fn parse_bullet_line(line: &str) -> Option<String> {
+fn parse_bullet_line(line: &str) -> Option<(u8, String)> {
     if parse_divider_line(line.trim()) || parse_todo_line(line).is_some() {
         return None;
     }
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
+    let (indent, byte_idx) = leading_indent(line);
+    let rest = &line[byte_idx..];
     let first = rest.as_bytes().first().copied()?;
     if first != b'-' && first != b'*' && first != b'+' {
         return None;
@@ -270,35 +308,37 @@ fn parse_bullet_line(line: &str) -> Option<String> {
     if !after.starts_with(' ') && !after.starts_with('\t') {
         return None;
     }
-    Some(after[1..].to_string())
+    Some((indent, after[1..].to_string()))
 }
 
-fn parse_numbered_line(line: &str) -> Option<String> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
+fn parse_numbered_line(line: &str) -> Option<(u8, u32, String)> {
+    let (indent, byte_idx) = leading_indent(line);
+    let rest = &line[byte_idx..];
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 || digits > 9 {
         return None;
     }
+    let ordinal = rest[..digits].parse::<u32>().ok()?;
     let after_digits = &rest[digits..];
     let after_dot = after_digits.strip_prefix('.')?;
     if !after_dot.starts_with(' ') && !after_dot.starts_with('\t') {
         return None;
     }
-    Some(after_dot[1..].to_string())
+    Some((indent, ordinal, after_dot[1..].to_string()))
+}
+
+fn parse_quote_line_with_max_indent(line: &str, max_indent: u8) -> Option<(u8, String)> {
+    let (indent, byte_idx) = leading_indent(line);
+    if indent > max_indent {
+        return None;
+    }
+    let rest = line[byte_idx..].strip_prefix('>')?;
+    let content = rest.strip_prefix(' ').unwrap_or(rest);
+    Some((indent, content.to_string()))
 }
 
 fn parse_quote_line(line: &str) -> Option<String> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = line[leading_spaces..].strip_prefix('>')?;
-    let content = rest.strip_prefix(' ').unwrap_or(rest);
-    Some(content.to_string())
+    parse_quote_line_with_max_indent(line, 3).map(|(_, content)| content)
 }
 
 fn parse_outdent_comment(trimmed: &str) -> Option<u8> {
@@ -378,15 +418,155 @@ fn parse_style_comment(trimmed: &str) -> Option<BlockStyle> {
     }
 }
 
+const RAW_HTML_TAGS: &[&str] = &[
+    "details",
+    "div",
+    "style",
+    "table",
+    "section",
+    "article",
+    "aside",
+    "figure",
+    "iframe",
+    "script",
+    "svg",
+    "blockquote",
+    "pre",
+];
+
+fn parse_html_block_tag(line: &str) -> Option<&'static str> {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let trimmed = &line[leading..];
+    if !trimmed.starts_with('<') || trimmed.starts_with("</") || trimmed.starts_with("<!") {
+        return None;
+    }
+    let after_lt = &trimmed[1..];
+    let tag_len = after_lt
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if tag_len == 0 {
+        return None;
+    }
+    let tag_raw = &after_lt[..tag_len];
+    let next = after_lt.as_bytes().get(tag_len).copied();
+    if !matches!(
+        next,
+        Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'/') | None
+    ) {
+        return None;
+    }
+    RAW_HTML_TAGS
+        .iter()
+        .copied()
+        .find(|t| tag_raw.eq_ignore_ascii_case(t))
+}
+
+fn count_tag_delta(line: &str, tag: &str) -> isize {
+    let lower = line.to_ascii_lowercase();
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut delta = 0isize;
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(&open_pat) {
+        let abs = pos + rel;
+        let after = abs + open_pat.len();
+        let next = lower.as_bytes().get(after).copied();
+        if matches!(next, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'/')) {
+            delta += 1;
+        }
+        pos = after;
+    }
+    pos = 0;
+    while let Some(rel) = lower[pos..].find(&close_pat) {
+        delta -= 1;
+        pos += rel + close_pat.len();
+    }
+    delta
+}
+
+fn is_footnote_def_start(line: &str) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &line[leading..];
+    let Some(after) = rest.strip_prefix("[^") else {
+        return false;
+    };
+    let Some(end) = after.find("]:") else {
+        return false;
+    };
+    let label = &after[..end];
+    !label.is_empty()
+        && !label
+            .chars()
+            .any(|c| c.is_whitespace() || c == '[' || c == ']')
+}
+
+fn is_ref_link_def(line: &str) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &line[leading..];
+    if !rest.starts_with('[') || rest.starts_with("[^") || rest.starts_with("[[") {
+        return false;
+    }
+    let Some(end) = rest[1..].find("]:") else {
+        return false;
+    };
+    let label = &rest[1..1 + end];
+    if label.trim().is_empty() || label.contains('[') || label.contains(']') {
+        return false;
+    }
+    let after = &rest[1 + end + 2..];
+    !after.is_empty()
+        && (after.starts_with(' ') || after.starts_with('\t'))
+        && !after.trim().is_empty()
+}
+
+fn is_indented_continuation(line: &str) -> bool {
+    line.starts_with("  ") || line.starts_with('\t')
+}
+
+fn try_parse_frontmatter(lines: &[&str]) -> Option<(usize, String)> {
+    if lines.first().map(|l| l.trim_end()) != Some("---") {
+        return None;
+    }
+    let mut j = 1usize;
+    let mut has_yaml_kv = false;
+    while j < lines.len() {
+        let trimmed_end = lines[j].trim_end();
+        if trimmed_end == "---" || trimmed_end == "..." {
+            if j > 1 && has_yaml_kv {
+                return Some((j + 1, lines[0..=j].join("\n")));
+            }
+            return None;
+        }
+        let t = lines[j].trim();
+        if !t.is_empty() && !t.starts_with('#') && t.contains(':') {
+            has_yaml_kv = true;
+        }
+        j += 1;
+    }
+    None
+}
+
 #[derive(Default)]
 struct MarkdownParser<'a> {
     blocks: Vec<Block>,
     counter: usize,
     para_lines: Vec<&'a str>,
+    para_indent: Option<u8>,
     pending_outdent: Option<u8>,
     pending_col_widths: Vec<u16>,
     pending_color: Option<String>,
     pending_bg: Option<String>,
+    numbered_stack: Vec<(u8, u32)>,
 }
 
 impl<'a> MarkdownParser<'a> {
@@ -394,18 +574,97 @@ impl<'a> MarkdownParser<'a> {
         next_id(&mut self.counter)
     }
 
+    fn in_list_context(&self) -> bool {
+        matches!(
+            self.blocks.last(),
+            Some(Block::BulletList { .. })
+                | Some(Block::NumberedList { .. })
+                | Some(Block::Todo { .. })
+        ) || matches!(
+            self.blocks.last(),
+            Some(Block::Paragraph {
+                indent: Some(_),
+                ..
+            }) | Some(Block::Quote {
+                indent: Some(_),
+                ..
+            }) | Some(Block::Code {
+                indent: Some(_),
+                ..
+            })
+        )
+    }
+
+    fn pop_numbered_for_indent(&mut self, indent: u8) {
+        if indent == 0 {
+            self.numbered_stack.clear();
+        } else {
+            while self
+                .numbered_stack
+                .last()
+                .is_some_and(|&(lvl, _)| lvl >= indent)
+            {
+                self.numbered_stack.pop();
+            }
+        }
+    }
+
+    fn record_numbered(&mut self, indent: u8, ordinal: u32) -> Option<u32> {
+        while self
+            .numbered_stack
+            .last()
+            .is_some_and(|&(lvl, _)| lvl > indent)
+        {
+            self.numbered_stack.pop();
+        }
+        let expected = if self
+            .numbered_stack
+            .last()
+            .is_some_and(|&(lvl, _)| lvl == indent)
+        {
+            self.numbered_stack
+                .last()
+                .map(|(_, prev)| prev.saturating_add(1))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let start = (ordinal != expected).then_some(ordinal);
+        if let Some(top) = self
+            .numbered_stack
+            .last_mut()
+            .filter(|(lvl, _)| *lvl == indent)
+        {
+            top.1 = ordinal;
+        } else {
+            self.numbered_stack.push((indent, ordinal));
+        }
+        start
+    }
+
     fn flush_paragraph(&mut self) {
         if self.para_lines.is_empty() {
             return;
         }
-        let joined = self.para_lines.join("\n");
+        let indent = self.para_indent.take();
+        let joined = if let Some(sp) = indent {
+            self.para_lines
+                .iter()
+                .map(|l| strip_leading_spaces(l, sp))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.para_lines.join("\n")
+        };
         self.para_lines.clear();
         self.pending_col_widths.clear();
+        self.pop_numbered_for_indent(indent.unwrap_or(0));
         let (clean, block_id) = strip_trailing_block_id(&joined);
         let id = self.next_block_id();
         self.blocks.push(Block::Paragraph {
             id,
             block_id,
+            indent,
             outdent: self.pending_outdent.take(),
             color: self.pending_color.take(),
             bg: self.pending_bg.take(),
@@ -419,6 +678,7 @@ impl<'a> MarkdownParser<'a> {
             | Some(Block::Image { block_id, .. })
             | Some(Block::Table { block_id, .. })
             | Some(Block::Divider { block_id, .. })
+            | Some(Block::RawMarkdown { block_id, .. })
                 if block_id.is_none() =>
             {
                 *block_id = Some(bid);
@@ -439,6 +699,7 @@ impl<'a> MarkdownParser<'a> {
         }
 
         self.flush_paragraph();
+        self.numbered_stack.clear();
         let col_count = header_cells.len();
         let mut col_widths = std::mem::take(&mut self.pending_col_widths);
         if !col_widths.is_empty() {
@@ -486,28 +747,180 @@ impl<'a> MarkdownParser<'a> {
         Some(i)
     }
 
+    fn parse_raw_markdown_at(&mut self, lines: &[&'a str], start: usize) -> Option<usize> {
+        let line = lines[start];
+        let trimmed = line.trim();
+
+        // 1. Non-Skillweaver HTML comments
+        if trimmed.starts_with("<!--")
+            && parse_outdent_comment(trimmed).is_none()
+            && parse_style_comment(trimmed).is_none()
+            && parse_col_widths_comment(trimmed).is_none()
+        {
+            self.flush_paragraph();
+            self.numbered_stack.clear();
+            let mut end = start + 1;
+            if !trimmed.contains("-->") {
+                while end < lines.len() {
+                    let has_close = lines[end].contains("-->");
+                    end += 1;
+                    if has_close {
+                        break;
+                    }
+                }
+            }
+            let id = self.next_block_id();
+            self.blocks.push(Block::RawMarkdown {
+                id,
+                block_id: None,
+                raw: lines[start..end].join("\n"),
+            });
+            return Some(end);
+        }
+
+        // 2. Raw HTML container blocks (<details>, <div>, <style>, etc.)
+        if let Some(tag) = parse_html_block_tag(line) {
+            self.flush_paragraph();
+            self.numbered_stack.clear();
+            let mut depth = count_tag_delta(line, tag);
+            let mut end = start + 1;
+            while depth > 0 && end < lines.len() {
+                depth += count_tag_delta(lines[end], tag);
+                end += 1;
+            }
+            let id = self.next_block_id();
+            self.blocks.push(Block::RawMarkdown {
+                id,
+                block_id: None,
+                raw: lines[start..end].join("\n"),
+            });
+            return Some(end);
+        }
+
+        // 3. Display math blocks ($$ ... $$)
+        if trimmed.starts_with("$$") {
+            self.flush_paragraph();
+            self.numbered_stack.clear();
+            let mut end = start + 1;
+            let closed_on_first = trimmed.len() >= 4 && trimmed.ends_with("$$");
+            if !closed_on_first {
+                while end < lines.len() {
+                    let is_close = lines[end].trim_end().ends_with("$$");
+                    end += 1;
+                    if is_close {
+                        break;
+                    }
+                }
+            }
+            let id = self.next_block_id();
+            self.blocks.push(Block::RawMarkdown {
+                id,
+                block_id: None,
+                raw: lines[start..end].join("\n"),
+            });
+            return Some(end);
+        }
+
+        // 4. Footnote definitions ([^label]: ...)
+        if is_footnote_def_start(line) {
+            self.flush_paragraph();
+            self.numbered_stack.clear();
+            let mut end = start + 1;
+            while end < lines.len() {
+                let next = lines[end];
+                if is_indented_continuation(next) {
+                    end += 1;
+                    continue;
+                }
+                if next.trim().is_empty()
+                    && end + 1 < lines.len()
+                    && is_indented_continuation(lines[end + 1])
+                {
+                    end += 1;
+                    continue;
+                }
+                break;
+            }
+            let id = self.next_block_id();
+            self.blocks.push(Block::RawMarkdown {
+                id,
+                block_id: None,
+                raw: lines[start..end].join("\n"),
+            });
+            return Some(end);
+        }
+
+        // 5. Reference link definitions ([label]: url "title")
+        if is_ref_link_def(line) {
+            self.flush_paragraph();
+            self.numbered_stack.clear();
+            let mut end = start + 1;
+            while end < lines.len() {
+                let next = lines[end];
+                if is_ref_link_def(next) || is_indented_continuation(next) {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let id = self.next_block_id();
+            self.blocks.push(Block::RawMarkdown {
+                id,
+                block_id: None,
+                raw: lines[start..end].join("\n"),
+            });
+            return Some(end);
+        }
+
+        None
+    }
+
     fn parse_lines(&mut self, lines: &[&'a str]) {
         let mut i = 0usize;
+
+        if let Some((next_i, raw_fm)) = try_parse_frontmatter(lines) {
+            let id = self.next_block_id();
+            self.blocks.push(Block::Frontmatter { id, raw: raw_fm });
+            i = next_i;
+        }
+
         while i < lines.len() {
             let line = lines[i];
+            let max_nested_indent = if self.in_list_context() {
+                MAX_BLOCK_INDENT
+            } else {
+                3
+            };
 
-            if let Some(fence) = parse_fence_open(line) {
+            if let Some(fence) = parse_fence_open_with_max_indent(line, max_nested_indent) {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
+                self.pop_numbered_for_indent(fence.indent);
                 let mut code_lines = Vec::new();
                 i += 1;
                 while i < lines.len() {
-                    if is_fence_close(lines[i], fence.ch, fence.len) {
+                    if is_fence_close_with_max_indent(
+                        lines[i],
+                        fence.ch,
+                        fence.len,
+                        max_nested_indent,
+                    ) {
                         i += 1;
                         break;
                     }
-                    code_lines.push(lines[i]);
+                    let code_line = if fence.indent > 0 {
+                        strip_leading_spaces(lines[i], fence.indent)
+                    } else {
+                        lines[i]
+                    };
+                    code_lines.push(code_line);
                     i += 1;
                 }
                 let id = self.next_block_id();
                 self.blocks.push(Block::Code {
                     id,
                     block_id: None,
+                    indent: (fence.indent > 0).then_some(fence.indent),
                     outdent: self.pending_outdent.take(),
                     color: self.pending_color.take(),
                     bg: self.pending_bg.take(),
@@ -518,13 +931,6 @@ impl<'a> MarkdownParser<'a> {
             }
 
             let trimmed = line.trim();
-            let lower_trimmed = trimmed.to_ascii_lowercase();
-
-            if lower_trimmed.starts_with("<details") || lower_trimmed == "</details>" {
-                self.flush_paragraph();
-                i += 1;
-                continue;
-            }
 
             if let Some(outdent_val) = parse_outdent_comment(trimmed) {
                 self.flush_paragraph();
@@ -548,21 +954,8 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
-            if let Some(summary) = parse_legacy_summary(trimmed) {
-                self.flush_paragraph();
-                self.pending_outdent = None;
-                self.pending_col_widths.clear();
-                let (clean, block_id) = strip_trailing_block_id(&summary);
-                let id = self.next_block_id();
-                self.blocks.push(Block::Heading {
-                    id,
-                    block_id,
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    level: 2,
-                    content: clean.to_string(),
-                });
-                i += 1;
+            if let Some(next_i) = self.parse_raw_markdown_at(lines, i) {
+                i = next_i;
                 continue;
             }
 
@@ -570,6 +963,7 @@ impl<'a> MarkdownParser<'a> {
                 self.flush_paragraph();
                 self.pending_outdent = None;
                 self.pending_col_widths.clear();
+                self.numbered_stack.clear();
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
                 self.blocks.push(Block::Heading {
@@ -587,6 +981,7 @@ impl<'a> MarkdownParser<'a> {
             if let Some((src, alt)) = parse_image_line(trimmed) {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
+                self.numbered_stack.clear();
                 let id = self.next_block_id();
                 self.blocks.push(Block::Image {
                     id,
@@ -617,6 +1012,7 @@ impl<'a> MarkdownParser<'a> {
 
             if self.para_lines.is_empty() && parse_divider_line(trimmed) {
                 self.pending_col_widths.clear();
+                self.numbered_stack.clear();
                 let id = self.next_block_id();
                 self.blocks.push(Block::Divider {
                     id,
@@ -629,15 +1025,18 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
-            if let Some(first_quote) = parse_quote_line(line) {
+            if let Some((q_indent, first_quote)) =
+                parse_quote_line_with_max_indent(line, max_nested_indent)
+            {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
+                self.pop_numbered_for_indent(q_indent);
                 let mut quote_lines = vec![first_quote];
                 i += 1;
                 while i < lines.len() {
                     let next_trimmed = lines[i].trim();
                     if next_trimmed.is_empty()
-                        || parse_fence_open(lines[i]).is_some()
+                        || parse_fence_open_with_max_indent(lines[i], max_nested_indent).is_some()
                         || parse_atx_heading(lines[i]).is_some()
                         || parse_outdent_comment(next_trimmed).is_some()
                         || parse_style_comment(next_trimmed).is_some()
@@ -645,7 +1044,12 @@ impl<'a> MarkdownParser<'a> {
                     {
                         break;
                     }
-                    if let Some(q_line) = parse_quote_line(lines[i]) {
+                    if let Some((next_indent, q_line)) =
+                        parse_quote_line_with_max_indent(lines[i], max_nested_indent)
+                    {
+                        if next_indent != q_indent {
+                            break;
+                        }
                         quote_lines.push(q_line);
                         i += 1;
                     } else {
@@ -658,6 +1062,7 @@ impl<'a> MarkdownParser<'a> {
                 self.blocks.push(Block::Quote {
                     id,
                     block_id,
+                    indent: (q_indent > 0).then_some(q_indent),
                     outdent: self.pending_outdent.take(),
                     color: self.pending_color.take(),
                     bg: self.pending_bg.take(),
@@ -666,14 +1071,16 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
-            if let Some((checked, content)) = parse_todo_line(line) {
+            if let Some((indent, checked, content)) = parse_todo_line(line) {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
+                self.pop_numbered_for_indent(indent);
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
                 self.blocks.push(Block::Todo {
                     id,
                     block_id,
+                    indent: (indent > 0).then_some(indent),
                     outdent: self.pending_outdent.take(),
                     color: self.pending_color.take(),
                     bg: self.pending_bg.take(),
@@ -684,14 +1091,16 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
-            if let Some(content) = parse_bullet_line(line) {
+            if let Some((indent, content)) = parse_bullet_line(line) {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
+                self.pop_numbered_for_indent(indent);
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
                 self.blocks.push(Block::BulletList {
                     id,
                     block_id,
+                    indent: (indent > 0).then_some(indent),
                     outdent: self.pending_outdent.take(),
                     color: self.pending_color.take(),
                     bg: self.pending_bg.take(),
@@ -701,14 +1110,17 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
-            if let Some(content) = parse_numbered_line(line) {
+            if let Some((indent, ordinal, content)) = parse_numbered_line(line) {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
+                let start = self.record_numbered(indent, ordinal);
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
                 self.blocks.push(Block::NumberedList {
                     id,
                     block_id,
+                    indent: (indent > 0).then_some(indent),
+                    start,
                     outdent: self.pending_outdent.take(),
                     color: self.pending_color.take(),
                     bg: self.pending_bg.take(),
@@ -724,6 +1136,12 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
+            if self.para_lines.is_empty() && self.in_list_context() {
+                let (p_indent, _) = leading_indent(line);
+                if p_indent >= 2 {
+                    self.para_indent = Some(p_indent);
+                }
+            }
             self.para_lines.push(line);
             i += 1;
         }
@@ -735,6 +1153,7 @@ impl<'a> MarkdownParser<'a> {
             self.blocks.push(Block::Paragraph {
                 id,
                 block_id: None,
+                indent: None,
                 outdent: None,
                 color: None,
                 bg: None,

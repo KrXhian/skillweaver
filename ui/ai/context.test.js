@@ -1,0 +1,131 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { STATIC_SYSTEM_PROMPT, buildContextPayload } from "./context.js";
+
+test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em-dashes", () => {
+  assert.ok(
+    STATIC_SYSTEM_PROMPT.length <= 3200,
+    `expected prompt <= 3200 chars, got ${STATIC_SYSTEM_PROMPT.length}`
+  );
+  assert.ok(STATIC_SYSTEM_PROMPT.includes("[[relative/path|Title]]"));
+  assert.ok(STATIC_SYSTEM_PROMPT.includes("without wrapping them in inline code backticks"));
+  assert.ok(!STATIC_SYSTEM_PROMPT.includes(String.fromCharCode(0x2014)));
+});
+
+test("useVaultTools skips eager searchFolder and full active-note body when unselected", async () => {
+  const invokeCalls = [];
+  const invoke = async (cmd, args) => {
+    invokeCalls.push({ cmd, args });
+    if (cmd === "search_vault") {
+      return [{ rel_path: "other.md", excerpt: "Unrelated excerpt" }];
+    }
+    return null;
+  };
+
+  const ctx = {
+    vaultName: "simplewiki",
+    currentFile: "H/Hero.md",
+    pages: [{ rel_path: "H/Hero.md" }, { rel_path: "S/Science.md" }],
+    blocks: [{ id: "b-1", type: "paragraph", content: "Large body content that should be omitted." }],
+  };
+
+  const res = await buildContextPayload({
+    ctx,
+    userPrompt: "Find paths between Science and Water",
+    provider: "openai",
+    includeCurrentPage: true,
+    searchFolder: true,
+    useVaultTools: true,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+
+  assert.equal(invokeCalls.filter((c) => c.cmd === "search_vault").length, 0);
+  assert.ok(res.stableContext.includes("Active open note: H/Hero.md"));
+  assert.ok(!res.stableContext.includes("Large body content that should be omitted."));
+  assert.deepEqual(res.contextPaths, []);
+});
+
+test("useVaultTools still injects active note when explicitly mentioned or blocks highlighted", async () => {
+  const invoke = async () => null;
+  const ctx = {
+    vaultName: "simplewiki",
+    currentFile: "H/Hero.md",
+    pages: [{ rel_path: "H/Hero.md" }],
+    blocks: [{ id: "b-1", type: "paragraph", content: "Important open note paragraph." }],
+  };
+
+  const mentioned = await buildContextPayload({
+    ctx,
+    userPrompt: "Summarize @@Current page",
+    provider: "openai",
+    includeCurrentPage: true,
+    searchFolder: true,
+    useVaultTools: true,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+  assert.ok(mentioned.stableContext.includes("Important open note paragraph."));
+  assert.deepEqual(mentioned.contextPaths, ["H/Hero.md"]);
+
+  const highlighted = await buildContextPayload({
+    ctx,
+    userPrompt: "Explain this",
+    provider: "openai",
+    includeCurrentPage: true,
+    searchFolder: true,
+    useVaultTools: true,
+    liveSelectedBlocks: [{ id: "b-1", type: "paragraph", content: "Highlighted snippet." }],
+    pinnedAttachments: [],
+    invoke,
+  });
+  assert.ok(highlighted.stableContext.includes("Important open note paragraph."));
+  assert.ok(highlighted.dynamicContext.includes("PRIMARY FOCUS"));
+});
+
+test("useVaultTools false preserves eager searchFolder and full current-page body", async () => {
+  const invokeCalls = [];
+  const invoke = async (cmd, args) => {
+    invokeCalls.push({ cmd, args });
+    if (cmd === "search_vault") {
+      return [{ rel_path: "other.md", excerpt: "Matched excerpt" }];
+    }
+    return null;
+  };
+  const ctx = {
+    vaultName: "notes",
+    currentFile: "hero.md",
+    pages: [{ rel_path: "hero.md" }, { rel_path: "other.md" }],
+    blocks: [{ id: "b-1", type: "paragraph", content: "Full hero body." }],
+  };
+  const res = await buildContextPayload({
+    ctx,
+    userPrompt: "What does other say?",
+    provider: "openai",
+    includeCurrentPage: true,
+    searchFolder: true,
+    useVaultTools: false,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+  assert.equal(invokeCalls.filter((c) => c.cmd === "search_vault").length, 1);
+  assert.ok(res.stableContext.includes("Full hero body."));
+  assert.ok(res.dynamicContext.includes("Matched excerpt"));
+});
