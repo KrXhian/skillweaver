@@ -52,6 +52,7 @@ const el = {
   btnRefreshVault: document.getElementById("btn-refresh-vault"),
   btnQuickOpen: document.getElementById("btn-quick-open"),
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
+  btnToggleFormatBar: document.getElementById("btn-toggle-format-bar"),
   btnToggleFold: document.getElementById("btn-toggle-fold"),
   btnToggleRaw: document.getElementById("btn-toggle-raw"),
   btnToggleGraph: document.getElementById("btn-toggle-graph"),
@@ -64,6 +65,7 @@ const el = {
   welcomeView: document.getElementById("welcome-view"),
   folderView: document.getElementById("folder-view"),
   editorStage: document.getElementById("editor-stage"),
+  editorFormatBar: document.getElementById("editor-format-bar"),
   editorScroll: document.getElementById("editor-scroll"),
   rawEditorView: document.getElementById("raw-editor-view"),
   workspaceBody: document.querySelector(".workspace-body"),
@@ -107,6 +109,15 @@ const ZOOM_MIN_PERCENT = 50;
 const ZOOM_MAX_PERCENT = 200;
 const ZOOM_STEP_PERCENT = 10;
 const ZOOM_DEFAULT_PERCENT = 100;
+const FORMAT_BAR_STORAGE_KEY = "skillweaver.formatBarVisible";
+
+function loadFormatBarVisible() {
+  try {
+    return localStorage.getItem(FORMAT_BAR_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
 
 const state = {
   prefs: {
@@ -125,6 +136,7 @@ const state = {
   currentFile: null,
   currentFolderView: null,
   rawMode: false,
+  formatBarVisible: loadFormatBarVisible(),
   graphDisplayMode: "closed", // "closed" | "side" | "fullscreen"
   isDirty: false,
   statusMetricsTimer: null,
@@ -471,10 +483,39 @@ const editor = new BlockEditor(
     selectionToolbarEl: document.getElementById("selection-toolbar"),
     boldBtn: document.getElementById("btn-sel-bold"),
     italicBtn: document.getElementById("btn-sel-italic"),
+    strikeBtn: document.getElementById("btn-sel-strike"),
     inlineCodeBtn: document.getElementById("btn-sel-code"),
     highlightBtn: document.getElementById("btn-sel-highlight"),
     colorSelBtn: document.getElementById("btn-sel-color"),
     askAiSelBtn: document.getElementById("btn-sel-ai"),
+    formatBarEl: el.editorFormatBar,
+    fmtUndoBtn: document.getElementById("fmt-undo"),
+    fmtRedoBtn: document.getElementById("fmt-redo"),
+    fmtHeadingBtn: document.getElementById("fmt-heading-btn"),
+    fmtHeadingLabel: document.getElementById("fmt-heading-label"),
+    fmtBoldBtn: document.getElementById("fmt-bold"),
+    fmtItalicBtn: document.getElementById("fmt-italic"),
+    fmtStrikeBtn: document.getElementById("fmt-strike"),
+    fmtHighlightBtn: document.getElementById("fmt-highlight"),
+    fmtColorBtn: document.getElementById("fmt-color"),
+    fmtCodeBtn: document.getElementById("fmt-code"),
+    fmtMathBtn: document.getElementById("fmt-math"),
+    fmtLinkBtn: document.getElementById("fmt-link"),
+    fmtBulletBtn: document.getElementById("fmt-bullet"),
+    fmtNumberedBtn: document.getElementById("fmt-numbered"),
+    fmtTodoBtn: document.getElementById("fmt-todo"),
+    fmtCodeBlockBtn: document.getElementById("fmt-code-block"),
+    fmtMathBlockBtn: document.getElementById("fmt-math-block"),
+    fmtTableBtn: document.getElementById("fmt-table"),
+    fmtImageBtn: document.getElementById("fmt-image"),
+    fmtImageInput: document.getElementById("fmt-image-input"),
+    fmtMoreBtn: document.getElementById("fmt-more-btn"),
+    mathPopoverEl: document.getElementById("math-popover"),
+    mathPopoverInput: document.getElementById("math-popover-input"),
+    mathPopoverPreview: document.getElementById("math-popover-preview"),
+    mathPopoverApply: document.getElementById("math-popover-apply"),
+    mathPopoverCancel: document.getElementById("math-popover-cancel"),
+    mathPopoverDelete: document.getElementById("math-popover-delete"),
     linkPopoverEl: document.getElementById("link-popover"),
     slashPopoverEl: document.getElementById("slash-popover"),
     blockMenuEl: document.getElementById("block-menu"),
@@ -608,6 +649,7 @@ const editor = new BlockEditor(
     onAskAiBlocks: (blocks) => aiPanel.focusOnHighlightedBlocks(blocks),
     onAskAiSelection: (selCtx) => aiPanel.attachSelection(selCtx),
     onCopyBlockLink: (bid) => copyBlockLink(bid),
+    onToast: (msg, isErr) => showToast(msg, isErr),
     onBlockSelectionChange: (blocks) => {
       aiPanel.syncLiveSelection(blocks);
       updateStatusBarMetrics();
@@ -1580,12 +1622,41 @@ function renderBreadcrumb(folderRel = "", fileRel = null) {
   el.breadcrumb.appendChild(frag);
 }
 
+function applyFormatBarVisibility() {
+  const showBar = Boolean(state.formatBarVisible);
+  if (el.btnToggleFormatBar) {
+    el.btnToggleFormatBar.classList.toggle("active", showBar);
+    el.btnToggleFormatBar.setAttribute("aria-pressed", showBar ? "true" : "false");
+  }
+  if (el.editorFormatBar) {
+    const hasFile = Boolean(state.currentFile);
+    const showFullGraph = isGraphFullscreen() && Boolean(state.vault);
+    const showFolder = state.currentFolderView !== null && Boolean(state.vault) && !showFullGraph;
+    el.editorFormatBar.hidden = !showBar || !hasFile || state.rawMode || showFullGraph || showFolder;
+  }
+}
+
+function toggleFormatBar() {
+  state.formatBarVisible = !state.formatBarVisible;
+  try {
+    localStorage.setItem(FORMAT_BAR_STORAGE_KEY, state.formatBarVisible ? "true" : "false");
+  } catch {
+    // Ignore storage error
+  }
+  applyFormatBarVisibility();
+}
+
 function updateViewVisibility() {
   const hasVault = Boolean(state.vault);
   const hasFile = Boolean(state.currentFile);
   const showFullGraph = isGraphFullscreen() && hasVault;
   const showSideGraph = isGraphSide() && hasVault;
   const showFolder = state.currentFolderView !== null && hasVault && !showFullGraph;
+
+  if (el.btnToggleFormatBar) {
+    el.btnToggleFormatBar.hidden = !hasFile || state.rawMode || showFullGraph || showFolder;
+  }
+  applyFormatBarVisibility();
 
   el.btnToggleFold.hidden = !hasFile || state.rawMode || showFullGraph || showFolder;
   if (!el.btnToggleFold.hidden) {
@@ -2543,6 +2614,7 @@ el.btnQuickOpen.addEventListener("click", () => {
   if (state.vault) quickSwitcher.open();
 });
 el.btnToggleSidebar.addEventListener("click", toggleSidebar);
+el.btnToggleFormatBar?.addEventListener("click", toggleFormatBar);
 el.btnToggleFold.addEventListener("click", () => editor.toggleCollapseAll());
 el.btnToggleRaw.addEventListener("click", toggleRawMode);
 el.btnToggleGraph.addEventListener("click", toggleGraphMode);
@@ -2795,6 +2867,11 @@ document.addEventListener("keydown", (e) => {
   } else if (key === "m" && e.shiftKey) {
     e.preventDefault();
     toggleRawMode();
+  } else if (key === "t" && e.shiftKey && !e.altKey) {
+    if (state.currentFile && !state.rawMode && !isGraphFullscreen() && state.currentFolderView === null) {
+      e.preventDefault();
+      toggleFormatBar();
+    }
   } else if (e.key === "[" && e.shiftKey) {
     e.preventDefault();
     if (state.currentFile && !state.rawMode) editor.collapseAll();

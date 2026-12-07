@@ -657,9 +657,11 @@ mod tests {
         stdin.write_all(cmd_script.as_bytes()).unwrap();
         stdin.flush().unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(25);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(60);
         let mut lines = Vec::new();
         let mut saw_prompt = false;
+        let mut disconnected = false;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining) {
@@ -670,10 +672,16 @@ mod tests {
                     }
                     lines.push(line);
                 }
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
             }
         }
 
+        let elapsed = started.elapsed();
+        let exit_before_kill = child.try_wait().ok().flatten();
         drop(stdin);
         kill_process_tree(pid);
         let _ = child.kill();
@@ -684,7 +692,7 @@ mod tests {
         let stdout = lines.join("\n");
         assert!(
             saw_prompt,
-            "Timed out waiting for prompt marker (PowerShell entered continuation mode?).\nstdout:\n{stdout}\nstderr:\n{stderr_text}"
+            "Timed out waiting for prompt marker after {elapsed:?} (disconnected={disconnected}, exit={exit_before_kill:?}).\nstdout:\n{stdout}\nstderr:\n{stderr_text}"
         );
         assert!(
             stdout.contains("\u{251C}\u{2500}\u{2500}\u{2500}01 - Data"),

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { displayNameForLink, escapeHtml } from "../inline.js";
+import { findInlineMathEnd } from "../math.js";
 import { streamRecovery, ungroundedTargets } from "./recovery.js";
 
 export const EDIT_FENCE_REGEX_SOURCE = "```skillweaver-edits[^\\n]*\\r?\\n([\\s\\S]*?)```";
@@ -311,6 +312,7 @@ export function summarizeBlockPayload(block) {
   if (block.type === "quote") return `> ${block.content || ""}`;
   if (block.type === "divider") return "--- (Divider)";
   if (block.type === "code") return `\`\`\`${block.language || ""}\n${block.content || ""}\n\`\`\``;
+  if (block.type === "math") return `$$ ${block.content || ""} $$`;
   if (block.type === "table") {
     const rows = Array.isArray(block.rows)
       ? block.rows
@@ -460,6 +462,65 @@ function applyInlineDecorations(escaped) {
     .replace(/==([^=\n]+)==/g, '<mark class="ai-md-mark">$1</mark>');
 }
 
+function renderAiInlineMathHtml(latex) {
+  const esc = escapeHtml(latex);
+  return `<span class="sw-inline-math" data-latex="${esc}"><span class="sw-inline-math-render">${esc}</span></span>`;
+}
+
+function renderAiDisplayMathBlockHtml(latex) {
+  const clean = String(latex || "").trim();
+  const esc = escapeHtml(clean);
+  return `<div class="sw-ai-math-block" data-latex="${esc}" data-display="1"><div class="sw-math-render">${esc}</div><button type="button" class="sw-math-copy-btn" data-copy-latex="${esc}" title="Copy LaTeX">Copy LaTeX</button></div>`;
+}
+
+function extractInlineMathTokens(str, pushToken) {
+  let out = "";
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] === "\uE000") {
+      const endTok = str.indexOf("\uE001", i + 1);
+      if (endTok !== -1) {
+        out += str.slice(i, endTok + 1);
+        i = endTok + 1;
+        continue;
+      }
+    }
+    if (str[i] === "\\" && str[i + 1] === "(") {
+      const closeIdx = str.indexOf("\\)", i + 2);
+      if (closeIdx > i + 2) {
+        const inner = str.slice(i + 2, closeIdx);
+        if (!inner.includes("\n") && inner.trim().length > 0) {
+          out += pushToken(renderAiInlineMathHtml(inner.trim()));
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+    if (str[i] === "\\" && str[i + 1] === "$") {
+      out += pushToken("$");
+      i += 2;
+      continue;
+    }
+    if (str[i] === "$") {
+      if (str[i + 1] === "$") {
+        out += "$$";
+        i += 2;
+        continue;
+      }
+      const closeIdx = findInlineMathEnd(str, i);
+      if (closeIdx !== -1) {
+        const latex = str.slice(i + 1, closeIdx);
+        out += pushToken(renderAiInlineMathHtml(latex));
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out += str[i];
+    i += 1;
+  }
+  return out;
+}
+
 export function renderInlineFormattedText(text, ungroundedSet = null) {
   const tokens = [];
   const pushToken = (html) => {
@@ -468,7 +529,7 @@ export function renderInlineFormattedText(text, ungroundedSet = null) {
     return `\uE000SWTOK${idx}\uE001`;
   };
 
-  // Extract inline code first so wikilinks, links, and asterisks inside code stay literal.
+  // Extract inline code first so wikilinks, links, math, and asterisks inside code stay literal.
   let staged = String(text || "").replace(/`([^`\n]+)`/g, (_, code) =>
     pushToken(`<code class="inline-code">${escapeHtml(code)}</code>`)
   );
@@ -492,6 +553,9 @@ export function renderInlineFormattedText(text, ungroundedSet = null) {
       `<a class="ai-md-link" href="${safeUrl}" data-external-url="${safeUrl}" rel="noopener noreferrer">${labelHtml}</a>`
     );
   });
+
+  // Extract \(...\) and currency-safe $...$ inline math outside code & links.
+  staged = extractInlineMathTokens(staged, pushToken);
 
   if (ungroundedSet && ungroundedSet.size > 0) {
     staged = staged.replace(/(^|[\s"'`(])((?:[\w.-]+\/)*[\w.-]+\.md)\b/gi, (full, lead, mdPath) => {
@@ -632,6 +696,39 @@ export function renderAssistantMarkdown(text, ungroundedSet = null) {
       continue;
     }
 
+    // 1b. Display math block ($$...$$ or \[...\])
+    const trimmedLine = line.trim();
+    if (trimmedLine.startsWith("$$") || trimmedLine.startsWith("\\[")) {
+      const openDelim = trimmedLine.startsWith("$$") ? "$$" : "\\[";
+      const closeDelim = openDelim === "$$" ? "$$" : "\\]";
+      if (trimmedLine.length >= 4 && trimmedLine.endsWith(closeDelim)) {
+        const inner = trimmedLine.slice(2, trimmedLine.length - 2);
+        if (!inner.includes(closeDelim)) {
+          blocks.push(renderAiDisplayMathBlockHtml(inner));
+          i += 1;
+          continue;
+        }
+      }
+      const mathLines = [];
+      const firstTail = trimmedLine.slice(2).trimStart();
+      if (firstTail) mathLines.push(firstTail);
+      i += 1;
+      while (i < lines.length) {
+        const cur = lines[i];
+        const curTrimmedEnd = cur.trimEnd();
+        if (curTrimmedEnd.endsWith(closeDelim)) {
+          const beforeClose = curTrimmedEnd.slice(0, curTrimmedEnd.length - 2).trimEnd();
+          if (beforeClose) mathLines.push(beforeClose);
+          i += 1;
+          break;
+        }
+        mathLines.push(cur);
+        i += 1;
+      }
+      blocks.push(renderAiDisplayMathBlockHtml(mathLines.join("\n")));
+      continue;
+    }
+
     // 2. Horizontal rule
     if (isHorizontalRuleLine(line)) {
       blocks.push('<hr class="ai-md-hr" />');
@@ -714,7 +811,7 @@ export function renderAssistantMarkdown(text, ungroundedSet = null) {
           continue;
         }
         if (
-          /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?)/.test(cur) ||
+          /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?|\$\$|\\\[)/.test(cur) ||
           isHorizontalRuleLine(cur) ||
           (i + 1 < lines.length && cur.includes("|") && parseTableAlignRow(lines[i + 1]))
         ) {
@@ -734,7 +831,7 @@ export function renderAssistantMarkdown(text, ungroundedSet = null) {
       const cur = lines[i];
       if (
         !cur.trim() ||
-        /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?)/.test(cur) ||
+        /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?|\$\$|\\\[)/.test(cur) ||
         isHorizontalRuleLine(cur) ||
         parseListLine(cur) ||
         (i + 1 < lines.length && cur.includes("|") && parseTableAlignRow(lines[i + 1]))

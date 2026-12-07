@@ -88,6 +88,9 @@
 
         <div class="topbar-right">
           <span id="save-status" class="save-status" aria-live="polite"></span>
+          <button id="btn-toggle-format-bar" class="top-text-btn" title="Toggle Formatting Bar (Ctrl+Shift+T)" hidden>
+            Format
+          </button>
           <button id="btn-toggle-fold" class="top-text-btn" title="Collapse All Headers (Ctrl+Shift+[)" hidden>
             Collapse
           </button>
@@ -162,39 +165,98 @@
         <!-- Fast Folder Explorer View -->
         <section id="folder-view" class="folder-view" aria-label="Folder Explorer" hidden></section>
 
-        <!-- Block Editor Stage (Left Collapsible Outline + Document Scroll) -->
+        <!-- Block Editor Stage (Sticky Format Bar + Left Collapsible Outline + Document Scroll) -->
         <div id="editor-stage" class="editor-stage" hidden>
-          <button id="btn-toggle-outline" class="outline-toggle-btn" type="button" title="Toggle Document Outline (Ctrl+Shift+O)" aria-label="Toggle Document Outline">
-            <svg class="icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-              <circle cx="3.5" cy="5" r="1" fill="currentColor" stroke="none"/>
-              <path d="M7 5h8"/>
-              <path d="M7 9h7"/>
-              <path d="M7 13h5.5"/>
-            </svg>
-          </button>
-          <aside id="doc-outline-panel" class="doc-outline-panel" aria-label="Document Outline" hidden></aside>
-          <div id="outline-resizer" class="outline-resizer" role="separator" aria-orientation="vertical" aria-label="Resize outline" hidden></div>
-          <div id="editor-scroll" class="editor-scroll">
-            <div class="document-sheet">
-              <div id="doc-header" class="doc-header">
-                <h1 id="doc-title" class="doc-title" title="Double-click to rename file"></h1>
-                <div id="doc-path-hint" class="doc-path-hint"></div>
+          <div id="editor-format-bar" class="editor-format-bar" role="toolbar" aria-label="Formatting toolbar">
+            <div class="fmt-group">
+              <button id="fmt-undo" class="fmt-btn" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5H10a3.5 3.5 0 1 1 0 7H7"/><path d="M6.5 4L4 6.5 6.5 9"/></svg>
+              </button>
+              <button id="fmt-redo" class="fmt-btn" type="button" title="Redo (Ctrl+Y)" aria-label="Redo" disabled>
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 6.5H6a3.5 3.5 0 1 0 0 7h3"/><path d="M9.5 4L12 6.5 9.5 9"/></svg>
+              </button>
+            </div>
+            <span class="fmt-sep" aria-hidden="true"></span>
+            <div class="fmt-group">
+              <button id="fmt-heading-btn" class="fmt-btn fmt-heading-btn" type="button" title="Heading / Block Style" aria-haspopup="menu" aria-expanded="false" aria-pressed="false">
+                <span id="fmt-heading-label" class="fmt-heading-label">Text</span>
+                <span class="fmt-caret" aria-hidden="true">▾</span>
+              </button>
+            </div>
+            <span class="fmt-sep" aria-hidden="true"></span>
+            <div class="fmt-group">
+              <button id="fmt-bold" class="fmt-btn" type="button" title="Bold (Ctrl+B)" aria-pressed="false"><strong>B</strong></button>
+              <button id="fmt-italic" class="fmt-btn" type="button" title="Italic (Ctrl+I)" aria-pressed="false"><em>I</em></button>
+              <button id="fmt-strike" class="fmt-btn" type="button" title="Strikethrough (Ctrl+Shift+X)" aria-pressed="false"><del>S</del></button>
+              <button id="fmt-highlight" class="fmt-btn" type="button" title="Highlight (==text==)" aria-pressed="false"><mark class="inline-highlight">H</mark></button>
+              <button id="fmt-color" class="fmt-btn fmt-btn-color" type="button" title="Text &amp; background color (Ctrl+Shift+H)" aria-pressed="false">
+                <span class="fmt-color-a">A</span><span class="fmt-color-caret">▾</span>
+                <span class="fmt-color-bar" aria-hidden="true"></span>
+              </button>
+              <button id="fmt-code" class="fmt-btn" type="button" title="Inline Code (Ctrl+E)" aria-pressed="false"><code>&lt;/&gt;</code></button>
+              <button id="fmt-math" class="fmt-btn fmt-btn-math" type="button" title="Inline Math ($...$)" aria-pressed="false"><em>f</em><sub>x</sub></button>
+              <button id="fmt-link" class="fmt-btn" type="button" title="Link Page ([[wikilink]] / @@)" aria-label="Link Page" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3.2 3.2 0 0 0 4.5 0l1.9-1.9a3.2 3.2 0 0 0-4.5-4.5L7.6 3.9"/><path d="M9.2 6.8a3.2 3.2 0 0 0-4.5 0L2.8 8.7a3.2 3.2 0 0 0 4.5 4.5l1.1-1.1"/></svg>
+              </button>
+            </div>
+            <span class="fmt-sep" aria-hidden="true"></span>
+            <div class="fmt-group">
+              <button id="fmt-bullet" class="fmt-btn" type="button" title="Bullet List (- )" aria-label="Bullet List" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="3.2" cy="4.5" r="1" fill="currentColor" stroke="none"/><circle cx="3.2" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="3.2" cy="11.5" r="1" fill="currentColor" stroke="none"/><path d="M6.2 4.5h7.3M6.2 8h7.3M6.2 11.5h7.3"/></svg>
+              </button>
+              <button id="fmt-numbered" class="fmt-btn" type="button" title="Numbered List (1. )" aria-label="Numbered List" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2.5 3.6h1v2.3M2.2 5.9h1.6M2.2 9.2c0-.6.5-1 1.1-1s1 .4 1 .9c0 .7-1.1 1-2.1 2h2.2"/><path d="M6.5 4.5h7M6.5 8h7M6.5 11.5h7"/></svg>
+              </button>
+              <button id="fmt-todo" class="fmt-btn" type="button" title="To-do Checklist (- [ ] )" aria-label="To-do Checklist" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3.2" width="4.4" height="4.4" rx="1"/><path d="M3 5.4l.9.9 1.6-1.7M8.2 5.4h5.6M2.2 11.2h3.8M8.2 11.2h5.6"/></svg>
+              </button>
+              <button id="fmt-code-block" class="fmt-btn" type="button" title="Code Block (```)" aria-label="Code Block" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.5" width="12.4" height="11" rx="1.6"/><path d="M6 6.2L4.2 8 6 9.8M10 6.2L11.8 8 10 9.8M8.6 5.6L7.4 10.4"/></svg>
+              </button>
+              <button id="fmt-math-block" class="fmt-btn fmt-btn-math-block" type="button" title="Math Block ($$)" aria-label="Math Block" aria-pressed="false">$$</button>
+              <button id="fmt-table" class="fmt-btn" type="button" title="Table (/table)" aria-label="Table" aria-pressed="false">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 6.2h12M2 9.8h12M6 2.5v11M10 2.5v11"/></svg>
+              </button>
+              <button id="fmt-image" class="fmt-btn" type="button" title="Insert Image" aria-label="Insert Image">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.4" cy="5.8" r="1"/><path d="M2.5 11.6l3.2-3.1 2.4 2.3 2.1-2 3.3 2.8"/></svg>
+              </button>
+              <button id="fmt-more-btn" class="fmt-btn fmt-more-btn" type="button" title="More Blocks (Quote, Callout, Divider, Raw MD)" aria-haspopup="menu" aria-expanded="false" aria-pressed="false">···</button>
+            </div>
+            <input id="fmt-image-input" type="file" accept="image/*" hidden />
+          </div>
+          <div class="editor-stage-body">
+            <button id="btn-toggle-outline" class="outline-toggle-btn" type="button" title="Toggle Document Outline (Ctrl+Shift+O)" aria-label="Toggle Document Outline">
+              <svg class="icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                <circle cx="3.5" cy="5" r="1" fill="currentColor" stroke="none"/>
+                <path d="M7 5h8"/>
+                <path d="M7 9h7"/>
+                <path d="M7 13h5.5"/>
+              </svg>
+            </button>
+            <aside id="doc-outline-panel" class="doc-outline-panel" aria-label="Document Outline" hidden></aside>
+            <div id="outline-resizer" class="outline-resizer" role="separator" aria-orientation="vertical" aria-label="Resize outline" hidden></div>
+            <div id="editor-scroll" class="editor-scroll">
+              <div class="document-sheet">
+                <div id="doc-header" class="doc-header">
+                  <h1 id="doc-title" class="doc-title" title="Double-click to rename file"></h1>
+                  <div id="doc-path-hint" class="doc-path-hint"></div>
+                </div>
+
+                <div id="blocks-container" class="blocks-container"></div>
+
+                <div id="bottom-click-zone" class="bottom-click-zone" title="Click to add a block"></div>
+
+                <section id="backlinks-section" class="backlinks-section" hidden>
+                  <button id="backlinks-toggle" class="backlinks-toggle" aria-expanded="true">
+                    <svg class="chevron-icon" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+                      <path d="M3 4.5L6 7.5L9 4.5"/>
+                    </svg>
+                    <span>Backlinks</span>
+                    <span id="backlinks-count" class="backlinks-count">0</span>
+                  </button>
+                  <div id="backlinks-list" class="backlinks-list"></div>
+                </section>
               </div>
-
-              <div id="blocks-container" class="blocks-container"></div>
-
-              <div id="bottom-click-zone" class="bottom-click-zone" title="Click to add a block"></div>
-
-              <section id="backlinks-section" class="backlinks-section" hidden>
-                <button id="backlinks-toggle" class="backlinks-toggle" aria-expanded="true">
-                  <svg class="chevron-icon" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
-                    <path d="M3 4.5L6 7.5L9 4.5"/>
-                  </svg>
-                  <span>Backlinks</span>
-                  <span id="backlinks-count" class="backlinks-count">0</span>
-                </button>
-                <div id="backlinks-list" class="backlinks-list"></div>
-              </section>
             </div>
           </div>
         </div>
@@ -489,10 +551,11 @@
 
   <!-- Floating Text Selection Toolbar -->
   <div id="selection-toolbar" class="selection-toolbar" hidden role="toolbar" aria-label="Text formatting">
-    <button id="btn-sel-bold" class="sel-btn" title="Bold (Ctrl+B)"><strong>B</strong></button>
-    <button id="btn-sel-italic" class="sel-btn" title="Italic (Ctrl+I)"><em>I</em></button>
-    <button id="btn-sel-code" class="sel-btn" title="Inline Code (Ctrl+E)"><code>&lt;/&gt;</code></button>
-    <button id="btn-sel-highlight" class="sel-btn" title="Highlight (==text==)"><mark class="inline-highlight">H</mark></button>
+    <button id="btn-sel-bold" class="sel-btn" title="Bold (Ctrl+B)" aria-pressed="false"><strong>B</strong></button>
+    <button id="btn-sel-italic" class="sel-btn" title="Italic (Ctrl+I)" aria-pressed="false"><em>I</em></button>
+    <button id="btn-sel-strike" class="sel-btn" title="Strikethrough (Ctrl+Shift+X)" aria-pressed="false"><del>S</del></button>
+    <button id="btn-sel-code" class="sel-btn" title="Inline Code (Ctrl+E)" aria-pressed="false"><code>&lt;/&gt;</code></button>
+    <button id="btn-sel-highlight" class="sel-btn" title="Highlight (==text==)" aria-pressed="false"><mark class="inline-highlight">H</mark></button>
     <button id="btn-sel-color" class="sel-btn sel-btn-color" title="Text &amp; background color (Ctrl+Shift+H)">
       <span class="sel-color-a">A</span><span class="sel-color-caret">▾</span>
     </button>
@@ -522,6 +585,23 @@
 
   <!-- Minimal Slash Block Menu -->
   <div id="slash-popover" class="popover slash-popover" hidden role="listbox" aria-label="Insert block"></div>
+
+  <!-- Inline Math Popover -->
+  <div id="math-popover" class="popover math-popover" hidden role="dialog" aria-label="Edit inline math">
+    <div class="math-popover-row">
+      <span class="math-popover-delim">$</span>
+      <input id="math-popover-input" class="math-popover-input" type="text" placeholder="E = mc^2" spellcheck="false" autocomplete="off" />
+      <span class="math-popover-delim">$</span>
+    </div>
+    <div id="math-popover-preview" class="math-popover-preview"></div>
+    <div class="math-popover-actions">
+      <button id="math-popover-delete" class="secondary-btn math-popover-btn" type="button" hidden>Remove</button>
+      <div class="math-popover-actions-right">
+        <button id="math-popover-cancel" class="secondary-btn math-popover-btn" type="button">Cancel</button>
+        <button id="math-popover-apply" class="primary-btn math-popover-btn" type="button">Apply</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Block Gutter Menu -->
   <div id="block-menu" class="popover block-menu" hidden role="menu"></div>

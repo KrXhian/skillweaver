@@ -14,6 +14,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A single editable block inside a Skillweaver markdown document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -136,6 +140,22 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bg: Option<String>,
         language: String,
+        content: String,
+    },
+    Math {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outdent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bg: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        inline_delim: bool,
         content: String,
     },
     Image {

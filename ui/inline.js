@@ -14,9 +14,12 @@
 
 /**
  * Deterministic inline Markdown <-> DOM codec for Skillweaver blocks.
- * Supports bold (**text**), inline code (`code`), ==highlight==,
+ * Supports bold (**text**), italic (*text*), strikethrough (~~text~~),
+ * inline code (`code`), ==highlight==, currency-safe inline math ($...$),
  * <span data-color/bg="..."> inline colors, [[wikilinks]], and [label](target.md).
  */
+
+import { findInlineMathEnd } from "./math.js";
 
 export const BLOCK_COLORS = [
   "gray",
@@ -121,6 +124,26 @@ export function createPageLinkElement(target, label = "", exists = true) {
   return span;
 }
 
+export function createInlineMathElement(latex) {
+  const span = document.createElement("span");
+  span.className = "sw-inline-math";
+  span.setAttribute("contenteditable", "false");
+  span.spellcheck = false;
+  span.setAttribute("spellcheck", "false");
+  span.dataset.latex = String(latex || "");
+  span.setAttribute("aria-label", String(latex || ""));
+  const renderSlot = document.createElement("span");
+  renderSlot.className = "sw-inline-math-render";
+  renderSlot.textContent = String(latex || "");
+  span.appendChild(renderSlot);
+  return span;
+}
+
+function renderInlineMathHtml(latex) {
+  const esc = escapeHtml(latex);
+  return `<span class="sw-inline-math" contenteditable="false" spellcheck="false" data-latex="${esc}" aria-label="${esc}"><span class="sw-inline-math-render">${esc}</span></span>`;
+}
+
 function renderLinkHtml(target, label, pageLookup) {
   const exists = !pageLookup || pageLookup.has(target);
   const cls = exists ? "page-link" : "page-link page-link-missing";
@@ -129,7 +152,13 @@ function renderLinkHtml(target, label, pageLookup) {
   return `<span class="${cls}" contenteditable="false" spellcheck="false" data-target="${escapeHtml(target)}"${labelAttr}>${display}</span>`;
 }
 
-function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = false) {
+function tokenizeInline(
+  text,
+  pageLookup,
+  insideBold = false,
+  insideItalic = false,
+  insideStrike = false
+) {
   let out = "";
   let i = 0;
 
@@ -211,13 +240,49 @@ function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = fal
       }
     }
 
+    // Escaped dollar: \$ -> literal $ without triggering math mode
+    if (ch === "\\" && text[i + 1] === "$") {
+      out += `<span class="sw-escaped-dollar">$</span>`;
+      i += 2;
+      continue;
+    }
+
+    // Inline math: $...$ (currency-safe; never consume double $$)
+    if (ch === "$") {
+      if (text[i + 1] === "$") {
+        out += "$$";
+        i += 2;
+        continue;
+      }
+      const mathClose = findInlineMathEnd(text, i);
+      if (mathClose !== -1) {
+        const latex = text.slice(i + 1, mathClose);
+        out += renderInlineMathHtml(latex);
+        i = mathClose + 1;
+        continue;
+      }
+    }
+
     // Highlight: ==...==
     if (ch === "=" && text[i + 1] === "=") {
       const close = text.indexOf("==", i + 2);
       if (close > i + 2) {
         const inner = text.slice(i + 2, close);
         if (!inner.includes("\n")) {
-          out += `<mark class="inline-highlight">${tokenizeInline(inner, pageLookup, insideBold, insideItalic)}</mark>`;
+          out += `<mark class="inline-highlight">${tokenizeInline(inner, pageLookup, insideBold, insideItalic, insideStrike)}</mark>`;
+          i = close + 2;
+          continue;
+        }
+      }
+    }
+
+    // Strikethrough: ~~...~~
+    if (!insideStrike && ch === "~" && text[i + 1] === "~" && text[i + 2] !== "~") {
+      const close = text.indexOf("~~", i + 2);
+      if (close > i + 2 && text[close + 2] !== "~") {
+        const inner = text.slice(i + 2, close);
+        if (!inner.includes("\n") && inner.trim().length > 0) {
+          out += `<del>${tokenizeInline(inner, pageLookup, insideBold, insideItalic, true)}</del>`;
           i = close + 2;
           continue;
         }
@@ -230,7 +295,7 @@ function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = fal
       if (close > i + 2) {
         const inner = text.slice(i + 2, close);
         if (!inner.includes("\n")) {
-          out += `<strong>${tokenizeInline(inner, pageLookup, true, insideItalic)}</strong>`;
+          out += `<strong>${tokenizeInline(inner, pageLookup, true, insideItalic, insideStrike)}</strong>`;
           i = close + 2;
           continue;
         }
@@ -257,7 +322,7 @@ function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = fal
         }
         if (closeIdx > i + 1) {
           const inner = text.slice(i + 1, closeIdx);
-          out += `<em>${tokenizeInline(inner, pageLookup, insideBold, true)}</em>`;
+          out += `<em>${tokenizeInline(inner, pageLookup, insideBold, true, insideStrike)}</em>`;
           i = closeIdx + 1;
           continue;
         }
@@ -285,7 +350,7 @@ function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = fal
             const cls = `sw-inline-color${c ? ` sw-color-${c}` : ""}${bg ? ` sw-bg-${bg}` : ""}`;
             const cAttr = c ? ` data-color="${c}"` : "";
             const bgAttr = bg ? ` data-bg="${bg}"` : "";
-            out += `<span class="${cls}"${cAttr}${bgAttr}>${tokenizeInline(inner, pageLookup, insideBold, insideItalic)}</span>`;
+            out += `<span class="${cls}"${cAttr}${bgAttr}>${tokenizeInline(inner, pageLookup, insideBold, insideItalic, insideStrike)}</span>`;
             i = closeIdx + 7;
             continue;
           }
@@ -305,10 +370,15 @@ function tokenizeInline(text, pageLookup, insideBold = false, insideItalic = fal
  */
 export function inlineMarkdownToHtml(md, pageLookup) {
   if (!md) return "";
-  return tokenizeInline(md, pageLookup, false, false);
+  return tokenizeInline(md, pageLookup, false, false, false);
 }
 
-function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
+function serializeChildNodes(
+  parent,
+  insideBold = false,
+  insideItalic = false,
+  insideStrike = false
+) {
   let out = "";
   const children = Array.from(parent.childNodes);
 
@@ -335,8 +405,22 @@ function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
       continue;
     }
 
+    if (node.classList.contains("sw-inline-math")) {
+      const latex = node.dataset.latex || "";
+      if (latex) {
+        out += `$${latex}$`;
+      }
+      continue;
+    }
+
+    if (node.classList.contains("sw-escaped-dollar")) {
+      const txt = (node.textContent || "").replace(/\u200B/g, "");
+      out += txt === "$" ? "\\$" : txt;
+      continue;
+    }
+
     if (node.classList.contains("sw-inline-color")) {
-      const inner = serializeChildNodes(node, insideBold, insideItalic);
+      const inner = serializeChildNodes(node, insideBold, insideItalic, insideStrike);
       if (inner.length === 0) continue;
       const c = isValidColorName(node.dataset.color) ? node.dataset.color : "";
       const bg = isValidColorName(node.dataset.bg) ? node.dataset.bg : "";
@@ -374,14 +458,25 @@ function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
     }
 
     if (tag === "MARK") {
-      const inner = serializeChildNodes(node, insideBold, insideItalic);
+      const inner = serializeChildNodes(node, insideBold, insideItalic, insideStrike);
       if (inner.length === 0) continue;
       out += `==${inner}==`;
       continue;
     }
 
+    if (tag === "DEL" || tag === "S" || tag === "STRIKE") {
+      const inner = serializeChildNodes(node, insideBold, insideItalic, true);
+      if (inner.length === 0) continue;
+      if (insideStrike) {
+        out += inner;
+      } else {
+        out += `~~${inner}~~`;
+      }
+      continue;
+    }
+
     if (tag === "STRONG" || tag === "B") {
-      const inner = serializeChildNodes(node, true, insideItalic);
+      const inner = serializeChildNodes(node, true, insideItalic, insideStrike);
       if (inner.length === 0) continue;
       if (insideBold) {
         out += inner;
@@ -392,7 +487,7 @@ function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
     }
 
     if (tag === "EM" || tag === "I") {
-      const inner = serializeChildNodes(node, insideBold, true);
+      const inner = serializeChildNodes(node, insideBold, true, insideStrike);
       if (inner.length === 0) continue;
       if (insideItalic) {
         out += inner;
@@ -403,7 +498,7 @@ function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
     }
 
     if (tag === "DIV" || tag === "P") {
-      const inner = serializeChildNodes(node, insideBold, insideItalic);
+      const inner = serializeChildNodes(node, insideBold, insideItalic, insideStrike);
       if (out.length > 0 && !out.endsWith("\n")) {
         out += "\n";
       }
@@ -411,7 +506,7 @@ function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
       continue;
     }
 
-    out += serializeChildNodes(node, insideBold, insideItalic);
+    out += serializeChildNodes(node, insideBold, insideItalic, insideStrike);
   }
 
   return out;
@@ -421,7 +516,7 @@ function serializeChildNodes(parent, insideBold = false, insideItalic = false) {
  * Serializes a contenteditable block DOM back to inline Markdown.
  */
 export function domToInlineMarkdown(el) {
-  return serializeChildNodes(el, false, false).replace(/\u200B/g, "");
+  return serializeChildNodes(el, false, false, false).replace(/\u200B/g, "");
 }
 
 /**
@@ -527,6 +622,35 @@ export function tryAutoFormatInline(el) {
         parent.insertBefore(document.createTextNode(prefix), textNode);
       }
       parent.insertBefore(markEl, textNode);
+      const trailing = document.createTextNode(after.length > 0 ? after : "\u200B");
+      parent.insertBefore(trailing, textNode);
+      parent.removeChild(textNode);
+
+      const nextRange = document.createRange();
+      nextRange.setStart(trailing, after.length > 0 ? 0 : 1);
+      nextRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+      return true;
+    }
+  }
+
+  // Match newly closed ~~strikethrough~~ (skip if already inside <del>)
+  if (!textNode.parentElement?.closest("del, s, strike")) {
+    const delMatch = before.match(/~~([^~\n]+)~~$/);
+    if (delMatch) {
+      const inside = delMatch[1];
+      const startIdx = before.length - delMatch[0].length;
+      const prefix = before.slice(0, startIdx);
+
+      const delEl = document.createElement("del");
+      delEl.textContent = inside;
+
+      const parent = textNode.parentNode;
+      if (prefix) {
+        parent.insertBefore(document.createTextNode(prefix), textNode);
+      }
+      parent.insertBefore(delEl, textNode);
       const trailing = document.createTextNode(after.length > 0 ? after : "\u200B");
       parent.insertBefore(trailing, textNode);
       parent.removeChild(textNode);

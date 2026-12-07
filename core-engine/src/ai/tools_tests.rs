@@ -833,3 +833,43 @@ fn evidence_guard_tool_status_and_evidence_paths_work() {
     assert!(path_evidence.contains(&"A/Alan Turing.md".to_string()));
     assert!(path_evidence.contains(&"P/Prison.md".to_string()));
 }
+
+#[test]
+fn ai_get_vault_graph_tool_exposes_exact_breakdown_counts() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "skillweaver_ai_graph_counts_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let canon = std::fs::canonicalize(&root).unwrap();
+
+    crate::vault::create_note(&canon, "Source").unwrap();
+    crate::vault::create_note(&canon, "Target").unwrap();
+    crate::vault::write_note(
+        &canon,
+        "Source.md",
+        "# Source\nMentions [[Target]], [[Target|alias]], and [[Target#Section]].\n",
+    )
+    .unwrap();
+    crate::vault::write_note(&canon, "Target.md", "# Target\nBody.\n").unwrap();
+
+    let res = crate::mcp::execute_read_only_tool(&canon, "get_vault_graph", &json!({})).unwrap();
+    let inner = res
+        .strip_prefix("<tool_result name=\"get_vault_graph\">\n")
+        .and_then(|s| s.strip_suffix("\n</tool_result>"))
+        .unwrap();
+    let parsed: Value = serde_json::from_str(inner).unwrap();
+    assert_eq!(parsed["note_count"], 2);
+    assert_eq!(parsed["ghost_node_count"], 0);
+    assert_eq!(parsed["omitted_ghost_count"], 0);
+    assert_eq!(parsed["resolved_edge_count"], 1);
+    assert_eq!(parsed["raw_wikilink_count"], 3);
+    assert_eq!(parsed["total_nodes"], 2);
+    assert_eq!(parsed["total_edges"], 1);
+
+    let _ = std::fs::remove_dir_all(&canon);
+}
