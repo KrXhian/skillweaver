@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.5.3] - 2026-12-07
+
+### Sticky Formatting Top-Bar, H1-H5 Headings & Live Active-State Sync
+- **Sticky Formatting Top-Bar & Synced Selection Toolbar (`ui/index.html`, `ui/editor.js`, `ui/app.js`, `ui/styles.css`)**: Added a toggleable sticky `#editor-format-bar` inside `#editor-stage` (default visible, toggled via topbar button or `Ctrl+Shift+T`, persisted in `localStorage` under `skillweaver.formatBarVisible`, auto-hidden outside block note editing) with Undo/Redo disabled states, `H1`-`H5` heading dropdown, inline marks (`B`, `I`, `S`, `H`, `Color`, `Code`, `fx` Math, `Link`), and block components (`Bullet`, `Numbered`, `Todo`, `Code`, `Math`, `Table`, `Image`, `...` More menu), keeping active-state highlights synchronized via rAF across both `#editor-format-bar` and `#selection-toolbar` including nested list parent+child states.
+- **H1-H5 Heading Hierarchy & Lossless Strikethrough (`ui/editor.js`, `ui/inline.js`, `ui/outline.js`, `ui/styles.css`)**: Upgraded editor heading clamps, slash commands, block menus, and outline indentation from `H1-H3` to `H1-H5`, added lossless `~~strikethrough~~` <-> `<del>` serialization and auto-formatting, `Ctrl+Shift+X`, and `#btn-sel-strike` in `#selection-toolbar`.
+- **Notion-Style Table Selection Highlight & Compact Menus (`ui/editor.js`, `ui/styles.css`)**: Clicking any 6-dot column or row handle highlights the full column or row using paint-only `inset box-shadow` rings and keeps the handle active, added delegated any-cell column handle hover (`O(1)` boundary-only class toggle), replaced verbose alignment rows with a compact 4-button segmented alignment strip (removing menu scrollbars), added inline icons, `Ctrl+D` / `Arrow` / `Enter` keyboard support, `Clear contents`, and `Move left` / `Move right` column actions.
+
+### Offline Lazy-Loaded KaTeX Math & Authoring UX
+- **Zero-CDN Vendored KaTeX (`ui/vendor/katex/`, `ui/math.js`, `scripts/update-katex.ps1`)**: Bundled KaTeX 0.16.22 offline with `.woff2`-only fonts (stripping `.ttf`/`.woff`/`.eot` fallbacks) and lazy loading on first math formula (`0 ms` / `~0 MB` overhead on math-free notes).
+- **First-Class `Block::Math` & Currency-Safe Inline Math (`core-engine/src/markdown/`, `vault/{blocks.rs, search.rs}`, `ui/{inline.js, editor.js}`)**: Added `Block::Math` with `inline_delim` round-tripping (`$$ E = mc^2 $$` and multi-line `$$\n...\n$$`), durable `^block-id` sidecar hashing and BM25 search indexing, interactive display math cards (`$$` + `Enter`, `/math`) with live KaTeX preview, currency-safe inline `$...$` parsing (`$5 and $10`, `$100-$200`, `\$50` stay literal), `#math-popover` inline math editor, and full AI chat math rendering (`$$...$$`, `\[...\]`, `$...$`, `\(...\)`) inside `ui/ai/{edits.js, panel.js}`.
+- **Built-In LaTeX Authoring Ergonomics (`ui/math.js`, `ui/editor.js`, `ui/ai/panel.js`)**: Added `\` command autocomplete (~80 KaTeX commands with live previews and `Tab` placeholder jumps), smart `{}`/`()`/`[]` pair auto-close/skip-over/backspace, and 1-click `Copy LaTeX` buttons on editor math cards and AI chat display equations.
+
+### Exact Vault Graph Breakdown (`get_vault_graph`)
+- **Explicit Graph Telemetry (`core-engine/src/vault/{types.rs, cache.rs, graph.rs}`, `mcp/schema.rs`, `ui/ai/context.js`)**: Exposed `note_count`, `ghost_node_count`, `omitted_ghost_count`, `resolved_edge_count`, and `raw_wikilink_count` alongside `total_nodes` and `total_edges` across `CappedVaultGraph`, MCP `get_vault_graph`, and in-process AI Vault Tools.
+
 ## [1.5.2] - 2026-12-07
 
 ### Search Index & Core Reliability

@@ -616,3 +616,38 @@ fn durable_block_sidecars_migrate_on_folder_rename_and_cleanup_on_folder_delete(
     invalidate_vault_cache(&root);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn block_math_durable_sidecar_resolution_and_search_indexing() {
+    let root = temp_vault("math_sidecar_search");
+    create_note(&root, "physics/maxwell").unwrap();
+    write_note(
+        &root,
+        "physics/maxwell.md",
+        "# Electromagnetism\n\n$$\n\\nabla \\times \\mathbf{B} = \\mu_0 \\mathbf{J}\n$$\n^maxwell4\n",
+    )
+    .unwrap();
+
+    let sidecar = load_note_block_sidecar(&root, "physics/maxwell.md").unwrap();
+    assert_eq!(sidecar.anchors.len(), 1);
+    assert_eq!(sidecar.anchors[0].block_id, "maxwell4");
+
+    // External write strips inline ^maxwell4 -> sidecar still resolves Block::Math
+    fs::write(
+        root.join("physics/maxwell.md"),
+        "# Electromagnetism\n\n$$\n\\nabla \\times \\mathbf{B} = \\mu_0 \\mathbf{J}\n$$\n",
+    )
+    .unwrap();
+    let resolved = resolve_block_reference(&root, None, "physics/maxwell#^maxwell4")
+        .unwrap()
+        .unwrap();
+    assert!(resolved.content.contains("\\nabla \\times \\mathbf{B}"));
+    assert_eq!(resolved.block_index, Some(1));
+
+    // Search indexes Block::Math equation text
+    let hits = search_vault(&root, "nabla", None, 10).unwrap();
+    assert!(hits.iter().any(|h| h.rel_path == "physics/maxwell.md"));
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}

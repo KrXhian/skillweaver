@@ -591,6 +591,9 @@ impl<'a> MarkdownParser<'a> {
             }) | Some(Block::Code {
                 indent: Some(_),
                 ..
+            }) | Some(Block::Math {
+                indent: Some(_),
+                ..
             })
         )
     }
@@ -675,6 +678,7 @@ impl<'a> MarkdownParser<'a> {
     fn try_attach_block_id(&mut self, bid: String) -> bool {
         match self.blocks.last_mut() {
             Some(Block::Code { block_id, .. })
+            | Some(Block::Math { block_id, .. })
             | Some(Block::Image { block_id, .. })
             | Some(Block::Table { block_id, .. })
             | Some(Block::Divider { block_id, .. })
@@ -747,6 +751,90 @@ impl<'a> MarkdownParser<'a> {
         Some(i)
     }
 
+    fn parse_math_at(
+        &mut self,
+        lines: &[&'a str],
+        start: usize,
+        max_nested_indent: u8,
+    ) -> Option<usize> {
+        let line = lines[start];
+        let (indent, byte_idx) = leading_indent(line);
+        if indent > max_nested_indent {
+            return None;
+        }
+        let rest = &line[byte_idx..];
+        if !rest.starts_with("$$") {
+            return None;
+        }
+
+        self.flush_paragraph();
+        self.pending_col_widths.clear();
+        self.pop_numbered_for_indent(indent);
+
+        let (without_bid, mut block_id) = strip_trailing_block_id(rest.trim_end());
+        let trimmed_first = without_bid.trim_end();
+        if trimmed_first.len() >= 4 && trimmed_first.ends_with("$$") {
+            let inner = &trimmed_first[2..trimmed_first.len() - 2];
+            if !inner.contains("$$") {
+                let id = self.next_block_id();
+                self.blocks.push(Block::Math {
+                    id,
+                    block_id,
+                    indent: (indent > 0).then_some(indent),
+                    outdent: self.pending_outdent.take(),
+                    color: self.pending_color.take(),
+                    bg: self.pending_bg.take(),
+                    inline_delim: true,
+                    content: inner.trim().to_string(),
+                });
+                return Some(start + 1);
+            }
+        }
+
+        let mut math_lines: Vec<String> = Vec::new();
+        let first_tail = trimmed_first[2..].trim_start();
+        if !first_tail.is_empty() {
+            math_lines.push(first_tail.to_string());
+        }
+
+        let mut end = start + 1;
+        while end < lines.len() {
+            let raw_line = if indent > 0 {
+                strip_leading_spaces(lines[end], indent)
+            } else {
+                lines[end]
+            };
+            let (line_no_bid, close_bid) = strip_trailing_block_id(raw_line.trim_end());
+            let line_trimmed = line_no_bid.trim_end();
+            if let Some(stripped) = line_trimmed.strip_suffix("$$") {
+                if block_id.is_none() {
+                    block_id = close_bid;
+                }
+                let before_close = stripped.trim_end();
+                if !before_close.is_empty() {
+                    math_lines.push(before_close.to_string());
+                }
+                end += 1;
+                break;
+            }
+            math_lines.push(raw_line.to_string());
+            end += 1;
+        }
+
+        let id = self.next_block_id();
+        self.blocks.push(Block::Math {
+            id,
+            block_id,
+            indent: (indent > 0).then_some(indent),
+            outdent: self.pending_outdent.take(),
+            color: self.pending_color.take(),
+            bg: self.pending_bg.take(),
+            inline_delim: false,
+            content: math_lines.join("\n"),
+        });
+        Some(end)
+    }
+
     fn parse_raw_markdown_at(&mut self, lines: &[&'a str], start: usize) -> Option<usize> {
         let line = lines[start];
         let trimmed = line.trim();
@@ -797,31 +885,7 @@ impl<'a> MarkdownParser<'a> {
             return Some(end);
         }
 
-        // 3. Display math blocks ($$ ... $$)
-        if trimmed.starts_with("$$") {
-            self.flush_paragraph();
-            self.numbered_stack.clear();
-            let mut end = start + 1;
-            let closed_on_first = trimmed.len() >= 4 && trimmed.ends_with("$$");
-            if !closed_on_first {
-                while end < lines.len() {
-                    let is_close = lines[end].trim_end().ends_with("$$");
-                    end += 1;
-                    if is_close {
-                        break;
-                    }
-                }
-            }
-            let id = self.next_block_id();
-            self.blocks.push(Block::RawMarkdown {
-                id,
-                block_id: None,
-                raw: lines[start..end].join("\n"),
-            });
-            return Some(end);
-        }
-
-        // 4. Footnote definitions ([^label]: ...)
+        // 3. Footnote definitions ([^label]: ...)
         if is_footnote_def_start(line) {
             self.flush_paragraph();
             self.numbered_stack.clear();
@@ -951,6 +1015,11 @@ impl<'a> MarkdownParser<'a> {
                 self.flush_paragraph();
                 self.pending_col_widths = widths;
                 i += 1;
+                continue;
+            }
+
+            if let Some(next_i) = self.parse_math_at(lines, i, max_nested_indent) {
+                i = next_i;
                 continue;
             }
 
