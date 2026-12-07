@@ -508,6 +508,55 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                     &s,
                 );
             }
+            Block::Math {
+                block_id,
+                indent,
+                outdent,
+                color,
+                bg,
+                inline_delim,
+                content,
+                ..
+            } => {
+                let blk_indent = indent.unwrap_or(0).min(24);
+                if blk_indent == 0 {
+                    numbered_stack.clear();
+                } else {
+                    while numbered_stack
+                        .last()
+                        .is_some_and(|&(lvl, _)| lvl >= blk_indent)
+                    {
+                        numbered_stack.pop();
+                    }
+                }
+                let mut s = String::new();
+                let has_prefix =
+                    write_block_prefixes(&mut s, *outdent, color.as_deref(), bg.as_deref());
+                let pfx = indent_prefix(*indent);
+                if *inline_delim && !content.contains('\n') && !content.trim().is_empty() {
+                    let trimmed = content.trim();
+                    let _ = write!(s, "{pfx}$$ {trimmed} $$");
+                } else if content.is_empty() {
+                    let _ = write!(s, "{pfx}$$\n{pfx}$$");
+                } else {
+                    let _ = writeln!(s, "{pfx}$$");
+                    push_prefixed_lines(&mut s, &pfx, content);
+                    let _ = write!(s, "\n{pfx}$$");
+                }
+                if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
+                    let _ = write!(s, "\n^{bid}");
+                }
+                push_serialized(
+                    &mut out,
+                    &mut prev_list_kind,
+                    &mut prev_indent,
+                    0,
+                    blk_indent,
+                    has_prefix,
+                    false,
+                    &s,
+                );
+            }
             Block::Image {
                 block_id,
                 outdent,

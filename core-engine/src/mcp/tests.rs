@@ -842,3 +842,34 @@ fn in_process_find_graph_paths_emits_compact_json_and_deduped_node_meta() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn get_vault_graph_exposes_exact_note_ghost_resolved_and_raw_wikilink_counts() {
+    let root = temp_vault("graph_breakdown");
+    vault::create_note(&root, "Alpha").unwrap();
+    vault::create_note(&root, "Beta").unwrap();
+    vault::write_note(
+        &root,
+        "Alpha.md",
+        "# Alpha\nRepeated [[Beta]], again [[Beta|second]], plus [[Missing Ghost]].\n",
+    )
+    .unwrap();
+    vault::write_note(&root, "Beta.md", "# Beta\nBack to [[Alpha]].\n").unwrap();
+
+    let wrapped =
+        execute_read_only_tool(&root, "get_vault_graph", &json!({ "max_nodes": 10 })).unwrap();
+    let inner = wrapped
+        .strip_prefix("<tool_result name=\"get_vault_graph\">\n")
+        .and_then(|s| s.strip_suffix("\n</tool_result>"))
+        .unwrap();
+    let parsed: Value = serde_json::from_str(inner).unwrap();
+    assert_eq!(parsed["note_count"], 2);
+    assert_eq!(parsed["ghost_node_count"], 1);
+    assert_eq!(parsed["omitted_ghost_count"], 0);
+    assert_eq!(parsed["resolved_edge_count"], 2);
+    assert_eq!(parsed["raw_wikilink_count"], 4);
+    assert_eq!(parsed["total_nodes"], 3);
+    assert_eq!(parsed["total_edges"], 3);
+
+    let _ = fs::remove_dir_all(&root);
+}

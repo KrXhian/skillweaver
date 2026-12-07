@@ -86,6 +86,7 @@ function stripInlineSyntaxForProse(md) {
     .replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, "$1")
     .replace(/`([^`\n]+)`/g, "$1")
     .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/~~([^~\n]+)~~/g, "$1")
     .replace(/==([^=\n]+)==/g, "$1")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1$2");
 }
@@ -117,6 +118,13 @@ export function extractBlocksMetrics(blocks = []) {
       const code = String(b.content || "");
       if (code.trim()) proseParts.push(code);
       tokenParts.push(`\`\`\`${String(b.language || "")}\n${code}\n\`\`\``);
+      continue;
+    }
+
+    if (b.type === "math") {
+      const latex = String(b.content || "");
+      if (latex.trim()) proseParts.push(latex);
+      tokenParts.push(`$$\n${latex}\n$$`);
       continue;
     }
 

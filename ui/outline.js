@@ -56,7 +56,7 @@ export function extractOutlineEntries(blocks = [], collapsedIds = null) {
     }
 
     const hiddenByParent = stack.some((anc) => anc.collapsed);
-    const depth = Math.min(3, stack.length);
+    const depth = Math.min(4, stack.length);
     const isCollapsed = Boolean(collapsedIds && collapsedIds.has(b.id));
 
     let hasChildren = false;

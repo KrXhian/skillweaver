@@ -669,6 +669,7 @@ fn corpus_idempotency_and_edge_cases_never_drift() {
                 Block::Quote { content, .. } => ("q", Some(content.as_str())),
                 Block::Divider { .. } => ("hr", None),
                 Block::Code { content, .. } => ("code", Some(content.as_str())),
+                Block::Math { content, .. } => ("math", Some(content.as_str())),
                 Block::Image { src, .. } => ("img", Some(src.as_str())),
                 Block::Table { .. } => ("tbl", None),
             })
@@ -686,6 +687,7 @@ fn corpus_idempotency_and_edge_cases_never_drift() {
                 Block::Quote { content, .. } => ("q", Some(content.as_str())),
                 Block::Divider { .. } => ("hr", None),
                 Block::Code { content, .. } => ("code", Some(content.as_str())),
+                Block::Math { content, .. } => ("math", Some(content.as_str())),
                 Block::Image { src, .. } => ("img", Some(src.as_str())),
                 Block::Table { .. } => ("tbl", None),
             })
@@ -750,6 +752,14 @@ nested:
 
 # Golden Document ^gold1
 
+## Level 2
+
+### Level 3
+
+#### Level 4
+
+##### Level 5
+
 > [!NOTE]
 > Callout line one
 > > Nested quote continuation
@@ -797,8 +807,86 @@ Paragraph with footnote[^fn1] and reference [Guide][ref-guide]. ^parfn
     assert!(
         matches!(&b1[0], Block::Frontmatter { raw, .. } if raw.contains("# YAML comment preserved verbatim"))
     );
+    assert!(b1.iter().any(|b| matches!(
+        b,
+        Block::Math {
+            inline_delim: false,
+            ..
+        }
+    )));
     let s1 = serialize_markdown(&b1);
     assert_eq!(s1, md);
     let b2 = parse_markdown(&s1);
     assert_eq!(serialize_markdown(&b2), md);
+}
+
+#[test]
+fn math_blocks_h1_to_h5_and_currency_round_trip_losslessly() {
+    let md = "\
+# Heading 1
+
+## Heading 2
+
+### Heading 3
+
+#### Heading 4
+
+##### Heading 5
+
+$$ E = mc^2 $$ ^eq11
+
+<!-- style:color=blue -->
+$$
+\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}
+$$
+^eq22
+
+1. Derive identity:
+  $$
+  a^2 + b^2 = c^2
+  $$
+2. Continue list cleanly.
+
+Prices stay plain text: $5 and $10, $100-$200, \\$50.
+";
+    let blocks = parse_markdown(md);
+    assert!(matches!(blocks[0], Block::Heading { level: 1, .. }));
+    assert!(matches!(blocks[1], Block::Heading { level: 2, .. }));
+    assert!(matches!(blocks[2], Block::Heading { level: 3, .. }));
+    assert!(matches!(blocks[3], Block::Heading { level: 4, .. }));
+    assert!(matches!(blocks[4], Block::Heading { level: 5, .. }));
+    assert!(matches!(
+        &blocks[5],
+        Block::Math {
+            inline_delim: true,
+            block_id: Some(bid),
+            content,
+            ..
+        } if bid == "eq11" && content == "E = mc^2"
+    ));
+    assert!(matches!(
+        &blocks[6],
+        Block::Math {
+            inline_delim: false,
+            block_id: Some(bid),
+            color: Some(c),
+            ..
+        } if bid == "eq22" && c == "blue"
+    ));
+    assert!(matches!(
+        &blocks[8],
+        Block::Math {
+            indent: Some(2),
+            inline_delim: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &blocks[10],
+        Block::Paragraph { content, .. } if content.contains("$5 and $10")
+    ));
+
+    let serialized = serialize_markdown(&blocks);
+    let reparsed = parse_markdown(&serialized);
+    assert_eq!(serialize_markdown(&reparsed), serialized);
 }

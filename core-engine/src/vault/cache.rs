@@ -182,6 +182,7 @@ pub(super) struct DerivedVaultIndex {
     pub ghost_nodes: Vec<(String, String)>,
     pub ghost_edges: Vec<(usize, usize, usize)>,
     pub omitted_ghost_count: usize,
+    pub raw_wikilink_count: usize,
     pub global_pagerank: Vec<f64>,
     pub asset_ref_notes_by_name: HashMap<String, Vec<usize>>,
     pub full_graph: OnceLock<Arc<CachedFullGraph>>,
@@ -1262,6 +1263,11 @@ fn build_derived_index(
 
     let collected =
         collect_note_and_ghost_edges_by_maps(&pages, cached_notes, &by_link_target, &by_title);
+    let raw_wikilink_count: usize = cached_notes
+        .iter()
+        .filter_map(|c| c.as_ref())
+        .map(|c| c.raw_links.len())
+        .sum();
     let csr = build_csr_graph(pages.len(), &collected.note_edges);
     let global_pagerank = compute_weighted_authority_csr(&csr, None);
 
@@ -1273,6 +1279,7 @@ fn build_derived_index(
         ghost_nodes: collected.ghost_nodes,
         ghost_edges: collected.ghost_edges,
         omitted_ghost_count: collected.omitted_ghost_count,
+        raw_wikilink_count,
         global_pagerank,
         asset_ref_notes_by_name,
         full_graph: OnceLock::new(),

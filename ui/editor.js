@@ -15,6 +15,8 @@
 import { highlightCode } from "./highlight.js";
 import {
   buildPageLookup,
+  createInlineMathElement,
+  createPageLinkElement,
   domToInlineMarkdown,
   escapeHtml,
   inlineMarkdownToHtml,
@@ -22,6 +24,12 @@ import {
   tryAutoFormatInline,
 } from "./inline.js";
 import { LinkAutocomplete } from "./links.js";
+import {
+  attachMathInputEnhancements,
+  ensureKatexLoaded,
+  hydrateMathElements,
+  renderMathToHtml,
+} from "./math.js";
 
 const COLOR_OPTIONS = [
   { id: "default", label: "Default" },
@@ -37,6 +45,42 @@ const COLOR_OPTIONS = [
 ];
 
 const LAST_COLOR_STORAGE_KEY = "skillweaver.lastColor";
+
+const TABLE_COL_GRIP_SVG =
+  '<svg viewBox="0 0 14 8" width="14" height="8" fill="currentColor" aria-hidden="true">' +
+  '<circle cx="3" cy="2.2" r="1"/><circle cx="7" cy="2.2" r="1"/><circle cx="11" cy="2.2" r="1"/>' +
+  '<circle cx="3" cy="5.8" r="1"/><circle cx="7" cy="5.8" r="1"/><circle cx="11" cy="5.8" r="1"/>' +
+  "</svg>";
+
+const TABLE_ROW_GRIP_SVG =
+  '<svg viewBox="0 0 8 14" width="8" height="14" fill="currentColor" aria-hidden="true">' +
+  '<circle cx="2.2" cy="3" r="1"/><circle cx="5.8" cy="3" r="1"/>' +
+  '<circle cx="2.2" cy="7" r="1"/><circle cx="5.8" cy="7" r="1"/>' +
+  '<circle cx="2.2" cy="11" r="1"/><circle cx="5.8" cy="11" r="1"/>' +
+  "</svg>";
+
+const TABLE_SVG_WRAP =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+
+const TABLE_MENU_ICONS = {
+  alignLeft: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M2.5 8h7M2.5 12h9"/></svg>`,
+  alignCenter: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M4.5 8h7M3.5 12h9"/></svg>`,
+  alignRight: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M6.5 8h7M4.5 12h9"/></svg>`,
+  alignAuto: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>`,
+  insertLeft: `${TABLE_SVG_WRAP}<path d="M12.5 2.5v11M9.5 8H3m0 0 2.5-2.5M3 8l2.5 2.5"/></svg>`,
+  insertRight: `${TABLE_SVG_WRAP}<path d="M3.5 2.5v11M6.5 8H13m0 0-2.5-2.5M13 8l-2.5 2.5"/></svg>`,
+  insertAbove: `${TABLE_SVG_WRAP}<path d="M2.5 12.5h11M8 9.5V3m0 0L5.5 5.5M8 3l2.5 2.5"/></svg>`,
+  insertBelow: `${TABLE_SVG_WRAP}<path d="M2.5 3.5h11M8 6.5V13m0 0-2.5-2.5M8 13l2.5-2.5"/></svg>`,
+  moveLeft: `${TABLE_SVG_WRAP}<path d="M13 8H3m0 0 3.5-3.5M3 8l3.5 3.5"/></svg>`,
+  moveRight: `${TABLE_SVG_WRAP}<path d="M3 8h10m0 0-3.5-3.5M13 8l-3.5 3.5"/></svg>`,
+  moveUp: `${TABLE_SVG_WRAP}<path d="M8 13V3m0 0L4.5 6.5M8 3l3.5 3.5"/></svg>`,
+  moveDown: `${TABLE_SVG_WRAP}<path d="M8 3v10m0 0-3.5-3.5M8 13l3.5-3.5"/></svg>`,
+  duplicate: `${TABLE_SVG_WRAP}<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5H2.8A1.3 1.3 0 0 1 1.5 9.2V2.8A1.3 1.3 0 0 1 2.8 1.5h6.4a1.3 1.3 0 0 1 1.3 1.3V3"/></svg>`,
+  autoFit: `${TABLE_SVG_WRAP}<path d="M2 3v10M14 3v10M5.5 8h5M6.5 6 4.5 8l2 2M9.5 6l2 2-2 2"/></svg>`,
+  resetWidth: `${TABLE_SVG_WRAP}<path d="M3 8a5 5 0 1 0 1.4-3.5L3 6"/><path d="M3 2.8V6h3.2"/></svg>`,
+  clear: `${TABLE_SVG_WRAP}<circle cx="8" cy="8" r="5.5"/><path d="m6 6 4 4m0-4-4 4"/></svg>`,
+  delete: `${TABLE_SVG_WRAP}<path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>`,
+};
 
 function loadLastUsedColor() {
   try {
@@ -307,12 +351,15 @@ const SLASH_ITEMS = [
   { id: "h1", label: "Heading 1", hint: "# Collapsible header" },
   { id: "h2", label: "Heading 2", hint: "## Collapsible header" },
   { id: "h3", label: "Heading 3", hint: "### Collapsible header" },
+  { id: "h4", label: "Heading 4", hint: "#### Collapsible header" },
+  { id: "h5", label: "Heading 5", hint: "##### Collapsible header" },
   { id: "bullet_list", label: "Bullet List", hint: "- List item" },
   { id: "numbered_list", label: "Numbered List", hint: "1. List item" },
   { id: "todo", label: "To-do Checklist", hint: "- [ ] Task checkbox" },
   { id: "quote", label: "Quote", hint: "> Blockquote" },
   { id: "divider", label: "Divider", hint: "--- Horizontal rule" },
   { id: "code", label: "Code Block", hint: "``` Fenced code" },
+  { id: "math", label: "Math Block", hint: "$$ LaTeX equation" },
   { id: "table", label: "Table", hint: "/table or | A | B |" },
 ];
 
@@ -815,7 +862,7 @@ function collectLocalImageSrcs(blocks) {
 function stripBlockTriggerPrefix(text, targetType) {
   const s = String(text || "");
   if (targetType === "heading") {
-    return s.replace(/^#{1,3}(?:[\u00A0 ]+|$)/, "");
+    return s.replace(/^#{1,5}(?:[\u00A0 ]+|$)/, "");
   }
   if (targetType === "bullet_list") {
     return s.replace(/^[-*+](?:[\u00A0 ]+|$)/, "");
@@ -842,10 +889,39 @@ export class BlockEditor {
       selectionToolbarEl,
       boldBtn,
       italicBtn,
+      strikeBtn,
       inlineCodeBtn,
       highlightBtn,
       colorSelBtn,
       askAiSelBtn,
+      formatBarEl = null,
+      fmtUndoBtn = null,
+      fmtRedoBtn = null,
+      fmtHeadingBtn = null,
+      fmtHeadingLabel = null,
+      fmtBoldBtn = null,
+      fmtItalicBtn = null,
+      fmtStrikeBtn = null,
+      fmtHighlightBtn = null,
+      fmtColorBtn = null,
+      fmtCodeBtn = null,
+      fmtMathBtn = null,
+      fmtLinkBtn = null,
+      fmtBulletBtn = null,
+      fmtNumberedBtn = null,
+      fmtTodoBtn = null,
+      fmtCodeBlockBtn = null,
+      fmtMathBlockBtn = null,
+      fmtTableBtn = null,
+      fmtImageBtn = null,
+      fmtImageInput = null,
+      fmtMoreBtn = null,
+      mathPopoverEl = null,
+      mathPopoverInput = null,
+      mathPopoverPreview = null,
+      mathPopoverApply = null,
+      mathPopoverCancel = null,
+      mathPopoverDelete = null,
       linkPopoverEl,
       slashPopoverEl,
       blockMenuEl,
@@ -875,12 +951,46 @@ export class BlockEditor {
       onBlockSelectionChange,
       onImagesRemoved,
       onImagesRestored,
+      onToast = null,
       searchPagesRemote = null,
     }
   ) {
     this.containerEl = containerEl;
     this.selectionToolbarEl = selectionToolbarEl;
+    this.selBoldBtn = boldBtn;
+    this.selItalicBtn = italicBtn;
+    this.selStrikeBtn = strikeBtn;
+    this.selCodeBtn = inlineCodeBtn;
+    this.selHighlightBtn = highlightBtn;
     this.colorSelBtn = colorSelBtn;
+    this.formatBarEl = formatBarEl;
+    this.fmtUndoBtn = fmtUndoBtn;
+    this.fmtRedoBtn = fmtRedoBtn;
+    this.fmtHeadingBtn = fmtHeadingBtn;
+    this.fmtHeadingLabel = fmtHeadingLabel;
+    this.fmtBoldBtn = fmtBoldBtn;
+    this.fmtItalicBtn = fmtItalicBtn;
+    this.fmtStrikeBtn = fmtStrikeBtn;
+    this.fmtHighlightBtn = fmtHighlightBtn;
+    this.fmtColorBtn = fmtColorBtn;
+    this.fmtCodeBtn = fmtCodeBtn;
+    this.fmtMathBtn = fmtMathBtn;
+    this.fmtLinkBtn = fmtLinkBtn;
+    this.fmtBulletBtn = fmtBulletBtn;
+    this.fmtNumberedBtn = fmtNumberedBtn;
+    this.fmtTodoBtn = fmtTodoBtn;
+    this.fmtCodeBlockBtn = fmtCodeBlockBtn;
+    this.fmtMathBlockBtn = fmtMathBlockBtn;
+    this.fmtTableBtn = fmtTableBtn;
+    this.fmtImageBtn = fmtImageBtn;
+    this.fmtImageInput = fmtImageInput;
+    this.fmtMoreBtn = fmtMoreBtn;
+    this.mathPopoverEl = mathPopoverEl;
+    this.mathPopoverInput = mathPopoverInput;
+    this.mathPopoverPreview = mathPopoverPreview;
+    this.mathPopoverApply = mathPopoverApply;
+    this.mathPopoverCancel = mathPopoverCancel;
+    this.mathPopoverDelete = mathPopoverDelete;
     this.slashPopoverEl = slashPopoverEl;
     this.blockMenuEl = blockMenuEl;
     this.blockSelectionBarEl = blockSelectionBarEl;
@@ -904,15 +1014,20 @@ export class BlockEditor {
     this.onBlockSelectionChange = onBlockSelectionChange;
     this.onImagesRemoved = onImagesRemoved;
     this.onImagesRestored = onImagesRestored;
+    this.onToast = onToast;
 
     this.blocks = [];
     this.docGen = 0;
     this.isRendering = false;
     this.autoDetectedCodeIds = new Set();
+    this.editingMathIds = new Set();
     this.collapsedIds = new Set();
     this.selectedBlockIds = new Set();
     this.blockClipboard = null;
     this.lastSelectedBlockId = null;
+    this._lastFocusedBlockId = null;
+    this._formatBarSyncRaf = null;
+    this._mathPopoverCtx = null;
     this.menuTargetBlockId = null;
     this.undoStack = [];
     this.redoStack = [];
@@ -929,6 +1044,12 @@ export class BlockEditor {
     this._renderChunkRaf = null;
     this._pendingRenderFlush = null;
 
+    this.formatPopoverEl = document.createElement("div");
+    this.formatPopoverEl.className = "popover format-dropdown-popover";
+    this.formatPopoverEl.hidden = true;
+    this.formatPopoverEl.setAttribute("role", "menu");
+    document.body.appendChild(this.formatPopoverEl);
+
     this.colorPopoverEl = document.createElement("div");
     this.colorPopoverEl.className = "popover color-popover";
     this.colorPopoverEl.hidden = true;
@@ -943,6 +1064,7 @@ export class BlockEditor {
     this.tableMenuEl.hidden = true;
     this.tableMenuEl.setAttribute("role", "menu");
     document.body.appendChild(this.tableMenuEl);
+    this.activeTableSelection = null;
 
     this.dropIndicatorEl = document.createElement("div");
     this.dropIndicatorEl.className = "drop-indicator";
@@ -989,6 +1111,59 @@ export class BlockEditor {
         if (!this.colorPopoverEl.hidden) {
           e.preventDefault();
           this.closeColorPopover();
+        }
+        if (!this.formatPopoverEl.hidden) {
+          e.preventDefault();
+          this.closeFormatPopover();
+        }
+        if (this.mathPopoverEl && !this.mathPopoverEl.hidden) {
+          e.preventDefault();
+          this.closeMathPopover();
+        }
+      }
+      if (!this.tableMenuEl.hidden && this.activeTableSelection) {
+        if (
+          (e.ctrlKey || e.metaKey) &&
+          !e.shiftKey &&
+          !e.altKey &&
+          e.key.toLowerCase() === "d"
+        ) {
+          e.preventDefault();
+          const sel = this.activeTableSelection;
+          this.closeTableMenu();
+          if (sel.type === "col") {
+            this.duplicateTableColumn(sel.blockId, sel.index);
+          } else if (sel.type === "row") {
+            this.duplicateTableRow(sel.blockId, sel.index);
+          }
+          return;
+        }
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          const items = Array.from(
+            this.tableMenuEl.querySelectorAll(".popover-item:not(:disabled)")
+          );
+          if (items.length > 0) {
+            e.preventDefault();
+            const curIdx = items.findIndex((el) => el.classList.contains("selected"));
+            items.forEach((el) => el.classList.remove("selected"));
+            const step = e.key === "ArrowDown" ? 1 : -1;
+            const nextIdx =
+              curIdx < 0
+                ? step > 0
+                  ? 0
+                  : items.length - 1
+                : (curIdx + step + items.length) % items.length;
+            items[nextIdx].classList.add("selected");
+            items[nextIdx].scrollIntoView({ block: "nearest" });
+          }
+          return;
+        }
+        if (e.key === "Enter") {
+          const activeItem = this.tableMenuEl.querySelector(".popover-item.selected:not(:disabled)");
+          if (activeItem) {
+            e.preventDefault();
+            activeItem.click();
+          }
         }
       }
     });
@@ -1057,6 +1232,11 @@ export class BlockEditor {
       this.toggleInlineTag("EM");
     });
 
+    strikeBtn?.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      this.toggleInlineTag("DEL");
+    });
+
     inlineCodeBtn.addEventListener("mousedown", (e) => {
       e.preventDefault();
       this.toggleInlineTag("CODE");
@@ -1099,7 +1279,22 @@ export class BlockEditor {
 
     document.addEventListener("selectionchange", () => {
       this.updateSelectionToolbar();
+      this.scheduleFormatBarSync();
     });
+
+    this.containerEl.addEventListener("focusin", (e) => {
+      const row = e.target?.closest?.(".block-row");
+      if (row?.dataset?.id) {
+        this._lastFocusedBlockId = row.dataset.id;
+      }
+      this.scheduleFormatBarSync();
+    });
+    this.containerEl.addEventListener("keyup", () => this.scheduleFormatBarSync());
+    this.containerEl.addEventListener("mouseup", () => this.scheduleFormatBarSync());
+    this.containerEl.addEventListener("input", () => this.scheduleFormatBarSync());
+
+    this.initFormatBar();
+    this.initMathPopover();
 
     document.addEventListener("mousedown", (e) => {
       if (!this.slashPopoverEl.hidden && !this.slashPopoverEl.contains(e.target)) {
@@ -1116,10 +1311,29 @@ export class BlockEditor {
         this.closeTableMenu();
       }
       if (
+        !this.formatPopoverEl.hidden &&
+        !this.formatPopoverEl.contains(e.target) &&
+        (!this.fmtHeadingBtn || !this.fmtHeadingBtn.contains(e.target)) &&
+        (!this.fmtMoreBtn || !this.fmtMoreBtn.contains(e.target))
+      ) {
+        this.closeFormatPopover();
+      }
+      if (
+        this.mathPopoverEl &&
+        !this.mathPopoverEl.hidden &&
+        !this.mathPopoverEl.contains(e.target) &&
+        !e.target.closest?.(".sw-inline-math") &&
+        !e.target.closest?.(".math-ac-popover") &&
+        (!this.fmtMathBtn || !this.fmtMathBtn.contains(e.target))
+      ) {
+        this.closeMathPopover();
+      }
+      if (
         !this.colorPopoverEl.hidden &&
         !this.colorPopoverEl.contains(e.target) &&
         !this.blockMenuEl.contains(e.target) &&
         (!this.colorSelBtn || !this.colorSelBtn.contains(e.target)) &&
+        (!this.fmtColorBtn || !this.fmtColorBtn.contains(e.target)) &&
         (!this.blocksColorBtn || !this.blocksColorBtn.contains(e.target))
       ) {
         this.closeColorPopover();
@@ -1337,6 +1551,8 @@ export class BlockEditor {
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
     this.autoDetectedCodeIds = new Set();
+    this.editingMathIds = new Set();
+    this._lastFocusedBlockId = this.blocks[0]?.id || null;
     for (const b of this.blocks) {
       if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
     }
@@ -1362,11 +1578,14 @@ export class BlockEditor {
     this.closeBlockMenu();
     this.closeTableMenu();
     this.closeColorPopover();
+    this.closeFormatPopover();
+    this.closeMathPopover();
     this.linkAutocomplete.close();
     this.hideSelectionToolbar();
     this.render();
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
+    this.scheduleFormatBarSync();
   }
 
   isInteracting() {
@@ -1425,6 +1644,13 @@ export class BlockEditor {
             selectionStart: active.selectionStart ?? 0,
             selectionEnd: active.selectionEnd ?? 0,
           };
+        } else if (active.classList.contains("math-textarea")) {
+          focus = {
+            ...base,
+            kind: "math",
+            selectionStart: active.selectionStart ?? 0,
+            selectionEnd: active.selectionEnd ?? 0,
+          };
         } else if (active.classList.contains("table-cell-editable")) {
           focus = {
             ...base,
@@ -1451,6 +1677,8 @@ export class BlockEditor {
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
     this.autoDetectedCodeIds = new Set();
+    this.editingMathIds = new Set();
+    this._lastFocusedBlockId = this.blocks[0]?.id || null;
     for (const b of this.blocks) {
       if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
     }
@@ -1495,11 +1723,14 @@ export class BlockEditor {
     this.closeBlockMenu();
     this.closeTableMenu();
     this.closeColorPopover();
+    this.closeFormatPopover();
+    this.closeMathPopover();
     this.linkAutocomplete.close();
     this.hideSelectionToolbar();
     this.render();
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
+    this.scheduleFormatBarSync();
 
     const scrollEl = this.containerEl.closest(".editor-scroll");
     const targetScrollTop = typeof viewState?.scrollTop === "number" ? viewState.scrollTop : null;
@@ -1553,6 +1784,14 @@ export class BlockEditor {
             }
           } else if (f.kind === "raw") {
             const ta = row.querySelector(".raw-markdown-textarea");
+            if (ta) {
+              ta.focus({ preventScroll: true });
+              const start = Math.min(f.selectionStart || 0, ta.value.length);
+              const end = Math.min(f.selectionEnd || 0, ta.value.length);
+              ta.setSelectionRange(start, end);
+            }
+          } else if (f.kind === "math") {
+            const ta = row.querySelector(".math-textarea");
             if (ta) {
               ta.focus({ preventScroll: true });
               const start = Math.min(f.selectionStart || 0, ta.value.length);
@@ -1664,6 +1903,7 @@ export class BlockEditor {
       this.undoStack.shift();
     }
     this.redoStack = [];
+    this.scheduleFormatBarSync();
   }
 
   notifyImageSrcDiff(beforeSrcs, afterSrcs) {
@@ -1699,6 +1939,7 @@ export class BlockEditor {
     this.render();
     this.onDirty();
     this.onCollapseChange(this.getCollapsedIndices());
+    this.scheduleFormatBarSync();
     return true;
   }
 
@@ -1722,6 +1963,7 @@ export class BlockEditor {
     this.render();
     this.onDirty();
     this.onCollapseChange(this.getCollapsedIndices());
+    this.scheduleFormatBarSync();
     return true;
   }
 
@@ -1762,6 +2004,14 @@ export class BlockEditor {
       const b = blockById.get(id);
       if (b && (b.type === "frontmatter" || b.type === "raw_markdown")) {
         b.raw = el.value;
+      }
+    });
+    this.containerEl.querySelectorAll(".math-textarea").forEach((el) => {
+      const row = el.closest(".block-row");
+      const id = row?.dataset.id;
+      const b = blockById.get(id);
+      if (b && b.type === "math") {
+        b.content = el.value;
       }
     });
     this.containerEl.querySelectorAll(".table-cell-editable").forEach((el) => {
@@ -1929,6 +2179,7 @@ export class BlockEditor {
         );
       }
       this.containerEl.appendChild(frag);
+      hydrateMathElements(this.containerEl);
     } finally {
       this.isRendering = false;
     }
@@ -1955,6 +2206,7 @@ export class BlockEditor {
             );
           }
           this.containerEl.appendChild(frag);
+          hydrateMathElements(this.containerEl);
         } finally {
           this.isRendering = false;
         }
@@ -1981,6 +2233,7 @@ export class BlockEditor {
     if (focusBlockId) {
       this.focusBlock(focusBlockId, caretMode, charOffset);
     }
+    this.scheduleFormatBarSync();
   }
 
   focusTableCell(blockId, rowIdx, colIdx, atEnd = false) {
@@ -2015,6 +2268,16 @@ export class BlockEditor {
         ta.focus();
         const pos = caretMode === "start" ? 0 : ta.value.length;
         ta.setSelectionRange(pos, pos);
+      }
+    } else if (block.type === "math") {
+      const ta = row.querySelector(".math-textarea");
+      if (ta) {
+        ta.focus();
+        const pos = caretMode === "start" ? 0 : ta.value.length;
+        ta.setSelectionRange(pos, pos);
+      } else {
+        const card = row.querySelector(".block-math-card");
+        if (card) card.focus();
       }
     } else if (block.type === "image") {
       const card = row.querySelector(".block-image-card");
@@ -2078,7 +2341,7 @@ export class BlockEditor {
     row.style.setProperty("--block-indent", String(indentLevel));
 
     if (block.type === "heading") {
-      row.classList.add("block-heading", `block-heading-${Math.min(3, Math.max(1, block.level))}`);
+      row.classList.add("block-heading", `block-heading-${Math.min(5, Math.max(1, block.level))}`);
     } else if (block.type === "bullet_list") {
       row.classList.add("block-bullet-list");
     } else if (block.type === "numbered_list") {
@@ -2093,6 +2356,8 @@ export class BlockEditor {
       }
     } else if (block.type === "divider") {
       row.classList.add("block-divider");
+    } else if (block.type === "math") {
+      row.classList.add("block-math");
     } else if (block.type === "frontmatter") {
       row.classList.add("block-frontmatter");
     } else if (block.type === "raw_markdown") {
@@ -2186,6 +2451,8 @@ export class BlockEditor {
 
     if (block.type === "code") {
       main.appendChild(this.createCodeCard(block, idx));
+    } else if (block.type === "math") {
+      main.appendChild(this.createMathCard(block, idx));
     } else if (block.type === "frontmatter" || block.type === "raw_markdown") {
       main.appendChild(this.createRawCard(block, idx));
     } else if (block.type === "image") {
@@ -2486,6 +2753,249 @@ export class BlockEditor {
     return card;
   }
 
+  createMathCard(block, idx) {
+    const isEditing = this.editingMathIds.has(block.id);
+    const card = document.createElement("div");
+    card.className = isEditing ? "block-math-card is-editing" : "block-math-card";
+    card.tabIndex = isEditing ? -1 : 0;
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "math-card-btn math-copy-btn";
+    copyBtn.textContent = "Copy LaTeX";
+    copyBtn.title = "Copy raw LaTeX source";
+    copyBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    copyBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const b = this.blocks.find((x) => x.id === block.id);
+      const latex = b ? b.content || "" : "";
+      try {
+        await navigator.clipboard.writeText(latex);
+        copyBtn.textContent = "Copied!";
+        this.onToast?.("Copied LaTeX");
+        setTimeout(() => {
+          if (copyBtn.isConnected) copyBtn.textContent = "Copy LaTeX";
+        }, 1200);
+      } catch {
+        // Ignore clipboard failure
+      }
+    });
+
+    if (!isEditing) {
+      const actions = document.createElement("div");
+      actions.className = "math-card-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "math-card-btn";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.editingMathIds.add(block.id);
+        this.render(block.id, "end");
+      });
+
+      actions.appendChild(copyBtn);
+      actions.appendChild(editBtn);
+      card.appendChild(actions);
+
+      const display = document.createElement("div");
+      display.className = "math-card-display";
+      const rawLatex = (block.content || "").trim();
+      if (rawLatex) {
+        display.dataset.latex = block.content || "";
+        display.dataset.display = "1";
+        const slot = document.createElement("div");
+        slot.className = "sw-math-render";
+        slot.textContent = block.content || "";
+        display.appendChild(slot);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "math-card-placeholder";
+        ph.textContent = "Add LaTeX equation...";
+        display.appendChild(ph);
+      }
+      display.addEventListener("click", () => {
+        this.editingMathIds.add(block.id);
+        this.render(block.id, "end");
+      });
+      card.appendChild(display);
+
+      card.addEventListener("keydown", (e) => {
+        const curIdx = this.blocks.findIndex((b) => b.id === block.id);
+        if (curIdx === -1) return;
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          this.editingMathIds.add(block.id);
+          this.render(block.id, "end");
+        } else if (e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          this.deleteBlock(curIdx);
+        } else if (e.key === "ArrowUp") {
+          const prev = this.findPreviousVisibleBlock(curIdx);
+          if (prev) {
+            e.preventDefault();
+            this.focusBlock(prev.id, "end");
+          }
+        } else if (e.key === "ArrowDown") {
+          const next = this.findNextVisibleBlock(curIdx);
+          if (next) {
+            e.preventDefault();
+            this.focusBlock(next.id, "start");
+          }
+        }
+      });
+
+      return card;
+    }
+
+    const header = document.createElement("div");
+    header.className = "math-edit-header";
+    const badge = document.createElement("span");
+    badge.className = "math-edit-badge";
+    badge.textContent = "LaTeX Math";
+
+    const headerActions = document.createElement("div");
+    headerActions.className = "math-edit-header-actions";
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "math-card-btn math-done-btn";
+    doneBtn.textContent = "Done";
+    doneBtn.title = "Finish editing (Ctrl+Enter / Esc)";
+    doneBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    doneBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.editingMathIds.delete(block.id);
+      this.render(block.id);
+    });
+    headerActions.appendChild(copyBtn);
+    headerActions.appendChild(doneBtn);
+    header.appendChild(badge);
+    header.appendChild(headerActions);
+    card.appendChild(header);
+
+    const ta = document.createElement("textarea");
+    ta.className = "math-textarea";
+    ta.spellcheck = false;
+    ta.placeholder = "\\int_0^1 x^2 \\, dx = \\frac{1}{3}";
+    ta.value = block.content || "";
+
+    const preview = document.createElement("div");
+    preview.className = "math-live-preview";
+
+    const updatePreview = (val) => {
+      const trimmed = String(val || "").trim();
+      if (!trimmed) {
+        preview.innerHTML = '<span class="math-live-empty">Live KaTeX preview</span>';
+        return;
+      }
+      if (window.katex?.renderToString) {
+        preview.innerHTML = renderMathToHtml(val, true);
+      } else {
+        preview.textContent = val;
+        ensureKatexLoaded()
+          .then(() => {
+            if (preview.isConnected) {
+              preview.innerHTML = renderMathToHtml(ta.value, true);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    const autoResize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.max(44, ta.scrollHeight)}px`;
+    };
+    requestAnimationFrame(autoResize);
+    updatePreview(ta.value);
+
+    let typedSinceSnap = false;
+    const handleValChange = (val) => {
+      if (!typedSinceSnap) {
+        this.pushUndoSnapshot();
+        typedSinceSnap = true;
+      }
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (b) {
+        b.content = val;
+        if (val.includes("\n")) {
+          delete b.inline_delim;
+        }
+      }
+      autoResize();
+      updatePreview(val);
+      this.onDirty();
+    };
+
+    attachMathInputEnhancements(ta, { onValueChange: handleValChange });
+
+    ta.addEventListener("blur", () => {
+      typedSinceSnap = false;
+      setTimeout(() => {
+        if (!ta.isConnected || this.isRendering) return;
+        const active = document.activeElement;
+        if (card.contains(active) || active?.closest?.(".math-ac-popover")) return;
+        this.editingMathIds.delete(block.id);
+        this.render();
+      }, 60);
+    });
+
+    ta.addEventListener("keydown", (e) => {
+      if (((e.ctrlKey || e.metaKey) && e.key === "Enter") || (e.key === "Escape" && !e.defaultPrevented)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.editingMathIds.delete(block.id);
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          if (curIdx !== -1 && e.shiftKey) {
+            this.insertParagraphAfter(curIdx);
+            return;
+          }
+        }
+        this.render(block.id);
+        return;
+      }
+      if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const prev = this.findPreviousVisibleBlock(curIdx);
+        if (prev) {
+          e.preventDefault();
+          this.editingMathIds.delete(block.id);
+          this.render(prev.id, "end");
+        }
+        return;
+      }
+      if (
+        e.key === "ArrowDown" &&
+        ta.selectionStart === ta.value.length &&
+        ta.selectionEnd === ta.value.length
+      ) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const next = this.findNextVisibleBlock(curIdx);
+        if (next) {
+          e.preventDefault();
+          this.editingMathIds.delete(block.id);
+          this.render(next.id, "start");
+        }
+      }
+    });
+
+    card.appendChild(ta);
+    card.appendChild(preview);
+    return card;
+  }
+
   createRawCard(block, idx) {
     const isFrontmatter = block.type === "frontmatter";
     const card = document.createElement("div");
@@ -2732,6 +3242,7 @@ export class BlockEditor {
 
     const thead = document.createElement("thead");
     const tbody = document.createElement("tbody");
+    const colHandles = [];
 
     for (let r = 0; r < rows.length; r++) {
       const tr = document.createElement("tr");
@@ -2753,7 +3264,7 @@ export class BlockEditor {
           colHandle.className = "table-col-handle";
           colHandle.title = "Column options";
           colHandle.setAttribute("aria-label", `Column ${c + 1} options`);
-          colHandle.textContent = "⋯";
+          colHandle.innerHTML = TABLE_COL_GRIP_SVG;
           colHandle.addEventListener("mousedown", (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -2763,6 +3274,7 @@ export class BlockEditor {
             e.stopPropagation();
             this.openTableColumnMenu(block.id, c, colHandle);
           });
+          colHandles[c] = colHandle;
           cell.appendChild(colHandle);
         }
 
@@ -2772,7 +3284,7 @@ export class BlockEditor {
           rowHandle.className = "table-row-handle";
           rowHandle.title = "Row options";
           rowHandle.setAttribute("aria-label", `Row ${r + 1} options`);
-          rowHandle.textContent = "⋮";
+          rowHandle.innerHTML = TABLE_ROW_GRIP_SVG;
           rowHandle.addEventListener("mousedown", (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -2828,6 +3340,30 @@ export class BlockEditor {
     if (rows.length > 1) {
       table.appendChild(tbody);
     }
+
+    // Delegated column hover: O(1) class toggle only when cursor crosses a column boundary.
+    let hoveredCol = -1;
+    const setHoveredCol = (nextCol) => {
+      if (nextCol === hoveredCol) return;
+      if (hoveredCol >= 0 && colHandles[hoveredCol]) {
+        colHandles[hoveredCol].classList.remove("is-hover-visible");
+      }
+      hoveredCol = nextCol;
+      if (hoveredCol >= 0 && colHandles[hoveredCol]) {
+        colHandles[hoveredCol].classList.add("is-hover-visible");
+      }
+    };
+    table.addEventListener("mouseover", (e) => {
+      const cell = e.target.closest?.(".table-cell");
+      if (!cell || !table.contains(cell)) {
+        setHoveredCol(-1);
+        return;
+      }
+      const col = Number(cell.dataset.col);
+      setHoveredCol(Number.isInteger(col) && col >= 0 ? col : -1);
+    });
+    table.addEventListener("mouseleave", () => setHoveredCol(-1));
+
     inner.appendChild(table);
     inner.appendChild(guideEl);
     scroll.appendChild(inner);
@@ -3407,6 +3943,53 @@ export class BlockEditor {
     this.onDirty();
   }
 
+  moveTableColumn(blockId, colIdx, delta) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    const colCount = block.rows[0]?.length || 0;
+    const nextIdx = colIdx + delta;
+    if (colIdx < 0 || colIdx >= colCount || nextIdx < 0 || nextIdx >= colCount) return;
+
+    this.pushUndoSnapshot();
+    const [movedAlign] = block.alignments.splice(colIdx, 1);
+    block.alignments.splice(nextIdx, 0, movedAlign);
+    if (block.col_widths.length > 0) {
+      const [movedWidth] = block.col_widths.splice(colIdx, 1);
+      block.col_widths.splice(nextIdx, 0, movedWidth);
+    }
+    for (const row of block.rows) {
+      const [movedCell] = row.splice(colIdx, 1);
+      row.splice(nextIdx, 0, movedCell);
+    }
+    this.render(blockId, { row: 0, col: nextIdx, atEnd: false });
+    this.onDirty();
+  }
+
+  clearTableColumn(blockId, colIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    const colCount = block.rows[0]?.length || 0;
+    if (colIdx < 0 || colIdx >= colCount) return;
+    if (!block.rows.some((row) => String(row[colIdx] || "") !== "")) return;
+
+    this.pushUndoSnapshot();
+    for (const row of block.rows) {
+      row[colIdx] = "";
+    }
+    this.render(blockId, { row: 0, col: colIdx, atEnd: false });
+    this.onDirty();
+  }
+
   setTableColumnAlignment(blockId, colIdx, align) {
     this.syncAllEditableFromDom();
     const block = this.blocks.find((b) => b.id === blockId);
@@ -3480,58 +4063,218 @@ export class BlockEditor {
     this.onDirty();
   }
 
+  clearTableRow(blockId, rowIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (rowIdx < 0 || rowIdx >= block.rows.length) return;
+    if (!block.rows[rowIdx].some((cell) => String(cell || "") !== "")) return;
+
+    this.pushUndoSnapshot();
+    block.rows[rowIdx] = block.rows[rowIdx].map(() => "");
+    this.render(blockId, { row: rowIdx, col: 0, atEnd: false });
+    this.onDirty();
+  }
+
+  applyTableSelection(type, blockId, index, anchorEl) {
+    this.clearTableSelection();
+    const tableEl = anchorEl?.closest?.(".block-table");
+    if (!tableEl) return;
+    anchorEl.classList.add("is-active");
+    if (type === "row") {
+      const tr = anchorEl.closest("tr");
+      if (tr) tr.classList.add("table-row-selected");
+      this.activeTableSelection = {
+        type,
+        blockId,
+        index,
+        anchorEl,
+        tableEl,
+        selectedEls: tr ? [tr] : [],
+      };
+      return;
+    }
+    const selectedEls = Array.from(
+      tableEl.querySelectorAll(`th[data-col="${index}"], td[data-col="${index}"]`)
+    );
+    for (const cell of selectedEls) {
+      cell.classList.add("table-col-selected");
+    }
+    this.activeTableSelection = {
+      type,
+      blockId,
+      index,
+      anchorEl,
+      tableEl,
+      selectedEls,
+    };
+  }
+
+  clearTableSelection() {
+    if (!this.activeTableSelection) return;
+    const { type, anchorEl, selectedEls } = this.activeTableSelection;
+    anchorEl?.classList.remove("is-active");
+    const cls = type === "row" ? "table-row-selected" : "table-col-selected";
+    for (const el of selectedEls) {
+      el.classList.remove(cls);
+    }
+    this.activeTableSelection = null;
+  }
+
   openTableColumnMenu(blockId, colIdx, anchorEl) {
+    if (
+      !this.tableMenuEl.hidden &&
+      this.activeTableSelection?.type === "col" &&
+      this.activeTableSelection.blockId === blockId &&
+      this.activeTableSelection.index === colIdx
+    ) {
+      this.closeTableMenu();
+      return;
+    }
     this.syncAllEditableFromDom();
     const block = this.blocks.find((b) => b.id === blockId);
     if (!block || block.type !== "table") return;
     const colCount = block.rows[0]?.length || 1;
     const curAlign = block.alignments?.[colIdx] || "";
     const hasCustomWidths = Array.isArray(block.col_widths) && block.col_widths.length > 0;
+    this.applyTableSelection("col", blockId, colIdx, anchorEl);
 
     const actions = [
-      { label: "Insert column left", run: () => this.addTableColumn(blockId, colIdx), disabled: colCount >= 20 },
-      { label: "Insert column right", run: () => this.addTableColumn(blockId, colIdx + 1), disabled: colCount >= 20 },
-      { label: "Duplicate column", run: () => this.duplicateTableColumn(blockId, colIdx), disabled: colCount >= 20 },
+      {
+        type: "align-strip",
+        current: curAlign,
+        options: [
+          {
+            value: "left",
+            icon: "alignLeft",
+            title: "Align left",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, "left"),
+          },
+          {
+            value: "center",
+            icon: "alignCenter",
+            title: "Align center",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, "center"),
+          },
+          {
+            value: "right",
+            icon: "alignRight",
+            title: "Align right",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, "right"),
+          },
+          {
+            value: "",
+            icon: "alignAuto",
+            title: "Default alignment",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, ""),
+          },
+        ],
+      },
       { divider: true },
-      { label: "Auto-fit column", run: () => this.autoFitTableColumn(blockId, colIdx) },
+      {
+        label: "Insert left",
+        icon: "insertLeft",
+        run: () => this.addTableColumn(blockId, colIdx),
+        disabled: colCount >= 20,
+      },
+      {
+        label: "Insert right",
+        icon: "insertRight",
+        run: () => this.addTableColumn(blockId, colIdx + 1),
+        disabled: colCount >= 20,
+      },
+      {
+        label: "Duplicate",
+        icon: "duplicate",
+        shortcut: "Ctrl+D",
+        run: () => this.duplicateTableColumn(blockId, colIdx),
+        disabled: colCount >= 20,
+      },
+      {
+        label: "Move left",
+        icon: "moveLeft",
+        run: () => this.moveTableColumn(blockId, colIdx, -1),
+        disabled: colIdx <= 0,
+      },
+      {
+        label: "Move right",
+        icon: "moveRight",
+        run: () => this.moveTableColumn(blockId, colIdx, 1),
+        disabled: colIdx >= colCount - 1,
+      },
+      { divider: true },
+      {
+        label: "Auto-fit column",
+        icon: "autoFit",
+        run: () => this.autoFitTableColumn(blockId, colIdx),
+      },
       ...(hasCustomWidths
-        ? [{ label: "Reset column widths", run: () => this.resetTableColumnWidths(blockId) }]
+        ? [
+            {
+              label: "Reset widths",
+              icon: "resetWidth",
+              run: () => this.resetTableColumnWidths(blockId),
+            },
+          ]
         : []),
       { divider: true },
-      { section: "Alignment" },
-      { label: `${curAlign === "left" ? "✓ " : ""}Align left`, run: () => this.setTableColumnAlignment(blockId, colIdx, "left") },
-      { label: `${curAlign === "center" ? "✓ " : ""}Align center`, run: () => this.setTableColumnAlignment(blockId, colIdx, "center") },
-      { label: `${curAlign === "right" ? "✓ " : ""}Align right`, run: () => this.setTableColumnAlignment(blockId, colIdx, "right") },
-      { label: `${curAlign === "" ? "✓ " : ""}Default alignment`, run: () => this.setTableColumnAlignment(blockId, colIdx, "") },
-      { divider: true },
-      { label: "Delete column", danger: true, disabled: colCount <= 1, run: () => this.deleteTableColumn(blockId, colIdx) },
+      {
+        label: "Clear contents",
+        icon: "clear",
+        run: () => this.clearTableColumn(blockId, colIdx),
+      },
+      {
+        label: "Delete column",
+        icon: "delete",
+        danger: true,
+        disabled: colCount <= 1,
+        run: () => this.deleteTableColumn(blockId, colIdx),
+      },
     ];
 
-    this.showTableMenu(actions, anchorEl);
+    this.showTableMenu(actions, anchorEl, "col");
   }
 
   openTableRowMenu(blockId, rowIdx, anchorEl) {
+    if (
+      !this.tableMenuEl.hidden &&
+      this.activeTableSelection?.type === "row" &&
+      this.activeTableSelection.blockId === blockId &&
+      this.activeTableSelection.index === rowIdx
+    ) {
+      this.closeTableMenu();
+      return;
+    }
     this.syncAllEditableFromDom();
     const block = this.blocks.find((b) => b.id === blockId);
     if (!block || block.type !== "table") return;
     const rowCount = block.rows.length;
+    this.applyTableSelection("row", blockId, rowIdx, anchorEl);
 
     const actions = [];
     if (rowIdx >= 1) {
       actions.push({
-        label: "Insert row above",
+        label: "Insert above",
+        icon: "insertAbove",
         run: () => this.addTableRow(blockId, rowIdx),
         disabled: rowCount >= 60,
       });
     }
     actions.push(
       {
-        label: "Insert row below",
+        label: "Insert below",
+        icon: "insertBelow",
         run: () => this.addTableRow(blockId, rowIdx + 1),
         disabled: rowCount >= 60,
       },
       {
-        label: "Duplicate row",
+        label: "Duplicate",
+        icon: "duplicate",
+        shortcut: "Ctrl+D",
         run: () => this.duplicateTableRow(blockId, rowIdx),
         disabled: rowCount >= 60,
       }
@@ -3539,42 +4282,89 @@ export class BlockEditor {
     if (rowIdx >= 1) {
       actions.push(
         { divider: true },
-        { label: "Move row up", run: () => this.moveTableRow(blockId, rowIdx, -1), disabled: rowIdx <= 1 },
-        { label: "Move row down", run: () => this.moveTableRow(blockId, rowIdx, 1), disabled: rowIdx >= rowCount - 1 }
+        {
+          label: "Move up",
+          icon: "moveUp",
+          run: () => this.moveTableRow(blockId, rowIdx, -1),
+          disabled: rowIdx <= 1,
+        },
+        {
+          label: "Move down",
+          icon: "moveDown",
+          run: () => this.moveTableRow(blockId, rowIdx, 1),
+          disabled: rowIdx >= rowCount - 1,
+        }
       );
     }
     actions.push(
       { divider: true },
       {
-        label: rowIdx === 0 ? "Clear header row" : "Delete row",
-        danger: true,
-        run: () => this.deleteTableRow(blockId, rowIdx),
+        label: "Clear contents",
+        icon: "clear",
+        run: () => this.clearTableRow(blockId, rowIdx),
       }
     );
+    if (rowIdx >= 1) {
+      actions.push({
+        label: "Delete row",
+        icon: "delete",
+        danger: true,
+        run: () => this.deleteTableRow(blockId, rowIdx),
+      });
+    }
 
-    this.showTableMenu(actions, anchorEl);
+    this.showTableMenu(actions, anchorEl, "row");
   }
 
-  showTableMenu(actions, anchorEl) {
+  showTableMenu(actions, anchorEl, placement = "col") {
     this.closeBlockMenu();
     this.closeSlashMenu();
+    let alignStripAction = null;
     this.tableMenuEl.innerHTML = actions
       .map((a, i) => {
+        if (a.type === "align-strip") {
+          alignStripAction = a;
+          const btns = a.options
+            .map((opt, optIdx) => {
+              const active = a.current === opt.value ? " is-active" : "";
+              const svg = TABLE_MENU_ICONS[opt.icon] || "";
+              const title = escapeHtml(opt.title);
+              return `<button class="table-menu-align-btn${active}" data-align-idx="${optIdx}" type="button" title="${title}" aria-label="${title}" aria-pressed="${a.current === opt.value}">${svg}</button>`;
+            })
+            .join("");
+          return `<div class="table-menu-align-row" role="group" aria-label="Column alignment">${btns}</div>`;
+        }
         if (a.section) return `<div class="popover-section-label">${escapeHtml(a.section)}</div>`;
         if (a.divider) return `<div class="popover-divider"></div>`;
         const cls = a.danger ? "popover-item danger" : "popover-item";
-        return `<button class="${cls}" data-idx="${i}" ${a.disabled ? "disabled" : ""} type="button" role="menuitem"><span>${escapeHtml(a.label)}</span></button>`;
+        const iconHtml = a.icon ? `<span class="table-menu-icon">${TABLE_MENU_ICONS[a.icon] || ""}</span>` : "";
+        const shortcutHtml = a.shortcut
+          ? `<span class="table-menu-shortcut">${escapeHtml(a.shortcut)}</span>`
+          : "";
+        return `<button class="${cls}" data-idx="${i}" ${a.disabled ? "disabled" : ""} type="button" role="menuitem"><span class="table-menu-item-left">${iconHtml}<span>${escapeHtml(a.label)}</span></span>${shortcutHtml}</button>`;
       })
       .join("");
 
     this.tableMenuEl.hidden = false;
     const anchorRect = anchorEl.getBoundingClientRect();
     const popRect = this.tableMenuEl.getBoundingClientRect();
-    const left = Math.max(8, Math.min(window.innerWidth - popRect.width - 8, anchorRect.left));
-    const top = Math.max(
-      8,
-      Math.min(window.innerHeight - popRect.height - 8, anchorRect.bottom + 4)
-    );
+    let left;
+    let top;
+    if (placement === "row") {
+      left = anchorRect.right + 6;
+      if (left + popRect.width > window.innerWidth - 8) {
+        left = anchorRect.left - popRect.width - 6;
+      }
+      left = Math.max(8, Math.min(window.innerWidth - popRect.width - 8, left));
+      top = Math.max(8, Math.min(window.innerHeight - popRect.height - 8, anchorRect.top - 4));
+    } else {
+      left = Math.max(8, Math.min(window.innerWidth - popRect.width - 8, anchorRect.left));
+      top = anchorRect.bottom + 6;
+      if (top + popRect.height > window.innerHeight - 8) {
+        top = anchorRect.top - popRect.height - 6;
+      }
+      top = Math.max(8, Math.min(window.innerHeight - popRect.height - 8, top));
+    }
     this.tableMenuEl.style.left = `${left}px`;
     this.tableMenuEl.style.top = `${top}px`;
 
@@ -3586,9 +4376,21 @@ export class BlockEditor {
         if (item?.run && !item.disabled) item.run();
       });
     });
+
+    if (alignStripAction) {
+      this.tableMenuEl.querySelectorAll(".table-menu-align-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const opt = alignStripAction.options[Number(btn.dataset.alignIdx)];
+          this.closeTableMenu();
+          if (opt?.run) opt.run();
+        });
+      });
+    }
   }
 
   closeTableMenu() {
+    this.clearTableSelection();
     if (!this.tableMenuEl) return;
     this.tableMenuEl.hidden = true;
     this.tableMenuEl.innerHTML = "";
@@ -3598,6 +4400,13 @@ export class BlockEditor {
     let undoArmed = true;
 
     cellEl.addEventListener("click", (e) => {
+      const mathSpan = e.target.closest(".sw-inline-math");
+      if (mathSpan) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openMathPopoverForElement(mathSpan);
+        return;
+      }
       const linkSpan = e.target.closest(".page-link");
       if (linkSpan) {
         e.preventDefault();
@@ -3669,6 +4478,7 @@ export class BlockEditor {
       const rawMd = domToInlineMarkdown(cellEl);
       this.syncEditableElToBlock(cellEl, idx);
       cellEl.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
+      hydrateMathElements(cellEl);
     });
 
     cellEl.addEventListener("keydown", (e) => {
@@ -3682,6 +4492,18 @@ export class BlockEditor {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         this.toggleInlineTag("STRONG");
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        this.toggleInlineTag("EM");
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "x") {
+        e.preventDefault();
+        this.toggleInlineTag("DEL");
         return;
       }
 
@@ -3869,6 +4691,13 @@ export class BlockEditor {
     let undoArmed = true;
 
     editable.addEventListener("click", (e) => {
+      const mathSpan = e.target.closest(".sw-inline-math");
+      if (mathSpan) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openMathPopoverForElement(mathSpan);
+        return;
+      }
       const linkSpan = e.target.closest(".page-link");
       if (linkSpan) {
         e.preventDefault();
@@ -3929,8 +4758,8 @@ export class BlockEditor {
       const rawMd = domToInlineMarkdown(editable);
 
       if (block.type === "paragraph") {
-        // Heading trigger: # , ## , ### (with trailing space or nbsp)
-        const hMatch = rawMd.match(/^(#{1,3})[\u00A0 ]([\s\S]*)$/);
+        // Heading trigger: # .. ##### (with trailing space or nbsp)
+        const hMatch = rawMd.match(/^(#{1,5})[\u00A0 ]([\s\S]*)$/);
         if (hMatch) {
           const level = hMatch[1].length;
           const rest = hMatch[2];
@@ -4081,12 +4910,13 @@ export class BlockEditor {
       const idx = this.blocks.findIndex((b) => b.id === blockId);
       if (idx === -1) return;
       const cur = this.blocks[idx];
-      if (!cur || cur.type === "code" || cur.type === "divider" || cur.type === "table" || cur.type === "image") {
+      if (!cur || cur.type === "code" || cur.type === "math" || cur.type === "divider" || cur.type === "table" || cur.type === "image") {
         return;
       }
       const rawMd = domToInlineMarkdown(editable);
       cur.content = rawMd;
       editable.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
+      hydrateMathElements(editable);
     });
 
     editable.addEventListener("keydown", (e) => {
@@ -4127,6 +4957,13 @@ export class BlockEditor {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         this.toggleInlineTag("EM");
+        return;
+      }
+
+      // Ctrl+Shift+X -> Strikethrough
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "x") {
+        e.preventDefault();
+        this.toggleInlineTag("DEL");
         return;
       }
 
@@ -4204,8 +5041,21 @@ export class BlockEditor {
         e.preventDefault();
         const currentMd = domToInlineMarkdown(editable);
 
-        // ``` or ```lang + Enter -> Code block, --- -> Divider, or Markdown table autogeneration
+        // ``` or ```lang + Enter -> Code block, $$ -> Math block, --- -> Divider, or Markdown table autogeneration
         if (block.type === "paragraph") {
+          if (currentMd.trim() === "$$") {
+            this.pushUndoSnapshot();
+            this.blocks[idx] = {
+              id: block.id,
+              type: "math",
+              content: "",
+            };
+            this.editingMathIds.add(block.id);
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
+
           const codeEnter = currentMd.trim().match(/^```([a-zA-Z0-9_+-]*)$/);
           if (codeEnter) {
             this.pushUndoSnapshot();
@@ -4505,15 +5355,14 @@ export class BlockEditor {
         : range.startContainer.parentElement
       )?.closest(".block-editable, .table-cell-editable");
     if (!editable || !editable.contains(range.endContainer)) return;
-    if (range.collapsed) return;
-
-    const idx = this.findBlockIndexByEl(editable);
-    if (idx === -1) return;
-
-    this.pushUndoSnapshot();
-
     const matchSelector =
-      tagName === "EM" ? "em, i" : tagName === "STRONG" ? "strong, b" : tagName;
+      tagName === "EM"
+        ? "em, i"
+        : tagName === "STRONG"
+          ? "strong, b"
+          : tagName === "DEL"
+            ? "del, s, strike"
+            : tagName;
     const startAncestor = (
       range.startContainer.nodeType === Node.ELEMENT_NODE
         ? range.startContainer
@@ -4524,6 +5373,12 @@ export class BlockEditor {
         ? range.endContainer
         : range.endContainer.parentElement
     )?.closest(matchSelector);
+
+    if (range.collapsed && !(startAncestor && editable.contains(startAncestor))) {
+      return;
+    }
+
+    this.pushUndoSnapshot();
 
     if (startAncestor && startAncestor === endAncestor && editable.contains(startAncestor)) {
       // Unwrap formatting tag
@@ -4558,6 +5413,7 @@ export class BlockEditor {
     this.syncEditableElToBlock(editable, idx);
     this.onDirty();
     this.updateSelectionToolbar();
+    this.scheduleFormatBarSync();
   }
 
   updateSelectionToolbar() {
@@ -4583,12 +5439,24 @@ export class BlockEditor {
       return;
     }
 
+    const inlineState = this.detectInlineMarksInSelection(editable, range);
+    const setSelBtnState = (btn, active) => {
+      if (!btn) return;
+      btn.classList.toggle("active", Boolean(active));
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    };
+    setSelBtnState(this.selBoldBtn, inlineState.bold);
+    setSelBtnState(this.selItalicBtn, inlineState.italic);
+    setSelBtnState(this.selStrikeBtn, inlineState.strike);
+    setSelBtnState(this.selCodeBtn, inlineState.code);
+    setSelBtnState(this.selHighlightBtn, inlineState.highlight);
+
     if (this.colorSelBtn) {
-      const { color, bg } = this.getActiveInlineColorState();
-      if (isValidColorName(color)) this.colorSelBtn.dataset.color = color;
+      if (isValidColorName(inlineState.color)) this.colorSelBtn.dataset.color = inlineState.color;
       else delete this.colorSelBtn.dataset.color;
-      if (isValidColorName(bg)) this.colorSelBtn.dataset.bg = bg;
+      if (isValidColorName(inlineState.bg)) this.colorSelBtn.dataset.bg = inlineState.bg;
       else delete this.colorSelBtn.dataset.bg;
+      setSelBtnState(this.colorSelBtn, Boolean(inlineState.color || inlineState.bg));
     }
 
     this.selectionToolbarEl.hidden = false;
@@ -4905,6 +5773,7 @@ export class BlockEditor {
     this.syncEditableElToBlock(editable, idx);
     this.onDirty();
     this.updateSelectionToolbar();
+    this.scheduleFormatBarSync();
     return true;
   }
 
@@ -5034,7 +5903,7 @@ export class BlockEditor {
     this.pushUndoSnapshot();
     if (item.id === "paragraph") {
       this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
-    } else if (item.id === "h1" || item.id === "h2" || item.id === "h3") {
+    } else if (/^h[1-5]$/.test(item.id)) {
       this.blocks[blockIdx] = {
         id: blockId,
         type: "heading",
@@ -5060,6 +5929,9 @@ export class BlockEditor {
       return;
     } else if (item.id === "code") {
       this.blocks[blockIdx] = { id: blockId, type: "code", language: "", content: "" };
+    } else if (item.id === "math") {
+      this.blocks[blockIdx] = { id: blockId, type: "math", content: "" };
+      this.editingMathIds.add(blockId);
     } else if (item.id === "table") {
       this.blocks[blockIdx] = createEmptyTableBlock(blockId, item.cols || 3, item.rows || 2);
       this.render(blockId, { row: 0, col: 0, atEnd: false });
@@ -5144,6 +6016,7 @@ export class BlockEditor {
     });
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
+    this.scheduleFormatBarSync();
   }
 
   updateBlockSelectionBar() {
@@ -5696,12 +6569,15 @@ export class BlockEditor {
         { label: "Heading 1", run: () => this.turnBlockInto(idx, "heading", 1) },
         { label: "Heading 2", run: () => this.turnBlockInto(idx, "heading", 2) },
         { label: "Heading 3", run: () => this.turnBlockInto(idx, "heading", 3) },
+        { label: "Heading 4", run: () => this.turnBlockInto(idx, "heading", 4) },
+        { label: "Heading 5", run: () => this.turnBlockInto(idx, "heading", 5) },
         { label: "Bullet List", run: () => this.turnBlockInto(idx, "bullet_list") },
         { label: "Numbered List", run: () => this.turnBlockInto(idx, "numbered_list") },
         { label: "To-do List", run: () => this.turnBlockInto(idx, "todo") },
         { label: "Quote", run: () => this.turnBlockInto(idx, "quote") },
         { label: "Divider", run: () => this.turnBlockInto(idx, "divider") },
         { label: "Code Block", run: () => this.turnBlockInto(idx, "code") },
+        { label: "Math Block", run: () => this.turnBlockInto(idx, "math") },
         { label: "Table", run: () => this.turnBlockInto(idx, "table") },
         { divider: true }
       );
@@ -5978,7 +6854,8 @@ export class BlockEditor {
       type === "numbered_list" ||
       type === "todo" ||
       type === "quote" ||
-      type === "code"
+      type === "code" ||
+      type === "math"
         ? Number.isInteger(rawIndent) && rawIndent > 0
           ? Math.min(24, rawIndent)
           : Number.isInteger(fallbackIndent) && fallbackIndent > 0
@@ -6006,7 +6883,7 @@ export class BlockEditor {
         id,
         ...base,
         type: "heading",
-        level: Math.min(3, Math.max(1, Number(raw.level) || 1)),
+        level: Math.min(5, Math.max(1, Number(raw.level) || 1)),
         content: replaceBrOutsideCode(String(raw.content || ""))
           .replace(/\s*\n\s*/g, " ")
           .trim(),
@@ -6054,6 +6931,15 @@ export class BlockEditor {
         ...base,
         type: "code",
         language: String(raw.language || ""),
+        content: String(raw.content || ""),
+      };
+    }
+    if (type === "math") {
+      return {
+        id,
+        ...base,
+        type: "math",
+        ...(raw.inline_delim ? { inline_delim: true } : {}),
         content: String(raw.content || ""),
       };
     }
@@ -6241,25 +7127,62 @@ export class BlockEditor {
     if (isValidColorName(old.bg)) styleBase.bg = old.bg;
     if (old.block_id) styleBase.block_id = old.block_id;
     const rawFallback =
-      old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
+      old.type === "table"
+        ? serializeTableFallbackText(old)
+        : old.type === "frontmatter" || old.type === "raw_markdown"
+          ? old.raw || ""
+          : old.content || "";
     const fallbackText =
       old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
     if (type === "paragraph") {
       this.blocks[idx] = { id: old.id, ...styleBase, type: "paragraph", content: fallbackText };
     } else if (type === "heading") {
-      this.blocks[idx] = { id: old.id, ...styleBase, type: "heading", level, content: fallbackText };
-    } else if (type === "bullet_list" || type === "numbered_list" || type === "quote") {
-      this.blocks[idx] = { id: old.id, ...styleBase, type, content: fallbackText };
-    } else if (type === "todo") {
       this.blocks[idx] = {
         id: old.id,
         ...styleBase,
+        type: "heading",
+        level: Math.min(5, Math.max(1, Number(level) || 1)),
+        content: fallbackText,
+      };
+    } else if (type === "bullet_list" || type === "numbered_list" || type === "quote") {
+      const keepIndent =
+        (type === "bullet_list" || type === "numbered_list") && (Number(old.indent) || 0) > 0
+          ? { indent: Number(old.indent) }
+          : {};
+      this.blocks[idx] = { id: old.id, ...styleBase, ...keepIndent, type, content: fallbackText };
+    } else if (type === "callout") {
+      const hasTag = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(fallbackText.trimStart());
+      const calloutContent = hasTag
+        ? fallbackText
+        : `[!NOTE]\n${fallbackText || ""}`.trimEnd();
+      this.blocks[idx] = { id: old.id, ...styleBase, type: "quote", content: calloutContent };
+    } else if (type === "todo") {
+      const keepIndent = (Number(old.indent) || 0) > 0 ? { indent: Number(old.indent) } : {};
+      this.blocks[idx] = {
+        id: old.id,
+        ...styleBase,
+        ...keepIndent,
         type: "todo",
         checked: Boolean(old.checked),
         content: fallbackText,
       };
     } else if (type === "divider") {
       this.blocks[idx] = { id: old.id, ...styleBase, type: "divider" };
+    } else if (type === "raw_markdown") {
+      this.blocks[idx] = {
+        id: old.id,
+        ...(old.block_id ? { block_id: old.block_id } : {}),
+        type: "raw_markdown",
+        raw: fallbackText,
+      };
+    } else if (type === "math") {
+      this.blocks[idx] = {
+        id: old.id,
+        ...styleBase,
+        type: "math",
+        content: fallbackText.replace(/^\$\$\s*|\s*\$\$$/g, ""),
+      };
+      this.editingMathIds.add(old.id);
     } else if (type === "code") {
       let codeLang = old.language || "";
       let codeContent = fallbackText;
@@ -6339,7 +7262,7 @@ export class BlockEditor {
     const ghost = document.createElement("div");
     ghost.className = "drag-ghost";
     if (block.type === "heading") {
-      ghost.classList.add("block-heading", `block-heading-${Math.min(3, Math.max(1, block.level))}`);
+      ghost.classList.add("block-heading", `block-heading-${Math.min(5, Math.max(1, block.level))}`);
     }
     if (isValidColorName(block.color)) {
       ghost.dataset.color = block.color;
@@ -6810,5 +7733,831 @@ export class BlockEditor {
       .querySelectorAll(".block-row.dragging, .block-row.drop-inside")
       .forEach((row) => row.classList.remove("dragging", "drop-inside"));
     this.pointerDrag = null;
+  }
+
+  /* Inline Math Popover & Sticky Formatting Bar */
+  initMathPopover() {
+    if (!this.mathPopoverEl || !this.mathPopoverInput) return;
+
+    const updatePreview = () => {
+      if (!this.mathPopoverPreview) return;
+      const val = this.mathPopoverInput.value;
+      if (!val.trim()) {
+        this.mathPopoverPreview.innerHTML = '<span class="math-live-empty">Live KaTeX preview</span>';
+        return;
+      }
+      if (window.katex?.renderToString) {
+        this.mathPopoverPreview.innerHTML = renderMathToHtml(val, false);
+      } else {
+        this.mathPopoverPreview.textContent = val;
+        ensureKatexLoaded()
+          .then(() => {
+            if (!this.mathPopoverEl.hidden && this.mathPopoverPreview.isConnected) {
+              this.mathPopoverPreview.innerHTML = renderMathToHtml(this.mathPopoverInput.value, false);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    attachMathInputEnhancements(this.mathPopoverInput, {
+      onValueChange: () => updatePreview(),
+    });
+    this._updateMathPopoverPreview = updatePreview;
+
+    this.mathPopoverInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.defaultPrevented) {
+        e.preventDefault();
+        this.commitMathPopover();
+      } else if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        this.closeMathPopover();
+      }
+    });
+
+    this.mathPopoverApply?.addEventListener("click", () => this.commitMathPopover());
+    this.mathPopoverCancel?.addEventListener("click", () => this.closeMathPopover());
+    this.mathPopoverDelete?.addEventListener("click", () => this.deleteMathPopoverTarget());
+  }
+
+  openMathPopoverForElement(mathSpan) {
+    if (!this.mathPopoverEl || !this.mathPopoverInput || !mathSpan) return;
+    const editable = mathSpan.closest(".block-editable, .table-cell-editable");
+    if (!editable || !this.containerEl.contains(editable)) return;
+
+    this._mathPopoverCtx = {
+      mode: "edit",
+      mathSpan,
+      editable,
+      savedRange: null,
+    };
+    this.mathPopoverInput.value = mathSpan.dataset.latex || "";
+    if (this.mathPopoverDelete) this.mathPopoverDelete.hidden = false;
+    this.positionMathPopover(mathSpan.getBoundingClientRect());
+    this._updateMathPopoverPreview?.();
+    this.mathPopoverInput.focus();
+    this.mathPopoverInput.select();
+  }
+
+  openMathPopoverForInsertion(editable, range, anchorRect) {
+    if (!this.mathPopoverEl || !this.mathPopoverInput || !editable || !range) return;
+    this._mathPopoverCtx = {
+      mode: "insert",
+      mathSpan: null,
+      editable,
+      savedRange: range.cloneRange(),
+    };
+    this.mathPopoverInput.value = "";
+    if (this.mathPopoverDelete) this.mathPopoverDelete.hidden = true;
+    this.positionMathPopover(anchorRect);
+    this._updateMathPopoverPreview?.();
+    this.mathPopoverInput.focus();
+  }
+
+  positionMathPopover(anchorRect) {
+    if (!this.mathPopoverEl) return;
+    this.mathPopoverEl.hidden = false;
+    const popRect = this.mathPopoverEl.getBoundingClientRect();
+    const rect = anchorRect || { left: 40, top: 80, bottom: 100 };
+    const left = Math.min(window.innerWidth - popRect.width - 8, Math.max(8, rect.left));
+    let top = rect.bottom + 6;
+    if (top + popRect.height > window.innerHeight - 8 && rect.top - popRect.height - 6 > 8) {
+      top = rect.top - popRect.height - 6;
+    }
+    this.mathPopoverEl.style.left = `${left}px`;
+    this.mathPopoverEl.style.top = `${Math.max(8, top)}px`;
+  }
+
+  closeMathPopover() {
+    if (!this.mathPopoverEl) return;
+    const ctx = this._mathPopoverCtx;
+    this._mathPopoverCtx = null;
+    this.mathPopoverEl.hidden = true;
+    if (ctx?.editable?.isConnected && ctx.savedRange) {
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(ctx.savedRange);
+    }
+  }
+
+  commitMathPopover() {
+    const ctx = this._mathPopoverCtx;
+    if (!ctx || !ctx.editable?.isConnected) {
+      this.closeMathPopover();
+      return;
+    }
+    const latex = (this.mathPopoverInput?.value || "").trim();
+    const idx = this.findBlockIndexByEl(ctx.editable);
+    if (idx === -1) {
+      this.closeMathPopover();
+      return;
+    }
+
+    if (ctx.mode === "edit" && ctx.mathSpan?.isConnected) {
+      this.pushUndoSnapshot();
+      if (!latex) {
+        ctx.mathSpan.remove();
+      } else {
+        ctx.mathSpan.dataset.latex = latex;
+        ctx.mathSpan.setAttribute("aria-label", latex);
+        delete ctx.mathSpan.dataset.mathRendered;
+        const slot = ctx.mathSpan.querySelector(".sw-inline-math-render");
+        if (slot) slot.textContent = latex;
+        hydrateMathElements(ctx.editable);
+      }
+      this.syncEditableElToBlock(ctx.editable, idx);
+      this.onDirty();
+    } else if (ctx.mode === "insert" && latex && ctx.savedRange) {
+      this.pushUndoSnapshot();
+      const chip = createInlineMathElement(latex);
+      const trailing = document.createTextNode("\u200B");
+      const range = ctx.savedRange;
+      range.deleteContents();
+      range.insertNode(trailing);
+      range.insertNode(chip);
+
+      const nextRange = document.createRange();
+      nextRange.setStart(trailing, 1);
+      nextRange.collapse(true);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(nextRange);
+
+      hydrateMathElements(ctx.editable);
+      this.syncEditableElToBlock(ctx.editable, idx);
+      this.onDirty();
+    }
+
+    this._mathPopoverCtx = null;
+    if (this.mathPopoverEl) this.mathPopoverEl.hidden = true;
+    this.scheduleFormatBarSync();
+  }
+
+  deleteMathPopoverTarget() {
+    const ctx = this._mathPopoverCtx;
+    if (!ctx || ctx.mode !== "edit" || !ctx.mathSpan?.isConnected || !ctx.editable?.isConnected) {
+      this.closeMathPopover();
+      return;
+    }
+    const idx = this.findBlockIndexByEl(ctx.editable);
+    if (idx !== -1) {
+      this.pushUndoSnapshot();
+      const plain = document.createTextNode(ctx.mathSpan.dataset.latex || "");
+      ctx.mathSpan.replaceWith(plain);
+      this.syncEditableElToBlock(ctx.editable, idx);
+      this.onDirty();
+    }
+    this._mathPopoverCtx = null;
+    if (this.mathPopoverEl) this.mathPopoverEl.hidden = true;
+    this.scheduleFormatBarSync();
+  }
+
+  triggerInlineMathFromBar() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const startEl =
+        range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? range.startContainer
+          : range.startContainer.parentElement;
+      const existingChip = startEl?.closest?.(".sw-inline-math");
+      if (existingChip && this.containerEl.contains(existingChip)) {
+        this.openMathPopoverForElement(existingChip);
+        return;
+      }
+      const editable = startEl?.closest?.(".block-editable, .table-cell-editable");
+      if (editable && this.containerEl.contains(editable) && editable.contains(range.endContainer)) {
+        const selected = range.toString().trim();
+        if (!range.collapsed && selected) {
+          const idx = this.findBlockIndexByEl(editable);
+          if (idx === -1) return;
+          this.pushUndoSnapshot();
+          const chip = createInlineMathElement(selected);
+          const trailing = document.createTextNode("\u200B");
+          range.deleteContents();
+          range.insertNode(trailing);
+          range.insertNode(chip);
+
+          const nextRange = document.createRange();
+          nextRange.setStart(trailing, 1);
+          nextRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+
+          hydrateMathElements(editable);
+          this.syncEditableElToBlock(editable, idx);
+          this.onDirty();
+          this.updateSelectionToolbar();
+          this.scheduleFormatBarSync();
+          return;
+        }
+        const rect = range.getBoundingClientRect();
+        const anchorRect =
+          rect.width || rect.height ? rect : this.fmtMathBtn?.getBoundingClientRect();
+        this.openMathPopoverForInsertion(editable, range, anchorRect);
+        return;
+      }
+    }
+
+    const target = this.getActiveOrFallbackBlock();
+    if (!target) return;
+    this.focusBlock(target.block.id, "end");
+    const selAfter = window.getSelection();
+    if (selAfter && selAfter.rangeCount > 0) {
+      const r = selAfter.getRangeAt(0);
+      const ed = (
+        r.startContainer.nodeType === Node.ELEMENT_NODE
+          ? r.startContainer
+          : r.startContainer.parentElement
+      )?.closest?.(".block-editable, .table-cell-editable");
+      if (ed) {
+        this.openMathPopoverForInsertion(ed, r, this.fmtMathBtn?.getBoundingClientRect());
+      }
+    }
+  }
+
+  triggerLinkFromBar() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const startEl =
+        range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? range.startContainer
+          : range.startContainer.parentElement;
+      const existingLink = startEl?.closest?.(".page-link");
+      const editable = startEl?.closest?.(".block-editable, .table-cell-editable");
+      if (existingLink && editable && this.containerEl.contains(editable)) {
+        const idx = this.findBlockIndexByEl(editable);
+        if (idx !== -1) {
+          this.pushUndoSnapshot();
+          const label = existingLink.dataset.label || existingLink.dataset.target || existingLink.textContent || "";
+          const txt = document.createTextNode(label);
+          existingLink.replaceWith(txt);
+          const nextRange = document.createRange();
+          nextRange.selectNodeContents(txt);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+          this.syncEditableElToBlock(editable, idx);
+          this.onDirty();
+          this.scheduleFormatBarSync();
+        }
+        return;
+      }
+      if (editable && this.containerEl.contains(editable) && editable.contains(range.endContainer)) {
+        const selected = range.toString().trim();
+        if (!range.collapsed && selected) {
+          const idx = this.findBlockIndexByEl(editable);
+          if (idx === -1) return;
+          this.pushUndoSnapshot();
+          const lookup = this.getPageLookup();
+          const linkEl = createPageLinkElement(selected, "", lookup.has(selected));
+          const trailing = document.createTextNode("\u200B");
+          range.deleteContents();
+          range.insertNode(trailing);
+          range.insertNode(linkEl);
+          const nextRange = document.createRange();
+          nextRange.setStart(trailing, 1);
+          nextRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+          this.syncEditableElToBlock(editable, idx);
+          this.onDirty();
+          this.updateSelectionToolbar();
+          this.scheduleFormatBarSync();
+          return;
+        }
+        // Collapsed caret: insert `@@` and open link autocomplete immediately
+        const idx = this.findBlockIndexByEl(editable);
+        if (idx === -1) return;
+        this.pushUndoSnapshot();
+        const tokenNode = document.createTextNode("@@");
+        range.deleteContents();
+        range.insertNode(tokenNode);
+        const nextRange = document.createRange();
+        nextRange.setStart(tokenNode, 2);
+        nextRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+        this.syncEditableElToBlock(editable, idx);
+        this.onDirty();
+        this.linkAutocomplete.inspectCaret(editable);
+        this.scheduleFormatBarSync();
+        return;
+      }
+    }
+
+    const target = this.getActiveOrFallbackBlock();
+    if (!target) return;
+    this.focusBlock(target.block.id, "end");
+    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(target.block.id)}"]`);
+    const ed = row?.querySelector(".block-editable");
+    if (!ed) return;
+    const selAfter = window.getSelection();
+    if (selAfter && selAfter.rangeCount > 0) {
+      const r = selAfter.getRangeAt(0);
+      this.pushUndoSnapshot();
+      const tokenNode = document.createTextNode("@@");
+      r.insertNode(tokenNode);
+      const nextRange = document.createRange();
+      nextRange.setStart(tokenNode, 2);
+      nextRange.collapse(true);
+      selAfter.removeAllRanges();
+      selAfter.addRange(nextRange);
+      this.syncEditableElToBlock(ed, target.idx);
+      this.onDirty();
+      this.linkAutocomplete.inspectCaret(ed);
+      this.scheduleFormatBarSync();
+    }
+  }
+
+  initFormatBar() {
+    if (!this.formatBarEl) return;
+
+    this.formatBarEl.addEventListener("mousedown", (e) => {
+      const btn = e.target.closest("button");
+      if (btn) {
+        e.preventDefault();
+      }
+    });
+
+    this.fmtUndoBtn?.addEventListener("click", () => this.undo());
+    this.fmtRedoBtn?.addEventListener("click", () => this.redo());
+
+    this.fmtHeadingBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!this.formatPopoverEl.hidden && this.formatPopoverEl.dataset.kind === "heading") {
+        this.closeFormatPopover();
+        return;
+      }
+      this.openHeadingDropdownPopover();
+    });
+
+    this.fmtBoldBtn?.addEventListener("click", () => this.toggleInlineTag("STRONG"));
+    this.fmtItalicBtn?.addEventListener("click", () => this.toggleInlineTag("EM"));
+    this.fmtStrikeBtn?.addEventListener("click", () => this.toggleInlineTag("DEL"));
+    this.fmtHighlightBtn?.addEventListener("click", () => this.toggleInlineTag("MARK"));
+    this.fmtCodeBtn?.addEventListener("click", () => this.toggleInlineTag("CODE"));
+    this.fmtMathBtn?.addEventListener("click", () => this.triggerInlineMathFromBar());
+    this.fmtLinkBtn?.addEventListener("click", () => this.triggerLinkFromBar());
+
+    this.fmtColorBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!this.colorPopoverEl.hidden && this.colorPopoverEl.dataset.mode === "format-bar") {
+        this.closeColorPopover();
+        return;
+      }
+      const sel = window.getSelection();
+      const hasInlineRange = Boolean(
+        sel &&
+          sel.rangeCount > 0 &&
+          !sel.isCollapsed &&
+          this.containerEl.contains(sel.getRangeAt(0).startContainer)
+      );
+      if (hasInlineRange) {
+        const { color, bg } = this.getActiveInlineColorState();
+        this.openColorPopover({
+          mode: "format-bar",
+          anchorRect: this.fmtColorBtn.getBoundingClientRect(),
+          sideFlyout: false,
+          activeColor: color,
+          activeBg: bg,
+          onPick: (kind, value) => {
+            this.closeColorPopover();
+            this.applyInlineColor(kind, value);
+          },
+        });
+      } else if (this.selectedBlockIds.size > 0) {
+        const firstId = Array.from(this.selectedBlockIds)[0];
+        const firstBlock = this.blocks.find((b) => b.id === firstId);
+        this.openColorPopover({
+          mode: "format-bar",
+          anchorRect: this.fmtColorBtn.getBoundingClientRect(),
+          sideFlyout: false,
+          activeColor: this.selectedBlockIds.size === 1 ? firstBlock?.color || "" : "",
+          activeBg: this.selectedBlockIds.size === 1 ? firstBlock?.bg || "" : "",
+          onPick: (kind, value) => {
+            this.closeColorPopover();
+            this.applyColorToBlocks(Array.from(this.selectedBlockIds), kind, value);
+          },
+        });
+      } else {
+        const target = this.getActiveOrFallbackBlock();
+        if (!target) return;
+        this.openColorPopover({
+          mode: "format-bar",
+          anchorRect: this.fmtColorBtn.getBoundingClientRect(),
+          sideFlyout: false,
+          activeColor: target.block.color || "",
+          activeBg: target.block.bg || "",
+          onPick: (kind, value) => {
+            this.closeColorPopover();
+            this.applyColorToBlocks([target.block.id], kind, value);
+          },
+        });
+      }
+    });
+
+    this.fmtBulletBtn?.addEventListener("click", () => this.toggleBlockComponent("bullet_list"));
+    this.fmtNumberedBtn?.addEventListener("click", () => this.toggleBlockComponent("numbered_list"));
+    this.fmtTodoBtn?.addEventListener("click", () => this.toggleBlockComponent("todo"));
+    this.fmtCodeBlockBtn?.addEventListener("click", () => this.toggleBlockComponent("code"));
+    this.fmtMathBlockBtn?.addEventListener("click", () => this.toggleBlockComponent("math"));
+    this.fmtTableBtn?.addEventListener("click", () => this.toggleBlockComponent("table"));
+
+    this.fmtImageBtn?.addEventListener("click", () => {
+      this.fmtImageInput?.click();
+    });
+    this.fmtImageInput?.addEventListener("change", () => {
+      const file = this.fmtImageInput.files?.[0];
+      this.fmtImageInput.value = "";
+      if (!file) return;
+      const target = this.getActiveOrFallbackBlock();
+      this.insertImageFromFile(file, target?.block?.id || null);
+    });
+
+    this.fmtMoreBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!this.formatPopoverEl.hidden && this.formatPopoverEl.dataset.kind === "more") {
+        this.closeFormatPopover();
+        return;
+      }
+      this.openMoreBlocksPopover();
+    });
+
+    this.scheduleFormatBarSync();
+  }
+
+  closeFormatPopover() {
+    if (!this.formatPopoverEl) return;
+    this.formatPopoverEl.hidden = true;
+    this.formatPopoverEl.innerHTML = "";
+    delete this.formatPopoverEl.dataset.kind;
+    this.fmtHeadingBtn?.setAttribute("aria-expanded", "false");
+    this.fmtMoreBtn?.setAttribute("aria-expanded", "false");
+  }
+
+  openHeadingDropdownPopover() {
+    if (!this.formatPopoverEl || !this.fmtHeadingBtn) return;
+    const active = this.getActiveOrFallbackBlock();
+    const curType = active?.block?.type || "paragraph";
+    const curLevel = curType === "heading" ? Math.min(5, Math.max(1, Number(active.block.level) || 1)) : 0;
+
+    const options = [
+      { id: "paragraph", label: "Text", prefix: "P", level: 0, cls: "fmt-hopt-text" },
+      { id: "heading", label: "Heading 1", prefix: "#", level: 1, cls: "fmt-hopt-1" },
+      { id: "heading", label: "Heading 2", prefix: "##", level: 2, cls: "fmt-hopt-2" },
+      { id: "heading", label: "Heading 3", prefix: "###", level: 3, cls: "fmt-hopt-3" },
+      { id: "heading", label: "Heading 4", prefix: "####", level: 4, cls: "fmt-hopt-4" },
+      { id: "heading", label: "Heading 5", prefix: "#####", level: 5, cls: "fmt-hopt-5" },
+    ];
+
+    this.formatPopoverEl.dataset.kind = "heading";
+    this.formatPopoverEl.innerHTML = options
+      .map((opt, i) => {
+        const isSel =
+          (opt.level === 0 && curType === "paragraph") ||
+          (opt.level > 0 && curType === "heading" && curLevel === opt.level);
+        return `
+          <button type="button" class="popover-item fmt-heading-option${isSel ? " selected" : ""}" data-h-idx="${i}" role="menuitem">
+            <span class="popover-item-main">
+              <span class="${opt.cls}">${escapeHtml(opt.label)}</span>
+            </span>
+            <span class="popover-shortcut">${escapeHtml(opt.prefix)}</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    this.formatPopoverEl.hidden = false;
+    this.fmtHeadingBtn.setAttribute("aria-expanded", "true");
+    const btnRect = this.fmtHeadingBtn.getBoundingClientRect();
+    const popRect = this.formatPopoverEl.getBoundingClientRect();
+    this.formatPopoverEl.style.left = `${Math.min(window.innerWidth - popRect.width - 8, Math.max(8, btnRect.left))}px`;
+    this.formatPopoverEl.style.top = `${Math.min(window.innerHeight - popRect.height - 8, btnRect.bottom + 4)}px`;
+
+    this.formatPopoverEl.querySelectorAll("[data-h-idx]").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", () => {
+        const opt = options[Number(btn.dataset.hIdx)];
+        this.closeFormatPopover();
+        if (!opt) return;
+        this.applyHeadingSelection(opt.id, opt.level);
+      });
+    });
+  }
+
+  openMoreBlocksPopover() {
+    if (!this.formatPopoverEl || !this.fmtMoreBtn) return;
+    const active = this.getActiveOrFallbackBlock();
+    const b = active?.block;
+    const isCallout =
+      b?.type === "quote" && /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test((b.content || "").trimStart());
+    const isQuote = b?.type === "quote" && !isCallout;
+
+    const options = [
+      { type: "quote", label: "Quote", hint: ">", active: isQuote },
+      { type: "callout", label: "Callout", hint: "> [!NOTE]", active: isCallout },
+      { type: "divider", label: "Divider", hint: "---", active: b?.type === "divider" },
+      { type: "raw_markdown", label: "Raw Markdown", hint: "verbatim", active: b?.type === "raw_markdown" },
+    ];
+
+    this.formatPopoverEl.dataset.kind = "more";
+    this.formatPopoverEl.innerHTML = options
+      .map(
+        (opt, i) => `
+        <button type="button" class="popover-item${opt.active ? " selected" : ""}" data-more-idx="${i}" role="menuitem">
+          <span class="popover-item-main">
+            <span class="popover-item-title">${escapeHtml(opt.label)}</span>
+          </span>
+          <span class="popover-shortcut">${escapeHtml(opt.hint)}</span>
+        </button>
+      `
+      )
+      .join("");
+
+    this.formatPopoverEl.hidden = false;
+    this.fmtMoreBtn.setAttribute("aria-expanded", "true");
+    const btnRect = this.fmtMoreBtn.getBoundingClientRect();
+    const popRect = this.formatPopoverEl.getBoundingClientRect();
+    this.formatPopoverEl.style.left = `${Math.min(window.innerWidth - popRect.width - 8, Math.max(8, btnRect.right - popRect.width))}px`;
+    this.formatPopoverEl.style.top = `${Math.min(window.innerHeight - popRect.height - 8, btnRect.bottom + 4)}px`;
+
+    this.formatPopoverEl.querySelectorAll("[data-more-idx]").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", () => {
+        const opt = options[Number(btn.dataset.moreIdx)];
+        this.closeFormatPopover();
+        if (!opt) return;
+        this.toggleBlockComponent(opt.type);
+      });
+    });
+  }
+
+  getActiveOrFallbackBlock() {
+    const active = document.activeElement;
+    const row = active?.closest?.(".block-row");
+    if (row && this.containerEl.contains(row)) {
+      const idx = this.blocks.findIndex((b) => b.id === row.dataset.id);
+      if (idx !== -1) return { idx, block: this.blocks[idx] };
+    }
+    if (this._lastFocusedBlockId) {
+      const idx = this.blocks.findIndex((b) => b.id === this._lastFocusedBlockId);
+      if (idx !== -1) return { idx, block: this.blocks[idx] };
+    }
+    if (this.blocks.length > 0) {
+      return { idx: 0, block: this.blocks[0] };
+    }
+    return null;
+  }
+
+  applyHeadingSelection(type, level) {
+    if (this.selectedBlockIds.size > 0) {
+      const indices = [];
+      for (let i = 0; i < this.blocks.length; i++) {
+        if (this.selectedBlockIds.has(this.blocks[i].id)) indices.push(i);
+      }
+      if (!indices.length) return;
+      this.syncAllEditableFromDom();
+      this.pushUndoSnapshot();
+      for (const idx of indices) {
+        const old = this.blocks[idx];
+        if (!old || old.type === "image") continue;
+        this.collapsedIds.delete(old.id);
+        const styleBase = {};
+        if (isValidColorName(old.color)) styleBase.color = old.color;
+        if (isValidColorName(old.bg)) styleBase.bg = old.bg;
+        if (old.block_id) styleBase.block_id = old.block_id;
+        const text = old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
+        this.blocks[idx] =
+          type === "heading"
+            ? { id: old.id, ...styleBase, type: "heading", level, content: text }
+            : { id: old.id, ...styleBase, type: "paragraph", content: text };
+      }
+      this.render();
+      this.syncSelectedClasses();
+      this.onDirty();
+      this.scheduleFormatBarSync();
+      return;
+    }
+
+    const target = this.getActiveOrFallbackBlock();
+    if (!target) return;
+    if (type === "heading") {
+      this.turnBlockInto(target.idx, "heading", level);
+    } else {
+      this.turnBlockInto(target.idx, "paragraph");
+    }
+  }
+
+  toggleBlockComponent(type) {
+    const target = this.getActiveOrFallbackBlock();
+    if (!target) return;
+    const { idx, block } = target;
+    if (block.type === "image" && type !== "math" && type !== "code") return;
+
+    if (type === "callout") {
+      const isCallout =
+        block.type === "quote" &&
+        /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test((block.content || "").trimStart());
+      this.turnBlockInto(idx, isCallout ? "paragraph" : "callout");
+      return;
+    }
+    if (block.type === type) {
+      this.turnBlockInto(idx, "paragraph");
+    } else {
+      this.turnBlockInto(idx, type);
+    }
+  }
+
+  detectInlineMarksInSelection(editable, range) {
+    const result = {
+      bold: false,
+      italic: false,
+      strike: false,
+      code: false,
+      highlight: false,
+      link: false,
+      math: false,
+      color: "",
+      bg: "",
+    };
+    if (!editable || !range || !this.containerEl.contains(editable)) return result;
+
+    const inspectElementChain = (node) => {
+      let el = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+      while (el && el !== editable) {
+        const tag = el.tagName?.toUpperCase();
+        if (tag === "STRONG" || tag === "B") result.bold = true;
+        else if (tag === "EM" || tag === "I") result.italic = true;
+        else if (tag === "DEL" || tag === "S" || tag === "STRIKE") result.strike = true;
+        else if (tag === "CODE") result.code = true;
+        else if (tag === "MARK") result.highlight = true;
+        if (el.classList?.contains("page-link")) result.link = true;
+        if (el.classList?.contains("sw-inline-math")) result.math = true;
+        if (el.classList?.contains("sw-inline-color")) {
+          if (!result.color && isValidColorName(el.dataset.color)) result.color = el.dataset.color;
+          if (!result.bg && isValidColorName(el.dataset.bg)) result.bg = el.dataset.bg;
+        }
+        el = el.parentElement;
+      }
+    };
+
+    inspectElementChain(range.startContainer);
+    if (!range.collapsed && range.endContainer !== range.startContainer) {
+      inspectElementChain(range.endContainer);
+    }
+    return result;
+  }
+
+  scheduleFormatBarSync() {
+    if (!this.formatBarEl || this._formatBarSyncRaf !== null) return;
+    this._formatBarSyncRaf = requestAnimationFrame(() => {
+      this._formatBarSyncRaf = null;
+      this.syncFormatBarState();
+    });
+  }
+
+  syncFormatBarState() {
+    if (!this.formatBarEl) return;
+
+    if (this.fmtUndoBtn) this.fmtUndoBtn.disabled = this.undoStack.length === 0;
+    if (this.fmtRedoBtn) this.fmtRedoBtn.disabled = this.redoStack.length === 0;
+
+    const setActive = (btn, active) => {
+      if (!btn) return;
+      btn.classList.toggle("active", Boolean(active));
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    };
+
+    // 1. Inline mark active states
+    let inlineMarks = {
+      bold: false,
+      italic: false,
+      strike: false,
+      code: false,
+      highlight: false,
+      link: false,
+      math: false,
+      color: "",
+      bg: "",
+    };
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const startEl =
+        range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? range.startContainer
+          : range.startContainer.parentElement;
+      const editable = startEl?.closest?.(".block-editable, .table-cell-editable");
+      if (editable && this.containerEl.contains(editable)) {
+        inlineMarks = this.detectInlineMarksInSelection(editable, range);
+      }
+    }
+
+    setActive(this.fmtBoldBtn, inlineMarks.bold);
+    setActive(this.fmtItalicBtn, inlineMarks.italic);
+    setActive(this.fmtStrikeBtn, inlineMarks.strike);
+    setActive(this.fmtCodeBtn, inlineMarks.code);
+    setActive(this.fmtHighlightBtn, inlineMarks.highlight);
+    setActive(this.fmtLinkBtn, inlineMarks.link);
+    setActive(this.fmtMathBtn, inlineMarks.math);
+
+    if (this.fmtColorBtn) {
+      if (isValidColorName(inlineMarks.color)) this.fmtColorBtn.dataset.color = inlineMarks.color;
+      else delete this.fmtColorBtn.dataset.color;
+      if (isValidColorName(inlineMarks.bg)) this.fmtColorBtn.dataset.bg = inlineMarks.bg;
+      else delete this.fmtColorBtn.dataset.bg;
+      setActive(this.fmtColorBtn, Boolean(inlineMarks.color || inlineMarks.bg));
+    }
+
+    // 2. Block & nested list active states
+    let headingLabel = "Text";
+    let headingActive = false;
+    const activeTypes = new Set();
+    let moreActive = false;
+
+    if (this.selectedBlockIds.size > 0) {
+      const selected = this.blocks.filter((b) => this.selectedBlockIds.has(b.id));
+      if (selected.length > 0) {
+        const firstType = selected[0].type;
+        const uniformType = selected.every((b) => b.type === firstType);
+        if (uniformType) {
+          if (firstType === "heading") {
+            const lvl = Math.min(5, Math.max(1, Number(selected[0].level) || 1));
+            if (selected.every((b) => Math.min(5, Math.max(1, Number(b.level) || 1)) === lvl)) {
+              headingLabel = `H${lvl}`;
+              headingActive = true;
+            }
+          } else {
+            activeTypes.add(firstType);
+            if (firstType === "quote" || firstType === "divider" || firstType === "raw_markdown") {
+              moreActive = true;
+            }
+          }
+        }
+      }
+    } else {
+      const target = this.getActiveOrFallbackBlock();
+      if (target) {
+        const { idx, block } = target;
+        if (block.type === "heading") {
+          const lvl = Math.min(5, Math.max(1, Number(block.level) || 1));
+          headingLabel = `H${lvl}`;
+          headingActive = true;
+        } else if (
+          block.type === "bullet_list" ||
+          block.type === "numbered_list" ||
+          block.type === "todo"
+        ) {
+          activeTypes.add(block.type);
+          let minIndent = Number(block.indent) || 0;
+          if (minIndent > 0) {
+            for (let k = idx - 1; k >= 0; k -= 1) {
+              const prev = this.blocks[k];
+              if (!prev) break;
+              const pIndent = Number(prev.indent) || 0;
+              if (
+                prev.type === "bullet_list" ||
+                prev.type === "numbered_list" ||
+                prev.type === "todo"
+              ) {
+                if (pIndent < minIndent) {
+                  activeTypes.add(prev.type);
+                  minIndent = pIndent;
+                  if (minIndent === 0) break;
+                }
+              } else if (
+                (prev.type === "paragraph" ||
+                  prev.type === "code" ||
+                  prev.type === "math" ||
+                  prev.type === "quote") &&
+                pIndent >= minIndent
+              ) {
+                continue;
+              } else {
+                break;
+              }
+            }
+          }
+        } else {
+          activeTypes.add(block.type);
+          if (block.type === "quote" || block.type === "divider" || block.type === "raw_markdown") {
+            moreActive = true;
+          }
+        }
+      }
+    }
+
+    if (this.fmtHeadingLabel) {
+      this.fmtHeadingLabel.textContent = headingLabel;
+    }
+    setActive(this.fmtHeadingBtn, headingActive);
+    setActive(this.fmtBulletBtn, activeTypes.has("bullet_list"));
+    setActive(this.fmtNumberedBtn, activeTypes.has("numbered_list"));
+    setActive(this.fmtTodoBtn, activeTypes.has("todo"));
+    setActive(this.fmtCodeBlockBtn, activeTypes.has("code"));
+    setActive(this.fmtMathBlockBtn, activeTypes.has("math"));
+    setActive(this.fmtTableBtn, activeTypes.has("table"));
+    setActive(this.fmtMoreBtn, moreActive);
   }
 }
