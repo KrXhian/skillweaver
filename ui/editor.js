@@ -12,7 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import {
+  addFrontmatterProperty,
+  hasFrontmatterSyntax,
+  parseFrontmatterEntries,
+  patchFrontmatterProperty,
+  removeFrontmatterProperty,
+} from "./frontmatter.js";
 import { highlightCode } from "./highlight.js";
+import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "./paste.js";
 import {
   buildPageLookup,
   createInlineMathElement,
@@ -139,6 +147,7 @@ const CODE_LANGUAGES = [
     "javascript",
     "json",
     "markdown",
+    "mermaid",
     "powershell",
     "python",
     "rust",
@@ -171,6 +180,7 @@ const CODE_LANG_ALIASES = {
   h: "c",
   yml: "yaml",
   md: "markdown",
+  mmd: "mermaid",
   dockerfile: "docker",
   htm: "html",
 };
@@ -197,6 +207,15 @@ function detectCodeLanguage(source) {
     )
   ) {
     return "docker";
+  }
+
+  if (
+    /^(?:graph|flowchart)\s+(?:TD|TB|BT|RL|LR)\b/m.test(raw) ||
+    /^(?:sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie\b|mindmap|gitGraph|journey|quadrantChart)\b/m.test(
+      raw
+    )
+  ) {
+    return "mermaid";
   }
 
   if (
@@ -361,6 +380,7 @@ const SLASH_ITEMS = [
   { id: "code", label: "Code Block", hint: "``` Fenced code" },
   { id: "math", label: "Math Block", hint: "$$ LaTeX equation" },
   { id: "table", label: "Table", hint: "/table or | A | B |" },
+  { id: "frontmatter", label: "Properties (YAML)", hint: "/properties or /frontmatter" },
 ];
 
 const INDENT_STEP_PX = 26;
@@ -951,6 +971,7 @@ export class BlockEditor {
       onBlockSelectionChange,
       onImagesRemoved,
       onImagesRestored,
+      onParseMarkdown = null,
       onToast = null,
       searchPagesRemote = null,
     }
@@ -1014,6 +1035,7 @@ export class BlockEditor {
     this.onBlockSelectionChange = onBlockSelectionChange;
     this.onImagesRemoved = onImagesRemoved;
     this.onImagesRestored = onImagesRestored;
+    this.onParseMarkdown = onParseMarkdown;
     this.onToast = onToast;
 
     this.blocks = [];
@@ -1022,6 +1044,10 @@ export class BlockEditor {
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
     this.collapsedIds = new Set();
+    this.collapsedFrontmatterIds = new Set();
+    this.rawFrontmatterIds = new Set();
+    this._pastePlainNext = false;
+    this._pastePlainTimer = null;
     this.selectedBlockIds = new Set();
     this.blockClipboard = null;
     this.lastSelectedBlockId = null;
@@ -1436,7 +1462,7 @@ export class BlockEditor {
         if (!row || !this.selectedBlockIds.has(row.dataset.id)) return;
         if (
           e.target.closest(
-            ".gutter-btn, .heading-toggle, .collapsed-badge, .code-copy-btn, .code-lang-select, .table-expand-btn, .table-col-handle, .table-row-handle, .table-col-resizer"
+            ".gutter-btn, .heading-toggle, .collapsed-badge, .code-copy-btn, .code-lang-select, .table-expand-btn, .table-col-handle, .table-row-handle, .table-col-resizer, .block-frontmatter-card button, .block-frontmatter-card input, .block-frontmatter-card textarea"
           )
         ) {
           return;
@@ -1486,7 +1512,7 @@ export class BlockEditor {
         if (mod || shiftRange) {
           if (
             e.target.closest(
-              ".heading-toggle, .collapsed-badge, .code-copy-btn, .code-lang-select, .gutter-btn, .table-expand-btn, .table-col-handle, .table-row-handle, .table-col-resizer"
+              ".heading-toggle, .collapsed-badge, .code-copy-btn, .code-lang-select, .gutter-btn, .table-expand-btn, .table-col-handle, .table-row-handle, .table-col-resizer, .block-frontmatter-card button, .block-frontmatter-card input, .block-frontmatter-card textarea"
             )
           ) {
             return;
@@ -1557,6 +1583,8 @@ export class BlockEditor {
       if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
     }
     this.collapsedIds = new Set();
+    this.collapsedFrontmatterIds = new Set();
+    this.rawFrontmatterIds = new Set();
     this.selectedBlockIds.clear();
     this.lastSelectedBlockId = null;
     this.menuTargetBlockId = null;
@@ -1672,6 +1700,10 @@ export class BlockEditor {
     this.syncAllEditableFromDom();
     this.pushUndoSnapshot();
 
+    const prevFm = this.blocks.find((b) => b.type === "frontmatter");
+    const fmWasCollapsed = Boolean(prevFm && this.collapsedFrontmatterIds.has(prevFm.id));
+    const fmWasRaw = Boolean(prevFm && this.rawFrontmatterIds.has(prevFm.id));
+
     this.docGen += 1;
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
@@ -1684,6 +1716,13 @@ export class BlockEditor {
     }
 
     this.collapsedIds = new Set();
+    this.collapsedFrontmatterIds = new Set();
+    this.rawFrontmatterIds = new Set();
+    const nextFm = this.blocks.find((b) => b.type === "frontmatter");
+    if (nextFm) {
+      if (fmWasCollapsed) this.collapsedFrontmatterIds.add(nextFm.id);
+      if (fmWasRaw) this.rawFrontmatterIds.add(nextFm.id);
+    }
     this.selectedBlockIds.clear();
     this.lastSelectedBlockId = null;
     this.menuTargetBlockId = null;
@@ -2002,7 +2041,15 @@ export class BlockEditor {
       const row = el.closest(".block-row");
       const id = row?.dataset.id;
       const b = blockById.get(id);
-      if (b && (b.type === "frontmatter" || b.type === "raw_markdown")) {
+      if (b && b.type === "raw_markdown") {
+        b.raw = el.value;
+      }
+    });
+    this.containerEl.querySelectorAll(".fm-raw-textarea").forEach((el) => {
+      const row = el.closest(".block-row");
+      const id = row?.dataset.id;
+      const b = blockById.get(id);
+      if (b && b.type === "frontmatter") {
         b.raw = el.value;
       }
     });
@@ -2262,7 +2309,25 @@ export class BlockEditor {
         const pos = caretMode === "start" ? 0 : ta.value.length;
         ta.setSelectionRange(pos, pos);
       }
-    } else if (block.type === "frontmatter" || block.type === "raw_markdown") {
+    } else if (block.type === "frontmatter") {
+      const rawTa = row.querySelector(".fm-raw-textarea");
+      if (rawTa) {
+        rawTa.focus();
+        const pos = caretMode === "start" ? 0 : rawTa.value.length;
+        rawTa.setSelectionRange(pos, pos);
+      } else {
+        const inputs = row.querySelectorAll(".fm-key-input, .fm-value-input, .fm-bool-check, .fm-chip-add-input");
+        const target =
+          inputs.length > 0
+            ? caretMode === "start"
+              ? inputs[0]
+              : inputs[inputs.length - 1]
+            : row.querySelector(".fm-toggle-pill");
+        if (target) {
+          target.focus();
+        }
+      }
+    } else if (block.type === "raw_markdown") {
       const ta = row.querySelector(".raw-markdown-textarea");
       if (ta) {
         ta.focus();
@@ -2453,7 +2518,9 @@ export class BlockEditor {
       main.appendChild(this.createCodeCard(block, idx));
     } else if (block.type === "math") {
       main.appendChild(this.createMathCard(block, idx));
-    } else if (block.type === "frontmatter" || block.type === "raw_markdown") {
+    } else if (block.type === "frontmatter") {
+      main.appendChild(this.createFrontmatterCard(block, idx));
+    } else if (block.type === "raw_markdown") {
       main.appendChild(this.createRawCard(block, idx));
     } else if (block.type === "image") {
       main.appendChild(this.createImageCard(block, idx));
@@ -2996,16 +3063,471 @@ export class BlockEditor {
     return card;
   }
 
-  createRawCard(block, idx) {
-    const isFrontmatter = block.type === "frontmatter";
+  createFrontmatterTypeIcon(type) {
+    const svgWrap =
+      '<svg class="fm-type-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+    if (type === "number") {
+      return `${svgWrap}<path d="M5.8 2.8L4.4 13.2M11.6 2.8l-1.4 10.4M2.8 6h10.8M2.4 10h10.8"/></svg>`;
+    }
+    if (type === "boolean") {
+      return `${svgWrap}<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 8.2l1.9 1.9 3.7-3.9"/></svg>`;
+    }
+    if (type === "date") {
+      return `${svgWrap}<rect x="2.2" y="3.2" width="11.6" height="10.4" rx="1.6"/><path d="M5 1.8v2.6M11 1.8v2.6M2.2 6.5h11.6"/></svg>`;
+    }
+    if (type === "list") {
+      return `${svgWrap}<circle cx="3.2" cy="4.5" r="0.9" fill="currentColor" stroke="none"/><circle cx="3.2" cy="8" r="0.9" fill="currentColor" stroke="none"/><circle cx="3.2" cy="11.5" r="0.9" fill="currentColor" stroke="none"/><path d="M6 4.5h7.5M6 8h7.5M6 11.5h7.5"/></svg>`;
+    }
+    if (type === "complex") {
+      return `${svgWrap}<path d="M5.8 3.2C4.6 3.2 4.2 3.8 4.2 4.8v1.9c0 .7-.4 1.1-1 1.3.6.2 1 .6 1 1.3v1.9c0 1 .4 1.6 1.6 1.6M10.2 3.2c1.2 0 1.6.6 1.6 1.6v1.9c0 .7.4 1.1 1 1.3-.6.2-1 .6-1 1.3v1.9c0 1-.4 1.6-1.6 1.6"/></svg>`;
+    }
+    return `${svgWrap}<path d="M3.2 4h9.6M8 4v8.8M5.8 12.8h4.4"/></svg>`;
+  }
+
+  createFrontmatterCard(block) {
+    const isCollapsed = this.collapsedFrontmatterIds.has(block.id);
+    const isRaw = this.rawFrontmatterIds.has(block.id);
+    const rawStr = String(block.raw || "");
+    const entries = parseFrontmatterEntries(rawStr);
+
     const card = document.createElement("div");
-    card.className = isFrontmatter ? "block-raw-card block-frontmatter-card" : "block-raw-card";
+    card.className = "block-frontmatter-card";
+    if (isCollapsed) card.classList.add("is-collapsed");
+    if (isRaw) card.classList.add("is-raw");
+
+    const header = document.createElement("div");
+    header.className = "fm-header";
+
+    const togglePill = document.createElement("button");
+    togglePill.type = "button";
+    togglePill.className = "fm-toggle-pill";
+    togglePill.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+    togglePill.innerHTML =
+      '<svg class="fm-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.7L9.5 4.2"/></svg>' +
+      '<span class="fm-title">Properties</span>' +
+      `<span class="fm-count">${entries.length}</span>`;
+    togglePill.addEventListener("click", () => {
+      if (this.collapsedFrontmatterIds.has(block.id)) {
+        this.collapsedFrontmatterIds.delete(block.id);
+      } else {
+        this.collapsedFrontmatterIds.add(block.id);
+      }
+      this.render();
+    });
+
+    const modeBtn = document.createElement("button");
+    modeBtn.type = "button";
+    modeBtn.className = "fm-mode-btn";
+    modeBtn.title = isRaw ? "Switch to Properties view" : "Edit raw YAML frontmatter";
+    modeBtn.innerHTML =
+      '<svg class="fm-mode-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 4.5L1.8 8l3.4 3.5M10.8 4.5L14.2 8l-3.4 3.5"/></svg>' +
+      `<span>${isRaw ? "Properties" : "YAML"}</span>`;
+    modeBtn.addEventListener("click", () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      const latestRaw = String(b ? b.raw : block.raw || "");
+      if (this.rawFrontmatterIds.has(block.id)) {
+        if (!hasFrontmatterSyntax(latestRaw)) {
+          this.onToast?.("Frontmatter needs opening --- and closing --- or ... to switch back.", true);
+          return;
+        }
+        this.rawFrontmatterIds.delete(block.id);
+      } else {
+        this.rawFrontmatterIds.add(block.id);
+        this.collapsedFrontmatterIds.delete(block.id);
+      }
+      this.render(block.id, "start");
+    });
+
+    header.appendChild(togglePill);
+    header.appendChild(modeBtn);
+    card.appendChild(header);
+
+    if (isCollapsed) {
+      return card;
+    }
+
+    if (isRaw) {
+      const rawWrap = document.createElement("div");
+      rawWrap.className = "fm-raw-wrap";
+
+      const ta = document.createElement("textarea");
+      ta.className = "fm-raw-textarea";
+      ta.spellcheck = false;
+      ta.value = rawStr;
+      const autoResize = () => {
+        ta.style.height = "auto";
+        ta.style.height = `${Math.max(44, ta.scrollHeight)}px`;
+      };
+      requestAnimationFrame(autoResize);
+
+      let typedSinceSnap = false;
+      ta.addEventListener("input", () => {
+        if (!typedSinceSnap) {
+          this.pushUndoSnapshot();
+          typedSinceSnap = true;
+        }
+        const b = this.blocks.find((x) => x.id === block.id);
+        if (b) b.raw = ta.value;
+        autoResize();
+        this.onDirty();
+      });
+
+      ta.addEventListener("blur", () => {
+        typedSinceSnap = false;
+      });
+
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (hasFrontmatterSyntax(ta.value)) {
+            e.preventDefault();
+            this.rawFrontmatterIds.delete(block.id);
+            this.render(block.id, "start");
+          }
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+          return;
+        }
+        if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          const prev = this.findPreviousVisibleBlock(curIdx);
+          if (prev) {
+            e.preventDefault();
+            this.focusBlock(prev.id, "end");
+          }
+          return;
+        }
+        if (
+          e.key === "ArrowDown" &&
+          ta.selectionStart === ta.value.length &&
+          ta.selectionEnd === ta.value.length
+        ) {
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          const next = this.findNextVisibleBlock(curIdx);
+          if (next) {
+            e.preventDefault();
+            this.focusBlock(next.id, "start");
+          }
+        }
+      });
+
+      rawWrap.appendChild(ta);
+      card.appendChild(rawWrap);
+      return card;
+    }
+
+    const rowsEl = document.createElement("div");
+    rowsEl.className = "fm-rows";
+
+    const commitPatch = (entryIdx, nextKey, nextVal, nextType, focusSelector = null) => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b) return;
+      const patched = patchFrontmatterProperty(b.raw || "", entryIdx, nextKey, nextVal, nextType);
+      if (patched === (b.raw || "")) return;
+      this.pushUndoSnapshot();
+      b.raw = patched;
+      this.onDirty();
+      this.render();
+      if (focusSelector) {
+        const nextRow = this.containerEl.querySelector(
+          `.block-row[data-id="${CSS.escape(block.id)}"]`
+        );
+        const focusTarget = nextRow?.querySelector(focusSelector);
+        if (focusTarget) {
+          focusTarget.focus();
+        }
+      }
+    };
+
+    entries.forEach((entry, entryIdx) => {
+      const fmRow = document.createElement("div");
+      fmRow.className = "fm-row";
+      fmRow.dataset.entryIdx = String(entryIdx);
+
+      const keyCell = document.createElement("div");
+      keyCell.className = "fm-key-cell";
+      keyCell.innerHTML = this.createFrontmatterTypeIcon(entry.type);
+
+      const keyInput = document.createElement("input");
+      keyInput.type = "text";
+      keyInput.className = "fm-key-input";
+      keyInput.value = entry.key;
+      keyInput.spellcheck = false;
+      keyInput.setAttribute("aria-label", "Property name");
+      if (entry.complex) {
+        keyInput.readOnly = true;
+        keyInput.title = "Nested YAML key (edit in YAML view)";
+      } else {
+        const commitKey = (focusVal = false) => {
+          const trimmed = keyInput.value.trim();
+          if (!trimmed) {
+            keyInput.value = entry.key;
+            return;
+          }
+          if (trimmed === entry.key) {
+            if (focusVal) {
+              const target = fmRow.querySelector(".fm-value-input, .fm-bool-check, .fm-chip-add-input");
+              target?.focus();
+            }
+            return;
+          }
+          const nextVal = entry.type === "list" ? entry.items : entry.value;
+          commitPatch(
+            entryIdx,
+            trimmed,
+            nextVal,
+            entry.type,
+            focusVal
+              ? `.fm-row[data-entry-idx="${entryIdx}"] .fm-value-input, .fm-row[data-entry-idx="${entryIdx}"] .fm-bool-check, .fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+              : null
+          );
+        };
+        keyInput.addEventListener("blur", () => commitKey(false));
+        keyInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitKey(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            keyInput.value = entry.key;
+            keyInput.blur();
+          }
+        });
+      }
+      keyCell.appendChild(keyInput);
+
+      const valCell = document.createElement("div");
+      valCell.className = "fm-val-cell";
+
+      if (entry.complex) {
+        const complexBtn = document.createElement("button");
+        complexBtn.type = "button";
+        complexBtn.className = "fm-complex-pill";
+        complexBtn.textContent = "Nested YAML - Edit in <> YAML";
+        complexBtn.addEventListener("click", () => {
+          this.rawFrontmatterIds.add(block.id);
+          this.collapsedFrontmatterIds.delete(block.id);
+          this.render(block.id, "start");
+        });
+        valCell.appendChild(complexBtn);
+      } else if (entry.type === "boolean") {
+        const boolWrap = document.createElement("label");
+        boolWrap.className = "fm-bool-wrap";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.className = "fm-bool-check";
+        chk.checked = Boolean(entry.value);
+        chk.setAttribute("aria-label", entry.key);
+        const stateLbl = document.createElement("span");
+        stateLbl.className = "fm-bool-label";
+        stateLbl.textContent = chk.checked ? "true" : "false";
+        chk.addEventListener("change", () => {
+          commitPatch(
+            entryIdx,
+            entry.key,
+            chk.checked,
+            "boolean",
+            `.fm-row[data-entry-idx="${entryIdx}"] .fm-bool-check`
+          );
+        });
+        boolWrap.appendChild(chk);
+        boolWrap.appendChild(stateLbl);
+        valCell.appendChild(boolWrap);
+      } else if (entry.type === "list") {
+        const chipsWrap = document.createElement("div");
+        chipsWrap.className = "fm-chips";
+
+        entry.items.forEach((item, itemIdx) => {
+          const chip = document.createElement("span");
+          chip.className = "fm-chip";
+          const chipText = document.createElement("span");
+          chipText.className = "fm-chip-text";
+          chipText.textContent = item;
+          const chipRemove = document.createElement("button");
+          chipRemove.type = "button";
+          chipRemove.className = "fm-chip-remove";
+          chipRemove.setAttribute("aria-label", `Remove ${item}`);
+          chipRemove.textContent = "×";
+          chipRemove.addEventListener("click", () => {
+            const nextItems = entry.items.filter((_, k) => k !== itemIdx);
+            commitPatch(
+              entryIdx,
+              entry.key,
+              nextItems,
+              "list",
+              `.fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+            );
+          });
+          chip.appendChild(chipText);
+          chip.appendChild(chipRemove);
+          chipsWrap.appendChild(chip);
+        });
+
+        const addChipInput = document.createElement("input");
+        addChipInput.type = "text";
+        addChipInput.className = "fm-chip-add-input";
+        addChipInput.placeholder = "+ Add";
+        addChipInput.spellcheck = false;
+        addChipInput.setAttribute("aria-label", `Add item to ${entry.key}`);
+        const commitAddChip = () => {
+          const v = addChipInput.value.trim();
+          if (!v) return;
+          addChipInput.value = "";
+          commitPatch(
+            entryIdx,
+            entry.key,
+            [...entry.items, v],
+            "list",
+            `.fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+          );
+        };
+        addChipInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === ",") {
+            e.preventDefault();
+            commitAddChip();
+          } else if (e.key === "Backspace" && addChipInput.value === "" && entry.items.length > 0) {
+            e.preventDefault();
+            const nextItems = entry.items.slice(0, -1);
+            commitPatch(
+              entryIdx,
+              entry.key,
+              nextItems,
+              "list",
+              `.fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+            );
+          }
+        });
+        addChipInput.addEventListener("blur", () => {
+          if (addChipInput.value.trim()) {
+            commitAddChip();
+          }
+        });
+        chipsWrap.appendChild(addChipInput);
+        valCell.appendChild(chipsWrap);
+      } else {
+        const valInput = document.createElement("input");
+        valInput.type = "text";
+        valInput.className = "fm-value-input";
+        valInput.value = entry.value === undefined || entry.value === null ? "" : String(entry.value);
+        valInput.placeholder = entry.type === "date" ? "YYYY-MM-DD" : "Empty";
+        if (entry.type === "number") {
+          valInput.inputMode = "decimal";
+        }
+        valInput.spellcheck = false;
+        valInput.setAttribute("aria-label", entry.key);
+
+        const originalStr = valInput.value;
+        const commitValue = (focusNextRow = false) => {
+          const nextRaw = valInput.value;
+          if (nextRaw === originalStr) {
+            if (focusNextRow) {
+              const nextInput = fmRow.nextElementSibling?.querySelector(
+                ".fm-value-input, .fm-key-input"
+              );
+              nextInput?.focus();
+            }
+            return;
+          }
+          let nextType = entry.type;
+          let nextVal = nextRaw;
+          if (entry.type === "number") {
+            const trimmed = nextRaw.trim();
+            if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+              nextVal = Number(trimmed);
+            } else {
+              nextType = "text";
+            }
+          }
+          const focusSel = focusNextRow
+            ? `.fm-row[data-entry-idx="${entryIdx + 1}"] .fm-value-input`
+            : null;
+          commitPatch(entryIdx, entry.key, nextVal, nextType, focusSel);
+        };
+
+        valInput.addEventListener("blur", () => commitValue(false));
+        valInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitValue(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            valInput.value = originalStr;
+            valInput.blur();
+          }
+        });
+        valCell.appendChild(valInput);
+      }
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "fm-row-delete";
+      delBtn.title = "Remove property";
+      delBtn.setAttribute("aria-label", `Remove ${entry.key}`);
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", () => {
+        const b = this.blocks.find((x) => x.id === block.id);
+        if (!b) return;
+        const nextRaw = removeFrontmatterProperty(b.raw || "", entryIdx);
+        if (nextRaw === (b.raw || "")) return;
+        this.pushUndoSnapshot();
+        b.raw = nextRaw;
+        this.onDirty();
+        this.render();
+      });
+
+      fmRow.appendChild(keyCell);
+      fmRow.appendChild(valCell);
+      fmRow.appendChild(delBtn);
+      rowsEl.appendChild(fmRow);
+    });
+
+    card.appendChild(rowsEl);
+
+    const addPropBtn = document.createElement("button");
+    addPropBtn.type = "button";
+    addPropBtn.className = "fm-add-btn";
+    addPropBtn.textContent = "+ Add property";
+    addPropBtn.addEventListener("click", () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b) return;
+      const existingKeys = new Set(parseFrontmatterEntries(b.raw || "").map((e) => e.key));
+      let newKey = "property";
+      let n = 2;
+      while (existingKeys.has(newKey)) {
+        newKey = `property_${n}`;
+        n += 1;
+      }
+      this.pushUndoSnapshot();
+      b.raw = addFrontmatterProperty(b.raw || "", newKey, "");
+      this.onDirty();
+      this.render();
+      const nextCardRow = this.containerEl.querySelector(
+        `.block-row[data-id="${CSS.escape(block.id)}"]`
+      );
+      const keyInputs = nextCardRow?.querySelectorAll(".fm-key-input");
+      const lastKeyInput = keyInputs?.[keyInputs.length - 1];
+      if (lastKeyInput) {
+        lastKeyInput.focus();
+        lastKeyInput.select();
+      }
+    });
+    card.appendChild(addPropBtn);
+
+    return card;
+  }
+
+  createRawCard(block, idx) {
+    const card = document.createElement("div");
+    card.className = "block-raw-card";
 
     const header = document.createElement("div");
     header.className = "raw-card-header";
     const badge = document.createElement("span");
     badge.className = "raw-card-badge";
-    badge.textContent = isFrontmatter ? "YAML Frontmatter" : "Raw Markdown";
+    badge.textContent = "Raw Markdown";
     header.appendChild(badge);
     card.appendChild(header);
 
@@ -4707,7 +5229,7 @@ export class BlockEditor {
       }
     });
 
-    editable.addEventListener("paste", (e) => {
+    editable.addEventListener("paste", async (e) => {
       const imgFile = extractClipboardImage(e.clipboardData);
       if (imgFile) {
         e.preventDefault();
@@ -4716,26 +5238,133 @@ export class BlockEditor {
       }
       e.preventDefault();
       const plain = e.clipboardData?.getData("text/plain") || "";
+      const forcePlain = this._pastePlainNext;
+      this._pastePlainNext = false;
+      if (this._pastePlainTimer) {
+        clearTimeout(this._pastePlainTimer);
+        this._pastePlainTimer = null;
+      }
       if (!plain) return;
 
-      const parsedTable = tryParseMarkdownTable(plain.trim());
-      if (parsedTable) {
-        this.syncAllEditableFromDom();
-        const curIdx = this.blocks.findIndex((b) => b.id === blockId);
-        if (curIdx !== -1) {
-          this.pushUndoSnapshot();
-          const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
-          const curBlock = this.blocks[curIdx];
-          if (curBlock.type === "paragraph" && domToInlineMarkdown(editable).trim() === "") {
-            this.blocks[curIdx] = { id: curBlock.id, type: "table", ...norm };
-            this.render(curBlock.id, { row: 0, col: 0, atEnd: false });
-          } else {
-            const nb = { id: genBlockId(), type: "table", ...norm };
-            this.blocks.splice(curIdx + 1, 0, nb);
-            this.render(nb.id, { row: 0, col: 0, atEnd: false });
+      if (!forcePlain) {
+        const parsedTable = tryParseMarkdownTable(plain.trim());
+        if (parsedTable) {
+          this.syncAllEditableFromDom();
+          const curIdx = this.blocks.findIndex((b) => b.id === blockId);
+          if (curIdx !== -1) {
+            this.pushUndoSnapshot();
+            const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
+            const curBlock = this.blocks[curIdx];
+            if (curBlock.type === "paragraph" && domToInlineMarkdown(editable).trim() === "") {
+              this.blocks[curIdx] = { id: curBlock.id, type: "table", ...norm };
+              this.render(curBlock.id, { row: 0, col: 0, atEnd: false });
+            } else {
+              const nb = { id: genBlockId(), type: "table", ...norm };
+              this.blocks.splice(curIdx + 1, 0, nb);
+              this.render(nb.id, { row: 0, col: 0, atEnd: false });
+            }
+            this.onDirty();
+            return;
           }
-          this.onDirty();
-          return;
+        }
+
+        const initialIdx = this.blocks.findIndex((b) => b.id === blockId);
+        const initialBlock = initialIdx !== -1 ? this.blocks[initialIdx] : null;
+        const curMd = domToInlineMarkdown(editable);
+        const coversAll = editableSelectionCoversAll(editable);
+        const isCurEmpty =
+          initialBlock?.type === "paragraph" && (curMd.trim() === "" || coversAll);
+
+        if (initialBlock && this.onParseMarkdown && shouldParseMarkdownPaste(plain, isCurEmpty)) {
+          const { before, after } = coversAll
+            ? { before: "", after: "" }
+            : extractInlineMdBeforeAndAfterCaret(editable);
+          const pasteDocGen = this.docGen;
+          const normalizedMd = normalizeBareMermaidBlocks(plain);
+          let parsed = null;
+          try {
+            parsed = await this.onParseMarkdown(normalizedMd);
+          } catch {
+            parsed = null;
+          }
+          if (pasteDocGen !== this.docGen) return;
+
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const mapped = parsed.map((b) => this.normalizeBlock(b));
+            this.syncAllEditableFromDom();
+            const curIdx = this.blocks.findIndex((b) => b.id === blockId);
+            if (curIdx === -1) return;
+
+            this.pushUndoSnapshot();
+            const cur = this.blocks[curIdx];
+            for (const mb of mapped) {
+              if (mb.type === "code" && mb.language) {
+                this.autoDetectedCodeIds.add(mb.id);
+              }
+            }
+
+            let focusId = mapped[mapped.length - 1].id;
+            if (!before && !after) {
+              if (cur.type !== "paragraph" && mapped.length === 1 && mapped[0].type === "paragraph") {
+                cur.content = mapped[0].content;
+                focusId = cur.id;
+              } else {
+                this.blocks.splice(curIdx, 1, ...mapped);
+              }
+            } else if (before && !after) {
+              if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
+                cur.content = before + mapped[0].content;
+                const rest = mapped.slice(1);
+                if (rest.length > 0) {
+                  this.blocks.splice(curIdx + 1, 0, ...rest);
+                  focusId = rest[rest.length - 1].id;
+                } else {
+                  focusId = cur.id;
+                }
+              } else {
+                cur.content = before;
+                this.blocks.splice(curIdx + 1, 0, ...mapped);
+              }
+            } else if (!before && after) {
+              const lastPasted = mapped[mapped.length - 1];
+              if (cur.type === "paragraph" && lastPasted.type === "paragraph") {
+                lastPasted.content = (lastPasted.content || "") + after;
+                this.blocks.splice(curIdx, 1, ...mapped);
+              } else {
+                cur.content = after;
+                this.blocks.splice(curIdx, 0, ...mapped);
+              }
+            } else {
+              let rest = mapped;
+              if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
+                cur.content = before + mapped[0].content;
+                rest = mapped.slice(1);
+                if (rest.length === 0) {
+                  cur.content += after;
+                  focusId = cur.id;
+                }
+              } else {
+                cur.content = before;
+              }
+              if (rest.length > 0) {
+                const lastPasted = rest[rest.length - 1];
+                if (lastPasted.type === "paragraph") {
+                  lastPasted.content = (lastPasted.content || "") + after;
+                  this.blocks.splice(curIdx + 1, 0, ...rest);
+                  focusId = lastPasted.id;
+                } else {
+                  const trailing = { id: genBlockId(), type: "paragraph", content: after };
+                  this.blocks.splice(curIdx + 1, 0, ...rest, trailing);
+                  focusId = lastPasted.id;
+                }
+              }
+            }
+
+            this.render(focusId, "end");
+            this.onDirty();
+            this.scheduleFormatBarSync();
+            return;
+          }
         }
       }
 
@@ -4964,6 +5593,17 @@ export class BlockEditor {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "x") {
         e.preventDefault();
         this.toggleInlineTag("DEL");
+        return;
+      }
+
+      // Ctrl+Shift+V -> Paste plain text without multi-block Markdown parsing
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
+        this._pastePlainNext = true;
+        if (this._pastePlainTimer) clearTimeout(this._pastePlainTimer);
+        this._pastePlainTimer = setTimeout(() => {
+          this._pastePlainNext = false;
+          this._pastePlainTimer = null;
+        }, 400);
         return;
       }
 
@@ -5937,6 +6577,10 @@ export class BlockEditor {
       this.render(blockId, { row: 0, col: 0, atEnd: false });
       this.onDirty();
       return;
+    } else if (item.id === "frontmatter") {
+      this.undoStack.pop();
+      this.ensureOrFocusFrontmatter(blockIdx);
+      return;
     }
     this.render(blockId, "start");
     this.onDirty();
@@ -6275,6 +6919,8 @@ export class BlockEditor {
     for (const idx of sortedRemove) {
       if (this.blocks[idx]?.type === "image") anyImage = true;
       this.collapsedIds.delete(this.blocks[idx].id);
+      this.collapsedFrontmatterIds.delete(this.blocks[idx].id);
+      this.rawFrontmatterIds.delete(this.blocks[idx].id);
     }
 
     const beforeSrcs = anyImage ? collectLocalImageSrcs(this.blocks) : null;
@@ -6812,6 +7458,115 @@ export class BlockEditor {
     return false;
   }
 
+  normalizeBlock(raw) {
+    const copy = cloneBlock(raw) || {};
+    const id = genBlockId();
+    const type = copy.type || "paragraph";
+    const base = {};
+    if (isValidColorName(copy.color)) base.color = copy.color;
+    if (isValidColorName(copy.bg)) base.bg = copy.bg;
+    if (type !== "heading" && Number.isInteger(Number(copy.outdent)) && Number(copy.outdent) > 0) {
+      base.outdent = Number(copy.outdent);
+    }
+    if (
+      (type === "paragraph" ||
+        type === "bullet_list" ||
+        type === "numbered_list" ||
+        type === "todo" ||
+        type === "quote" ||
+        type === "code" ||
+        type === "math") &&
+      Number.isInteger(Number(copy.indent)) &&
+      Number(copy.indent) > 0
+    ) {
+      base.indent = Math.min(24, Number(copy.indent));
+    }
+
+    if (type === "frontmatter") {
+      return { id, type: "frontmatter", raw: String(copy.raw || "") };
+    }
+    if (type === "raw_markdown") {
+      return { id, type: "raw_markdown", raw: String(copy.raw || "") };
+    }
+    if (type === "heading") {
+      return {
+        id,
+        ...base,
+        type: "heading",
+        level: Math.min(5, Math.max(1, Number(copy.level) || 1)),
+        content: String(copy.content || ""),
+      };
+    }
+    if (type === "bullet_list") {
+      return { id, ...base, type: "bullet_list", content: String(copy.content || "") };
+    }
+    if (type === "numbered_list") {
+      const out = { id, ...base, type: "numbered_list", content: String(copy.content || "") };
+      if (Number.isInteger(Number(copy.start)) && Number(copy.start) > 0) {
+        out.start = Number(copy.start);
+      }
+      return out;
+    }
+    if (type === "todo") {
+      return {
+        id,
+        ...base,
+        type: "todo",
+        checked: Boolean(copy.checked),
+        content: String(copy.content || ""),
+      };
+    }
+    if (type === "quote") {
+      return { id, ...base, type: "quote", content: String(copy.content || "") };
+    }
+    if (type === "divider") {
+      return { id, ...base, type: "divider" };
+    }
+    if (type === "code") {
+      return {
+        id,
+        ...base,
+        type: "code",
+        language: String(copy.language || ""),
+        content: String(copy.content || ""),
+      };
+    }
+    if (type === "math") {
+      return {
+        id,
+        ...base,
+        type: "math",
+        ...(copy.inline_delim ? { inline_delim: true } : {}),
+        content: String(copy.content || ""),
+      };
+    }
+    if (type === "image") {
+      const out = {
+        id,
+        ...base,
+        type: "image",
+        src: String(copy.src || ""),
+        alt: String(copy.alt || ""),
+      };
+      if (Number.isFinite(Number(copy.width)) && Number(copy.width) > 0) {
+        out.width = Number(copy.width);
+      }
+      return out;
+    }
+    if (type === "table") {
+      const norm = normalizeTableData(copy.rows, copy.alignments, copy.col_widths);
+      return {
+        id,
+        ...base,
+        type: "table",
+        alignments: norm.alignments,
+        col_widths: norm.col_widths,
+        rows: norm.rows,
+      };
+    }
+    return { id, ...base, type: "paragraph", content: String(copy.content || "") };
+  }
+
   findBlockIndexByAnyId(idOrAnchorId) {
     if (!idOrAnchorId) return -1;
     const clean = String(idOrAnchorId).trim();
@@ -7076,6 +7831,8 @@ export class BlockEditor {
         const idx = this.findBlockIndexByAnyId(op.block_id);
         if (idx !== -1) {
           this.collapsedIds.delete(this.blocks[idx].id);
+      this.collapsedFrontmatterIds.delete(this.blocks[idx].id);
+      this.rawFrontmatterIds.delete(this.blocks[idx].id);
           this.blocks.splice(idx, 1);
         }
       }
@@ -7239,7 +7996,11 @@ export class BlockEditor {
     const removed = this.blocks[idx];
     const trackImage = Boolean(removed?.type === "image" && isLocalAssetImageSrc(removed.src));
     const beforeSrcs = trackImage ? collectLocalImageSrcs(this.blocks) : null;
-    if (removed) this.collapsedIds.delete(removed.id);
+    if (removed) {
+      this.collapsedIds.delete(removed.id);
+      this.collapsedFrontmatterIds.delete(removed.id);
+      this.rawFrontmatterIds.delete(removed.id);
+    }
     if (this.blocks.length === 1) {
       this.blocks[0] = { id: genBlockId(), type: "paragraph", content: "" };
       if (trackImage) {
@@ -8258,6 +9019,7 @@ export class BlockEditor {
       { type: "quote", label: "Quote", hint: ">", active: isQuote },
       { type: "callout", label: "Callout", hint: "> [!NOTE]", active: isCallout },
       { type: "divider", label: "Divider", hint: "---", active: b?.type === "divider" },
+      { type: "frontmatter", label: "Properties (YAML)", hint: "/properties", active: b?.type === "frontmatter" },
       { type: "raw_markdown", label: "Raw Markdown", hint: "verbatim", active: b?.type === "raw_markdown" },
     ];
 
@@ -8349,7 +9111,55 @@ export class BlockEditor {
     }
   }
 
+  ensureOrFocusFrontmatter(slashSourceIdx = -1) {
+    this.syncAllEditableFromDom();
+    const existing = this.blocks.find((b) => b.type === "frontmatter");
+    if (existing) {
+      this.collapsedFrontmatterIds.delete(existing.id);
+      if (slashSourceIdx >= 0 && slashSourceIdx < this.blocks.length) {
+        const src = this.blocks[slashSourceIdx];
+        if (src && src.id !== existing.id && src.type === "paragraph") {
+          src.content = "";
+        }
+      }
+      this.render(existing.id, "start");
+      return;
+    }
+
+    this.pushUndoSnapshot();
+    const fmBlock = {
+      id: genBlockId(),
+      type: "frontmatter",
+      raw: "---\nproperty:\n---",
+    };
+    this.blocks.unshift(fmBlock);
+    if (slashSourceIdx >= 0) {
+      const shiftedIdx = slashSourceIdx + 1;
+      const src = this.blocks[shiftedIdx];
+      if (src && src.type === "paragraph" && this.blocks.length > 2) {
+        this.blocks.splice(shiftedIdx, 1);
+      } else if (src && src.type === "paragraph") {
+        src.content = "";
+      }
+    }
+    this.collapsedFrontmatterIds.delete(fmBlock.id);
+    this.rawFrontmatterIds.delete(fmBlock.id);
+    this.render();
+    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(fmBlock.id)}"]`);
+    const keyInput = row?.querySelector(".fm-key-input");
+    if (keyInput) {
+      keyInput.focus();
+      keyInput.select();
+    }
+    this.onDirty();
+    this.scheduleFormatBarSync();
+  }
+
   toggleBlockComponent(type) {
+    if (type === "frontmatter") {
+      this.ensureOrFocusFrontmatter(-1);
+      return;
+    }
     const target = this.getActiveOrFallbackBlock();
     if (!target) return;
     const { idx, block } = target;
@@ -8490,7 +9300,12 @@ export class BlockEditor {
             }
           } else {
             activeTypes.add(firstType);
-            if (firstType === "quote" || firstType === "divider" || firstType === "raw_markdown") {
+            if (
+              firstType === "quote" ||
+              firstType === "divider" ||
+              firstType === "frontmatter" ||
+              firstType === "raw_markdown"
+            ) {
               moreActive = true;
             }
           }
@@ -8541,7 +9356,12 @@ export class BlockEditor {
           }
         } else {
           activeTypes.add(block.type);
-          if (block.type === "quote" || block.type === "divider" || block.type === "raw_markdown") {
+          if (
+            block.type === "quote" ||
+            block.type === "divider" ||
+            block.type === "frontmatter" ||
+            block.type === "raw_markdown"
+          ) {
             moreActive = true;
           }
         }
