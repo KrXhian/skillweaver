@@ -9,12 +9,20 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.5.3 (2026-12-07)
+## Latest Release: v1.5.4 (2026-12-08)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.4
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.4/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.4/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.4/SHA256SUMS.txt
+
+- **Smart Multi-Block Markdown Paste (`ui/paste.js`, `ui/editor.js`, `ui/app.js`)**: Routes multi-line or block-level Markdown clipboard payloads through `parse_raw_markdown`, auto-fences bare `mermaid` diagram snippets while keeping `[[...]]` inside Mermaid blocks literal, splices cleanly around mid-block carets, supports single-step `Ctrl+Z` undo, and preserves `Ctrl+Shift+V` plain-text paste.
+- **Collapsible Lossless YAML Frontmatter Properties UI (`ui/frontmatter.js`, `ui/editor.js`, `ui/styles.css`, `ui/index.html`)**: Borderless collapsible `Properties` view (`Properties N` + `YAML` raw toggle) with typed inline inputs, tag chips, zero-touch open/fold/toggle behavior, `/properties` creation, and line-level YAML patching that leaves untouched keys, comments, quotes, blank lines, and `---`/`...` delimiters byte-for-byte intact.
+- **Mermaid Code Block Support (`ui/editor.js`, `ui/highlight.js`)**: Added `mermaid` (`mmd` alias) to `CODE_LANGUAGES`, `detectCodeLanguage`, and single-pass `highlightMermaid` syntax highlighting.
+
+## Previous Release: v1.5.3 (2026-12-07)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.3
-Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/skillweaver-windows-x64.exe
-Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/skillweaver-windows-arm64.exe
-SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.3/SHA256SUMS.txt
 
 - **Sticky Formatting Top-Bar, H1-H5 Headings & Active Sync (`ui/index.html`, `ui/editor.js`, `ui/inline.js`, `ui/outline.js`, `ui/app.js`)**: Toggleable `#editor-format-bar` (`Ctrl+Shift+T`, persisted in `localStorage`) with Undo/Redo disabled states, `H1`-`H5` dropdown, inline marks, and block components synchronized live across both bars (including nested list parent+child active highlights), upgraded `H1`-`H5` headings, and lossless `~~strikethrough~~` <-> `<del>`.
 - **Offline Lazy-Loaded KaTeX Math & Authoring UX (`ui/vendor/katex/`, `ui/math.js`, `markdown/`, `vault/{blocks.rs, search.rs}`, `ui/ai/`)**: Vendored KaTeX 0.16.22 with `.woff2`-only fonts (`~0 MB` overhead on math-free notes), first-class Rust `Block::Math` (`$$ ... $$`) with durable `^block-id` sidecars & BM25 search indexing, currency-safe inline `$...$`, AI chat math rendering, `\` LaTeX command autocomplete with live previews, smart pair auto-close/skip-over/backspace, and 1-click `Copy LaTeX`.

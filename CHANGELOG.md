@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.5.4] - 2026-12-08
+
+### Smart Multi-Block Markdown Paste
+- **Structured Clipboard Markdown Parsing (`ui/paste.js`, `ui/editor.js`, `ui/app.js`, `core-engine/src/commands/notes.rs`)**: Pasting multi-line or block-level Markdown into `.block-editable` blocks now routes through `parse_raw_markdown` via `shouldParseMarkdownPaste`, rendering headings (`H1`-`H5`), nested bullet/numbered lists, dividers (`---`), quotes/callouts, tables, math blocks, and fenced code blocks immediately as structured blocks.
+- **Bare Mermaid Auto-Fencing, Mid-Block Splicing & Undo/Plain Overrides (`ui/paste.js`, `ui/editor.js`)**: Added `normalizeBareMermaidBlocks` to wrap unfenced `mermaid\n<diagram>...` blocks (preserving `[[...]]` inside diagram code instead of converting to wikilink pills), clean mid-block `before`/`after` splicing around the caret/selection, single-step `Ctrl+Z` undo for the full paste, `Ctrl+Shift+V` plain-text paste bypass, and raw textarea guards (`code`, `math`, `frontmatter`, `raw_markdown`).
+
+### Collapsible YAML Frontmatter Properties UI (Lossless)
+- **Lossless YAML Line Patcher (`ui/frontmatter.js`)**: Added `extractFrontmatterBody`, `hasFrontmatterSyntax`, `parseFrontmatterEntries`, `patchFrontmatterProperty`, `addFrontmatterProperty`, and `removeFrontmatterProperty` supporting text, quoted strings, numbers, booleans, dates, inline `[a, b]` arrays, multi-line `- a` lists, and safe `complex` read-only fallbacks while preserving untouched keys, comments, blank lines, quotes, line endings, and `---`/`...` delimiters byte-for-byte.
+- **Hibi-Inspired Collapsible Properties Card (`ui/editor.js`, `ui/styles.css`, `ui/index.html`)**: Replaced the monospace frontmatter box with a borderless collapsible **Properties** view (`Properties N` pill + `YAML` raw toggle), typed inline editors, removable tag chips, `+ Add property`, zero-touch view/fold state (never mutating or dirtying on open/fold/toggle), and `/properties` (`/frontmatter`) slash & format-bar `More` creation affordances.
+
+### Mermaid Code Block Support
+- **Language Registry, Auto-Detection & Highlighting (`ui/editor.js`, `ui/highlight.js`)**: Added `"mermaid"` (`"mmd"` alias) to `CODE_LANGUAGES`, `CODE_LANG_ALIASES`, and `detectCodeLanguage`, plus a lightweight single-pass `highlightMermaid` tokenizer in `ui/highlight.js` with zero external bundle dependencies.
+
 ## [1.5.3] - 2026-12-07
 
 ### Sticky Formatting Top-Bar, H1-H5 Headings & Live Active-State Sync

@@ -531,6 +531,7 @@ const editor = new BlockEditor(
   },
   {
     getPages: () => state.vault?.pages || [],
+    onParseMarkdown: (rawMd) => invoke("parse_raw_markdown", { rawMd }),
     onDirty: () => {
       state.docMetricsDirty = true;
       scheduleAutoSave();
