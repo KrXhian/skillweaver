@@ -1,0 +1,1494 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+import {
+  domToInlineMarkdown,
+  escapeHtml,
+  inlineMarkdownToHtml,
+  tryAutoFormatInline,
+} from "../inline.js";
+import { hydrateMathElements } from "../math.js";
+import {
+  TABLE_COL_GRIP_SVG,
+  TABLE_MENU_ICONS,
+  TABLE_ROW_GRIP_SVG,
+  extractClipboardImage,
+  getCaretOffsetInText,
+  getTotalTextLength,
+  insertPastedInlineMarkdown,
+} from "./helpers.js";
+import {
+  TABLE_COL_DRAG_STEP_PX,
+  TABLE_DEFAULT_COL_WIDTH,
+  TABLE_MAX_COL_WIDTH,
+  TABLE_MIN_COL_WIDTH,
+  TABLE_ROW_DRAG_STEP_PX,
+  normalizeTableData,
+  redistributeColumnWidth,
+  tryParseMarkdownTable,
+} from "./table-utils.js";
+
+/**
+ * Table block rendering, resizing, cell editing, selection, and menu methods for BlockEditor.
+ */
+export const editorTableMethods = {
+  createTableCard(block, idx, pageLookup) {
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+
+    const rows = block.rows;
+    const colCount = rows[0].length;
+    const hasCustomWidths = block.col_widths.length === colCount;
+
+    const wrap = document.createElement("div");
+    wrap.className = "block-table-wrap";
+    if (hasCustomWidths) {
+      wrap.classList.add("has-col-widths");
+    }
+
+    const scroll = document.createElement("div");
+    scroll.className = "block-table-scroll";
+
+    const inner = document.createElement("div");
+    inner.className = "block-table-inner";
+
+    const table = document.createElement("table");
+    table.className = "block-table";
+    if (rows.length <= 1) {
+      table.classList.add("has-no-body");
+    }
+    if (hasCustomWidths) {
+      table.classList.add("has-col-widths");
+      const totalWidth = block.col_widths.reduce((sum, w) => sum + w, 0);
+      table.style.width = `${totalWidth + 2}px`;
+    }
+
+    const colgroup = document.createElement("colgroup");
+    const colEls = [];
+    for (let c = 0; c < colCount; c++) {
+      const colEl = document.createElement("col");
+      if (hasCustomWidths) {
+        colEl.style.width = `${block.col_widths[c]}px`;
+      }
+      colgroup.appendChild(colEl);
+      colEls.push(colEl);
+    }
+    table.appendChild(colgroup);
+
+    const guideEl = document.createElement("div");
+    guideEl.className = "table-col-guide";
+    guideEl.setAttribute("aria-hidden", "true");
+
+    const thead = document.createElement("thead");
+    const tbody = document.createElement("tbody");
+    const colHandles = [];
+
+    for (let r = 0; r < rows.length; r++) {
+      const tr = document.createElement("tr");
+      tr.className = r === 0 ? "table-row-header" : "table-row-body";
+
+      for (let c = 0; c < colCount; c++) {
+        const cellTag = r === 0 ? "th" : "td";
+        const cell = document.createElement(cellTag);
+        cell.className = r === 0 ? "table-cell table-cell-th" : "table-cell table-cell-td";
+        cell.dataset.col = String(c);
+        const align = block.alignments[c] || "";
+        if (align) {
+          cell.style.textAlign = align;
+        }
+
+        if (r === 0) {
+          const colHandle = document.createElement("button");
+          colHandle.type = "button";
+          colHandle.className = "table-col-handle";
+          colHandle.title = "Column options";
+          colHandle.setAttribute("aria-label", `Column ${c + 1} options`);
+          colHandle.innerHTML = TABLE_COL_GRIP_SVG;
+          colHandle.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          });
+          colHandle.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.openTableColumnMenu(block.id, c, colHandle);
+          });
+          colHandles[c] = colHandle;
+          cell.appendChild(colHandle);
+        }
+
+        if (c === 0) {
+          const rowHandle = document.createElement("button");
+          rowHandle.type = "button";
+          rowHandle.className = "table-row-handle";
+          rowHandle.title = "Row options";
+          rowHandle.setAttribute("aria-label", `Row ${r + 1} options`);
+          rowHandle.innerHTML = TABLE_ROW_GRIP_SVG;
+          rowHandle.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          });
+          rowHandle.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.openTableRowMenu(block.id, r, rowHandle);
+          });
+          cell.appendChild(rowHandle);
+        }
+
+        const cellEditable = document.createElement("div");
+        cellEditable.className = "table-cell-editable";
+        cellEditable.contentEditable = "true";
+        cellEditable.spellcheck = false;
+        cellEditable.setAttribute("spellcheck", "false");
+        cellEditable.dataset.row = String(r);
+        cellEditable.dataset.col = String(c);
+        cellEditable.dataset.placeholder = r === 0 ? `Col ${c + 1}` : "";
+        cellEditable.innerHTML = inlineMarkdownToHtml(rows[r][c] || "", pageLookup);
+
+        this.attachTableCellHandlers(cellEditable, block.id, r, c);
+        cell.appendChild(cellEditable);
+
+        const colResizer = document.createElement("div");
+        colResizer.className = "table-col-resizer";
+        colResizer.dataset.col = String(c);
+        colResizer.title = "Drag to resize column · Double-click to auto-fit";
+        this.attachTableColResizerHandlers(
+          colResizer,
+          block.id,
+          c,
+          wrap,
+          inner,
+          table,
+          colEls,
+          guideEl
+        );
+        cell.appendChild(colResizer);
+
+        tr.appendChild(cell);
+      }
+
+      if (r === 0) {
+        thead.appendChild(tr);
+      } else {
+        tbody.appendChild(tr);
+      }
+    }
+
+    table.appendChild(thead);
+    if (rows.length > 1) {
+      table.appendChild(tbody);
+    }
+
+    // Delegated column hover: O(1) class toggle only when cursor crosses a column boundary.
+    let hoveredCol = -1;
+    const setHoveredCol = (nextCol) => {
+      if (nextCol === hoveredCol) return;
+      if (hoveredCol >= 0 && colHandles[hoveredCol]) {
+        colHandles[hoveredCol].classList.remove("is-hover-visible");
+      }
+      hoveredCol = nextCol;
+      if (hoveredCol >= 0 && colHandles[hoveredCol]) {
+        colHandles[hoveredCol].classList.add("is-hover-visible");
+      }
+    };
+    table.addEventListener("mouseover", (e) => {
+      const cell = e.target.closest?.(".table-cell");
+      if (!cell || !table.contains(cell)) {
+        setHoveredCol(-1);
+        return;
+      }
+      const col = Number(cell.dataset.col);
+      setHoveredCol(Number.isInteger(col) && col >= 0 ? col : -1);
+    });
+    table.addEventListener("mouseleave", () => setHoveredCol(-1));
+
+    inner.appendChild(table);
+    inner.appendChild(guideEl);
+    scroll.appendChild(inner);
+
+    const addColBtn = document.createElement("button");
+    addColBtn.type = "button";
+    addColBtn.className = "table-expand-btn table-add-col-btn";
+    addColBtn.title = "Click to add column · Drag to resize";
+    addColBtn.setAttribute("aria-label", "Add column");
+    addColBtn.textContent = "+";
+    this.attachTableExpandButtonHandlers(addColBtn, block.id, "col");
+
+    const addRowBtn = document.createElement("button");
+    addRowBtn.type = "button";
+    addRowBtn.className = "table-expand-btn table-add-row-btn";
+    addRowBtn.title = "Click to add row · Drag to resize";
+    addRowBtn.setAttribute("aria-label", "Add row");
+    addRowBtn.textContent = "+";
+    this.attachTableExpandButtonHandlers(addRowBtn, block.id, "row");
+
+    const addBothBtn = document.createElement("button");
+    addBothBtn.type = "button";
+    addBothBtn.className = "table-expand-btn table-add-both-btn";
+    addBothBtn.title = "Click to add row & column · Drag to resize";
+    addBothBtn.setAttribute("aria-label", "Add row and column");
+    addBothBtn.textContent = "+";
+    this.attachTableExpandButtonHandlers(addBothBtn, block.id, "both");
+
+    wrap.appendChild(scroll);
+    wrap.appendChild(addColBtn);
+    wrap.appendChild(addRowBtn);
+    wrap.appendChild(addBothBtn);
+    return wrap;
+  },
+
+  positionTableColGuide(innerEl, guideEl, colIdx) {
+    const th = innerEl?.querySelector(`thead th[data-col="${colIdx}"]`);
+    if (!th || !guideEl) return;
+    const left = Math.round(th.getBoundingClientRect().right - innerEl.getBoundingClientRect().left) - 1;
+    guideEl.style.left = `${left}px`;
+  },
+
+  attachTableColResizerHandlers(
+    resizerEl,
+    blockId,
+    colIdx,
+    wrapEl,
+    innerEl,
+    tableEl,
+    colEls,
+    guideEl
+  ) {
+    resizerEl.addEventListener("mouseenter", () => {
+      if (!this.tableColResize?.started) {
+        this.positionTableColGuide(innerEl, guideEl, colIdx);
+        guideEl.classList.add("visible");
+      }
+    });
+    resizerEl.addEventListener("mouseleave", () => {
+      if (!this.tableColResize?.started) {
+        guideEl.classList.remove("visible");
+      }
+    });
+    resizerEl.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    resizerEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeTableMenu();
+      this.closeBlockMenu();
+      this.closeSlashMenu();
+      this.linkAutocomplete.close();
+      this.hideSelectionToolbar();
+      this.cleanupTableColResize(false);
+
+      this.syncAllEditableFromDom();
+      const block = this.blocks.find((b) => b.id === blockId);
+      if (!block || block.type !== "table") return;
+
+      const ths = Array.from(tableEl.querySelectorAll("thead th"));
+      const startWidths =
+        ths.length === colEls.length
+          ? ths.map((th) =>
+              Math.max(TABLE_MIN_COL_WIDTH, Math.round(th.getBoundingClientRect().width))
+            )
+          : colEls.map((_, i) => block.col_widths?.[i] || TABLE_DEFAULT_COL_WIDTH);
+
+      const origColWidths = Array.isArray(block.col_widths) ? block.col_widths.slice() : [];
+
+      try {
+        resizerEl.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable
+      }
+
+      this.tableColResize = {
+        blockId,
+        colIdx,
+        startX: e.clientX,
+        started: false,
+        snapshotTaken: false,
+        startWidths,
+        currentWidths: startWidths.slice(),
+        origColWidths,
+        wrapEl,
+        innerEl,
+        tableEl,
+        colEls,
+        guideEl,
+        captureEl: resizerEl,
+        pointerId: e.pointerId,
+      };
+    });
+    resizerEl.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.cleanupTableColResize(false);
+      this.autoFitTableColumn(blockId, colIdx);
+    });
+  },
+
+  handleTableColResizeMove(e) {
+    const drag = this.tableColResize;
+    if (!drag) return;
+
+    const dx = e.clientX - drag.startX;
+    if (!drag.started) {
+      if (Math.abs(dx) < 3) return;
+      const block = this.blocks.find((b) => b.id === drag.blockId);
+      if (!block || block.type !== "table") {
+        this.cleanupTableColResize(false);
+        return;
+      }
+      this.pushUndoSnapshot();
+      drag.snapshotTaken = true;
+      drag.started = true;
+      drag.wrapEl.classList.add("has-col-widths");
+      drag.tableEl.classList.add("has-col-widths");
+      drag.startWidths.forEach((w, i) => {
+        if (drag.colEls[i]) drag.colEls[i].style.width = `${w}px`;
+      });
+      const initTotal = drag.startWidths.reduce((s, w) => s + w, 0);
+      drag.tableEl.style.width = `${initTotal + 2}px`;
+      document.body.classList.add("is-resizing-table-col");
+      drag.guideEl.classList.add("visible", "dragging");
+    }
+
+    const widths = redistributeColumnWidth(
+      drag.startWidths,
+      drag.colIdx,
+      dx,
+      TABLE_MIN_COL_WIDTH,
+      TABLE_MAX_COL_WIDTH
+    );
+    drag.currentWidths = widths;
+    for (let i = 0; i < widths.length; i++) {
+      if (drag.colEls[i]) drag.colEls[i].style.width = `${widths[i]}px`;
+    }
+    const total = widths.reduce((s, w) => s + w, 0);
+    drag.tableEl.style.width = `${total + 2}px`;
+
+    const block = this.blocks.find((b) => b.id === drag.blockId);
+    if (block && block.type === "table") {
+      block.col_widths = drag.currentWidths.slice();
+    }
+    this.positionTableColGuide(drag.innerEl, drag.guideEl, drag.colIdx);
+  },
+
+  handleTableColResizeUp() {
+    const drag = this.tableColResize;
+    if (!drag) return;
+    if (drag.started) {
+      const block = this.blocks.find((b) => b.id === drag.blockId);
+      if (block && block.type === "table") {
+        block.col_widths = drag.currentWidths.slice();
+      }
+      this.cleanupTableColResize(false);
+      this.onDirty();
+    } else {
+      this.cleanupTableColResize(false);
+    }
+  },
+
+  cleanupTableColResize(revert = false) {
+    const drag = this.tableColResize;
+    if (!drag) return;
+    if (drag.captureEl && drag.pointerId !== undefined) {
+      try {
+        if (drag.captureEl.hasPointerCapture?.(drag.pointerId)) {
+          drag.captureEl.releasePointerCapture(drag.pointerId);
+        }
+      } catch {
+        // Ignore capture release error
+      }
+    }
+    if (drag.guideEl) {
+      drag.guideEl.classList.remove("visible", "dragging");
+    }
+    document.body.classList.remove("is-resizing-table-col");
+
+    const shouldRevert = revert && drag.started;
+    const { blockId, origColWidths, snapshotTaken } = drag;
+    this.tableColResize = null;
+
+    if (shouldRevert) {
+      const block = this.blocks.find((b) => b.id === blockId);
+      if (block && block.type === "table") {
+        block.col_widths = origColWidths.slice();
+      }
+      if (snapshotTaken && this.undoStack.length > 0) {
+        this.undoStack.pop();
+      }
+      this.render();
+    }
+  },
+
+  autoFitTableColumn(blockId, colIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+
+    const rowEl = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
+    const tableEl = rowEl?.querySelector(".block-table");
+    if (!tableEl) return;
+
+    const ths = Array.from(tableEl.querySelectorAll("thead th"));
+    if (colIdx < 0 || colIdx >= ths.length) return;
+
+    const widths =
+      block.col_widths.length === ths.length
+        ? block.col_widths.slice()
+        : ths.map((th) =>
+            Math.max(TABLE_MIN_COL_WIDTH, Math.round(th.getBoundingClientRect().width))
+          );
+
+    const measurer = document.createElement("div");
+    measurer.style.position = "fixed";
+    measurer.style.left = "-9999px";
+    measurer.style.top = "-9999px";
+    measurer.style.visibility = "hidden";
+    measurer.style.whiteSpace = "nowrap";
+    measurer.style.fontSize = "13.5px";
+    measurer.style.lineHeight = "1.5";
+    measurer.style.fontFamily = "var(--font-sans)";
+    measurer.style.padding = "6px 10px";
+    measurer.style.boxSizing = "border-box";
+    document.body.appendChild(measurer);
+
+    let maxWidth = 84;
+    tableEl.querySelectorAll(`.table-cell-editable[data-col="${colIdx}"]`).forEach((cellEl) => {
+      measurer.style.fontWeight = cellEl.closest("th") ? "600" : "400";
+      const html = cellEl.innerHTML.trim();
+      if (html) {
+        measurer.innerHTML = html;
+      } else {
+        measurer.textContent = cellEl.dataset.placeholder || "";
+      }
+      const w = measurer.getBoundingClientRect().width;
+      if (w > maxWidth) maxWidth = w;
+    });
+    measurer.remove();
+
+    const idealWidth = Math.max(84, Math.min(480, Math.ceil(maxWidth) + 6));
+    this.pushUndoSnapshot();
+    widths[colIdx] = idealWidth;
+    block.col_widths = widths;
+    this.render(blockId, { row: 0, col: colIdx, atEnd: true });
+    this.onDirty();
+  },
+
+  resetTableColumnWidths(blockId) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table" || !block.col_widths?.length) return;
+    this.pushUndoSnapshot();
+    block.col_widths = [];
+    this.render(blockId, { row: 0, col: 0, atEnd: false });
+    this.onDirty();
+  },
+
+  attachTableExpandButtonHandlers(btn, blockId, mode) {
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeTableMenu();
+      this.closeBlockMenu();
+      this.closeSlashMenu();
+      this.linkAutocomplete.close();
+      this.hideSelectionToolbar();
+      this.cleanupTableResizeDrag();
+
+      try {
+        btn.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable
+      }
+
+      this.tableResizeDrag = {
+        blockId,
+        mode,
+        startX: e.clientX,
+        startY: e.clientY,
+        started: false,
+        snapshotTaken: false,
+        initialRows: 0,
+        initialCols: 0,
+        minRows: 1,
+        minCols: 1,
+        captureEl: btn,
+        pointerId: e.pointerId,
+      };
+    });
+  },
+
+  getMinNonEmptyRowCount(block) {
+    const rows = Array.isArray(block?.rows) ? block.rows : [];
+    for (let r = rows.length - 1; r >= 1; r--) {
+      if (Array.isArray(rows[r]) && rows[r].some((cell) => String(cell || "").trim() !== "")) {
+        return r + 1;
+      }
+    }
+    return 1;
+  },
+
+  getMinNonEmptyColCount(block) {
+    const rows = Array.isArray(block?.rows) ? block.rows : [];
+    const colCount = rows[0]?.length || 1;
+    for (let c = colCount - 1; c >= 1; c--) {
+      if (rows.some((row) => String(row?.[c] || "").trim() !== "")) {
+        return c + 1;
+      }
+    }
+    return 1;
+  },
+
+  handleTableResizeMove(e) {
+    const drag = this.tableResizeDrag;
+    if (!drag) return;
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+
+    if (!drag.started) {
+      if (Math.hypot(dx, dy) < 6) return;
+      this.syncAllEditableFromDom();
+      const block = this.blocks.find((b) => b.id === drag.blockId);
+      if (!block || block.type !== "table") {
+        this.cleanupTableResizeDrag();
+        return;
+      }
+      const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+      block.rows = norm.rows;
+      block.alignments = norm.alignments;
+      block.col_widths = norm.col_widths;
+
+      drag.started = true;
+      drag.initialRows = block.rows.length;
+      drag.initialCols = block.rows[0].length;
+      drag.minRows = Math.max(1, this.getMinNonEmptyRowCount(block));
+      drag.minCols = Math.max(1, this.getMinNonEmptyColCount(block));
+      document.body.classList.add("is-resizing-table");
+    }
+
+    const block = this.blocks.find((b) => b.id === drag.blockId);
+    if (!block || block.type !== "table") {
+      this.cleanupTableResizeDrag();
+      return;
+    }
+
+    const curRows = block.rows.length;
+    const curCols = block.rows[0]?.length || 1;
+    const colDelta = Math.round(dx / TABLE_COL_DRAG_STEP_PX);
+    const rowDelta = Math.round(dy / TABLE_ROW_DRAG_STEP_PX);
+
+    const desiredCols =
+      drag.mode === "row"
+        ? curCols
+        : Math.max(drag.minCols, Math.min(20, drag.initialCols + colDelta));
+    const desiredRows =
+      drag.mode === "col"
+        ? curRows
+        : Math.max(drag.minRows, Math.min(60, drag.initialRows + rowDelta));
+
+    if (desiredCols === curCols && desiredRows === curRows) return;
+
+    if (!drag.snapshotTaken) {
+      this.pushUndoSnapshot();
+      drag.snapshotTaken = true;
+    }
+
+    while (block.alignments.length < desiredCols) block.alignments.push("");
+    if (block.alignments.length > desiredCols) block.alignments.length = desiredCols;
+
+    if (Array.isArray(block.col_widths) && block.col_widths.length > 0) {
+      while (block.col_widths.length < desiredCols) block.col_widths.push(TABLE_DEFAULT_COL_WIDTH);
+      if (block.col_widths.length > desiredCols) block.col_widths.length = desiredCols;
+    }
+
+    for (const row of block.rows) {
+      while (row.length < desiredCols) row.push("");
+      if (row.length > desiredCols) row.length = desiredCols;
+    }
+    while (block.rows.length < desiredRows) {
+      block.rows.push(Array(desiredCols).fill(""));
+    }
+    if (block.rows.length > desiredRows) {
+      block.rows.length = desiredRows;
+    }
+
+    this.render();
+    this.onDirty();
+  },
+
+  handleTableResizeUp() {
+    const drag = this.tableResizeDrag;
+    if (!drag) return;
+    const { started, blockId, mode } = drag;
+    this.cleanupTableResizeDrag();
+
+    if (!started) {
+      if (mode === "col") this.addTableColumn(blockId);
+      else if (mode === "row") this.addTableRow(blockId);
+      else if (mode === "both") this.addTableRowAndColumn(blockId);
+    }
+  },
+
+  cleanupTableResizeDrag() {
+    const drag = this.tableResizeDrag;
+    if (!drag) return;
+    if (drag.captureEl && drag.pointerId !== undefined) {
+      try {
+        if (drag.captureEl.hasPointerCapture?.(drag.pointerId)) {
+          drag.captureEl.releasePointerCapture(drag.pointerId);
+        }
+      } catch {
+        // Ignore capture release error
+      }
+    }
+    document.body.classList.remove("is-resizing-table");
+    this.tableResizeDrag = null;
+  },
+
+  addTableColumn(blockId, insertColIdx = null) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+
+    const colCount = block.rows[0].length;
+    if (colCount >= 20) return;
+    const at =
+      insertColIdx === null
+        ? colCount
+        : Math.max(0, Math.min(colCount, Number(insertColIdx)));
+
+    this.pushUndoSnapshot();
+    block.alignments.splice(at, 0, "");
+    if (block.col_widths.length > 0) {
+      block.col_widths.splice(at, 0, TABLE_DEFAULT_COL_WIDTH);
+    }
+    for (const row of block.rows) {
+      row.splice(at, 0, "");
+    }
+    this.render(blockId, { row: 0, col: at, atEnd: false });
+    this.onDirty();
+  },
+
+  addTableRow(blockId, insertRowIdx = null) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+
+    const colCount = block.rows[0].length;
+    if (block.rows.length >= 60) return;
+    const at =
+      insertRowIdx === null
+        ? block.rows.length
+        : Math.max(1, Math.min(block.rows.length, Number(insertRowIdx)));
+
+    this.pushUndoSnapshot();
+    block.rows.splice(at, 0, Array(colCount).fill(""));
+    this.render(blockId, { row: at, col: 0, atEnd: false });
+    this.onDirty();
+  },
+
+  addTableRowAndColumn(blockId) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+
+    if (block.rows[0].length >= 20 && block.rows.length >= 60) return;
+
+    this.pushUndoSnapshot();
+    if (block.rows[0].length < 20) {
+      block.alignments.push("");
+      if (block.col_widths.length > 0) {
+        block.col_widths.push(TABLE_DEFAULT_COL_WIDTH);
+      }
+      for (const row of block.rows) {
+        row.push("");
+      }
+    }
+    if (block.rows.length < 60) {
+      block.rows.push(Array(block.rows[0].length).fill(""));
+    }
+    const newRow = block.rows.length - 1;
+    const newCol = block.rows[0].length - 1;
+    this.render(blockId, { row: newRow, col: newCol, atEnd: false });
+    this.onDirty();
+  },
+
+  duplicateTableColumn(blockId, colIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (block.rows[0].length >= 20 || colIdx < 0 || colIdx >= block.rows[0].length) return;
+
+    this.pushUndoSnapshot();
+    block.alignments.splice(colIdx + 1, 0, block.alignments[colIdx] || "");
+    if (block.col_widths.length > 0) {
+      block.col_widths.splice(colIdx + 1, 0, block.col_widths[colIdx] || TABLE_DEFAULT_COL_WIDTH);
+    }
+    for (const row of block.rows) {
+      row.splice(colIdx + 1, 0, row[colIdx] || "");
+    }
+    this.render(blockId, { row: 0, col: colIdx + 1, atEnd: false });
+    this.onDirty();
+  },
+
+  deleteTableColumn(blockId, colIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (block.rows[0].length <= 1 || colIdx < 0 || colIdx >= block.rows[0].length) return;
+
+    this.pushUndoSnapshot();
+    block.alignments.splice(colIdx, 1);
+    if (block.col_widths.length > 0) {
+      block.col_widths.splice(colIdx, 1);
+    }
+    for (const row of block.rows) {
+      row.splice(colIdx, 1);
+    }
+    const nextCol = Math.max(0, Math.min(colIdx, block.rows[0].length - 1));
+    this.render(blockId, { row: 0, col: nextCol, atEnd: false });
+    this.onDirty();
+  },
+
+  moveTableColumn(blockId, colIdx, delta) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    const colCount = block.rows[0]?.length || 0;
+    const nextIdx = colIdx + delta;
+    if (colIdx < 0 || colIdx >= colCount || nextIdx < 0 || nextIdx >= colCount) return;
+
+    this.pushUndoSnapshot();
+    const [movedAlign] = block.alignments.splice(colIdx, 1);
+    block.alignments.splice(nextIdx, 0, movedAlign);
+    if (block.col_widths.length > 0) {
+      const [movedWidth] = block.col_widths.splice(colIdx, 1);
+      block.col_widths.splice(nextIdx, 0, movedWidth);
+    }
+    for (const row of block.rows) {
+      const [movedCell] = row.splice(colIdx, 1);
+      row.splice(nextIdx, 0, movedCell);
+    }
+    this.render(blockId, { row: 0, col: nextIdx, atEnd: false });
+    this.onDirty();
+  },
+
+  clearTableColumn(blockId, colIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    const colCount = block.rows[0]?.length || 0;
+    if (colIdx < 0 || colIdx >= colCount) return;
+    if (!block.rows.some((row) => String(row[colIdx] || "") !== "")) return;
+
+    this.pushUndoSnapshot();
+    for (const row of block.rows) {
+      row[colIdx] = "";
+    }
+    this.render(blockId, { row: 0, col: colIdx, atEnd: false });
+    this.onDirty();
+  },
+
+  setTableColumnAlignment(blockId, colIdx, align) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (colIdx < 0 || colIdx >= block.alignments.length) return;
+
+    this.pushUndoSnapshot();
+    block.alignments[colIdx] = align;
+    this.render(blockId, { row: 0, col: colIdx, atEnd: true });
+    this.onDirty();
+  },
+
+  duplicateTableRow(blockId, rowIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (block.rows.length >= 60 || rowIdx < 0 || rowIdx >= block.rows.length) return;
+
+    this.pushUndoSnapshot();
+    const copy = block.rows[rowIdx].slice();
+    block.rows.splice(rowIdx + 1, 0, copy);
+    this.render(blockId, { row: rowIdx + 1, col: 0, atEnd: false });
+    this.onDirty();
+  },
+
+  moveTableRow(blockId, rowIdx, delta) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    const nextIdx = rowIdx + delta;
+    if (rowIdx < 1 || nextIdx < 1 || nextIdx >= block.rows.length) return;
+
+    this.pushUndoSnapshot();
+    const [moved] = block.rows.splice(rowIdx, 1);
+    block.rows.splice(nextIdx, 0, moved);
+    this.render(blockId, { row: nextIdx, col: 0, atEnd: false });
+    this.onDirty();
+  },
+
+  deleteTableRow(blockId, rowIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (rowIdx < 0 || rowIdx >= block.rows.length) return;
+
+    this.pushUndoSnapshot();
+    if (rowIdx === 0) {
+      block.rows[0] = block.rows[0].map(() => "");
+      this.render(blockId, { row: 0, col: 0, atEnd: false });
+    } else {
+      block.rows.splice(rowIdx, 1);
+      const nextRow = Math.max(0, Math.min(rowIdx, block.rows.length - 1));
+      this.render(blockId, { row: nextRow, col: 0, atEnd: false });
+    }
+    this.onDirty();
+  },
+
+  clearTableRow(blockId, rowIdx) {
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
+    block.rows = norm.rows;
+    block.alignments = norm.alignments;
+    block.col_widths = norm.col_widths;
+    if (rowIdx < 0 || rowIdx >= block.rows.length) return;
+    if (!block.rows[rowIdx].some((cell) => String(cell || "") !== "")) return;
+
+    this.pushUndoSnapshot();
+    block.rows[rowIdx] = block.rows[rowIdx].map(() => "");
+    this.render(blockId, { row: rowIdx, col: 0, atEnd: false });
+    this.onDirty();
+  },
+
+  applyTableSelection(type, blockId, index, anchorEl) {
+    this.clearTableSelection();
+    const tableEl = anchorEl?.closest?.(".block-table");
+    if (!tableEl) return;
+    anchorEl.classList.add("is-active");
+    if (type === "row") {
+      const tr = anchorEl.closest("tr");
+      if (tr) tr.classList.add("table-row-selected");
+      this.activeTableSelection = {
+        type,
+        blockId,
+        index,
+        anchorEl,
+        tableEl,
+        selectedEls: tr ? [tr] : [],
+      };
+      return;
+    }
+    const selectedEls = Array.from(
+      tableEl.querySelectorAll(`th[data-col="${index}"], td[data-col="${index}"]`)
+    );
+    for (const cell of selectedEls) {
+      cell.classList.add("table-col-selected");
+    }
+    this.activeTableSelection = {
+      type,
+      blockId,
+      index,
+      anchorEl,
+      tableEl,
+      selectedEls,
+    };
+  },
+
+  clearTableSelection() {
+    if (!this.activeTableSelection) return;
+    const { type, anchorEl, selectedEls } = this.activeTableSelection;
+    anchorEl?.classList.remove("is-active");
+    const cls = type === "row" ? "table-row-selected" : "table-col-selected";
+    for (const el of selectedEls) {
+      el.classList.remove(cls);
+    }
+    this.activeTableSelection = null;
+  },
+
+  openTableColumnMenu(blockId, colIdx, anchorEl) {
+    if (
+      !this.tableMenuEl.hidden &&
+      this.activeTableSelection?.type === "col" &&
+      this.activeTableSelection.blockId === blockId &&
+      this.activeTableSelection.index === colIdx
+    ) {
+      this.closeTableMenu();
+      return;
+    }
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const colCount = block.rows[0]?.length || 1;
+    const curAlign = block.alignments?.[colIdx] || "";
+    const hasCustomWidths = Array.isArray(block.col_widths) && block.col_widths.length > 0;
+    this.applyTableSelection("col", blockId, colIdx, anchorEl);
+
+    const actions = [
+      {
+        type: "align-strip",
+        current: curAlign,
+        options: [
+          {
+            value: "left",
+            icon: "alignLeft",
+            title: "Align left",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, "left"),
+          },
+          {
+            value: "center",
+            icon: "alignCenter",
+            title: "Align center",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, "center"),
+          },
+          {
+            value: "right",
+            icon: "alignRight",
+            title: "Align right",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, "right"),
+          },
+          {
+            value: "",
+            icon: "alignAuto",
+            title: "Default alignment",
+            run: () => this.setTableColumnAlignment(blockId, colIdx, ""),
+          },
+        ],
+      },
+      { divider: true },
+      {
+        label: "Insert left",
+        icon: "insertLeft",
+        run: () => this.addTableColumn(blockId, colIdx),
+        disabled: colCount >= 20,
+      },
+      {
+        label: "Insert right",
+        icon: "insertRight",
+        run: () => this.addTableColumn(blockId, colIdx + 1),
+        disabled: colCount >= 20,
+      },
+      {
+        label: "Duplicate",
+        icon: "duplicate",
+        shortcut: "Ctrl+D",
+        run: () => this.duplicateTableColumn(blockId, colIdx),
+        disabled: colCount >= 20,
+      },
+      {
+        label: "Move left",
+        icon: "moveLeft",
+        run: () => this.moveTableColumn(blockId, colIdx, -1),
+        disabled: colIdx <= 0,
+      },
+      {
+        label: "Move right",
+        icon: "moveRight",
+        run: () => this.moveTableColumn(blockId, colIdx, 1),
+        disabled: colIdx >= colCount - 1,
+      },
+      { divider: true },
+      {
+        label: "Auto-fit column",
+        icon: "autoFit",
+        run: () => this.autoFitTableColumn(blockId, colIdx),
+      },
+      ...(hasCustomWidths
+        ? [
+            {
+              label: "Reset widths",
+              icon: "resetWidth",
+              run: () => this.resetTableColumnWidths(blockId),
+            },
+          ]
+        : []),
+      { divider: true },
+      {
+        label: "Clear contents",
+        icon: "clear",
+        run: () => this.clearTableColumn(blockId, colIdx),
+      },
+      {
+        label: "Delete column",
+        icon: "delete",
+        danger: true,
+        disabled: colCount <= 1,
+        run: () => this.deleteTableColumn(blockId, colIdx),
+      },
+    ];
+
+    this.showTableMenu(actions, anchorEl, "col");
+  },
+
+  openTableRowMenu(blockId, rowIdx, anchorEl) {
+    if (
+      !this.tableMenuEl.hidden &&
+      this.activeTableSelection?.type === "row" &&
+      this.activeTableSelection.blockId === blockId &&
+      this.activeTableSelection.index === rowIdx
+    ) {
+      this.closeTableMenu();
+      return;
+    }
+    this.syncAllEditableFromDom();
+    const block = this.blocks.find((b) => b.id === blockId);
+    if (!block || block.type !== "table") return;
+    const rowCount = block.rows.length;
+    this.applyTableSelection("row", blockId, rowIdx, anchorEl);
+
+    const actions = [];
+    if (rowIdx >= 1) {
+      actions.push({
+        label: "Insert above",
+        icon: "insertAbove",
+        run: () => this.addTableRow(blockId, rowIdx),
+        disabled: rowCount >= 60,
+      });
+    }
+    actions.push(
+      {
+        label: "Insert below",
+        icon: "insertBelow",
+        run: () => this.addTableRow(blockId, rowIdx + 1),
+        disabled: rowCount >= 60,
+      },
+      {
+        label: "Duplicate",
+        icon: "duplicate",
+        shortcut: "Ctrl+D",
+        run: () => this.duplicateTableRow(blockId, rowIdx),
+        disabled: rowCount >= 60,
+      }
+    );
+    if (rowIdx >= 1) {
+      actions.push(
+        { divider: true },
+        {
+          label: "Move up",
+          icon: "moveUp",
+          run: () => this.moveTableRow(blockId, rowIdx, -1),
+          disabled: rowIdx <= 1,
+        },
+        {
+          label: "Move down",
+          icon: "moveDown",
+          run: () => this.moveTableRow(blockId, rowIdx, 1),
+          disabled: rowIdx >= rowCount - 1,
+        }
+      );
+    }
+    actions.push(
+      { divider: true },
+      {
+        label: "Clear contents",
+        icon: "clear",
+        run: () => this.clearTableRow(blockId, rowIdx),
+      }
+    );
+    if (rowIdx >= 1) {
+      actions.push({
+        label: "Delete row",
+        icon: "delete",
+        danger: true,
+        run: () => this.deleteTableRow(blockId, rowIdx),
+      });
+    }
+
+    this.showTableMenu(actions, anchorEl, "row");
+  },
+
+  showTableMenu(actions, anchorEl, placement = "col") {
+    this.closeBlockMenu();
+    this.closeSlashMenu();
+    let alignStripAction = null;
+    this.tableMenuEl.innerHTML = actions
+      .map((a, i) => {
+        if (a.type === "align-strip") {
+          alignStripAction = a;
+          const btns = a.options
+            .map((opt, optIdx) => {
+              const active = a.current === opt.value ? " is-active" : "";
+              const svg = TABLE_MENU_ICONS[opt.icon] || "";
+              const title = escapeHtml(opt.title);
+              return `<button class="table-menu-align-btn${active}" data-align-idx="${optIdx}" type="button" title="${title}" aria-label="${title}" aria-pressed="${a.current === opt.value}">${svg}</button>`;
+            })
+            .join("");
+          return `<div class="table-menu-align-row" role="group" aria-label="Column alignment">${btns}</div>`;
+        }
+        if (a.section) return `<div class="popover-section-label">${escapeHtml(a.section)}</div>`;
+        if (a.divider) return `<div class="popover-divider"></div>`;
+        const cls = a.danger ? "popover-item danger" : "popover-item";
+        const iconHtml = a.icon ? `<span class="table-menu-icon">${TABLE_MENU_ICONS[a.icon] || ""}</span>` : "";
+        const shortcutHtml = a.shortcut
+          ? `<span class="table-menu-shortcut">${escapeHtml(a.shortcut)}</span>`
+          : "";
+        return `<button class="${cls}" data-idx="${i}" ${a.disabled ? "disabled" : ""} type="button" role="menuitem"><span class="table-menu-item-left">${iconHtml}<span>${escapeHtml(a.label)}</span></span>${shortcutHtml}</button>`;
+      })
+      .join("");
+
+    this.tableMenuEl.hidden = false;
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const popRect = this.tableMenuEl.getBoundingClientRect();
+    let left;
+    let top;
+    if (placement === "row") {
+      left = anchorRect.right + 6;
+      if (left + popRect.width > window.innerWidth - 8) {
+        left = anchorRect.left - popRect.width - 6;
+      }
+      left = Math.max(8, Math.min(window.innerWidth - popRect.width - 8, left));
+      top = Math.max(8, Math.min(window.innerHeight - popRect.height - 8, anchorRect.top - 4));
+    } else {
+      left = Math.max(8, Math.min(window.innerWidth - popRect.width - 8, anchorRect.left));
+      top = anchorRect.bottom + 6;
+      if (top + popRect.height > window.innerHeight - 8) {
+        top = anchorRect.top - popRect.height - 6;
+      }
+      top = Math.max(8, Math.min(window.innerHeight - popRect.height - 8, top));
+    }
+    this.tableMenuEl.style.left = `${left}px`;
+    this.tableMenuEl.style.top = `${top}px`;
+
+    this.tableMenuEl.querySelectorAll(".popover-item").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const item = actions[Number(btn.dataset.idx)];
+        this.closeTableMenu();
+        if (item?.run && !item.disabled) item.run();
+      });
+    });
+
+    if (alignStripAction) {
+      this.tableMenuEl.querySelectorAll(".table-menu-align-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const opt = alignStripAction.options[Number(btn.dataset.alignIdx)];
+          this.closeTableMenu();
+          if (opt?.run) opt.run();
+        });
+      });
+    }
+  },
+
+  closeTableMenu() {
+    this.clearTableSelection();
+    if (!this.tableMenuEl) return;
+    this.tableMenuEl.hidden = true;
+    this.tableMenuEl.innerHTML = "";
+  },
+
+  attachTableCellHandlers(cellEl, blockId, rowIdx, colIdx) {
+    let undoArmed = true;
+
+    cellEl.addEventListener("click", (e) => {
+      const mathSpan = e.target.closest(".sw-inline-math");
+      if (mathSpan) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openMathPopoverForElement(mathSpan);
+        return;
+      }
+      const linkSpan = e.target.closest(".page-link");
+      if (linkSpan) {
+        e.preventDefault();
+        if (e.ctrlKey || e.metaKey) return;
+        const target = linkSpan.dataset.target;
+        if (target) this.onOpenLink(target);
+      }
+    });
+
+    cellEl.addEventListener("paste", (e) => {
+      const imgFile = extractClipboardImage(e.clipboardData);
+      if (imgFile) {
+        e.preventDefault();
+        this.insertImageFromFile(imgFile, blockId);
+        return;
+      }
+      e.preventDefault();
+      const plain = e.clipboardData?.getData("text/plain") || "";
+      if (!plain) return;
+
+      const b = this.blocks.find((x) => x.id === blockId);
+      const isTableEmpty =
+        b &&
+        b.type === "table" &&
+        b.rows.every((r) => r.every((c) => String(c || "").trim() === ""));
+      const parsedTable = isTableEmpty ? tryParseMarkdownTable(plain.trim()) : null;
+      if (parsedTable) {
+        this.pushUndoSnapshot();
+        const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
+        b.rows = norm.rows;
+        b.alignments = norm.alignments;
+        this.render(blockId, { row: 0, col: 0, atEnd: false });
+        this.onDirty();
+        return;
+      }
+
+      this.pushUndoSnapshot();
+      insertPastedInlineMarkdown(cellEl, plain, this.getPageLookup());
+      cellEl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    cellEl.addEventListener("input", () => {
+      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      if (idx === -1) return;
+
+      if (undoArmed) {
+        this.pushUndoSnapshot();
+        undoArmed = false;
+      }
+
+      tryAutoFormatInline(cellEl);
+      this.syncEditableElToBlock(cellEl, idx);
+      this.linkAutocomplete.inspectCaret(cellEl);
+      this.onDirty();
+    });
+
+    cellEl.addEventListener("focus", () => {
+      cellEl.spellcheck = true;
+      cellEl.setAttribute("spellcheck", "true");
+    });
+
+    cellEl.addEventListener("blur", () => {
+      undoArmed = true;
+      cellEl.spellcheck = false;
+      cellEl.setAttribute("spellcheck", "false");
+      if (this.isRendering || !cellEl.isConnected) return;
+      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      if (idx === -1 || this.blocks[idx]?.type !== "table") return;
+      const rawMd = domToInlineMarkdown(cellEl);
+      this.syncEditableElToBlock(cellEl, idx);
+      cellEl.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
+      hydrateMathElements(cellEl);
+    });
+
+    cellEl.addEventListener("keydown", (e) => {
+      if (this.linkAutocomplete.handleKeyDown(e)) return;
+
+      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      if (idx === -1) return;
+      const block = this.blocks[idx];
+      if (!block || block.type !== "table") return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        this.toggleInlineTag("STRONG");
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        this.toggleInlineTag("EM");
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "x") {
+        e.preventDefault();
+        this.toggleInlineTag("DEL");
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        this.toggleInlineTag("CODE");
+        return;
+      }
+
+      const rowCount = block.rows.length;
+      const colCount = block.rows[0]?.length || 1;
+
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        this.syncAllEditableFromDom();
+        if (e.shiftKey) {
+          if (colIdx > 0) {
+            this.focusTableCell(blockId, rowIdx, colIdx - 1, true);
+          } else if (rowIdx > 0) {
+            this.focusTableCell(blockId, rowIdx - 1, colCount - 1, true);
+          }
+          return;
+        }
+        if (colIdx + 1 < colCount) {
+          this.focusTableCell(blockId, rowIdx, colIdx + 1, false);
+        } else if (rowIdx + 1 < rowCount) {
+          this.focusTableCell(blockId, rowIdx + 1, 0, false);
+        } else {
+          this.addTableRow(blockId);
+        }
+        return;
+      }
+
+      if (e.key === "Enter") {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          this.insertParagraphAfter(idx);
+          return;
+        }
+        if (e.shiftKey) {
+          return;
+        }
+        e.preventDefault();
+        this.syncAllEditableFromDom();
+        if (rowIdx + 1 < rowCount) {
+          this.focusTableCell(blockId, rowIdx + 1, colIdx, false);
+          return;
+        }
+        const curRowHasText = block.rows[rowIdx]?.some((c) => String(c || "").trim() !== "");
+        if (rowCount === 1 || curRowHasText) {
+          this.addTableRow(blockId);
+        } else {
+          const next = this.findNextVisibleBlock(idx);
+          if (next) {
+            this.focusBlock(next.id, "start");
+          } else {
+            this.insertParagraphAfter(idx);
+          }
+        }
+        return;
+      }
+
+      if (e.key === "Backspace") {
+        const sel = window.getSelection();
+        if (sel && sel.isCollapsed && sel.rangeCount > 0) {
+          const range = sel.getRangeAt(0);
+          if (
+            range.startContainer.nodeType === Node.TEXT_NODE &&
+            range.startOffset === 0 &&
+            range.startContainer.previousSibling?.classList?.contains("page-link")
+          ) {
+            e.preventDefault();
+            this.pushUndoSnapshot();
+            range.startContainer.previousSibling.remove();
+            this.syncEditableElToBlock(cellEl, idx);
+            this.onDirty();
+            return;
+          }
+          if (range.startContainer === cellEl && range.startOffset > 0) {
+            const prevChild = cellEl.childNodes[range.startOffset - 1];
+            if (prevChild?.classList?.contains("page-link")) {
+              e.preventDefault();
+              this.pushUndoSnapshot();
+              prevChild.remove();
+              this.syncEditableElToBlock(cellEl, idx);
+              this.onDirty();
+              return;
+            }
+          }
+        }
+
+        const offset = getCaretOffsetInText(cellEl);
+        if (offset === 0 && sel?.isCollapsed && rowIdx === 0 && colIdx === 0) {
+          this.syncAllEditableFromDom();
+          const allEmpty = block.rows.every((r) =>
+            r.every((c) => String(c || "").trim() === "")
+          );
+          if (allEmpty) {
+            e.preventDefault();
+            this.pushUndoSnapshot();
+            this.blocks[idx] = { id: block.id, type: "paragraph", content: "" };
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
+        }
+      }
+
+      const isMultiLine =
+        (cellEl.textContent || "").includes("\n") || Boolean(cellEl.querySelector("br"));
+
+      if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!isMultiLine || getCaretOffsetInText(cellEl) === 0) {
+          e.preventDefault();
+          if (rowIdx > 0) {
+            this.focusTableCell(blockId, rowIdx - 1, colIdx, false);
+          } else {
+            const prev = this.findPreviousVisibleBlock(idx);
+            if (prev) this.focusBlock(prev.id, "end");
+          }
+        }
+      } else if (e.key === "ArrowDown" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!isMultiLine || getCaretOffsetInText(cellEl) >= getTotalTextLength(cellEl)) {
+          e.preventDefault();
+          if (rowIdx + 1 < rowCount) {
+            this.focusTableCell(blockId, rowIdx + 1, colIdx, false);
+          } else {
+            const next = this.findNextVisibleBlock(idx);
+            if (next) this.focusBlock(next.id, "start");
+          }
+        }
+      }
+    });
+  },
+};
