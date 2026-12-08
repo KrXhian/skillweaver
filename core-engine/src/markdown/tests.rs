@@ -890,3 +890,77 @@ Prices stay plain text: $5 and $10, $100-$200, \\$50.
     let reparsed = parse_markdown(&serialized);
     assert_eq!(serialize_markdown(&reparsed), serialized);
 }
+
+#[test]
+fn bug1_pasted_document_round_trips_and_skips_mermaid_wikilinks() {
+    let md = "\
+Based on the vault's structure and documentation, the **rust-loader** workspace centers around a single, cohesive Rust-based ETL/EL engine (apps/engine). Its toolsets and how they connect are organized as follows:
+
+---
+
+### *1. The Toolsets / Modules of the Vault*
+
+The vault documents several distinct functional toolsets that make up the engine and its configurations:
+
+* *CLI Entrypoint & Pipeline Orchestration* (apps/engine/src/main.md, [[apps/engine/src/load_pipeline|load_pipeline]]):
+  * Handles command-line execution, argument parsing, and orchestrating the end-to-end data loading pipeline.
+* *Metadata & Environment Configuration* (apps/config/metadata/rdbms/, [[apps/engine/src/load_rdbms_env|load_rdbms_env]]):
+  * Manages environment variables and connection metadata for both source (MariaDB) and target (PostgreSQL) databases.
+* *Upsert / Writers (Loaders)* ([[apps/engine/src/insert_update|insert_update]], [[apps/engine/src/insert_update/postgres|insert_update/postgres]]):
+  * Executes high-performance INSERT ... ON CONFLICT (upsert) writing routines into the PostgreSQL data warehouse.
+
+---
+
+### *2. How It All Connects*
+
+The components interact sequentially to form an extract-and-load pipeline:
+
+```mermaid
+graph TD
+    Main[[apps/engine/src/main.md]] --> Pipeline[[apps/engine/src/load_pipeline.md]]
+    Pipeline --> Env[[apps/engine/src/load_rdbms_env.md]]
+    Env --> MetaMaria[[apps/config/metadata/rdbms/mariadb.md]]
+    Env --> MetaPg[[apps/config/metadata/rdbms/postgres.md]]
+```
+
+1. *Initialization:* [[apps/engine/src/main.md|main]] triggers [[apps/engine/src/load_pipeline|load_pipeline]], which loads configuration settings via [[apps/engine/src/load_rdbms_env|load_rdbms_env]].
+2. *Loading:* The batched records are handed off to [[apps/engine/src/insert_update|insert_update]].
+3. *Routing:* Target dialect writers route to [[apps/engine/src/insert_update/postgres|insert_update/postgres]].
+4. *Config:* Source metadata lives under [[apps/config/metadata/rdbms/mariadb|mariadb]].
+";
+
+    let blocks = parse_markdown(md);
+    assert!(matches!(&blocks[0], Block::Paragraph { .. }));
+    assert!(matches!(&blocks[1], Block::Divider { .. }));
+    assert!(matches!(
+        &blocks[2],
+        Block::Heading { level: 3, content, .. } if content == "*1. The Toolsets / Modules of the Vault*"
+    ));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        Block::BulletList {
+            indent: Some(2),
+            ..
+        }
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        Block::Code { language, content, .. }
+            if language == "mermaid" && content.contains("Main[[apps/engine/src/main.md]]")
+    )));
+    let numbered_count = blocks
+        .iter()
+        .filter(|b| matches!(b, Block::NumberedList { .. }))
+        .count();
+    assert_eq!(numbered_count, 4);
+
+    let serialized = serialize_markdown(&blocks);
+    let reparsed = parse_markdown(&serialized);
+    assert_eq!(serialize_markdown(&reparsed), serialized);
+
+    let links = extract_links(&serialized);
+    let targets: Vec<&str> = links.iter().map(|l| l.target.as_str()).collect();
+    assert!(targets.contains(&"apps/engine/src/load_pipeline"));
+    assert!(targets.contains(&"apps/engine/src/insert_update/postgres"));
+    assert!(!targets.contains(&"apps/config/metadata/rdbms/postgres.md"));
+}

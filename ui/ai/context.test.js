@@ -23,6 +23,8 @@ test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em
   );
   assert.ok(STATIC_SYSTEM_PROMPT.includes("[[relative/path|Title]]"));
   assert.ok(STATIC_SYSTEM_PROMPT.includes("without wrapping them in inline code backticks"));
+  assert.ok(STATIC_SYSTEM_PROMPT.includes("/properties"));
+  assert.ok(STATIC_SYSTEM_PROMPT.includes('Main["path/to/file.md"]'));
   assert.ok(!STATIC_SYSTEM_PROMPT.includes(String.fromCharCode(0x2014)));
 });
 
