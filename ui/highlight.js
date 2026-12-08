@@ -70,6 +70,8 @@ const LANG_ALIASES = {
   toml: "toml",
   md: "markdown",
   markdown: "markdown",
+  mmd: "mermaid",
+  mermaid: "mermaid",
   c: "c",
   h: "c",
   cpp: "cpp",
@@ -93,8 +95,39 @@ export function normalizeLanguage(lang) {
   return LANG_ALIASES[key] || key || "text";
 }
 
+const MERMAID_TOKEN_RE =
+  /(%%[^\n]*)|("(?:\\.|[^"\\])*")|(\b(?:graph|flowchart|sequenceDiagram|classDiagram|stateDiagram-v2|stateDiagram|erDiagram|gantt|pie|mindmap|gitGraph|journey|quadrantChart)\b)|(\b(?:TD|TB|BT|RL|LR)\b)|(\b(?:subgraph|end|participant|actor|loop|alt|else|opt|par|and|rect|note|activate|deactivate|classDef|class|style|linkStyle|click|section|direction|title|dateFormat|axisFormat|state|as)\b)|(<-->|<==>|-\.->|-\.-|==>|<--|-->|-->>|->>|--x|-x|--o|-o|---)|(\[\[|\]\]|\(\(|\)\)|\{\{|\}\}|[[\](){}|;:])|(\b\d+(?:\.\d+)?\b)/g;
+
+/** Lightweight single-pass Mermaid syntax highlighter returning HTML-escaped token spans. */
+function highlightMermaid(code) {
+  let out = "";
+  let lastIndex = 0;
+  MERMAID_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = MERMAID_TOKEN_RE.exec(code)) !== null) {
+    if (m.index > lastIndex) {
+      out += escapeHtml(code.slice(lastIndex, m.index));
+    }
+    let cls = "";
+    if (m[1]) cls = "comment";
+    else if (m[2]) cls = "string";
+    else if (m[3]) cls = "class-name";
+    else if (m[4]) cls = "constant";
+    else if (m[5]) cls = "keyword";
+    else if (m[6]) cls = "operator";
+    else if (m[7]) cls = "punctuation";
+    else if (m[8]) cls = "number";
+    out += `<span class="token ${cls}">${escapeHtml(m[0])}</span>`;
+    lastIndex = MERMAID_TOKEN_RE.lastIndex;
+  }
+  if (lastIndex < code.length) {
+    out += escapeHtml(code.slice(lastIndex));
+  }
+  return out;
+}
+
 /**
- * Highlights source code into safe HTML tokens via vendored Prism.js.
+ * Highlights source code into safe HTML tokens via vendored Prism.js (plus built-in Mermaid support).
  * Always returns HTML-escaped output; falls back to plain escaped text for `text` or unknown languages.
  */
 export function highlightCode(code, language) {
@@ -103,6 +136,7 @@ export function highlightCode(code, language) {
 
   const lang = normalizeLanguage(language);
   if (lang === "text") return escapeHtml(code);
+  if (lang === "mermaid") return highlightMermaid(code);
 
   const grammar = window.Prism?.languages?.[lang];
   if (!grammar) return escapeHtml(code);

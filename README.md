@@ -39,7 +39,7 @@
 ## Core Features
 
 ### 1. Structured Block Editor & Lossless Markdown Round-Tripping
-- **Structured Blocks, Sticky Format Bar, Verbatim Frontmatter & Raw Mode (`Ctrl+Shift+M`)**: Edit headings (`#` through `#####`), paragraphs, nested bullet/numbered lists (per-indent counters keep `1.`/`2.`/`3.` intact around indented sub-bullets), interactive checklists (`- [ ]`), quotes/callouts (`> [!NOTE]`), dividers, embedded media (`_assets/`), Prism-highlighted fenced code blocks, offline lazy-loaded KaTeX `$$` display math & currency-safe `$...$` inline math (with `\` autocomplete, smart pairs, and 1-click `Copy LaTeX`), lossless `~~strikethrough~~`, resizable GFM tables (`/table` or `| A | B |` + Enter), verbatim YAML frontmatter, and `RawMarkdown` blocks (`<details>` HTML, footnotes, reference links), with a toggleable sticky formatting top-bar (`Ctrl+Shift+T`) synced live across inline marks, `H1`-`H5` dropdown, and nested lists, or flip instantaneously to Raw Markdown.
+- **Structured Blocks, Smart Markdown Paste, Sticky Format Bar, Collapsible Properties & Raw Mode (`Ctrl+Shift+M`)**: Edit headings (`#` through `#####`), paragraphs, nested bullet/numbered lists (per-indent counters keep `1.`/`2.`/`3.` intact around indented sub-bullets), interactive checklists (`- [ ]`), quotes/callouts (`> [!NOTE]`), dividers, embedded media (`_assets/`), Prism-highlighted fenced code blocks (including `mermaid`/`mmd`), offline lazy-loaded KaTeX `$$` display math & currency-safe `$...$` inline math (with `\` autocomplete, smart pairs, and 1-click `Copy LaTeX`), lossless `~~strikethrough~~`, resizable GFM tables (`/table` or `| A | B |` + Enter), collapsible lossless YAML frontmatter Properties (`/properties` + `YAML` toggle), and `RawMarkdown` blocks (`<details>` HTML, footnotes, reference links). Paste multi-block Markdown straight into structured blocks (`Ctrl+Shift+V` for plain text), use the toggleable sticky formatting top-bar (`Ctrl+Shift+T`), or flip instantaneously to Raw Markdown.
 - **Durable Block IDs (`.skillweaver/blocks/`) & Crash-Safe `fsync` Saves**: Inline `^block-id` anchors sync to content-hashed `.skillweaver/blocks/` sidecars using `write_atomic_durable` (`sync_all` before rename) so `[[page#^id]]` links survive block reordering and external formatting.
 - **Collapsible Sections & Block Outdenting (`Shift+Tab`)**: Fold any `#` through `#####` section (`ui.prefs` persists collapsed headings per note), indent/unindent nested list items with `Tab`/`Shift+Tab`, and outdent callouts cleanly without breaking heading nesting (`<!-- outdent:N -->`).
 - **9 Semantic Text & Block Colors (`Ctrl+Shift+H`)**: Style inline spans or whole blocks using `<!-- style:color=...;bg=... -->` tokens tuned for Dark and Light themes.
@@ -115,7 +115,7 @@ Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with 
 - `core-engine/src/mcp/`: Zero-dependency JSON-RPC 2.0 MCP server and shared read-only tool registry/dispatcher (`protocol.rs`, `schema.rs`, `tools.rs`, `tests.rs`).
 - `core-engine/src/ai/`: In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), multi-provider Vault Tools agent loop (`tools.rs`), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
 - `core-engine/src/terminal.rs`: Integrated PowerShell host with UTF-8/CP1252 handling and path completion.
-- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `editor.js`, `outline.js`, `graph.js`, `graph-webgl.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
+- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `editor.js`, `paste.js`, `frontmatter.js`, `highlight.js`, `math.js`, `inline.js`, `outline.js`, `graph.js`, `graph-webgl.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
 
 ---
 
@@ -178,7 +178,7 @@ Omit the folder path (`["--mcp"]` or `["--mcp", "--allow-writes"]`) to automatic
 ## Platform & Known Tradeoffs
 
 - **Windows-first desktop release**: Built and packaged for Windows 10/11 (x64 and ARM64) using WebView2, PowerShell terminal, and Win32 DPAPI encryption. Basic POSIX `sh` terminal fallbacks exist in Rust, while macOS/Linux binaries are not currently packaged.
-- **Block-oriented Markdown scope**: Supports headings (`#`–`###`), paragraphs, lists, checklists, quotes, dividers, GFM tables, images, and fenced code blocks, persisting optional block metadata via HTML comments (`<!-- outdent:N -->`, `<!-- style:... -->`) and lazy `^block-id` anchors.
+- **Block-oriented Markdown scope**: Supports headings (`#` through `#####`), paragraphs, lists, checklists, quotes/callouts, dividers, GFM tables, images, math blocks (`$$`), YAML frontmatter Properties, and fenced code blocks (including `mermaid`), persisting optional block metadata via HTML comments (`<!-- outdent:N -->`, `<!-- style:... -->`) and lazy `^block-id` anchors.
 - **Local-first vaults**: All data stays plain `.md` on your filesystem; pair with Git, Syncthing, or cloud drive sync if you need multi-device syncing.
 
 ---
