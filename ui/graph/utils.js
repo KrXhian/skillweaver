@@ -1,0 +1,291 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+export const FOLDER_PALETTE_DARK = [
+  "#34d399", // Emerald
+  "#38bdf8", // Sky
+  "#fbbf24", // Amber
+  "#f472b6", // Rose
+  "#818cf8", // Indigo
+  "#fb923c", // Orange
+  "#2dd4bf", // Teal
+  "#a78bfa", // Violet
+  "#a3e635", // Lime
+  "#22d3ee", // Cyan
+  "#fb7185", // Coral
+  "#facc15", // Gold
+];
+
+export const FOLDER_PALETTE_LIGHT = [
+  "#059669", // Emerald
+  "#0284c7", // Sky
+  "#d97706", // Amber
+  "#db2777", // Rose
+  "#4f46e5", // Indigo
+  "#ea580c", // Orange
+  "#0d9488", // Teal
+  "#7c3aed", // Violet
+  "#65a30d", // Lime
+  "#0891b2", // Cyan
+  "#e11d48", // Coral
+  "#ca8a04", // Gold
+];
+
+export function topLevelFolder(folder) {
+  const trimmed = String(folder || "").trim();
+  if (!trimmed) return "";
+  return trimmed.split("/")[0] || "";
+}
+
+export function normalizeNodeId(id) {
+  return String(id || "")
+    .replace(/\\/g, "/")
+    .trim()
+    .toLowerCase();
+}
+
+export function orderedPairKey(a, b) {
+  return a < b ? `${a}\0${b}` : `${b}\0${a}`;
+}
+
+export function roundRectPath(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+export function rectsOverlap(a, b, padX = 5, padY = 4) {
+  return !(
+    a.x + a.w + padX < b.x ||
+    b.x + b.w + padX < a.x ||
+    a.y + a.h + padY < b.y ||
+    b.y + b.h + padY < a.y
+  );
+}
+
+export function formatTokens(n) {
+  const val = Number(n) || 0;
+  if (val >= 1000) return `~${(val / 1000).toFixed(1)}k`;
+  return `~${val}`;
+}
+
+export function formatPageRankBadge(pagerank, totalNodes) {
+  if (typeof pagerank !== "number" || pagerank <= 0) return "";
+  if ((totalNodes || 0) >= 100) {
+    const mult = pagerank * totalNodes;
+    return `PR ${mult >= 10 ? mult.toFixed(0) : mult.toFixed(1)}×`;
+  }
+  return `PR ${(pagerank * 100).toFixed(1)}%`;
+}
+
+export function parseColorRgb(color) {
+  const s = String(color || "").trim();
+  if (s.startsWith("#")) {
+    let hex = s.slice(1);
+    if (hex.length === 3) {
+      hex = hex
+        .split("")
+        .map((c) => c + c)
+        .join("");
+    }
+    if (hex.length >= 6) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return { r, g, b };
+      }
+    }
+  }
+  const rgbMatch = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return {
+      r: Number(rgbMatch[1]),
+      g: Number(rgbMatch[2]),
+      b: Number(rgbMatch[3]),
+    };
+  }
+  return { r: 148, g: 163, b: 184 };
+}
+
+export function colorWithAlpha(color, alpha) {
+  const { r, g, b } = parseColorRgb(color);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+export function blendColors(baseColor, tintColor, weight) {
+  const t = Math.min(1, Math.max(0, Number(weight) || 0));
+  const a = parseColorRgb(baseColor);
+  const b = parseColorRgb(tintColor);
+  const r = Math.round(a.r + (b.r - a.r) * t);
+  const g = Math.round(a.g + (b.g - a.g) * t);
+  const bl = Math.round(a.b + (b.b - a.b) * t);
+  return `rgb(${r}, ${g}, ${bl})`;
+}
+
+export const MAX_QT_DEPTH = 24;
+
+/**
+ * Spatial quadtree for O(N log N) Barnes-Hut force-directed repulsion on large vaults.
+ */
+export class QuadTreeNode {
+  constructor(x, y, size, depth = 0) {
+    this.x = x;
+    this.y = y;
+    this.size = size;
+    this.depth = depth;
+    this.mass = 0;
+    this.comX = 0;
+    this.comY = 0;
+    this.body = null;
+    this.children = null;
+  }
+
+  insert(node) {
+    if (this.mass === 0) {
+      this.body = node;
+      this.mass = 1;
+      this.comX = node.x;
+      this.comY = node.y;
+      return;
+    }
+
+    if (this.depth >= MAX_QT_DEPTH) {
+      const nextMass = this.mass + 1;
+      this.comX = (this.comX * this.mass + node.x) / nextMass;
+      this.comY = (this.comY * this.mass + node.y) / nextMass;
+      this.mass = nextMass;
+      this.body = null;
+      return;
+    }
+
+    if (!this.children) {
+      const half = this.size * 0.5;
+      const d = this.depth + 1;
+      this.children = [
+        new QuadTreeNode(this.x, this.y, half, d),
+        new QuadTreeNode(this.x + half, this.y, half, d),
+        new QuadTreeNode(this.x, this.y + half, half, d),
+        new QuadTreeNode(this.x + half, this.y + half, half, d),
+      ];
+      if (this.body) {
+        const prev = this.body;
+        this.body = null;
+        this.insertIntoChild(prev);
+      }
+    }
+
+    const nextMass = this.mass + 1;
+    this.comX = (this.comX * this.mass + node.x) / nextMass;
+    this.comY = (this.comY * this.mass + node.y) / nextMass;
+    this.mass = nextMass;
+    this.insertIntoChild(node);
+  }
+
+  insertIntoChild(node) {
+    const midX = this.x + this.size * 0.5;
+    const midY = this.y + this.size * 0.5;
+    const idx = (node.x >= midX ? 1 : 0) + (node.y >= midY ? 2 : 0);
+    this.children[idx].insert(node);
+  }
+
+  applyRepulsion(
+    node,
+    repulsionStrength,
+    minDist,
+    alpha,
+    thetaSq = 0.5625,
+    maxDistSq = Infinity,
+    applyOverlap = true
+  ) {
+    if (this.mass === 0 || this.body === node) return;
+
+    let dx = this.comX - node.x;
+    let dy = this.comY - node.y;
+    let distSq = dx * dx + dy * dy;
+
+    if (!this.children || this.size * this.size < thetaSq * distSq) {
+      if (distSq < 1) {
+        dx = 0.6;
+        dy = 0.6;
+        distSq = 0.72;
+      }
+      if (distSq > maxDistSq) return;
+
+      const softDistSq = distSq + 144;
+      const dist = Math.sqrt(distSq);
+      let force = ((repulsionStrength * this.mass) / softDistSq) * alpha;
+      // Only push apart individual single-node leaves; multiplying overlap by cluster mass causes explosive oscillation
+      if (applyOverlap && !this.children && this.body && dist < minDist) {
+        force += Math.min(6, (minDist - dist) * 0.08) * alpha;
+      }
+      node.vx -= (dx / dist) * force;
+      node.vy -= (dy / dist) * force;
+      return;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      this.children[i].applyRepulsion(
+        node,
+        repulsionStrength,
+        minDist,
+        alpha,
+        thetaSq,
+        maxDistSq,
+        applyOverlap
+      );
+    }
+  }
+}
+
+export function parseSwg1Buffer(buf) {
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 8) return null;
+  const view = new DataView(buf);
+  if (
+    view.getUint8(0) !== 0x53 || // S
+    view.getUint8(1) !== 0x57 || // W
+    view.getUint8(2) !== 0x47 || // G
+    view.getUint8(3) !== 0x31 // 1
+  ) {
+    return null;
+  }
+  const headerLen = view.getUint32(4, true);
+  if (8 + headerLen > buf.byteLength) return null;
+  const headerJson = new TextDecoder().decode(new Uint8Array(buf, 8, headerLen));
+  const header = JSON.parse(headerJson);
+  if (header.unchanged) return header;
+
+  let off = 8 + headerLen;
+  const pad = (4 - (off & 3)) & 3;
+  off += pad;
+  const edgeCount3 = Number(header.edge_triple_count) || 0;
+  const posCount = Number(header.pos_count) || 0;
+  const edgeBytes = edgeCount3 * 4;
+  const posBytes = posCount * 4;
+  if (off + edgeBytes + posBytes > buf.byteLength) return null;
+
+  header.edge_triples = new Int32Array(buf, off, edgeCount3);
+  header.positions = new Float32Array(buf, off + edgeBytes, posCount);
+  return header;
+}

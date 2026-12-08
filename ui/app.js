@@ -19,11 +19,10 @@ import { FolderView } from "./folder.js";
 import { GraphView } from "./graph.js";
 import { escapeHtml } from "./inline.js";
 import { QuickSwitcher } from "./links.js";
-import {
-  computeTextMetrics,
-  extractBlocksMetrics,
-  extractRawMarkdownMetrics,
-} from "./metrics.js";
+import { createAssetHandlers } from "./app/assets.js";
+import { createConflictHandlers } from "./app/conflict.js";
+import { createStatusHandlers } from "./app/status.js";
+import { createVaultOpsHandlers } from "./app/vault-ops.js";
 import { DocOutline } from "./outline.js";
 import { ModalDialog, SidebarController } from "./sidebar.js";
 import { TerminalPanel } from "./terminal.js";
@@ -157,121 +156,6 @@ const state = {
   deferredAiRefreshTimer: null,
   backlinksRequestSeq: 0,
 };
-
-const IMAGE_CACHE_MAX_ENTRIES = 24;
-const IMAGE_CACHE_MAX_CHARS = 32 * 1024 * 1024;
-const imageCache = new Map();
-let imageCacheChars = 0;
-
-function imageCacheKey(src) {
-  return `${state.currentFile || ""}::${src}`;
-}
-
-function imageCacheRemember(key, dataUrl) {
-  if (!key || typeof dataUrl !== "string") return;
-  if (imageCache.has(key)) {
-    imageCacheChars -= imageCache.get(key).length;
-    imageCache.delete(key);
-  }
-  imageCache.set(key, dataUrl);
-  imageCacheChars += dataUrl.length;
-  while (
-    imageCache.size > 1 &&
-    (imageCache.size > IMAGE_CACHE_MAX_ENTRIES || imageCacheChars > IMAGE_CACHE_MAX_CHARS)
-  ) {
-    const oldest = imageCache.keys().next().value;
-    imageCacheChars -= imageCache.get(oldest).length;
-    imageCache.delete(oldest);
-  }
-}
-
-function imageCacheRead(key) {
-  if (!imageCache.has(key)) return undefined;
-  const value = imageCache.get(key);
-  imageCache.delete(key);
-  imageCache.set(key, value);
-  return value;
-}
-
-function imageCacheForget(key) {
-  if (!imageCache.has(key)) return;
-  imageCacheChars -= imageCache.get(key).length;
-  imageCache.delete(key);
-}
-
-function imageCacheClear() {
-  imageCache.clear();
-  imageCacheChars = 0;
-}
-
-let assetOpQueue = Promise.resolve();
-function enqueueAssetOp(fn) {
-  const run = assetOpQueue.then(fn, fn);
-  assetOpQueue = run.catch(() => {});
-  return run;
-}
-
-const IMAGE_ASSET_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
-let activePreviewRelPath = null;
-
-function computeRelativeAssetRef(assetRelPath, fromNoteRel) {
-  const cleanAsset = String(assetRelPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!fromNoteRel) return cleanAsset;
-  const cleanFrom = String(fromNoteRel).replace(/\\/g, "/").replace(/^\/+/, "");
-  const depth = Math.max(0, cleanFrom.split("/").length - 1);
-  return depth === 0 ? cleanAsset : `${"../".repeat(depth)}${cleanAsset}`;
-}
-
-async function copyAssetMarkdown(relPath) {
-  const mdSrc = computeRelativeAssetRef(relPath, state.currentFile);
-  const mdSnippet = `![](${mdSrc})`;
-  try {
-    await navigator.clipboard.writeText(mdSnippet);
-    showToast(`Copied ${mdSnippet}`);
-  } catch {
-    showToast(mdSnippet);
-  }
-}
-
-function closeAssetPreview() {
-  if (!el.assetPreviewModal) return;
-  el.assetPreviewModal.hidden = true;
-  el.assetPreviewImg?.removeAttribute("src");
-  activePreviewRelPath = null;
-}
-
-async function openAssetPreview(relPath) {
-  if (!relPath || !el.assetPreviewModal) return;
-  try {
-    const cacheKey = `::${relPath}`;
-    let dataUrl = imageCacheRead(cacheKey);
-    if (!dataUrl) {
-      await assetOpQueue;
-      dataUrl = await invoke("read_image_data_url", {
-        currentRel: null,
-        src: relPath,
-      });
-      imageCacheRemember(cacheKey, dataUrl);
-    }
-    activePreviewRelPath = relPath;
-    el.assetPreviewTitle.textContent = relPath;
-    el.assetPreviewImg.src = dataUrl;
-    el.assetPreviewImg.alt = relPath;
-    el.assetPreviewModal.hidden = false;
-    el.assetPreviewDone?.focus();
-  } catch (err) {
-    showToast(`Failed to preview image: ${err}`, true);
-  }
-}
-
-el.assetPreviewClose?.addEventListener("click", closeAssetPreview);
-el.assetPreviewDone?.addEventListener("click", closeAssetPreview);
-el.assetPreviewModal?.addEventListener("mousedown", (e) => {
-  if (e.target === el.assetPreviewModal) closeAssetPreview();
-});
-el.assetPreviewCopy?.addEventListener("click", () => {
-  if (activePreviewRelPath) copyAssetMarkdown(activePreviewRelPath);
-});
 
 function isGraphOpen() {
   return state.graphDisplayMode === "side" || state.graphDisplayMode === "fullscreen";
@@ -407,6 +291,10 @@ function resetZoom() {
   });
 }
 
+
+const assets = createAssetHandlers({ state, el, invoke, showToast });
+assets.bindAssetPreviewListeners();
+
 const modal = new ModalDialog(
   document.getElementById("input-modal"),
   document.getElementById("input-modal-title"),
@@ -426,16 +314,16 @@ const sidebar = new SidebarController(
   },
   {
     onOpenFile: (relPath) => openNote(relPath),
-    onOpenAsset: (relPath) => openAssetPreview(relPath),
-    onCopyAssetMarkdown: (relPath) => copyAssetMarkdown(relPath),
+    onOpenAsset: (relPath) => assets.openAssetPreview(relPath),
+    onCopyAssetMarkdown: (relPath) => assets.copyAssetMarkdown(relPath),
     onOpenFolder: (relDir) => openFolderView(relDir),
-    onNewNote: (folderRel) => promptCreateNote(folderRel),
-    onNewFolder: (folderRel) => promptCreateFolder(folderRel),
-    onRename: (node) => promptRenameEntry(node),
-    onDelete: (node) => promptDeleteEntry(node),
-    onMoveEntry: (node, targetFolder) => handleMoveEntry(node, targetFolder),
-    onCopyPath: (node) => copyEntryPath(node),
-    onPasteEntry: (node) => pasteEntryInto(node),
+    onNewNote: (folderRel) => vaultOps.promptCreateNote(folderRel),
+    onNewFolder: (folderRel) => vaultOps.promptCreateFolder(folderRel),
+    onRename: (node) => vaultOps.promptRenameEntry(node),
+    onDelete: (node) => vaultOps.promptDeleteEntry(node),
+    onMoveEntry: (node, targetFolder) => vaultOps.handleMoveEntry(node, targetFolder),
+    onCopyPath: (node) => vaultOps.copyEntryPath(node),
+    onPasteEntry: (node) => vaultOps.pasteEntryInto(node),
     onClipboardNotice: (mode, node) =>
       showToast(mode === "cut" ? `Cut ${node.rel_path}` : `Copied ${node.rel_path}. Right-click empty space to paste.`),
     onLoadDirChildren: (relDir) => invoke("list_dir_children", { relDir }),
@@ -453,8 +341,8 @@ const folderView = new FolderView(
   {
     onOpenNote: (relPath) => openNote(relPath),
     onOpenFolder: (relDir) => openFolderView(relDir),
-    onCreateNote: (folderRel, templateFile) => promptCreateNote(folderRel, templateFile),
-    onCreateFolder: (folderRel) => promptCreateFolder(folderRel),
+    onCreateNote: (folderRel, templateFile) => vaultOps.promptCreateNote(folderRel, templateFile),
+    onCreateFolder: (folderRel) => vaultOps.promptCreateFolder(folderRel),
     onSaveProperties: (folderRel, properties) =>
       invoke("save_folder_properties", { folderRel, properties }),
     onSaveTemplate: async ({ folderRel, fileName, name, description, body }) => {
@@ -536,11 +424,11 @@ const editor = new BlockEditor(
       state.docMetricsDirty = true;
       scheduleAutoSave();
       const largeNote = editor.blocks.length > 300;
-      scheduleStatusMetricsUpdate(largeNote ? 240 : 120);
+      status.scheduleStatusMetricsUpdate(largeNote ? 240 : 120);
       docOutline.scheduleRefresh(largeNote ? 300 : 180);
     },
-    onOpenLink: (target) => handleOpenLink(target),
-    onCreatePage: (name) => createPageFromAutocomplete(name),
+    onOpenLink: (target) => vaultOps.handleOpenLink(target),
+    onCreatePage: (name) => vaultOps.createPageFromAutocomplete(name),
     onCollapseChange: (indices) => {
       if (!state.currentFile) return;
       const key = foldKey(state.currentFile);
@@ -549,7 +437,7 @@ const editor = new BlockEditor(
       } else {
         delete state.prefs.collapsed_headings[key];
       }
-      syncFoldButton();
+      status.syncFoldButton();
       docOutline.refresh();
       persistPrefs();
     },
@@ -559,7 +447,7 @@ const editor = new BlockEditor(
           currentRel: state.currentFile,
           dataUrl,
         });
-        imageCacheRemember(imageCacheKey(res.src), res.data_url);
+        assets.imageCacheRemember(assets.imageCacheKey(res.src), res.data_url);
         if (Array.isArray(res.tree) && state.vault) {
           state.vault.tree = res.tree;
           sidebar.setTree(res.tree, state.currentFile);
@@ -580,15 +468,15 @@ const editor = new BlockEditor(
       ) {
         return src;
       }
-      const key = imageCacheKey(src);
-      const cached = imageCacheRead(key);
+      const key = assets.imageCacheKey(src);
+      const cached = assets.imageCacheRead(key);
       if (cached) return cached;
-      await assetOpQueue;
+      await assets.waitAssetOpQueue();
       const dataUrl = await invoke("read_image_data_url", {
         currentRel: state.currentFile,
         src,
       });
-      imageCacheRemember(key, dataUrl);
+      assets.imageCacheRemember(key, dataUrl);
       return dataUrl;
     },
     getCachedImageUrl: (src) => {
@@ -601,12 +489,12 @@ const editor = new BlockEditor(
       ) {
         return src;
       }
-      return imageCacheRead(imageCacheKey(src)) || "";
+      return assets.imageCacheRead(assets.imageCacheKey(src)) || "";
     },
     onImagesRemoved: (srcs) => {
       const noteRel = state.currentFile;
       if (!state.vault || !srcs?.length) return;
-      enqueueAssetOp(async () => {
+      assets.enqueueAssetOp(async () => {
         let latestTree = null;
         for (const src of srcs) {
           try {
@@ -627,7 +515,7 @@ const editor = new BlockEditor(
     onImagesRestored: (srcs) => {
       const noteRel = state.currentFile;
       if (!state.vault || !srcs?.length) return;
-      enqueueAssetOp(async () => {
+      assets.enqueueAssetOp(async () => {
         let latestTree = null;
         for (const src of srcs) {
           try {
@@ -649,11 +537,11 @@ const editor = new BlockEditor(
     onAskAiBlock: (block) => aiPanel.attachBlock(block),
     onAskAiBlocks: (blocks) => aiPanel.focusOnHighlightedBlocks(blocks),
     onAskAiSelection: (selCtx) => aiPanel.attachSelection(selCtx),
-    onCopyBlockLink: (bid) => copyBlockLink(bid),
+    onCopyBlockLink: (bid) => vaultOps.copyBlockLink(bid),
     onToast: (msg, isErr) => showToast(msg, isErr),
     onBlockSelectionChange: (blocks) => {
       aiPanel.syncLiveSelection(blocks);
-      updateStatusBarMetrics();
+      status.updateStatusBarMetrics();
     },
   }
 );
@@ -795,7 +683,7 @@ const aiPanel = new AiPanel(
         showToast(`Failed to insert response: ${err}`, true);
       }
     },
-    onOpenLink: (target) => handleOpenLink(target),
+    onOpenLink: (target) => vaultOps.handleOpenLink(target),
     onOpenRawFile: async (relPath) => {
       await openNote(relPath);
       if (state.currentFile === relPath && !state.rawMode) {
@@ -866,7 +754,7 @@ const terminal = new TerminalPanel(
     onCommandFinished: () => {
       if (state.vault) {
         handleRefreshVault();
-        refreshGitBranch();
+        status.refreshGitBranch();
       }
     },
   }
@@ -911,7 +799,7 @@ const graphView = new GraphView(
       if (node.exists && node.rel_path) {
         await openNote(node.rel_path);
       } else {
-        await handleOpenLink(node.label);
+        await vaultOps.handleOpenLink(node.label);
       }
     },
     onAskAiNode: async (node) => {
@@ -945,317 +833,63 @@ const diffModal = new DiffModal(
     reloadBtn: document.getElementById("diff-btn-reload"),
   },
   {
-    onKeepMine: () => resolveConflictKeepMine(),
-    onReload: () => resolveConflictReload(),
+    onKeepMine: () => conflict.resolveConflictKeepMine(),
+    onReload: () => conflict.resolveConflictReload(),
   }
 );
 
-async function getCurrentMineMarkdown() {
-  if (state.rawMode) {
-    return el.rawTextarea.value;
-  }
-  return invoke("serialize_blocks_to_md", { blocks: editor.getBlocks() });
-}
+const status = createStatusHandlers({
+  invoke,
+  el,
+  state,
+  isGraphFullscreen,
+  folderView,
+  editor,
+  openFolderView: (...args) => openFolderView(...args),
+  openNote: (...args) => openNote(...args),
+});
 
-function showConflictBanner(conflict) {
-  state.externalConflict = conflict;
-  clearTimeout(state.saveTimer);
-  state.saveTimer = null;
-  setSaveStatus("conflict");
+const conflict = createConflictHandlers({
+  invoke,
+  el,
+  state,
+  isGraphOpen,
+  isGraphFullscreen,
+  showToast,
+  setSaveStatus,
+  foldKey,
+  editor,
+  docOutline,
+  aiPanel,
+  graphView,
+  diffModal,
+  flushSave: (...args) => flushSave(...args),
+  syncFoldButton: (...args) => status.syncFoldButton(...args),
+  updateStatusBarMetrics: (...args) => status.updateStatusBarMetrics(...args),
+  updateViewVisibility: (...args) => updateViewVisibility(...args),
+  renderBacklinks: (...args) => status.renderBacklinks(...args),
+  refreshCurrentFolderView: (...args) => refreshCurrentFolderView(...args),
+  applyVaultSnapshot: (...args) => applyVaultSnapshot(...args),
+  handleRefreshVault: (...args) => handleRefreshVault(...args),
+});
 
-  if (conflict.kind === "deleted") {
-    el.conflictBannerText.textContent =
-      "This note was deleted on disk, but you have unsaved edits.";
-    el.btnConflictDiff.hidden = true;
-    el.btnConflictKeep.textContent = "Recreate & Save";
-    el.btnConflictKeep.className = "conflict-btn conflict-btn-primary";
-    el.btnConflictReload.textContent = "Close Note";
-    el.btnConflictReload.className = "conflict-btn conflict-btn-danger";
-    if (diffModal.isOpen()) {
-      diffModal.close();
-    }
-  } else {
-    el.conflictBannerText.textContent =
-      "Modified on disk by another program. Your unsaved edits are preserved.";
-    el.btnConflictDiff.hidden = false;
-    el.btnConflictKeep.textContent = "Keep Mine";
-    el.btnConflictKeep.className = "conflict-btn";
-    el.btnConflictReload.textContent = "Reload";
-    el.btnConflictReload.className = "conflict-btn conflict-btn-primary";
-    if (diffModal.isOpen()) {
-      getCurrentMineMarkdown()
-        .then((mineText) => {
-          if (
-            diffModal.isOpen() &&
-            state.externalConflict?.kind === "modified" &&
-            state.currentFile === conflict.relPath
-          ) {
-            diffModal.update({
-              relPath: conflict.relPath,
-              mineText,
-              diskText: conflict.diskMd || "",
-            });
-          }
-        })
-        .catch(() => {});
-    }
-  }
-
-  el.conflictBanner.hidden = !state.currentFile || isGraphFullscreen();
-}
-
-function clearConflictBanner() {
-  state.externalConflict = null;
-  el.conflictBanner.hidden = true;
-  if (diffModal.isOpen()) {
-    diffModal.close();
-  }
-}
-
-function applyHotReloadFromDisk(disk) {
-  state.lastKnownDiskHash = disk.disk_hash || null;
-  state.lastKnownMtimeMs = disk.mtime_ms ?? null;
-  state.lastKnownDiskMd = disk.raw_md ?? "";
-  state.docMetricsDirty = true;
-  state.cachedDocMetrics = null;
-
-  if (state.rawMode) {
-    const ta = el.rawTextarea;
-    const wasFocused = document.activeElement === ta;
-    const scrollTop = ta.scrollTop;
-    const selStart = ta.selectionStart ?? 0;
-    const selEnd = ta.selectionEnd ?? 0;
-    ta.value = disk.raw_md ?? "";
-    if (wasFocused) {
-      const len = ta.value.length;
-      ta.setSelectionRange(Math.min(selStart, len), Math.min(selEnd, len));
-    }
-    ta.scrollTop = scrollTop;
-  } else {
-    const viewState = editor.captureViewState();
-    el.rawTextarea.value = disk.raw_md ?? "";
-    editor.hotReloadDocument(disk.blocks || [], viewState);
-    if (state.currentFile) {
-      const collapsed = editor.getCollapsedIndices();
-      const key = foldKey(state.currentFile);
-      if (collapsed.length) {
-        state.prefs.collapsed_headings[key] = collapsed;
-      } else {
-        delete state.prefs.collapsed_headings[key];
-      }
-      syncFoldButton();
-    }
-    docOutline.refresh();
-  }
-
-  renderBacklinks(disk.backlinks || []);
-  updateStatusBarMetrics();
-}
-
-async function resolveConflictReload() {
-  const conflict = state.externalConflict;
-  if (!conflict || !state.currentFile) return;
-
-  if (conflict.kind === "deleted") {
-    clearConflictBanner();
-    state.currentFile = null;
-    state.isDirty = false;
-    state.lastKnownDiskHash = null;
-    state.lastKnownMtimeMs = null;
-    state.lastKnownDiskMd = null;
-    await handleRefreshVault();
-    updateViewVisibility();
-    showToast("Closed deleted note");
-    return;
-  }
-
-  try {
-    const disk = await invoke("check_note_on_disk", { relPath: state.currentFile });
-    if (!disk.exists) {
-      showConflictBanner({
-        kind: "deleted",
-        relPath: state.currentFile,
-        diskMd: null,
-        diskBlocks: null,
-        diskBacklinks: [],
-        diskHash: "",
-        mtimeMs: null,
-      });
-      return;
-    }
-    applyHotReloadFromDisk(disk);
-    clearConflictBanner();
-    state.isDirty = false;
-    setSaveStatus("saved");
-    showToast("Reloaded latest version from disk");
-  } catch (err) {
-    showToast(`Reload failed: ${err}`, true);
-  }
-}
-
-async function resolveConflictKeepMine() {
-  const conflict = state.externalConflict;
-  if (!conflict || !state.currentFile) return;
-  const wasDeleted = conflict.kind === "deleted";
-  state.isDirty = true;
-  const ok = await flushSave({ force: true });
-  if (!ok) return;
-  clearConflictBanner();
-  if (wasDeleted) {
-    await handleRefreshVault();
-  }
-  showToast(wasDeleted ? "Recreated note on disk" : "Kept your version and saved to disk");
-}
-
-async function openConflictDiff() {
-  if (state.externalConflict?.kind !== "modified" || !state.currentFile) return;
-  try {
-    const mineText = await getCurrentMineMarkdown();
-    diffModal.open({
-      relPath: state.currentFile,
-      mineText,
-      diskText: state.externalConflict.diskMd || "",
-    });
-  } catch (err) {
-    showToast(`Failed to compute diff: ${err}`, true);
-  }
-}
-
-async function checkActiveNoteExternalChange() {
-  if (!state.vault || !state.currentFile) return;
-  const targetRel = state.currentFile;
-
-  let disk;
-  try {
-    disk = await invoke("check_note_on_disk", { relPath: targetRel });
-  } catch {
-    return;
-  }
-  if (state.currentFile !== targetRel) return;
-
-  if (!disk.exists) {
-    if (state.isDirty) {
-      showConflictBanner({
-        kind: "deleted",
-        relPath: targetRel,
-        diskMd: null,
-        diskBlocks: null,
-        diskBacklinks: [],
-        diskHash: "",
-        mtimeMs: null,
-      });
-    } else {
-      clearConflictBanner();
-      state.currentFile = null;
-      state.lastKnownDiskHash = null;
-      state.lastKnownMtimeMs = null;
-      state.lastKnownDiskMd = null;
-      updateViewVisibility();
-      showToast("Active note was deleted on disk");
-    }
-    return;
-  }
-
-  if (state.lastKnownDiskHash && disk.disk_hash === state.lastKnownDiskHash) {
-    renderBacklinks(disk.backlinks || []);
-    if (state.externalConflict) {
-      clearConflictBanner();
-      setSaveStatus(state.isDirty ? "unsaved" : "saved");
-    }
-    return;
-  }
-
-  if (state.isDirty) {
-    showConflictBanner({
-      kind: "modified",
-      relPath: targetRel,
-      diskMd: disk.raw_md || "",
-      diskBlocks: disk.blocks || [],
-      diskBacklinks: disk.backlinks || [],
-      diskHash: disk.disk_hash,
-      mtimeMs: disk.mtime_ms ?? null,
-    });
-    return;
-  }
-
-  if (!state.rawMode && editor.isInteracting()) {
-    clearTimeout(state.deferredHotReloadTimer);
-    state.deferredHotReloadTimer = setTimeout(() => {
-      state.deferredHotReloadTimer = null;
-      checkActiveNoteExternalChange();
-    }, 250);
-    return;
-  }
-
-  clearConflictBanner();
-  applyHotReloadFromDisk(disk);
-  setSaveStatus("synced");
-}
-
-function enqueueFsChangedEvent(ev) {
-  if (!state.vault || !ev) return;
-  if (!state.pendingFsEvent) {
-    state.pendingFsEvent = {
-      tree_changed: Boolean(ev.tree_changed),
-      changes: Array.isArray(ev.changes) ? ev.changes.slice() : [],
-    };
-  } else {
-    state.pendingFsEvent.tree_changed =
-      state.pendingFsEvent.tree_changed || Boolean(ev.tree_changed);
-    if (Array.isArray(ev.changes)) {
-      state.pendingFsEvent.changes.push(...ev.changes);
-    }
-  }
-  if (!state.fsEventQueueRunning) {
-    drainFsChangedEvents();
-  }
-}
-
-async function drainFsChangedEvents() {
-  if (state.fsEventQueueRunning) return;
-  state.fsEventQueueRunning = true;
-  try {
-    while (state.pendingFsEvent) {
-      const batch = state.pendingFsEvent;
-      state.pendingFsEvent = null;
-      if (!state.vault) continue;
-
-      const hasStructuralChange =
-        batch.tree_changed ||
-        batch.changes.some((c) => c.kind === "create" || c.kind === "remove");
-
-      if (hasStructuralChange) {
-        try {
-          const snapshot = await invoke("refresh_vault");
-          await applyVaultSnapshot(snapshot, false);
-        } catch (err) {
-          console.error("Failed to refresh vault after fs change:", err);
-        }
-      }
-
-      const touchedSkills = batch.changes.some((c) =>
-        /^skills(?:\/|$)/i.test(String(c.rel_path || ""))
-      );
-      if (touchedSkills) {
-        aiPanel.refreshSkills();
-      }
-
-      if (isGraphOpen()) {
-        graphView.loadAndRender(false);
-      }
-
-      if (state.currentFolderView !== null && (hasStructuralChange || batch.changes.length > 0)) {
-        await refreshCurrentFolderView();
-      }
-
-      if (state.currentFile) {
-        await checkActiveNoteExternalChange();
-      }
-    }
-  } finally {
-    state.fsEventQueueRunning = false;
-  }
-}
+const vaultOps = createVaultOpsHandlers({
+  invoke,
+  state,
+  assets,
+  showToast,
+  foldKey,
+  persistPrefs,
+  modal,
+  sidebar,
+  editor,
+  clearConflictBanner: (...args) => conflict.clearConflictBanner(...args),
+  flushSave: (...args) => flushSave(...args),
+  updateViewVisibility: (...args) => updateViewVisibility(...args),
+  refreshCurrentFolderView: (...args) => refreshCurrentFolderView(...args),
+  applyVaultSnapshot: (...args) => applyVaultSnapshot(...args),
+  openNote: (...args) => openNote(...args),
+});
 
 function scheduleAutoSave() {
   if (!state.currentFile) return;
@@ -1309,7 +943,7 @@ async function flushSave({ force = false } = {}) {
     if (res?.conflict) {
       if (state.currentFile === fileToSave) {
         if (res.disk_deleted) {
-          showConflictBanner({
+          conflict.showConflictBanner({
             kind: "deleted",
             relPath: fileToSave,
             diskMd: null,
@@ -1325,7 +959,7 @@ async function flushSave({ force = false } = {}) {
           } catch {
             // Fall back to raw disk payload returned by save command
           }
-          showConflictBanner({
+          conflict.showConflictBanner({
             kind: "modified",
             relPath: fileToSave,
             diskMd: disk?.raw_md ?? res.disk_md ?? "",
@@ -1346,7 +980,7 @@ async function flushSave({ force = false } = {}) {
       state.lastKnownDiskMd = res.raw_md ?? state.lastKnownDiskMd;
       const nextLinkSig = extractLinkSignature(state.lastKnownDiskMd || "");
       if (state.rawMode && Array.isArray(res.backlinks)) {
-        renderBacklinks(res.backlinks);
+        status.renderBacklinks(res.backlinks);
       }
       state.isDirty = false;
       setSaveStatus(force ? "saved" : "saved");
@@ -1362,265 +996,6 @@ async function flushSave({ force = false } = {}) {
     }
     return false;
   }
-}
-
-function syncFoldButton() {
-  if (!el.btnToggleFold) return;
-  const allCollapsed = editor.areVisibleHeadingsCollapsed();
-  el.btnToggleFold.textContent = allCollapsed ? "Expand" : "Collapse";
-  el.btnToggleFold.title = allCollapsed
-    ? "Expand All Headers (Ctrl+Shift+])"
-    : "Collapse All Headers (Ctrl+Shift+[)";
-  el.btnToggleFold.classList.toggle("active", allCollapsed);
-}
-
-function updateGitBranchUi(branch) {
-  if (!el.statusGitBranch || !el.statusGitBranchName) return;
-  const clean = typeof branch === "string" ? branch.trim() : "";
-  if (!clean) {
-    el.statusGitBranch.hidden = true;
-    el.statusGitBranchName.textContent = "";
-    return;
-  }
-  el.statusGitBranchName.textContent = clean;
-  el.statusGitBranch.title = `Git branch: ${clean} · Click to toggle terminal`;
-  el.statusGitBranch.hidden = false;
-}
-
-async function refreshGitBranch() {
-  if (!state.vault) {
-    updateGitBranchUi(null);
-    return;
-  }
-  try {
-    const branch = await invoke("get_git_branch");
-    if (state.vault) {
-      state.vault.git_branch = branch || null;
-    }
-    updateGitBranchUi(branch);
-  } catch {
-    // Keep existing branch display on transient error
-  }
-}
-
-function getActiveSelectionMetrics() {
-  if (!state.currentFile || isGraphFullscreen()) return null;
-
-  if (state.rawMode) {
-    const ta = el.rawTextarea;
-    if (!ta) return null;
-    const start = ta.selectionStart ?? 0;
-    const end = ta.selectionEnd ?? 0;
-    if (end <= start) return null;
-    const slice = ta.value.slice(start, end);
-    if (!slice.replace(/\u200B/g, "")) return null;
-    return {
-      label: "Selection",
-      ...computeTextMetrics(slice),
-    };
-  }
-
-  const selectedBlocks = editor.getSelectedBlocks();
-  if (selectedBlocks.length > 0) {
-    const m = extractBlocksMetrics(selectedBlocks);
-    return {
-      label: `${selectedBlocks.length} block${selectedBlocks.length === 1 ? "" : "s"}`,
-      ...m,
-    };
-  }
-
-  const sel = window.getSelection();
-  if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !el.blocksContainer) {
-    return null;
-  }
-  const range = sel.getRangeAt(0);
-  if (!el.blocksContainer.contains(range.commonAncestorContainer)) {
-    return null;
-  }
-  const selText = sel.toString().replace(/\u200B/g, "");
-  if (!selText) return null;
-  return {
-    label: "Selection",
-    ...computeTextMetrics(selText),
-  };
-}
-
-function updateStatusBarMetrics() {
-  if (!el.statusWords || !el.statusChars || !el.statusTokens) return;
-
-  const hasVault = Boolean(state.vault);
-  const showFolder = state.currentFolderView !== null && hasVault && !isGraphFullscreen();
-
-  if (el.statusModeBtn) {
-    if (isGraphFullscreen() && hasVault) {
-      el.statusModeBtn.textContent = "Graph";
-      el.statusModeBtn.title = "Dock Graph to Side Panel";
-      el.statusModeBtn.hidden = false;
-    } else if (showFolder) {
-      el.statusModeBtn.textContent = "Folder";
-      el.statusModeBtn.title = state.currentFolderView
-        ? `Folder Explorer: ${state.currentFolderView}`
-        : "Folder Explorer: Vault Root";
-      el.statusModeBtn.hidden = false;
-    } else if (state.currentFile) {
-      el.statusModeBtn.textContent = state.rawMode ? "Raw Markdown" : "Block Editor";
-      el.statusModeBtn.title = "Toggle Block / Raw Markdown (Ctrl+Shift+M)";
-      el.statusModeBtn.hidden = false;
-    } else {
-      el.statusModeBtn.hidden = true;
-    }
-  }
-
-  if (showFolder) {
-    if (el.statusSelectionBadge) el.statusSelectionBadge.hidden = true;
-    const entries = folderView.overview?.entries || [];
-    let noteCount = 0;
-    let dirCount = 0;
-    for (const item of entries) {
-      if (item.kind === "dir") dirCount++;
-      else if (item.kind === "note") noteCount++;
-    }
-    el.statusWords.textContent = `${noteCount} ${noteCount === 1 ? "note" : "notes"} · ${dirCount} ${dirCount === 1 ? "folder" : "folders"}`;
-    el.statusWords.hidden = false;
-    el.statusChars.hidden = true;
-    el.statusTokens.hidden = true;
-    if (el.statusReadtime) el.statusReadtime.hidden = true;
-    return;
-  }
-
-  if (!state.currentFile || isGraphFullscreen()) {
-    if (el.statusSelectionBadge) el.statusSelectionBadge.hidden = true;
-    el.statusWords.hidden = true;
-    el.statusChars.hidden = true;
-    el.statusTokens.hidden = true;
-    if (el.statusReadtime) el.statusReadtime.hidden = true;
-    return;
-  }
-
-  if (state.docMetricsDirty || !state.cachedDocMetrics) {
-    state.cachedDocMetrics = state.rawMode
-      ? extractRawMarkdownMetrics(el.rawTextarea?.value || "")
-      : extractBlocksMetrics(editor.getBlocksReadOnly());
-    state.docMetricsDirty = false;
-  }
-  const tot = state.cachedDocMetrics;
-  const sel = getActiveSelectionMetrics();
-
-  el.statusWords.hidden = false;
-  el.statusChars.hidden = false;
-  el.statusTokens.hidden = false;
-
-  if (sel) {
-    if (el.statusSelectionBadge) {
-      el.statusSelectionBadge.textContent = sel.label;
-      el.statusSelectionBadge.hidden = false;
-    }
-    el.statusWords.textContent = `${sel.words.toLocaleString()} / ${tot.words.toLocaleString()} words`;
-    el.statusChars.textContent = `${sel.chars.toLocaleString()} / ${tot.chars.toLocaleString()} chars`;
-    el.statusTokens.textContent = `~${sel.tokens.toLocaleString()} / ~${tot.tokens.toLocaleString()} tokens`;
-    el.statusTokens.title = `Selected ~${sel.tokens.toLocaleString()} tokens · Full note ~${tot.tokens.toLocaleString()} tokens`;
-  } else {
-    if (el.statusSelectionBadge) el.statusSelectionBadge.hidden = true;
-    el.statusWords.textContent = `${tot.words.toLocaleString()} words`;
-    el.statusChars.textContent = `${tot.chars.toLocaleString()} chars`;
-    el.statusTokens.textContent = `~${tot.tokens.toLocaleString()} tokens`;
-    const blockNote = typeof tot.blockCount === "number" ? ` across ${tot.blockCount} blocks` : "";
-    el.statusTokens.title = `Estimated LLM input tokens (~${tot.tokens.toLocaleString()}${blockNote})`;
-  }
-
-  if (el.statusReadtime) {
-    if (tot.words > 0) {
-      el.statusReadtime.textContent = `${tot.readMins} min read`;
-      el.statusReadtime.hidden = false;
-    } else {
-      el.statusReadtime.hidden = true;
-    }
-  }
-}
-
-function scheduleStatusMetricsUpdate(delayMs = 120) {
-  clearTimeout(state.statusMetricsTimer);
-  state.statusMetricsTimer = setTimeout(() => {
-    state.statusMetricsTimer = null;
-    updateStatusBarMetrics();
-  }, delayMs);
-}
-
-function scheduleStatusSelectionUpdate(delayMs = 60) {
-  clearTimeout(state.statusSelectionTimer);
-  state.statusSelectionTimer = setTimeout(() => {
-    state.statusSelectionTimer = null;
-    updateStatusBarMetrics();
-  }, delayMs);
-}
-
-function renderBreadcrumb(folderRel = "", fileRel = null) {
-  if (!el.breadcrumb) return;
-  if (!state.vault) {
-    el.breadcrumb.textContent = "Skillweaver";
-    return;
-  }
-
-  const rootName = state.vault.root_name || "Vault";
-  const parts = folderRel ? folderRel.split("/").filter(Boolean) : [];
-  const frag = document.createDocumentFragment();
-
-  const addSep = () => {
-    const sep = document.createElement("span");
-    sep.className = "breadcrumb-sep";
-    sep.textContent = "/";
-    frag.appendChild(sep);
-  };
-
-  if (parts.length === 0 && !fileRel) {
-    const rootBtn = document.createElement("button");
-    rootBtn.type = "button";
-    rootBtn.className = "breadcrumb-link breadcrumb-current";
-    rootBtn.textContent = rootName;
-    rootBtn.title = "Open Root Folder Explorer";
-    rootBtn.addEventListener("click", () => openFolderView(""));
-    frag.appendChild(rootBtn);
-  } else {
-    const rootBtn = document.createElement("button");
-    rootBtn.type = "button";
-    rootBtn.className = "breadcrumb-link";
-    rootBtn.textContent = rootName;
-    rootBtn.title = "Open Root Folder Explorer";
-    rootBtn.addEventListener("click", () => openFolderView(""));
-    frag.appendChild(rootBtn);
-  }
-
-  for (let i = 0; i < parts.length; i++) {
-    addSep();
-    const prefix = parts.slice(0, i + 1).join("/");
-    const isLastFolder = i === parts.length - 1 && !fileRel;
-    if (isLastFolder) {
-      const span = document.createElement("span");
-      span.className = "breadcrumb-current";
-      span.textContent = parts[i];
-      frag.appendChild(span);
-    } else {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "breadcrumb-link";
-      btn.textContent = parts[i];
-      btn.title = `Open Folder "${prefix}"`;
-      btn.addEventListener("click", () => openFolderView(prefix));
-      frag.appendChild(btn);
-    }
-  }
-
-  if (fileRel) {
-    addSep();
-    const leaf = fileRel.split("/").pop() || fileRel;
-    const span = document.createElement("span");
-    span.className = "breadcrumb-current";
-    span.textContent = leaf;
-    frag.appendChild(span);
-  }
-
-  el.breadcrumb.innerHTML = "";
-  el.breadcrumb.appendChild(frag);
 }
 
 function applyFormatBarVisibility() {
@@ -1661,7 +1036,7 @@ function updateViewVisibility() {
 
   el.btnToggleFold.hidden = !hasFile || state.rawMode || showFullGraph || showFolder;
   if (!el.btnToggleFold.hidden) {
-    syncFoldButton();
+    status.syncFoldButton();
   }
   el.btnToggleRaw.hidden = !hasFile || showFullGraph || showFolder;
   el.btnToggleRaw.classList.toggle("active", state.rawMode);
@@ -1710,9 +1085,9 @@ function updateViewVisibility() {
     el.editorStage.hidden = true;
     el.rawEditorView.hidden = true;
     docOutline.setVisible(false);
-    renderBreadcrumb(state.currentFolderView, null);
+    status.renderBreadcrumb(state.currentFolderView, null);
     setSaveStatus("saved");
-    updateStatusBarMetrics();
+    status.updateStatusBarMetrics();
     return;
   }
 
@@ -1728,9 +1103,9 @@ function updateViewVisibility() {
     el.welcomeSubtitle.innerHTML = hasVault
       ? `Folder <strong>${escapeHtml(state.vault.root_name)}</strong> is open. Select a <code>.md</code> file or create a new note.`
       : `Lightweight block-based editor over plain <code>.md</code> folders.`;
-    renderBreadcrumb("", null);
+    status.renderBreadcrumb("", null);
     setSaveStatus("saved");
-    updateStatusBarMetrics();
+    status.updateStatusBarMetrics();
     return;
   }
 
@@ -1741,54 +1116,12 @@ function updateViewVisibility() {
   docOutline.setVisible(!state.rawMode && !showFullGraph);
   const slashIdx = state.currentFile.lastIndexOf("/");
   const noteFolder = slashIdx === -1 ? "" : state.currentFile.slice(0, slashIdx);
-  renderBreadcrumb(noteFolder, state.currentFile);
-  updateStatusBarMetrics();
-}
-
-function renderBacklinks(backlinks = []) {
-  if (!backlinks || backlinks.length === 0) {
-    el.backlinksSection.hidden = true;
-    el.backlinksList.innerHTML = "";
-    return;
-  }
-
-  el.backlinksSection.hidden = false;
-  el.backlinksCount.textContent = String(backlinks.length);
-  el.backlinksList.innerHTML = backlinks
-    .map(
-      (bl) => `
-        <button class="backlink-item" data-rel="${escapeHtml(bl.source_rel_path)}">
-          <span class="backlink-title">${escapeHtml(bl.source_title)}</span>
-          <span class="backlink-snippet">${escapeHtml(bl.snippet || bl.source_rel_path)}</span>
-        </button>
-      `
-    )
-    .join("");
-
-  el.backlinksList.querySelectorAll(".backlink-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      openNote(btn.dataset.rel);
-    });
-  });
-}
-
-async function loadBacklinksAsync(relPath) {
-  const seq = ++state.backlinksRequestSeq;
-  try {
-    const backlinks = await invoke("get_backlinks", { relPath });
-    if (seq !== state.backlinksRequestSeq || state.currentFile !== relPath) {
-      return;
-    }
-    renderBacklinks(backlinks || []);
-  } catch {
-    if (seq === state.backlinksRequestSeq && state.currentFile === relPath) {
-      renderBacklinks([]);
-    }
-  }
+  status.renderBreadcrumb(noteFolder, state.currentFile);
+  status.updateStatusBarMetrics();
 }
 
 function applyOpenedNotePayload(payload) {
-  clearConflictBanner();
+  conflict.clearConflictBanner();
   state.currentFolderView = null;
   state.currentFile = payload.rel_path;
   state.prefs.last_file = payload.rel_path;
@@ -1808,11 +1141,11 @@ function applyOpenedNotePayload(payload) {
 
   const collapsedIndices = state.prefs.collapsed_headings[foldKey(payload.rel_path)] || [];
   editor.loadDocument(payload.blocks, collapsedIndices);
-  renderBacklinks(payload.backlinks || []);
+  status.renderBacklinks(payload.backlinks || []);
   sidebar.setActiveFile(payload.rel_path);
   setSaveStatus("saved");
   updateViewVisibility();
-  loadBacklinksAsync(payload.rel_path);
+  status.loadBacklinksAsync(payload.rel_path);
   if (isGraphOpen()) {
     graphView.handleActiveFileChanged(payload.rel_path);
   }
@@ -1826,7 +1159,7 @@ async function refreshCurrentFolderView() {
     });
     if (state.currentFolderView === null) return;
     folderView.setOverview(overview);
-    updateStatusBarMetrics();
+    status.updateStatusBarMetrics();
   } catch {
     state.currentFolderView = null;
     sidebar.setActiveFolder(null);
@@ -1851,7 +1184,7 @@ async function openFolderView(folderRel = "") {
 
   try {
     const overview = await invoke("get_folder_overview", { folderRel: normalized });
-    clearConflictBanner();
+    conflict.clearConflictBanner();
     state.currentFile = null;
     if (isGraphFullscreen()) {
       state.graphDisplayMode = "side";
@@ -1882,7 +1215,7 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
     el.vaultName.textContent = "No Folder";
     sidebar.setTree([], null);
     sidebar.setActiveFolder(null);
-    updateGitBranchUi(null);
+    status.updateGitBranchUi(null);
     updateViewVisibility();
     return;
   }
@@ -1890,7 +1223,7 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
   state.prefs.last_folder = snapshot.root_path;
   el.vaultName.textContent = snapshot.root_name;
   el.vaultName.parentElement.title = snapshot.root_path;
-  updateGitBranchUi(snapshot.git_branch || null);
+  status.updateGitBranchUi(snapshot.git_branch || null);
   sidebar.setAssetsDir(snapshot.assets_dir || "_assets");
   sidebar.setTree(snapshot.tree, state.currentFile);
 
@@ -1919,6 +1252,7 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
   if (aiPanel.isOpen() || aiPanel.prefsLoaded) {
     aiPanel.refreshSkills();
     aiPanel.refreshHistoryView();
+    aiPanel.syncActiveVault(snapshot.root_path);
   }
 }
 
@@ -1955,8 +1289,8 @@ async function handleOpenFolder() {
   try {
     const snapshot = await invoke("pick_folder");
     if (snapshot) {
-      clearConflictBanner();
-      imageCacheClear();
+      conflict.clearConflictBanner();
+      assets.imageCacheClear();
       state.currentFile = null;
       state.currentFolderView = null;
       sidebar.setActiveFolder(null);
@@ -1981,521 +1315,10 @@ async function handleRefreshVault() {
     const snapshot = await invoke("refresh_vault");
     await applyVaultSnapshot(snapshot, false);
     if (state.currentFile) {
-      await checkActiveNoteExternalChange();
+      await conflict.checkActiveNoteExternalChange();
     }
   } catch (err) {
     showToast(`Refresh failed: ${err}`, true);
-  }
-}
-
-async function promptCreateNote(folderRel = "", templateFileName = null) {
-  if (!state.vault) {
-    showToast("Open a folder first", true);
-    return;
-  }
-  if (state.externalConflict) {
-    showToast("Resolve the disk conflict first", true);
-    return;
-  }
-  const prefix = folderRel ? `${folderRel}/` : "";
-  const tplLabel = templateFileName
-    ? ` using template "${templateFileName.replace(/\.md$/i, "")}"`
-    : "";
-  const input = await modal.prompt({
-    title: "New Markdown Note",
-    description: `${folderRel ? `Create inside "${folderRel}"` : "Create in folder root"}${tplLabel}`,
-    defaultValue: "",
-    placeholder: "e.g. meeting-notes",
-    confirmLabel: "Create",
-  });
-  if (!input || !input.trim()) return;
-
-  const clean = input.trim().replace(/^[\\/]+/, "");
-  const relPath = clean.includes("/") || !prefix ? clean : `${prefix}${clean}`;
-
-  try {
-    const saved = await flushSave();
-    if (!saved) return;
-    const res =
-      !clean.includes("/")
-        ? await invoke("create_note_from_template", {
-            folderRel: folderRel || "",
-            noteName: clean,
-            templateFileName: templateFileName || null,
-          })
-        : await invoke("create_note", { relPath });
-    state.currentFolderView = null;
-    await applyVaultSnapshot(res.vault, false);
-    await openNote(res.rel_path);
-    editor.focusBottomOrCreate();
-  } catch (err) {
-    showToast(`Could not create note: ${err}`, true);
-  }
-}
-
-async function createPageFromAutocomplete(name) {
-  if (!state.vault) return null;
-  const clean = name.trim().replace(/^[\\/]+/, "");
-  if (!clean) return null;
-  try {
-    const res = await invoke("create_note", { relPath: clean });
-    await applyVaultSnapshot(res.vault, false);
-    return res.rel_path;
-  } catch (err) {
-    showToast(`Could not create page: ${err}`, true);
-    return null;
-  }
-}
-
-async function promptCreateFolder(parentRel = "") {
-  if (!state.vault) {
-    showToast("Open a folder first", true);
-    return;
-  }
-  const input = await modal.prompt({
-    title: "New Folder",
-    description: parentRel ? `Create inside "${parentRel}"` : "Create in folder root",
-    defaultValue: "",
-    placeholder: "e.g. projects",
-    confirmLabel: "Create",
-  });
-  if (!input || !input.trim()) return;
-
-  const clean = input.trim().replace(/^[\\/]+/, "");
-  const relPath = parentRel && !clean.includes("/") ? `${parentRel}/${clean}` : clean;
-
-  try {
-    const snap = await invoke("create_folder", { relPath });
-    await applyVaultSnapshot(snap, false);
-    if (state.currentFolderView !== null) {
-      await refreshCurrentFolderView();
-    }
-  } catch (err) {
-    showToast(`Could not create folder: ${err}`, true);
-  }
-}
-
-async function promptRenameEntry(node) {
-  if (state.externalConflict) {
-    showToast("Resolve the disk conflict before renaming", true);
-    return;
-  }
-  const isDir = node.is_dir;
-  const isAsset = !isDir && !/\.md$/i.test(node.rel_path);
-  const assetsRootLabel = state.vault?.assets_dir || "_assets";
-  const normalizedRel = node.rel_path.replace(/\\/g, "/");
-  const lastSlash = normalizedRel.lastIndexOf("/");
-  const parentDir = lastSlash >= 0 ? normalizedRel.slice(0, lastSlash) : "";
-  const baseSegment = lastSlash >= 0 ? normalizedRel.slice(lastSlash + 1) : normalizedRel;
-  const currentName = isDir || isAsset ? baseSegment : baseSegment.replace(/\.md$/i, "");
-  const input = await modal.prompt({
-    title: isDir ? "Rename Folder" : isAsset ? "Rename Asset" : "Rename Note",
-    description: isAsset
-      ? `Updates the filename on disk inside ${assetsRootLabel}/.`
-      : "Links across other markdown files update automatically.",
-    defaultValue: currentName,
-    confirmLabel: "Rename",
-  });
-  const trimmed = (input || "").trim();
-  if (!trimmed) return;
-  const nextName = isDir || isAsset ? trimmed : trimmed.replace(/\.md$/i, "").trim();
-  if (!nextName || nextName === currentName) return;
-  if (/[\\/]/.test(nextName)) {
-    showToast("Name cannot contain / or \\. Drag in the sidebar to move between folders", true);
-    return;
-  }
-  const newRel = parentDir ? `${parentDir}/${nextName}` : nextName;
-
-  try {
-    const saved = await flushSave();
-    if (!saved) return;
-    const oldFoldKey = foldKey(node.rel_path);
-    const res = await invoke("rename_entry", {
-      oldRel: node.rel_path,
-      newRel,
-    });
-
-    if (state.prefs.collapsed_headings[oldFoldKey]) {
-      state.prefs.collapsed_headings[foldKey(res.new_rel)] =
-        state.prefs.collapsed_headings[oldFoldKey];
-      delete state.prefs.collapsed_headings[oldFoldKey];
-      persistPrefs();
-    }
-
-    if (isDir && state.currentFolderView !== null) {
-      if (state.currentFolderView === normalizedRel) {
-        state.currentFolderView = res.new_rel;
-      } else if (state.currentFolderView.startsWith(`${normalizedRel}/`)) {
-        state.currentFolderView = `${res.new_rel}${state.currentFolderView.slice(normalizedRel.length)}`;
-      }
-      sidebar.setActiveFolder(state.currentFolderView);
-    }
-
-    if (isAsset) {
-      for (const k of Array.from(imageCache.keys())) {
-        if (k.endsWith(`/${node.name}`) || k.endsWith(`::${node.rel_path}`)) {
-          imageCacheForget(k);
-        }
-      }
-      if (activePreviewRelPath === node.rel_path) {
-        closeAssetPreview();
-      }
-    }
-
-    const wasCurrent = state.currentFile === node.rel_path;
-    const childPrefix = isDir ? `${normalizedRel}/` : null;
-    const renamedActiveChild =
-      childPrefix && state.currentFile && state.currentFile.startsWith(childPrefix)
-        ? `${res.new_rel}${state.currentFile.slice(normalizedRel.length)}`
-        : null;
-    await applyVaultSnapshot(res.vault, false);
-    if (wasCurrent) {
-      await openNote(res.new_rel);
-    } else if (renamedActiveChild) {
-      await openNote(renamedActiveChild);
-    } else if (!isAsset && state.currentFile) {
-      await openNote(state.currentFile);
-    }
-  } catch (err) {
-    showToast(`Rename failed: ${err}`, true);
-  }
-}
-
-function absoluteVaultPath(relPath) {
-  const root = String(state.vault?.root_path || "").replace(/[\\/]+$/, "");
-  const rel = String(relPath || "")
-    .replace(/[\\/]+/g, "\\")
-    .replace(/^\\/, "");
-  if (!root) return rel;
-  if (!rel) return root;
-  return `${root}\\${rel}`;
-}
-
-async function copyEntryPath(node) {
-  const full = absoluteVaultPath(node.rel_path);
-  try {
-    await navigator.clipboard.writeText(full);
-    showToast(`Copied path ${full}`);
-  } catch {
-    showToast(full);
-  }
-}
-
-function clipboardName(stem, index) {
-  return index === 0 ? `${stem} copy` : `${stem} copy ${index + 1}`;
-}
-
-async function noteRelIsFree(relPath) {
-  const disk = await invoke("check_note_on_disk", { relPath });
-  return !disk?.exists;
-}
-
-async function duplicateNoteFile(sourceRel, destRel) {
-  const disk = await invoke("check_note_on_disk", { relPath: sourceRel });
-  if (!disk?.exists) throw new Error(`Note not found: ${sourceRel}`);
-  const created = await invoke("create_note", { relPath: destRel });
-  await invoke("save_note_raw", {
-    relPath: created.rel_path,
-    rawMd: disk.raw_md || "",
-    expectedHash: null,
-    force: true,
-  });
-  return created.rel_path;
-}
-
-async function duplicateEntryInto(clip, targetFolder) {
-  const saved = await flushSave();
-  if (!saved) return;
-  if (!clip.is_dir && !/\.md$/i.test(clip.rel_path)) {
-    showToast("Copy is available for notes and folders. Cut still moves other files.", true);
-    return;
-  }
-  if (clip.is_dir) {
-    const stem = clip.name;
-    let destFolder = null;
-    for (let i = 0; i < 100; i++) {
-      const name = clipboardName(stem, i);
-      const rel = targetFolder ? `${targetFolder}/${name}` : name;
-      try {
-        await invoke("create_folder", { relPath: rel });
-        destFolder = rel;
-        break;
-      } catch (err) {
-        if (!String(err).includes("already exists")) throw err;
-      }
-    }
-    if (!destFolder) throw new Error("Could not find a free folder name");
-    const files = [];
-    const walk = (node, parentRel) => {
-      for (const child of node.children || []) {
-        if (child.is_dir) walk(child, parentRel);
-        else if (/\.md$/i.test(child.rel_path)) files.push(child);
-      }
-    };
-    walk(clip, clip.rel_path);
-    const prefix = `${clip.rel_path}/`;
-    for (const file of files) {
-      if (!file.rel_path.startsWith(prefix)) continue;
-      const rest = file.rel_path.slice(prefix.length);
-      await duplicateNoteFile(file.rel_path, `${destFolder}/${rest}`);
-    }
-    const snapshot = await invoke("refresh_vault");
-    await applyVaultSnapshot(snapshot, false);
-    showToast(`Copied folder to "${destFolder}"`);
-    return;
-  }
-
-  const stem = clip.name.replace(/\.md$/i, "");
-  let destRel = null;
-  for (let i = 0; i < 100; i++) {
-    const name = clipboardName(stem, i);
-    const rel = targetFolder ? `${targetFolder}/${name}.md` : `${name}.md`;
-    if (await noteRelIsFree(rel)) {
-      destRel = rel;
-      break;
-    }
-  }
-  if (!destRel) throw new Error("Could not find a free note name");
-  const createdRel = await duplicateNoteFile(clip.rel_path, destRel);
-  const snapshot = await invoke("refresh_vault");
-  await applyVaultSnapshot(snapshot, false);
-  showToast(`Copied note to "${createdRel}"`);
-}
-
-async function pasteEntryInto(folderNode) {
-  const clip = sidebar.entryClipboard;
-  if (!clip) {
-    showToast("Nothing to paste", true);
-    return;
-  }
-  if (
-    clip.is_dir &&
-    (folderNode.rel_path === clip.rel_path || folderNode.rel_path.startsWith(`${clip.rel_path}/`))
-  ) {
-    showToast("Cannot paste a folder into itself", true);
-    return;
-  }
-  try {
-    if (clip.mode === "cut") {
-      await handleMoveEntry(
-        { rel_path: clip.rel_path, name: clip.name, is_dir: clip.is_dir },
-        folderNode.rel_path
-      );
-      sidebar.entryClipboard = null;
-      return;
-    }
-    await duplicateEntryInto(clip, folderNode.rel_path);
-  } catch (err) {
-    showToast(`Paste failed: ${err}`, true);
-  }
-}
-
-async function handleMoveEntry(node, targetFolder) {
-  if (state.externalConflict) {
-    showToast("Resolve the disk conflict before moving entries", true);
-    return;
-  }
-  const baseName = node.name;
-  const newRel = targetFolder ? `${targetFolder}/${baseName}` : baseName;
-  if (newRel === node.rel_path) return;
-
-  try {
-    const saved = await flushSave();
-    if (!saved) return;
-    const res = await invoke("rename_entry", {
-      oldRel: node.rel_path,
-      newRel,
-    });
-
-    // Migrate persisted collapsed header indices for moved file or files inside moved folder
-    let prefsChanged = false;
-    if (!node.is_dir) {
-      const oldKey = foldKey(node.rel_path);
-      if (state.prefs.collapsed_headings[oldKey]) {
-        state.prefs.collapsed_headings[foldKey(res.new_rel)] =
-          state.prefs.collapsed_headings[oldKey];
-        delete state.prefs.collapsed_headings[oldKey];
-        prefsChanged = true;
-      }
-    } else {
-      const oldPrefix = `${state.vault?.root_path || ""}::${node.rel_path}/`;
-      const newPrefix = `${state.vault?.root_path || ""}::${res.new_rel}/`;
-      for (const k of Object.keys(state.prefs.collapsed_headings)) {
-        if (k.startsWith(oldPrefix)) {
-          const rest = k.slice(oldPrefix.length);
-          state.prefs.collapsed_headings[`${newPrefix}${rest}`] =
-            state.prefs.collapsed_headings[k];
-          delete state.prefs.collapsed_headings[k];
-          prefsChanged = true;
-        }
-      }
-    }
-    if (prefsChanged) persistPrefs();
-
-    if (node.is_dir && state.currentFolderView !== null) {
-      if (state.currentFolderView === node.rel_path) {
-        state.currentFolderView = res.new_rel;
-      } else if (state.currentFolderView.startsWith(`${node.rel_path}/`)) {
-        state.currentFolderView = `${res.new_rel}/${state.currentFolderView.slice(node.rel_path.length + 1)}`;
-      }
-      sidebar.setActiveFolder(state.currentFolderView);
-    }
-
-    let nextCurrent = state.currentFile;
-    if (state.currentFile === node.rel_path) {
-      nextCurrent = res.new_rel;
-    } else if (node.is_dir && state.currentFile?.startsWith(`${node.rel_path}/`)) {
-      nextCurrent = `${res.new_rel}/${state.currentFile.slice(node.rel_path.length + 1)}`;
-    }
-
-    await applyVaultSnapshot(res.vault, false);
-    if (nextCurrent) {
-      await openNote(nextCurrent);
-    }
-    showToast(`Moved to "${targetFolder || "root"}"`);
-  } catch (err) {
-    showToast(`Move failed: ${err}`, true);
-  }
-}
-
-async function promptDeleteEntry(node) {
-  const isAsset = !node.is_dir && IMAGE_ASSET_EXT_RE.test(node.rel_path);
-  const confirmed = await modal.confirm({
-    title: `Delete ${node.is_dir ? "Folder" : isAsset ? "Asset" : "Note"}?`,
-    description: `This permanently deletes "${node.rel_path}" from disk.`,
-    confirmLabel: "Delete",
-    danger: true,
-  });
-  if (!confirmed) return;
-
-  try {
-    const snap = await invoke("delete_entry", { relPath: node.rel_path });
-    if (isAsset) {
-      for (const k of Array.from(imageCache.keys())) {
-        if (k.endsWith(`/${node.name}`) || k.endsWith(`::${node.rel_path}`)) {
-          imageCacheForget(k);
-        }
-      }
-      if (activePreviewRelPath === node.rel_path) {
-        closeAssetPreview();
-      }
-    } else if (node.is_dir && node.name.toLowerCase() === "assets") {
-      imageCacheClear();
-      closeAssetPreview();
-    }
-    const deletingCurrent =
-      state.currentFile === node.rel_path ||
-      (node.is_dir && state.currentFile?.startsWith(`${node.rel_path}/`));
-
-    if (deletingCurrent) {
-      clearConflictBanner();
-      state.currentFile = null;
-      state.isDirty = false;
-      state.lastKnownDiskHash = null;
-      state.lastKnownMtimeMs = null;
-      state.lastKnownDiskMd = null;
-    }
-
-    if (
-      node.is_dir &&
-      state.currentFolderView !== null &&
-      (state.currentFolderView === node.rel_path ||
-        state.currentFolderView.startsWith(`${node.rel_path}/`))
-    ) {
-      state.currentFolderView = null;
-      sidebar.setActiveFolder(null);
-    }
-
-    await applyVaultSnapshot(snap, false);
-    updateViewVisibility();
-  } catch (err) {
-    showToast(`Delete failed: ${err}`, true);
-  }
-}
-
-async function copyBlockLink(bid) {
-  if (!state.currentFile || !bid) return;
-  const pageTarget = state.currentFile.replace(/\.md$/i, "");
-  const wikilink = `[[${pageTarget}#^${bid}]]`;
-  try {
-    await navigator.clipboard.writeText(wikilink);
-    state.isDirty = true;
-    await flushSave();
-    showToast(`Copied block link ${wikilink}`);
-  } catch {
-    showToast(`Block link: ${wikilink}`);
-  }
-}
-
-async function handleOpenLink(target) {
-  if (!state.vault) return;
-  const hashIdx = target.indexOf("#");
-  const pagePart = hashIdx === -1 ? target.trim() : target.slice(0, hashIdx).trim();
-  const anchorPart = hashIdx === -1 ? "" : target.slice(hashIdx + 1).trim();
-
-  if (!pagePart && anchorPart && state.currentFile) {
-    if (!editor.scrollToAnchor(anchorPart) && anchorPart.startsWith("^")) {
-      try {
-        const res = await invoke("resolve_block_reference", {
-          currentRel: state.currentFile,
-          targetRef: `${state.currentFile}#${anchorPart}`,
-        });
-        if (typeof res?.block_index === "number") {
-          editor.scrollToBlockIndex(res.block_index);
-        }
-      } catch {
-        // Ignore unresolved sidecar block anchor
-      }
-    }
-    return;
-  }
-
-  try {
-    const resolved = await invoke("resolve_link", {
-      currentRel: state.currentFile,
-      target: pagePart || target,
-    });
-    if (resolved) {
-      await openNote(resolved);
-      if (anchorPart) {
-        if (!editor.scrollToAnchor(anchorPart) && anchorPart.startsWith("^")) {
-          try {
-            const res = await invoke("resolve_block_reference", {
-              currentRel: state.currentFile,
-              targetRef: `${resolved}#${anchorPart}`,
-            });
-            if (typeof res?.block_index === "number") {
-              editor.scrollToBlockIndex(res.block_index);
-            }
-          } catch {
-            // Ignore unresolved sidecar block anchor
-          }
-        }
-      }
-      return;
-    }
-
-    const cleanTarget = pagePart || target.split("#")[0].trim();
-    const confirmed = await modal.confirm({
-      title: "Create Linked Page?",
-      description: `"${cleanTarget}.md" does not exist yet in this folder. Create and open it?`,
-      confirmLabel: "Create Note",
-      danger: false,
-    });
-    if (!confirmed) return;
-
-    if (state.externalConflict) {
-      showToast("Resolve the disk conflict before creating a linked note", true);
-      return;
-    }
-    const saved = await flushSave();
-    if (!saved) return;
-    const res = await invoke("create_note", { relPath: cleanTarget });
-    await applyVaultSnapshot(res.vault, false);
-    await openNote(res.rel_path);
-    editor.focusBottomOrCreate();
-  } catch (err) {
-    showToast(`Failed to open link: ${err}`, true);
   }
 }
 
@@ -2601,15 +1424,15 @@ function toggleGraphMode() {
 initGraphResizer();
 
 /* Wire UI Controls */
-el.btnConflictDiff.addEventListener("click", openConflictDiff);
-el.btnConflictKeep.addEventListener("click", resolveConflictKeepMine);
-el.btnConflictReload.addEventListener("click", resolveConflictReload);
+el.btnConflictDiff.addEventListener("click", conflict.openConflictDiff);
+el.btnConflictKeep.addEventListener("click", conflict.resolveConflictKeepMine);
+el.btnConflictReload.addEventListener("click", conflict.resolveConflictReload);
 el.btnVaultName.addEventListener("click", handleOpenFolder);
 el.btnOpenFolder.addEventListener("click", handleOpenFolder);
 el.btnWelcomeOpen.addEventListener("click", handleOpenFolder);
-el.btnNewNote.addEventListener("click", () => promptCreateNote(""));
-el.btnWelcomeNew.addEventListener("click", () => promptCreateNote(""));
-el.btnNewFolder.addEventListener("click", () => promptCreateFolder(""));
+el.btnNewNote.addEventListener("click", () => vaultOps.promptCreateNote(""));
+el.btnWelcomeNew.addEventListener("click", () => vaultOps.promptCreateNote(""));
+el.btnNewFolder.addEventListener("click", () => vaultOps.promptCreateFolder(""));
 el.btnRefreshVault.addEventListener("click", handleRefreshVault);
 el.btnQuickOpen.addEventListener("click", () => {
   if (state.vault) quickSwitcher.open();
@@ -2628,7 +1451,7 @@ el.btnToggleTheme.addEventListener("click", () => {
 
 el.docTitle.addEventListener("dblclick", () => {
   if (!state.currentFile) return;
-  promptRenameEntry({ rel_path: state.currentFile, is_dir: false });
+  vaultOps.promptRenameEntry({ rel_path: state.currentFile, is_dir: false });
 });
 
 el.bottomClickZone.addEventListener("click", () => {
@@ -2647,11 +1470,11 @@ el.backlinksToggle.addEventListener("click", () => {
 el.rawTextarea.addEventListener("input", () => {
   state.docMetricsDirty = true;
   scheduleAutoSave();
-  scheduleStatusMetricsUpdate();
+  status.scheduleStatusMetricsUpdate();
 });
-el.rawTextarea.addEventListener("select", () => scheduleStatusSelectionUpdate(40));
-el.rawTextarea.addEventListener("keyup", () => scheduleStatusSelectionUpdate(60));
-el.rawTextarea.addEventListener("mouseup", () => scheduleStatusSelectionUpdate(60));
+el.rawTextarea.addEventListener("select", () => status.scheduleStatusSelectionUpdate(40));
+el.rawTextarea.addEventListener("keyup", () => status.scheduleStatusSelectionUpdate(60));
+el.rawTextarea.addEventListener("mouseup", () => status.scheduleStatusSelectionUpdate(60));
 
 el.statusGitBranch?.addEventListener("click", () => terminal.toggle());
 el.statusModeBtn?.addEventListener("click", () => {
@@ -2664,7 +1487,7 @@ el.statusModeBtn?.addEventListener("click", () => {
 
 document.addEventListener("selectionchange", () => {
   if (state.currentFile && !state.rawMode && !isGraphFullscreen()) {
-    scheduleStatusSelectionUpdate(60);
+    status.scheduleStatusSelectionUpdate(60);
   }
 });
 
@@ -2709,7 +1532,7 @@ document.addEventListener("keydown", (e) => {
     if (focused) {
       e.preventDefault();
       const bid = editor.ensureBlockId(focused.idx);
-      if (bid) copyBlockLink(bid);
+      if (bid) vaultOps.copyBlockLink(bid);
     }
     return;
   }
@@ -2749,7 +1572,7 @@ document.addEventListener("keydown", (e) => {
   ) {
     if (e.key === "Escape" && el.assetPreviewModal && !el.assetPreviewModal.hidden) {
     e.preventDefault();
-    closeAssetPreview();
+    assets.closeAssetPreview();
     return;
   }
 
@@ -2850,7 +1673,7 @@ document.addEventListener("keydown", (e) => {
     handleOpenFolder();
   } else if (key === "n" && !e.shiftKey) {
     e.preventDefault();
-    promptCreateNote("");
+    vaultOps.promptCreateNote("");
   } else if (key === "s" && !e.shiftKey) {
     e.preventDefault();
     if (state.externalConflict) {
@@ -2972,7 +1795,7 @@ function handleIndexProgress(payload) {
 
 async function init() {
   tauriListen("vault:fs-changed", (event) => {
-    enqueueFsChangedEvent(event?.payload);
+    conflict.enqueueFsChangedEvent(event?.payload);
   });
 
   tauriListen("vault:index-progress", (event) => {
@@ -2981,16 +1804,16 @@ async function init() {
 
   tauriListen("terminal-prompt", () => {
     if (state.vault) {
-      refreshGitBranch();
+      status.refreshGitBranch();
     }
   });
 
   window.addEventListener("focus", () => {
     if (state.vault && state.currentFile && !state.fsEventQueueRunning) {
-      checkActiveNoteExternalChange();
+      conflict.checkActiveNoteExternalChange();
     }
     if (state.vault) {
-      refreshGitBranch();
+      status.refreshGitBranch();
     }
   });
 

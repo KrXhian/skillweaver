@@ -1,0 +1,712 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+import {
+  domToInlineMarkdown,
+  inlineMarkdownToHtml,
+  isValidColorName,
+} from "../inline.js";
+
+export const COLOR_OPTIONS = [
+  { id: "default", label: "Default" },
+  { id: "gray", label: "Gray" },
+  { id: "brown", label: "Brown" },
+  { id: "orange", label: "Orange" },
+  { id: "yellow", label: "Yellow" },
+  { id: "green", label: "Green" },
+  { id: "blue", label: "Blue" },
+  { id: "purple", label: "Purple" },
+  { id: "pink", label: "Pink" },
+  { id: "red", label: "Red" },
+];
+
+export const LAST_COLOR_STORAGE_KEY = "skillweaver.lastColor";
+
+export const TABLE_COL_GRIP_SVG =
+  '<svg viewBox="0 0 14 8" width="14" height="8" fill="currentColor" aria-hidden="true">' +
+  '<circle cx="3" cy="2.2" r="1"/><circle cx="7" cy="2.2" r="1"/><circle cx="11" cy="2.2" r="1"/>' +
+  '<circle cx="3" cy="5.8" r="1"/><circle cx="7" cy="5.8" r="1"/><circle cx="11" cy="5.8" r="1"/>' +
+  "</svg>";
+
+export const TABLE_ROW_GRIP_SVG =
+  '<svg viewBox="0 0 8 14" width="8" height="14" fill="currentColor" aria-hidden="true">' +
+  '<circle cx="2.2" cy="3" r="1"/><circle cx="5.8" cy="3" r="1"/>' +
+  '<circle cx="2.2" cy="7" r="1"/><circle cx="5.8" cy="7" r="1"/>' +
+  '<circle cx="2.2" cy="11" r="1"/><circle cx="5.8" cy="11" r="1"/>' +
+  "</svg>";
+
+export const TABLE_SVG_WRAP =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+
+export const TABLE_MENU_ICONS = {
+  alignLeft: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M2.5 8h7M2.5 12h9"/></svg>`,
+  alignCenter: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M4.5 8h7M3.5 12h9"/></svg>`,
+  alignRight: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M6.5 8h7M4.5 12h9"/></svg>`,
+  alignAuto: `${TABLE_SVG_WRAP}<path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>`,
+  insertLeft: `${TABLE_SVG_WRAP}<path d="M12.5 2.5v11M9.5 8H3m0 0 2.5-2.5M3 8l2.5 2.5"/></svg>`,
+  insertRight: `${TABLE_SVG_WRAP}<path d="M3.5 2.5v11M6.5 8H13m0 0-2.5-2.5M13 8l-2.5 2.5"/></svg>`,
+  insertAbove: `${TABLE_SVG_WRAP}<path d="M2.5 12.5h11M8 9.5V3m0 0L5.5 5.5M8 3l2.5 2.5"/></svg>`,
+  insertBelow: `${TABLE_SVG_WRAP}<path d="M2.5 3.5h11M8 6.5V13m0 0-2.5-2.5M8 13l2.5-2.5"/></svg>`,
+  moveLeft: `${TABLE_SVG_WRAP}<path d="M13 8H3m0 0 3.5-3.5M3 8l3.5 3.5"/></svg>`,
+  moveRight: `${TABLE_SVG_WRAP}<path d="M3 8h10m0 0-3.5-3.5M13 8l-3.5 3.5"/></svg>`,
+  moveUp: `${TABLE_SVG_WRAP}<path d="M8 13V3m0 0L4.5 6.5M8 3l3.5 3.5"/></svg>`,
+  moveDown: `${TABLE_SVG_WRAP}<path d="M8 3v10m0 0-3.5-3.5M8 13l3.5-3.5"/></svg>`,
+  duplicate: `${TABLE_SVG_WRAP}<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5H2.8A1.3 1.3 0 0 1 1.5 9.2V2.8A1.3 1.3 0 0 1 2.8 1.5h6.4a1.3 1.3 0 0 1 1.3 1.3V3"/></svg>`,
+  autoFit: `${TABLE_SVG_WRAP}<path d="M2 3v10M14 3v10M5.5 8h5M6.5 6 4.5 8l2 2M9.5 6l2 2-2 2"/></svg>`,
+  resetWidth: `${TABLE_SVG_WRAP}<path d="M3 8a5 5 0 1 0 1.4-3.5L3 6"/><path d="M3 2.8V6h3.2"/></svg>`,
+  clear: `${TABLE_SVG_WRAP}<circle cx="8" cy="8" r="5.5"/><path d="m6 6 4 4m0-4-4 4"/></svg>`,
+  delete: `${TABLE_SVG_WRAP}<path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>`,
+};
+
+export function loadLastUsedColor() {
+  try {
+    const raw = localStorage.getItem(LAST_COLOR_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        (parsed.kind === "text" || parsed.kind === "bg") &&
+        isValidColorName(parsed.value)
+      ) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return { kind: "bg", value: "yellow" };
+}
+
+export function getColorDisplayLabel(kind, value) {
+  const opt = COLOR_OPTIONS.find((o) => o.id === value);
+  const name = opt ? opt.label : "Default";
+  return kind === "text" ? `${name} text` : `${name} background`;
+}
+
+export function createInlineColorSpan(color, bg) {
+  const span = document.createElement("span");
+  updateInlineColorSpanAttrs(span, color, bg);
+  return span;
+}
+
+export function updateInlineColorSpanAttrs(span, color, bg) {
+  const c = isValidColorName(color) ? color : "";
+  const b = isValidColorName(bg) ? bg : "";
+  span.className = `sw-inline-color${c ? ` sw-color-${c}` : ""}${b ? ` sw-bg-${b}` : ""}`;
+  if (c) span.dataset.color = c;
+  else delete span.dataset.color;
+  if (b) span.dataset.bg = b;
+  else delete span.dataset.bg;
+}
+
+export const CODE_LANGUAGES = [
+  "text",
+  ...[
+    "bash",
+    "c",
+    "cpp",
+    "csharp",
+    "css",
+    "diff",
+    "docker",
+    "go",
+    "html",
+    "java",
+    "javascript",
+    "json",
+    "markdown",
+    "mermaid",
+    "powershell",
+    "python",
+    "rust",
+    "sql",
+    "toml",
+    "typescript",
+    "yaml",
+  ],
+];
+
+export const CODE_LANG_ALIASES = {
+  js: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  ts: "typescript",
+  tsx: "typescript",
+  py: "python",
+  rs: "rust",
+  sh: "bash",
+  shell: "bash",
+  zsh: "bash",
+  ps1: "powershell",
+  pwsh: "powershell",
+  cs: "csharp",
+  "c#": "csharp",
+  "c++": "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  h: "c",
+  yml: "yaml",
+  md: "markdown",
+  mmd: "mermaid",
+  dockerfile: "docker",
+  htm: "html",
+};
+
+export function normalizeCodeLangAlias(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (!key) return "";
+  if (CODE_LANGUAGES.includes(key)) return key;
+  return CODE_LANG_ALIASES[key] || "";
+}
+
+export function detectCodeLanguage(source) {
+  const raw = String(source || "").slice(0, 1500);
+  const trimmed = raw.trim();
+  if (trimmed.length < 6) return "";
+
+  if (/^(?:diff --git |@@ -\d+,\d+ \+\d+,\d+ @@|--- a\/|\+\+\+ b\/)/m.test(raw)) {
+    return "diff";
+  }
+
+  if (
+    /^\s*(?:FROM\s+[\w./:-]+(?:\s+AS\s+\w+)?\s*$|RUN\s+\S|CMD\s+\[|ENTRYPOINT\s+\[|WORKDIR\s+\/|COPY\s+\S+\s+\S+|EXPOSE\s+\d+)/m.test(
+      raw
+    )
+  ) {
+    return "docker";
+  }
+
+  if (
+    /^(?:graph|flowchart)\s+(?:TD|TB|BT|RL|LR)\b/m.test(raw) ||
+    /^(?:sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie\b|mindmap|gitGraph|journey|quadrantChart)\b/m.test(
+      raw
+    )
+  ) {
+    return "mermaid";
+  }
+
+  if (
+    ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))) &&
+    trimmed.includes('"')
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") {
+        return "json";
+      }
+    } catch {
+      // Not valid JSON
+    }
+  }
+
+  if (
+    /^\s*<!DOCTYPE\s+html/i.test(trimmed) ||
+    /<(?:html|head|body|div|span|section|main|header|footer|button|input|script|style|table|form|ul|ol|li|h[1-6]|p|a)\b[^>]*>/i.test(
+      raw
+    )
+  ) {
+    return "html";
+  }
+
+  if (
+    /^\s*(?:SELECT\s+(?:\*|DISTINCT\b|[a-zA-Z_"`[]+\s*(?:,|\bFROM\b|\())|INSERT\s+INTO\s+\S+|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\s+\S+|CREATE\s+(?:TABLE|VIEW|INDEX|DATABASE|OR\s+REPLACE)\b|ALTER\s+TABLE\b|DROP\s+(?:TABLE|VIEW|INDEX|DATABASE)\b|WITH\s+[a-zA-Z_]\w*\s+AS\s*\()/im.test(
+      raw
+    )
+  ) {
+    return "sql";
+  }
+
+  if (
+    /\b(?:fn\s+[a-z_]\w*\s*\(|let\s+mut\s+\w+|impl(?:<[^>]+>)?\s+\w+|pub\s+(?:fn|struct|enum|mod|trait|use)\b|use\s+[a-z_]\w*::|#\[derive\(|println!\s*\(|eprintln!\s*\()/m.test(
+      raw
+    )
+  ) {
+    return "rust";
+  }
+
+  if (
+    /^\s*(?:def\s+[a-zA-Z_]\w*\s*\([^)]*\)\s*:|class\s+[a-zA-Z_]\w*(?:\([^)]*\))?\s*:|from\s+[a-zA-Z_][\w.]*\s+import\s+|if\s+__name__\s*==\s*['"]__main__['"]\s*:|elif\s+[^:]+:\s*$)/m.test(
+      raw
+    ) ||
+    (/^\s*import\s+[a-zA-Z_]\w*(?:\s+as\s+\w+)?\s*$/m.test(raw) && !raw.includes(";"))
+  ) {
+    return "python";
+  }
+
+  if (
+    /^\s*(?:package\s+[a-z_]\w*\s*$|func\s+(?:\([^)]+\)\s*)?[a-zA-Z_]\w*\s*\(|import\s+\(\s*$|fmt\.(?:Println|Printf|Sprintf)\()/m.test(
+      raw
+    ) ||
+    (/:=\s*\S+/.test(raw) && /\b(?:func|go|chan|defer)\b/.test(raw))
+  ) {
+    return "go";
+  }
+
+  if (
+    /^\s*(?:Get-|Set-|New-|Remove-|Write-Host\b|Write-Output\b|Select-String\b|ForEach-Object\b|\$[a-zA-Z_]\w*\s*=|\$(?:env|PSVersionTable):)/m.test(
+      raw
+    )
+  ) {
+    return "powershell";
+  }
+
+  if (
+    /^\s*(?:#!\/(?:usr\/bin\/env\s+)?(?:ba)?sh\b|(?:export|chmod|chown|mkdir|rm\s+-rf|grep|awk|sed|curl|git|npm|cargo|docker)\s+\S+)/m.test(
+      raw
+    )
+  ) {
+    return "bash";
+  }
+
+  if (
+    /^\s*(?:using\s+System(?:\.\w+)*;|namespace\s+[\w.]+\s*\{?|public\s+(?:class|interface|record|static\s+void\s+Main)\b|Console\.Write(?:Line)?\()/m.test(
+      raw
+    )
+  ) {
+    return "csharp";
+  }
+
+  if (
+    /^\s*(?:package\s+[\w.]+;|import\s+java\.|public\s+class\s+\w+|System\.out\.print(?:ln)?\(|public\s+static\s+void\s+main\s*\()/m.test(
+      raw
+    )
+  ) {
+    return "java";
+  }
+
+  if (
+    /^\s*#include\s*<(?:iostream|vector|string|map|unordered_map|memory|algorithm)>/m.test(raw) ||
+    /\bstd::(?:cout|cin|string|vector|unique_ptr|shared_ptr|move)\b/.test(raw)
+  ) {
+    return "cpp";
+  }
+
+  if (
+    /^\s*#include\s*<(?:stdio|stdlib|string|stdint|stdbool)\.h>/m.test(raw) ||
+    /\b(?:printf|malloc|calloc|sizeof)\s*\([^)]*\)\s*;/.test(raw)
+  ) {
+    return "c";
+  }
+
+  if (
+    /\b(?:interface\s+[A-Z]\w*\s*\{|type\s+[A-Z]\w*\s*=|:\s*(?:string|number|boolean|unknown|never|void|Record<|Promise<)\b|as\s+(?:const|string|number)\b)/.test(
+      raw
+    )
+  ) {
+    return "typescript";
+  }
+
+  if (
+    /\b(?:const|let|var)\s+[a-zA-Z_$][\w$]*\s*=/.test(raw) ||
+    /^\s*(?:import\s+.*?\s+from\s+['"]|export\s+(?:default\s+|async\s+)?(?:function|const|class)|function\s+[a-zA-Z_$][\w$]*\s*\(|async\s+function\b)/m.test(
+      raw
+    ) ||
+    /=>\s*\{|console\.(?:log|error|warn)\(/.test(raw)
+  ) {
+    return "javascript";
+  }
+
+  if (
+    /^\s*(?:@(?:media|keyframes|import|layer)\b|[.#]?[a-zA-Z_-][\w-]*(?:\s*,\s*[.#]?[a-zA-Z_-][\w-]*)*\s*\{[^}]*:[^{};]+;)/m.test(
+      raw
+    )
+  ) {
+    return "css";
+  }
+
+  if (
+    /^\s*\[[a-zA-Z0-9_.-]+\]\s*$/m.test(raw) &&
+    /^\s*[a-zA-Z0-9_-]+\s*=\s*(?:"[^"]*"|\d+|true|false|\[)/m.test(raw)
+  ) {
+    return "toml";
+  }
+
+  if (!raw.includes("{") && !raw.includes(";")) {
+    const yamlLines = raw.split(/\r?\n/).filter((line) => /^\s*(?:-\s+)?[a-zA-Z0-9_.-]+:\s*(?:\S.*)?$/.test(line));
+    if (yamlLines.length >= 2) {
+      return "yaml";
+    }
+  }
+
+  return "";
+}
+
+export const SLASH_ITEMS = [
+  { id: "paragraph", label: "Text", hint: "Plain text block" },
+  { id: "h1", label: "Heading 1", hint: "# Collapsible header" },
+  { id: "h2", label: "Heading 2", hint: "## Collapsible header" },
+  { id: "h3", label: "Heading 3", hint: "### Collapsible header" },
+  { id: "h4", label: "Heading 4", hint: "#### Collapsible header" },
+  { id: "h5", label: "Heading 5", hint: "##### Collapsible header" },
+  { id: "bullet_list", label: "Bullet List", hint: "- List item" },
+  { id: "numbered_list", label: "Numbered List", hint: "1. List item" },
+  { id: "todo", label: "To-do Checklist", hint: "- [ ] Task checkbox" },
+  { id: "quote", label: "Quote", hint: "> Blockquote" },
+  { id: "divider", label: "Divider", hint: "--- Horizontal rule" },
+  { id: "code", label: "Code Block", hint: "``` Fenced code" },
+  { id: "math", label: "Math Block", hint: "$$ LaTeX equation" },
+  { id: "table", label: "Table", hint: "/table or | A | B |" },
+  { id: "frontmatter", label: "Properties (YAML)", hint: "/properties or /frontmatter" },
+];
+
+export const INDENT_STEP_PX = 26;
+
+let localIdSeq = 1;
+export function genBlockId() {
+  localIdSeq += 1;
+  return `blk-${Date.now().toString(36)}-${localIdSeq}`;
+}
+
+export function cloneBlock(b) {
+  if (!b) return b;
+  if (b.type === "table") {
+    return {
+      ...b,
+      alignments: Array.isArray(b.alignments) ? b.alignments.slice() : [],
+      col_widths: Array.isArray(b.col_widths) ? b.col_widths.slice() : [],
+      rows: Array.isArray(b.rows) ? b.rows.map((r) => (Array.isArray(r) ? r.slice() : [])) : [],
+    };
+  }
+  return { ...b };
+}
+
+export function cloneBlocks(blocks) {
+  return blocks.map(cloneBlock);
+}
+
+export function findClosingBackticks(str, start, tickLen) {
+  let search = start;
+  while (search < str.length) {
+    if (str[search] === "`") {
+      const cStart = search;
+      while (search < str.length && str[search] === "`") search += 1;
+      if (search - cStart === tickLen) return search;
+    } else {
+      search += 1;
+    }
+  }
+  return -1;
+}
+
+export function containsUnescapedPipe(s) {
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === "\\" && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+    if (s[i] === "`") {
+      const tStart = i;
+      while (i < s.length && s[i] === "`") i += 1;
+      const closeEnd = findClosingBackticks(s, i, i - tStart);
+      if (closeEnd !== -1) i = closeEnd;
+      continue;
+    }
+    if (s[i] === "[" && s[i + 1] === "[") {
+      const closeRel = s.indexOf("]]", i + 2);
+      if (closeRel !== -1) {
+        i = closeRel + 2;
+        continue;
+      }
+    }
+    if (s[i] === "|") return true;
+    i += 1;
+  }
+  return false;
+}
+
+export function replaceBrOutsideCode(s) {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === "`") {
+      const tStart = i;
+      while (i < s.length && s[i] === "`") i += 1;
+      const closeEnd = findClosingBackticks(s, i, i - tStart);
+      if (closeEnd !== -1) {
+        out += s.slice(tStart, closeEnd);
+        i = closeEnd;
+      } else {
+        out += s.slice(tStart, i);
+      }
+      continue;
+    }
+    if (s[i] === "<") {
+      const sub6 = s.slice(i, i + 6).toLowerCase();
+      if (sub6.startsWith("<br/>")) {
+        out += "\n";
+        i += 5;
+        continue;
+      }
+      if (sub6 === "<br />") {
+        out += "\n";
+        i += 6;
+        continue;
+      }
+      if (s.slice(i, i + 4).toLowerCase() === "<br>") {
+        out += "\n";
+        i += 4;
+        continue;
+      }
+    }
+    out += s[i];
+    i += 1;
+  }
+  return out;
+}
+
+export function genAnchorBlockId(existingBlocks) {
+  const used = new Set(existingBlocks.map((b) => b.block_id).filter(Boolean));
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  for (let attempt = 0; attempt < 32; attempt++) {
+    let id = "";
+    for (let i = 0; i < 6; i++) {
+      id += chars[Math.floor(Math.random() * chars.length)];
+    }
+    if (!used.has(id)) return id;
+  }
+  return Date.now().toString(36).slice(-6);
+}
+
+export function extractClipboardImage(dataTransfer) {
+  if (!dataTransfer) return null;
+  if (dataTransfer.items) {
+    for (const item of dataTransfer.items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) return file;
+      }
+    }
+  }
+  if (dataTransfer.files) {
+    for (const file of dataTransfer.files) {
+      if (file.type?.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name || "")) {
+        return file;
+      }
+    }
+  }
+  return null;
+}
+
+export function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("Failed to read image"));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function insertPastedInlineMarkdown(targetEl, plain, pageLookup) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  if (!targetEl.contains(range.startContainer)) return;
+
+  const normalized = String(plain || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  range.deleteContents();
+
+  const anchorEl =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? range.startContainer
+      : range.startContainer.parentElement;
+  if (anchorEl?.closest("code")) {
+    const tn = document.createTextNode(normalized);
+    range.insertNode(tn);
+    range.setStartAfter(tn);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
+
+  const tpl = document.createElement("template");
+  tpl.innerHTML = inlineMarkdownToHtml(normalized, pageLookup);
+  const frag = tpl.content;
+  const lastNode = frag.lastChild;
+  if (!lastNode) return;
+
+  let trailing = null;
+  if (lastNode.nodeType === Node.ELEMENT_NODE && lastNode.tagName !== "BR") {
+    trailing = document.createTextNode("\u200B");
+    frag.appendChild(trailing);
+  }
+
+  range.insertNode(frag);
+  const nextRange = document.createRange();
+  if (trailing) {
+    nextRange.setStart(trailing, 1);
+  } else {
+    nextRange.setStartAfter(lastNode);
+  }
+  nextRange.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(nextRange);
+}
+
+export function getCaretOffsetInText(root) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return 0;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer)) return 0;
+  const pre = range.cloneRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(range.startContainer, range.startOffset);
+  return pre.toString().replace(/\u200B/g, "").length;
+}
+
+export function getTotalTextLength(root) {
+  return (root.textContent || "").replace(/\u200B/g, "").length;
+}
+
+export function editableSelectionCoversAll(editable) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+  const range = sel.getRangeAt(0);
+  const host = range.commonAncestorContainer;
+  if (host !== editable && !editable.contains(host)) return false;
+  const full = document.createRange();
+  full.selectNodeContents(editable);
+  return (
+    range.compareBoundaryPoints(Range.START_TO_START, full) <= 0 &&
+    range.compareBoundaryPoints(Range.END_TO_END, full) >= 0
+  );
+}
+
+export function freshClipboardBlocks(blocks) {
+  return blocks.map((block) => {
+    const copy = cloneBlock(block);
+    copy.id = genBlockId();
+    delete copy.block_id;
+    return copy;
+  });
+}
+
+export function tauriInvoke(cmd, args = {}) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) return Promise.reject(new Error("Tauri runtime API is unavailable"));
+  return invoke(cmd, args);
+}
+
+export function setCaretAtEdge(el, atEnd, preventScroll = false) {
+  el.focus(preventScroll ? { preventScroll: true } : undefined);
+  const sel = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(!atEnd);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+export function setCaretAtCharOffset(root, targetOffset, preventScroll = false) {
+  root.focus(preventScroll ? { preventScroll: true } : undefined);
+  const sel = window.getSelection();
+  const range = document.createRange();
+  let remaining = Math.max(0, targetOffset);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  let lastText = null;
+  let node = walker.nextNode();
+
+  while (node) {
+    const cleanLen = (node.nodeValue || "").replace(/\u200B/g, "").length;
+    lastText = node;
+    if (remaining <= cleanLen) {
+      range.setStart(node, Math.min(remaining, node.nodeValue.length));
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return;
+    }
+    remaining -= cleanLen;
+    node = walker.nextNode();
+  }
+
+  if (lastText) {
+    range.setStart(lastText, lastText.nodeValue.length);
+  } else {
+    range.selectNodeContents(root);
+  }
+  range.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+export function extractInlineMdBeforeAndAfterCaret(editableEl) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !editableEl.contains(sel.getRangeAt(0).startContainer)) {
+    return { before: domToInlineMarkdown(editableEl), after: "" };
+  }
+  const range = sel.getRangeAt(0);
+
+  const beforeRange = document.createRange();
+  beforeRange.selectNodeContents(editableEl);
+  beforeRange.setEnd(range.startContainer, range.startOffset);
+  const beforeWrap = document.createElement("div");
+  beforeWrap.appendChild(beforeRange.cloneContents());
+
+  const afterRange = document.createRange();
+  afterRange.selectNodeContents(editableEl);
+  afterRange.setStart(range.endContainer, range.endOffset);
+  const afterWrap = document.createElement("div");
+  afterWrap.appendChild(afterRange.cloneContents());
+
+  return {
+    before: domToInlineMarkdown(beforeWrap),
+    after: domToInlineMarkdown(afterWrap),
+  };
+}
+
+export function isLocalAssetImageSrc(src) {
+  if (!src) return false;
+  const s = String(src).trim();
+  if (!s || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+  return true;
+}
+
+export function collectLocalImageSrcs(blocks) {
+  const out = new Set();
+  for (const b of blocks || []) {
+    if (b?.type === "image" && isLocalAssetImageSrc(b.src)) {
+      out.add(String(b.src).trim());
+    }
+  }
+  return out;
+}
+
+export function stripBlockTriggerPrefix(text, targetType) {
+  const s = String(text || "");
+  if (targetType === "heading") {
+    return s.replace(/^#{1,5}(?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "bullet_list") {
+    return s.replace(/^[-*+](?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "numbered_list") {
+    return s.replace(/^\d+\.(?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "todo") {
+    return s.replace(/^(?:[-*+][\u00A0 ]*\[[ xX]?\]|\[\])(?:[\u00A0 ]+|$)/, "");
+  }
+  if (targetType === "quote") {
+    return s.replace(/^>(?:[\u00A0 ]+|$)/, "");
+  }
+  return s;
+}
+
+/**
+ * Block-based editor with collapsible headings, bold/inline-code, code blocks, and @@ links.
+ */
