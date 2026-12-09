@@ -128,6 +128,7 @@ const state = {
     outline_width: 236,
     terminal_height: 240,
     ai_panel_width: 340,
+    ai_panel_open: false,
     zoom_percent: ZOOM_DEFAULT_PERCENT,
     collapsed_headings: {},
   },
@@ -375,6 +376,7 @@ const editor = new BlockEditor(
     inlineCodeBtn: document.getElementById("btn-sel-code"),
     highlightBtn: document.getElementById("btn-sel-highlight"),
     colorSelBtn: document.getElementById("btn-sel-color"),
+    inlineAiSelBtn: document.getElementById("btn-sel-inline-ai"),
     askAiSelBtn: document.getElementById("btn-sel-ai"),
     formatBarEl: el.editorFormatBar,
     fmtUndoBtn: document.getElementById("fmt-undo"),
@@ -409,6 +411,7 @@ const editor = new BlockEditor(
     blockMenuEl: document.getElementById("block-menu"),
     blockSelectionBarEl: document.getElementById("block-selection-bar"),
     blockSelectionCountEl: document.getElementById("block-sel-count"),
+    blocksInlineAiBtn: document.getElementById("btn-blocks-inline-ai"),
     blocksAskAiBtn: document.getElementById("btn-blocks-ask-ai"),
     blocksColorBtn: document.getElementById("btn-blocks-color"),
     blocksOutdentBtn: document.getElementById("btn-blocks-outdent"),
@@ -534,6 +537,14 @@ const editor = new BlockEditor(
       });
     },
     searchPagesRemote: (q) => invoke("search_pages_quick", { query: q, limit: 25 }),
+    invoke,
+    getCurrentFile: () => state.currentFile,
+    onOpenAiSettings: async () => {
+      await aiPanel.open();
+      aiPanel.toggleSettings(true);
+    },
+    onContinueInlineAiInSidebar: (payload) => aiPanel.continueFromInlineAi(payload),
+    isAiSidebarStreaming: () => aiPanel.isStreaming,
     onAskAiBlock: (block) => aiPanel.attachBlock(block),
     onAskAiBlocks: (blocks) => aiPanel.focusOnHighlightedBlocks(blocks),
     onAskAiSelection: (selCtx) => aiPanel.attachSelection(selCtx),
@@ -715,6 +726,12 @@ const aiPanel = new AiPanel(
       if (isGraphSide()) {
         state.graphDisplayMode = "closed";
         updateViewVisibility();
+      }
+    },
+    onOpenStateChange: (isOpen) => {
+      if (state.prefs.ai_panel_open !== Boolean(isOpen)) {
+        state.prefs.ai_panel_open = Boolean(isOpen);
+        persistPrefs();
       }
     },
   }
@@ -1325,6 +1342,7 @@ async function handleRefreshVault() {
 async function toggleRawMode() {
   if (!state.currentFile) return;
 
+  editor.closeInlineAi(false);
   if (!state.rawMode) {
     const blocks = editor.getBlocks();
     const rawMd = await invoke("serialize_blocks_to_md", { blocks });
@@ -1832,6 +1850,9 @@ async function init() {
     terminal.setHeight(state.prefs.terminal_height);
     setRightDrawerWidth(state.prefs.ai_panel_width);
     await applyVaultSnapshot(startup.vault, true, startup.initial_note || null);
+    if (state.prefs.ai_panel_open) {
+      await aiPanel.open();
+    }
   } catch (err) {
     showToast(`Startup failed: ${err}`, true);
     updateViewVisibility();

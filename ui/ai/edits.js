@@ -40,8 +40,106 @@ function extractFencesWithRegex(text, regexSource) {
   return fences;
 }
 
+function hasEditOpMarkers(raw) {
+  const s = String(raw || "");
+  const hasActionKey = /"(?:op|action)"\s*:/i.test(s);
+  const hasTargetKey = /"(?:block_id|blockId|blocks|block)"\s*:/i.test(s);
+  return hasActionKey && hasTargetKey;
+}
+
+function findCodeFenceRanges(text) {
+  const src = String(text || "");
+  const regex = /```[^\n]*\r?\n[\s\S]*?```/g;
+  const ranges = [];
+  let match;
+  while ((match = regex.exec(src)) !== null) {
+    ranges.push({ start: match.index, end: regex.lastIndex });
+  }
+  return ranges;
+}
+
+function rangesOverlap(a, b) {
+  return a.start < b.end && b.start < a.end;
+}
+
+function extractBareEditJsonArrays(text, occupiedRanges) {
+  const src = String(text || "");
+  const found = [];
+  const lineStartRe = /(?:^|\r?\n)([ \t]*\[)/g;
+  let match;
+  while ((match = lineStartRe.exec(src)) !== null) {
+    const bracketStart = match.index + match[0].length - 1;
+    if (occupiedRanges.some((r) => bracketStart >= r.start && bracketStart < r.end)) {
+      continue;
+    }
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let endIdx = -1;
+    for (let i = bracketStart; i < src.length; i++) {
+      const ch = src[i];
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === "[") {
+        depth += 1;
+      } else if (ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i + 1;
+          break;
+        }
+      }
+    }
+    if (endIdx === -1) continue;
+    const rawJson = src.slice(bracketStart, endIdx).trim();
+    if (hasEditOpMarkers(rawJson) && parseEditOps(rawJson)) {
+      const span = { start: bracketStart, end: endIdx, rawJson };
+      if (!occupiedRanges.some((r) => rangesOverlap(span, r))) {
+        found.push(span);
+        occupiedRanges.push(span);
+      }
+    }
+  }
+  return found;
+}
+
 export function extractEditFences(text) {
-  return extractFencesWithRegex(text, EDIT_FENCE_REGEX_SOURCE);
+  const src = String(text || "");
+  const explicit = extractFencesWithRegex(src, EDIT_FENCE_REGEX_SOURCE);
+  const skillFences = extractFencesWithRegex(src, SKILL_FENCE_REGEX_SOURCE);
+  const occupied = [...explicit, ...skillFences];
+
+  const jsonOrUntaggedRegex = /```(?:json)?[ \t]*\r?\n([\s\S]*?)```/gi;
+  let match;
+  while ((match = jsonOrUntaggedRegex.exec(src)) !== null) {
+    const span = {
+      start: match.index,
+      end: jsonOrUntaggedRegex.lastIndex,
+      rawJson: match[1].trim(),
+    };
+    if (occupied.some((r) => rangesOverlap(span, r))) continue;
+    if (hasEditOpMarkers(span.rawJson) && parseEditOps(span.rawJson)) {
+      explicit.push(span);
+      occupied.push(span);
+    }
+  }
+
+  const allCodeFences = findCodeFenceRanges(src);
+  const bareArrays = extractBareEditJsonArrays(src, [...occupied, ...allCodeFences]);
+  explicit.push(...bareArrays);
+
+  explicit.sort((a, b) => a.start - b.start);
+  return explicit;
 }
 
 export function extractSkillFences(text) {
@@ -49,10 +147,20 @@ export function extractSkillFences(text) {
 }
 
 export function stripEditFences(text) {
-  return String(text || "")
-    .replace(new RegExp(EDIT_FENCE_REGEX_SOURCE, "g"), "")
-    .replace(new RegExp(SKILL_FENCE_REGEX_SOURCE, "g"), "")
-    .trim();
+  const src = String(text || "");
+  const spans = [...extractEditFences(src), ...extractSkillFences(src)].sort(
+    (a, b) => a.start - b.start
+  );
+  if (!spans.length) return src.trim();
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    out += src.slice(cursor, span.start);
+    cursor = span.end;
+  }
+  out += src.slice(cursor);
+  return out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export const stripProposalFences = stripEditFences;
@@ -213,6 +321,79 @@ export function tryParseJsonWithRepair(raw) {
   }
 }
 
+const EDIT_OP_ALIASES = {
+  replace: "replace",
+  update: "replace",
+  modify: "replace",
+  edit: "replace",
+  insert_after: "insert_after",
+  insert: "insert_after",
+  add_after: "insert_after",
+  append: "append",
+  add: "append",
+  delete: "delete",
+  remove: "delete",
+};
+
+function synthesizeEditBlock(op, canonicalOp) {
+  if (op.block && typeof op.block === "object" && !Array.isArray(op.block)) {
+    return { block: op.block, preserveTargetType: false };
+  }
+  const hasPayload =
+    typeof op.content === "string" ||
+    typeof op.text === "string" ||
+    typeof op.markdown === "string" ||
+    typeof op.raw === "string" ||
+    Array.isArray(op.rows);
+  if (!hasPayload) {
+    return { block: null, preserveTargetType: false };
+  }
+  const explicitType =
+    typeof op.block_type === "string" && op.block_type.trim()
+      ? op.block_type.trim()
+      : typeof op.type === "string" &&
+          op.type.trim() &&
+          !EDIT_OP_ALIASES[op.type.trim().toLowerCase()]
+        ? op.type.trim()
+        : null;
+  const block = {
+    type: explicitType || "paragraph",
+  };
+  if (typeof op.raw === "string") {
+    block.raw = op.raw;
+  } else {
+    block.content =
+      typeof op.content === "string"
+        ? op.content
+        : typeof op.text === "string"
+          ? op.text
+          : typeof op.markdown === "string"
+            ? op.markdown
+            : "";
+  }
+  for (const key of [
+    "level",
+    "checked",
+    "language",
+    "alignments",
+    "col_widths",
+    "rows",
+    "src",
+    "alt",
+    "color",
+    "bg",
+    "indent",
+    "outdent",
+    "start",
+  ]) {
+    if (op[key] !== undefined) block[key] = op[key];
+  }
+  return {
+    block,
+    preserveTargetType: canonicalOp === "replace" && !explicitType,
+  };
+}
+
 export function parseEditOps(rawJson) {
   const parsed = tryParseJsonWithRepair(rawJson);
   if (!parsed) return null;
@@ -227,37 +408,47 @@ export function parseEditOps(rawJson) {
 
   const normalized = [];
   for (const op of rawOps) {
-    if (!op || typeof op.op !== "string") continue;
-    if (op.op === "replace") {
-      if (
-        typeof op.block_id === "string" &&
-        op.block_id.trim().length > 0 &&
-        op.block &&
-        typeof op.block === "object"
-      ) {
-        normalized.push(op);
+    if (!op || typeof op !== "object") continue;
+    const rawOpName =
+      typeof op.op === "string"
+        ? op.op
+        : typeof op.action === "string"
+          ? op.action
+          : typeof op.type === "string" && EDIT_OP_ALIASES[op.type.trim().toLowerCase()]
+            ? op.type
+            : "";
+    const canonicalOp = EDIT_OP_ALIASES[rawOpName.trim().toLowerCase()];
+    if (!canonicalOp) continue;
+
+    const rawBlockId = op.block_id ?? op.blockId ?? op.id;
+    const blockId = typeof rawBlockId === "string" ? rawBlockId.trim() : "";
+
+    if (canonicalOp === "replace") {
+      const { block, preserveTargetType } = synthesizeEditBlock(op, canonicalOp);
+      if (blockId.length > 0 && block) {
+        normalized.push({
+          ...op,
+          op: "replace",
+          block_id: blockId,
+          block,
+          ...(preserveTargetType ? { _preserveTargetType: true } : {}),
+        });
       }
-    } else if (op.op === "insert_after") {
-      const blocks = Array.isArray(op.blocks)
-        ? op.blocks
-        : op.block && typeof op.block === "object"
-          ? [op.block]
-          : null;
-      if (typeof op.block_id === "string" && op.block_id.trim().length > 0 && blocks && blocks.length > 0) {
-        normalized.push({ ...op, blocks });
+    } else if (canonicalOp === "insert_after") {
+      const synth = !Array.isArray(op.blocks) ? synthesizeEditBlock(op, canonicalOp).block : null;
+      const blocks = Array.isArray(op.blocks) ? op.blocks : synth ? [synth] : null;
+      if (blockId.length > 0 && blocks && blocks.length > 0) {
+        normalized.push({ ...op, op: "insert_after", block_id: blockId, blocks });
       }
-    } else if (op.op === "append") {
-      const blocks = Array.isArray(op.blocks)
-        ? op.blocks
-        : op.block && typeof op.block === "object"
-          ? [op.block]
-          : null;
+    } else if (canonicalOp === "append") {
+      const synth = !Array.isArray(op.blocks) ? synthesizeEditBlock(op, canonicalOp).block : null;
+      const blocks = Array.isArray(op.blocks) ? op.blocks : synth ? [synth] : null;
       if (blocks && blocks.length > 0) {
-        normalized.push({ ...op, blocks });
+        normalized.push({ ...op, op: "append", blocks });
       }
-    } else if (op.op === "delete") {
-      if (typeof op.block_id === "string" && op.block_id.trim().length > 0) {
-        normalized.push(op);
+    } else if (canonicalOp === "delete") {
+      if (blockId.length > 0) {
+        normalized.push({ ...op, op: "delete", block_id: blockId });
       }
     }
   }

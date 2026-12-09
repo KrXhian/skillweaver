@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.6.0] - 2026-12-09
+
+### Notion-Style Inline Editor AI & Resilient AI Proposals
+- **Inline Editor AI (`ui/editor/inline-ai.js`, `ui/editor.js`, `ui/editor/slash.js`, `ui/ai/panel.js`, `ui/styles/editor.css`)**: Added floating Notion-style inline AI triggered by pressing `Space` on an empty paragraph, typing `/ai`, or clicking `✦ AI` / `✦ Inline AI` in the text and block selection bars, with context-aware presets, streaming Markdown + KaTeX preview, `Accept` / `Replace` / `Insert below` with single-step `Ctrl+Z` undo, `Try again`, and `Continue in sidebar`.
+- **Per-Vault Startup AI Chat Restore (`ui/ai/chats.js`, `ui/ai/panel.js`, `ui/app.js`, `core-engine/src/prefs.rs`)**: Normalized `\\?\` / `//?/` extended Windows vault paths, persisted `ai_panel_open` in `ui.prefs` and last active `chatId` per vault in `localStorage`, and fixed `ensurePrefsLoaded()` / `syncActiveVault()` so launching Skillweaver automatically restores the most recently active conversation for the current vault.
+- **Resilient AI Edit Proposals (`ui/ai/context.js`, `ui/ai/edits.js`, `ui/editor/slash.js`)**: Broadened `isEditIntentPrompt` to inject active-note `[b-*]` block IDs and `EDITS_SCHEMA_HINT` on natural polishing prompts (`polish`, `cohesive`, `professional`, `tighten`, etc.), normalized `"action"` / `"content"` aliases in `parseEditOps` and `extractEditFences` (handling ` ```json ` and bare JSON edit arrays without altering normal JSON code examples), and preserved target block types on `Apply`.
+
+### Notion-Style Block Editor & Image Nesting Polish
+- **Toggle Header Child Alignment & Gutter `+` `Alt+Click` (`ui/styles/editor.css`, `ui/editor.js`, `ui/editor/selection.js`)**: Updated `.block-row` depth step to `26px` so nested blocks and images align flush under collapsible heading text, added `insertParagraphBefore(idx)` with `Alt+Click` on the gutter `+` button, and added `Insert block above` / `Insert block below` to the block menu.
+- **Image Paste Focus & Menu-Toggled Captions (`ui/editor.js`, `ui/editor/cards.js`, `ui/editor/selection.js`, `ui/styles/editor.css`)**: Pasting or inserting an image now places focus on the following text block ready to type, hides empty captions by default, and reveals caption editing via the hover `Caption` pill or `::` block menu (`Add caption` / `Edit caption` / `Remove caption`).
+- **List-Nested Images & Unified Subtree `::` Selection (`core-engine/src/markdown/`, `ui/editor/helpers.js`, `ui/editor/selection.js`, `ui/editor/drag.js`, `ui/styles/editor.css`)**: Added `indent` support to `Block::Image` with tight list serialization and `Tab`/`Shift+Tab` indenting inside bullet/numbered lists without breaking numbering, plus `getSubtreeIndices` and seamless `.block-selected::before` highlighting when clicking `::` or dragging a parent heading or list item.
+
 ## [1.5.5] - 2026-12-08
 
 ### AI Chat Vault Isolation & Clean Citation Pills

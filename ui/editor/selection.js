@@ -17,8 +17,11 @@ import { escapeHtml } from "../inline.js";
 import {
   cloneBlock,
   collectLocalImageSrcs,
+  computeMaxListIndentAt,
   freshClipboardBlocks,
   genBlockId,
+  getSubtreeIndices,
+  supportsBlockIndent,
   tauriInvoke,
 } from "./helpers.js";
 
@@ -85,11 +88,56 @@ export const editorSelectionMethods = {
 
   syncSelectedClasses() {
     this.containerEl.classList.toggle("has-block-selection", this.selectedBlockIds.size > 0);
-    this.containerEl.querySelectorAll(".block-row").forEach((row) => {
+    const rows = Array.from(this.containerEl.querySelectorAll(".block-row"));
+    const selectedFlags = rows.map((row) => {
       const id = row.dataset.id;
-      const isSelected = this.selectedBlockIds.has(id) || this.menuTargetBlockId === id;
-      row.classList.toggle("block-selected", isSelected);
+      return Boolean(id && (this.selectedBlockIds.has(id) || this.menuTargetBlockId === id));
     });
+
+    const getRowPadPx = (row) => {
+      const depth = Math.max(0, Number(row.dataset.depth) || 0);
+      const indentSpaces = Math.max(0, Number(row.dataset.indent) || 0);
+      const indentLevel = Math.min(6, Math.ceil(indentSpaces / 2));
+      return depth * 26 + indentLevel * 28;
+    };
+
+    let idx = 0;
+    while (idx < rows.length) {
+      if (!selectedFlags[idx]) {
+        const row = rows[idx];
+        row.classList.remove(
+          "block-selected",
+          "block-selected-first",
+          "block-selected-mid",
+          "block-selected-last"
+        );
+        row.style.removeProperty("--sel-min-pad");
+        idx += 1;
+        continue;
+      }
+      const runStart = idx;
+      while (idx < rows.length && selectedFlags[idx]) {
+        idx += 1;
+      }
+      const runEnd = idx - 1;
+      let minPad = Infinity;
+      for (let k = runStart; k <= runEnd; k++) {
+        minPad = Math.min(minPad, getRowPadPx(rows[k]));
+      }
+      if (!Number.isFinite(minPad)) minPad = 0;
+      for (let k = runStart; k <= runEnd; k++) {
+        const row = rows[k];
+        const isFirst = k === runStart;
+        const isLast = k === runEnd;
+        const isMid = !isFirst && !isLast;
+        row.classList.add("block-selected");
+        row.classList.toggle("block-selected-first", isFirst);
+        row.classList.toggle("block-selected-mid", isMid);
+        row.classList.toggle("block-selected-last", isLast);
+        row.style.setProperty("--sel-min-pad", `${minPad}px`);
+      }
+    }
+
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
     this.scheduleFormatBarSync();
@@ -509,6 +557,15 @@ export const editorSelectionMethods = {
     const idx = this.blocks.findIndex((b) => b.id === blockId);
     if (idx === -1) return;
 
+    if (!(this.selectedBlockIds.size > 1 && this.selectedBlockIds.has(blockId))) {
+      const { depths } = this.computeVisibility();
+      const subtree = getSubtreeIndices(this.blocks, depths, idx);
+      if (subtree.length > 1) {
+        this.selectedBlockIds = new Set(subtree.map((i) => this.blocks[i].id));
+        this.lastSelectedBlockId = blockId;
+      }
+    }
+
     this.menuTargetBlockId = blockId;
     this.syncSelectedClasses();
 
@@ -523,6 +580,11 @@ export const editorSelectionMethods = {
         {
           label: "Color",
           submenu: "color",
+        },
+        {
+          label: "Insert block above",
+          shortcut: "Alt+Click +",
+          run: () => this.insertParagraphBefore(idx),
         },
         {
           label: `Duplicate (${count} blocks)`,
@@ -611,6 +673,8 @@ export const editorSelectionMethods = {
     }
 
     const block = this.blocks[idx];
+    const maxListIndent = supportsBlockIndent(block) ? computeMaxListIndentAt(this.blocks, idx) : 0;
+    const curListIndent = Math.max(0, Number(block.indent) || 0);
     const actions = [
       {
         label: "Ask AI",
@@ -621,6 +685,24 @@ export const editorSelectionMethods = {
         label: "Color",
         submenu: "color",
       },
+      ...(supportsBlockIndent(block) && curListIndent < maxListIndent
+        ? [
+            {
+              label: "Indent into list",
+              shortcut: "Tab",
+              run: () => this.adjustBlockIndent(idx, 2),
+            },
+          ]
+        : []),
+      ...(supportsBlockIndent(block) && curListIndent > 0
+        ? [
+            {
+              label: "Unindent from list",
+              shortcut: "Shift+Tab",
+              run: () => this.adjustBlockIndent(idx, -2),
+            },
+          ]
+        : []),
       {
         label: "Copy link to block",
         shortcut: "Alt+Shift+L",
@@ -628,6 +710,15 @@ export const editorSelectionMethods = {
           const bid = this.ensureBlockId(idx);
           if (bid) this.onCopyBlockLink?.(bid);
         },
+      },
+      {
+        label: "Insert block above",
+        shortcut: "Alt+Click +",
+        run: () => this.insertParagraphBefore(idx),
+      },
+      {
+        label: "Insert block below",
+        run: () => this.insertParagraphAfter(idx),
       },
       {
         label: "Duplicate",
@@ -639,7 +730,19 @@ export const editorSelectionMethods = {
       { label: "Paste", run: () => this.pasteBlocksAfter(blockId) },
       { divider: true },
     ];
-    if (block.type !== "image") {
+    if (block.type === "image") {
+      actions.push({
+        label: block.alt ? "Edit caption" : "Add caption",
+        run: () => this.openImageCaption(block.id),
+      });
+      if (block.alt) {
+        actions.push({
+          label: "Remove caption",
+          run: () => this.clearImageCaption(block.id),
+        });
+      }
+      actions.push({ divider: true });
+    } else {
       actions.push(
         { section: "Turn into" },
         { label: "Text", run: () => this.turnBlockInto(idx, "paragraph") },
