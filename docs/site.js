@@ -205,7 +205,7 @@
   const primaryLabel = document.getElementById("primary-download-label");
   if (primaryBtn && primaryLabel) {
     const ARM64_URL =
-      "https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/skillweaver-windows-arm64.exe";
+      "https://github.com/KrXhian/skillweaver/releases/download/v1.6.0/skillweaver-windows-arm64.exe";
     if (
       navigator.userAgentData &&
       typeof navigator.userAgentData.getHighEntropyValues === "function"

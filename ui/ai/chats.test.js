@@ -15,13 +15,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeVaultPath, sameVaultPath } from "./chats.js";
+import { normalizeVaultPath, pickStartupChatForVault, sameVaultPath } from "./chats.js";
 
-test("normalizeVaultPath normalizes slashes, trailing slashes, whitespace, and case", () => {
+test("normalizeVaultPath normalizes slashes, trailing slashes, extended prefixes, whitespace, and case", () => {
   assert.equal(
     normalizeVaultPath("  C:\\Users\\Krist\\Vault\\  "),
     "c:/users/krist/vault"
   );
+  assert.equal(normalizeVaultPath("\\\\?\\C:\\Users\\Krist\\Vault\\"), "c:/users/krist/vault");
+  assert.equal(normalizeVaultPath("//?/C:/Users/Krist/Vault/"), "c:/users/krist/vault");
+  assert.equal(normalizeVaultPath("\\\\?\\UNC\\server\\share\\Vault\\"), "//server/share/vault");
   assert.equal(normalizeVaultPath("D:/Notes///"), "d:/notes");
   assert.equal(normalizeVaultPath(null), "");
   assert.equal(normalizeVaultPath(""), "");
@@ -38,4 +41,42 @@ test("sameVaultPath isolates distinct vaults and matches equivalent Windows path
   );
   assert.equal(sameVaultPath("", ""), false);
   assert.equal(sameVaultPath("C:\\Vaults\\A", ""), false);
+});
+
+test("pickStartupChatForVault restores lastChatId or most recently updated chat in the same vault", () => {
+  const chats = [
+    {
+      id: "chat-other",
+      vault_path: "C:\\Vaults\\simplewiki-vault",
+      pinned: true,
+      created_at: 100,
+      updated_at: 9999,
+    },
+    {
+      id: "chat-pinned-old",
+      vault_path: "C:\\Vaults\\skillweaver-md",
+      pinned: true,
+      created_at: 10,
+      updated_at: 100,
+    },
+    {
+      id: "chat-recent",
+      vault_path: "//?/C:/Vaults/skillweaver-md/",
+      pinned: false,
+      created_at: 20,
+      updated_at: 500,
+    },
+  ];
+
+  assert.equal(pickStartupChatForVault(chats, "C:\\Vaults\\skillweaver-md")?.id, "chat-recent");
+  assert.equal(
+    pickStartupChatForVault(chats, "C:\\Vaults\\skillweaver-md", "chat-pinned-old")?.id,
+    "chat-pinned-old"
+  );
+  assert.equal(
+    pickStartupChatForVault(chats, "C:\\Vaults\\skillweaver-md", "chat-other")?.id,
+    "chat-recent"
+  );
+  assert.equal(pickStartupChatForVault(chats, "C:\\Vaults\\missing-vault"), null);
+  assert.equal(pickStartupChatForVault([], "C:\\Vaults\\skillweaver-md"), null);
 });

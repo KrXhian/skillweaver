@@ -346,6 +346,7 @@ export function detectCodeLanguage(source) {
 }
 
 export const SLASH_ITEMS = [
+  { id: "ai", label: "Ask AI", hint: "Write or edit inline with AI (/ai)" },
   { id: "paragraph", label: "Text", hint: "Plain text block" },
   { id: "h1", label: "Heading 1", hint: "# Collapsible header" },
   { id: "h2", label: "Heading 2", hint: "## Collapsible header" },
@@ -364,6 +365,84 @@ export const SLASH_ITEMS = [
 ];
 
 export const INDENT_STEP_PX = 26;
+export const LIST_INDENT_STEP_PX = 28;
+
+export function supportsBlockIndent(block) {
+  if (!block) return false;
+  return (
+    block.type === "paragraph" ||
+    block.type === "bullet_list" ||
+    block.type === "numbered_list" ||
+    block.type === "todo" ||
+    block.type === "quote" ||
+    block.type === "code" ||
+    block.type === "math" ||
+    block.type === "image"
+  );
+}
+
+export function computeMaxListIndentAt(blocks, insertIdx, dragIdxSet = null) {
+  if (!Array.isArray(blocks) || insertIdx <= 0) return 0;
+  for (let i = Math.min(insertIdx - 1, blocks.length - 1); i >= 0; i--) {
+    if (dragIdxSet?.has(i)) continue;
+    const prev = blocks[i];
+    if (!prev) return 0;
+    if (
+      prev.type === "bullet_list" ||
+      prev.type === "numbered_list" ||
+      prev.type === "todo"
+    ) {
+      return Math.min(12, Math.max(0, Number(prev.indent) || 0) + 2);
+    }
+    if (supportsBlockIndent(prev) && (Number(prev.indent) || 0) > 0) {
+      return Math.min(12, Number(prev.indent) || 0);
+    }
+    return 0;
+  }
+  return 0;
+}
+
+export function getSubtreeIndices(blocks, depths, parentIdx) {
+  if (!Array.isArray(blocks) || parentIdx < 0 || parentIdx >= blocks.length) {
+    return [];
+  }
+  const parent = blocks[parentIdx];
+  if (!parent) return [];
+  const indices = [parentIdx];
+  const parentDepth = Number(depths?.[parentIdx]) || 0;
+  const parentIndent = Math.max(0, Number(parent.indent) || 0);
+
+  if (parent.type === "heading") {
+    for (let i = parentIdx + 1; i < blocks.length; i++) {
+      if ((Number(depths?.[i]) || 0) > parentDepth) {
+        indices.push(i);
+      } else {
+        break;
+      }
+    }
+    return indices;
+  }
+
+  if (
+    parent.type === "bullet_list" ||
+    parent.type === "numbered_list" ||
+    parent.type === "todo"
+  ) {
+    for (let i = parentIdx + 1; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!b || (Number(depths?.[i]) || 0) < parentDepth || b.type === "heading") {
+        break;
+      }
+      const childIndent = Math.max(0, Number(b.indent) || 0);
+      if (childIndent <= parentIndent) {
+        break;
+      }
+      indices.push(i);
+    }
+  }
+
+  return indices;
+}
 
 let localIdSeq = 1;
 export function genBlockId() {

@@ -9,7 +9,18 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.5.5 (2026-12-08)
+## Latest Release: v1.6.0 (2026-12-09)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.0
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.0/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.0/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.6.0/SHA256SUMS.txt
+
+- **Notion-Style Inline Editor AI (`ui/editor/inline-ai.js`, `ui/editor.js`, `ui/ai/panel.js`)**: Press `Space` on an empty paragraph, type `/ai`, or click `AI` on selected text/blocks for streaming Markdown + KaTeX generation, presets, single-step `Ctrl+Z` undo, and `Continue in sidebar`.
+- **Per-Vault Startup AI Chat Restore & Resilient Edit Proposals (`ui/ai/{chats, context, edits}.js`, `prefs.rs`)**: Automatically restores the last active conversation and AI drawer state per vault on startup, broadens edit-intent block injection, and normalizes `action`/`content` edit JSON into interactive proposal cards.
+- **Editor QOL, List-Nested Images & Subtree Selection (`core-engine/src/markdown/`, `ui/editor/`, `ui/styles/editor.css`)**: Aligned toggle heading children flush at `26px`, added gutter `+` `Alt+Click` insert-above, moved image paste focus to the next text block with menu-toggled captions, added `Block::Image` `indent` inside lists, and added unified `::` parent+child subtree highlight and drag.
+
+## Previous Release: v1.5.5 (2026-12-08)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.5
 Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/skillweaver-windows-x64.exe

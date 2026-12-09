@@ -116,6 +116,7 @@ export class AiPanel {
       onClearEditorSelection,
       onPromptRenameChat,
       onBeforeOpen,
+      onOpenStateChange,
     }
   ) {
     this.panelEl = panelEl;
@@ -150,6 +151,7 @@ export class AiPanel {
     this.onToast = onToast;
     this.onClearEditorSelection = onClearEditorSelection;
     this.onBeforeOpen = onBeforeOpen;
+    this.onOpenStateChange = onOpenStateChange;
 
     this.openState = false;
     this.prefs = {
@@ -161,6 +163,8 @@ export class AiPanel {
       profiles: [],
     };
     this.prefsLoaded = false;
+    this._prefsLoadPromise = null;
+    this._intentionalNewChat = false;
     this.editingProfileId = null;
     this.profileFormOpen = false;
 
@@ -247,7 +251,8 @@ export class AiPanel {
           if (pinned !== undefined) this.activeChatPinned = pinned;
         },
         onActiveChatDeleted: async () => {
-          this.startNewChat();
+          this.setLastChatIdForVault(this.getCurrentContext?.()?.vaultPath || "", null);
+          this.startNewChat({ intentional: true });
           await this.historyDrawer.toggle(true);
         },
         onPromptRenameChat,
@@ -576,7 +581,14 @@ export class AiPanel {
     this.panelEl.hidden = false;
     this.resizerEl.hidden = false;
     this.toggleBtn?.classList.add("active");
+    this.onOpenStateChange?.(true);
     await this.ensurePrefsLoaded();
+    if (!this.activeChatId && this.messages.length === 0 && !this._intentionalNewChat) {
+      const vaultPath = this.getCurrentContext?.()?.vaultPath || "";
+      if (vaultPath) {
+        await this.syncActiveVault(vaultPath);
+      }
+    }
     this.modelPicker.updateHeader();
     this.renderChips();
     this.inputEl.focus();
@@ -590,6 +602,7 @@ export class AiPanel {
     this.mentions.close();
     this.modelPicker.close();
     this.turnRail.hidePreview();
+    this.onOpenStateChange?.(false);
   }
 
   toggle() {
@@ -955,6 +968,9 @@ export class AiPanel {
         this.renderProfilesList();
         this.modelPicker.updateHeader();
         this.onToast?.(`Switched model to ${suggested}`);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("skillweaver:ai-prefs-changed"));
+        }
       } catch (err) {
         this.onToast?.(`Failed to switch model: ${err}`, true);
       }
@@ -1124,7 +1140,6 @@ export class AiPanel {
   async askAboutGraphNodes({ primaryNode, neighborNodes = [] }) {
     if (!primaryNode) return;
     await this.open();
-
     const ordered = [primaryNode, ...neighborNodes.slice(0, 8)].filter(
       (n) => n && n.exists
     );
@@ -1189,6 +1204,31 @@ export class AiPanel {
         `Attached ${added} ${added === 1 ? "node" : "linked notes"} to AI composer`
       );
     }
+  }
+
+  async continueFromInlineAi({ prompt = "", response = "", sourceFile = null } = {}) {
+    await this.open();
+    const cleanPrompt = String(prompt || "").trim();
+    const cleanResponse = String(response || "").trim();
+    if (!cleanPrompt && !cleanResponse) return;
+    const nowMs = Date.now();
+    if (cleanPrompt) {
+      this.messages.push({ id: `u-${nowMs}`, role: "user", content: cleanPrompt, createdAt: nowMs });
+    }
+    if (cleanResponse) {
+      this.messages.push({
+        id: `ai-${nowMs.toString(36)}-inl`,
+        role: "assistant",
+        content: cleanResponse,
+        createdAt: nowMs + 1,
+        sourceFile: sourceFile || null,
+        toolCalls: [],
+        proposalStates: {},
+      });
+    }
+    this.renderMessages(true);
+    await this.persistActiveChat();
+    this.inputEl?.focus();
   }
 
   async handleProposalAction(msgId, propIdx, accepted) {
