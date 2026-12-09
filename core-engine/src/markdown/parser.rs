@@ -594,6 +594,9 @@ impl<'a> MarkdownParser<'a> {
             }) | Some(Block::Math {
                 indent: Some(_),
                 ..
+            }) | Some(Block::Image {
+                indent: Some(_),
+                ..
             })
         )
     }
@@ -1050,11 +1053,13 @@ impl<'a> MarkdownParser<'a> {
             if let Some((src, alt)) = parse_image_line(trimmed) {
                 self.flush_paragraph();
                 self.pending_col_widths.clear();
-                self.numbered_stack.clear();
+                let (img_indent, _) = leading_indent(line);
+                self.pop_numbered_for_indent(img_indent);
                 let id = self.next_block_id();
                 self.blocks.push(Block::Image {
                     id,
                     block_id: None,
+                    indent: (img_indent > 0).then_some(img_indent.min(12)),
                     outdent: self.pending_outdent.take(),
                     color: self.pending_color.take(),
                     bg: self.pending_bg.take(),

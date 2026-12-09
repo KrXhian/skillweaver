@@ -297,6 +297,60 @@ SELECT 1;
 }
 
 #[test]
+fn list_nested_images_round_trip_and_preserve_numbered_sequence() {
+    let bullet_md = "\
+- Item one
+  ![pic](_assets/images/a.png)
+- Item two
+";
+    let bullet_blocks = parse_markdown(bullet_md);
+    assert_eq!(bullet_blocks.len(), 3);
+    assert!(matches!(
+        &bullet_blocks[1],
+        Block::Image { indent: Some(2), src, alt, .. } if src == "_assets/images/a.png" && alt == "pic"
+    ));
+    assert_eq!(serialize_markdown(&bullet_blocks), bullet_md);
+
+    let numbered_md = "\
+1. First step
+  ![pic](_assets/images/a.png)
+2. Second step
+";
+    let numbered_blocks = parse_markdown(numbered_md);
+    assert_eq!(numbered_blocks.len(), 3);
+    assert!(matches!(
+        &numbered_blocks[1],
+        Block::Image { indent: Some(2), src, .. } if src == "_assets/images/a.png"
+    ));
+    assert!(matches!(
+        &numbered_blocks[2],
+        Block::NumberedList { start: None, content, .. } if content == "Second step"
+    ));
+    assert_eq!(serialize_markdown(&numbered_blocks), numbered_md);
+
+    let styled_md = "\
+# Section
+
+<!-- outdent:1 -->
+  ![pic](_assets/images/a.png)
+^img77a
+";
+    let styled_blocks = parse_markdown(styled_md);
+    assert_eq!(styled_blocks.len(), 2);
+    assert!(matches!(
+        &styled_blocks[1],
+        Block::Image {
+            block_id: Some(bid),
+            indent: Some(2),
+            outdent: Some(1),
+            src,
+            ..
+        } if bid == "img77a" && src == "_assets/images/a.png"
+    ));
+    assert_eq!(serialize_markdown(&styled_blocks), styled_md);
+}
+
+#[test]
 fn table_blocks_parse_and_round_trip() {
     let md = "\
 # Data
