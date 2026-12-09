@@ -163,6 +163,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,

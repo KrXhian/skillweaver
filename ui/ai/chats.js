@@ -16,12 +16,18 @@
 import { deriveChatTitle } from "./history.js";
 import { PROVIDER_PRESETS, getActiveProfile, syncActiveProfileFields } from "./models.js";
 
+const LAST_CHAT_BY_VAULT_STORAGE_KEY = "skillweaver.ai.lastChatByVault";
+
 export function normalizeVaultPath(p) {
-  return String(p || "")
+  let s = String(p || "")
     .trim()
-    .replace(/\\/g, "/")
-    .replace(/\/+$/, "")
-    .toLowerCase();
+    .replace(/\\/g, "/");
+  if (/^\/\/\?\/unc\//i.test(s)) {
+    s = `//${s.slice(8)}`;
+  } else if (s.startsWith("//?/")) {
+    s = s.slice(4);
+  }
+  return s.replace(/\/+$/, "").toLowerCase();
 }
 
 export function sameVaultPath(a, b) {
@@ -30,60 +36,136 @@ export function sameVaultPath(a, b) {
   return Boolean(na && nb && na === nb);
 }
 
+export function pickStartupChatForVault(chats, vaultPath, lastChatId = null) {
+  if (!Array.isArray(chats) || !chats.length) return null;
+  const vaultChats = vaultPath
+    ? chats.filter((c) => sameVaultPath(c?.vault_path, vaultPath))
+    : chats.slice();
+  if (!vaultChats.length) return null;
+
+  if (lastChatId) {
+    const remembered = vaultChats.find((c) => c?.id === lastChatId);
+    if (remembered) return remembered;
+  }
+
+  let best = vaultChats[0];
+  let bestUpdated = Number(best?.updated_at) || 0;
+  let bestCreated = Number(best?.created_at) || 0;
+  for (let i = 1; i < vaultChats.length; i++) {
+    const c = vaultChats[i];
+    const updated = Number(c?.updated_at) || 0;
+    const created = Number(c?.created_at) || 0;
+    if (updated > bestUpdated || (updated === bestUpdated && created > bestCreated)) {
+      best = c;
+      bestUpdated = updated;
+      bestCreated = created;
+    }
+  }
+  return best || null;
+}
+
 /**
  * Vault isolation, chat persistence, and history methods for AiPanel.
  */
 export const aiChatMethods = {
+  getLastChatIdForVault(vaultPath) {
+    const key = normalizeVaultPath(vaultPath);
+    if (!key) return null;
+    try {
+      const raw = localStorage.getItem(LAST_CHAT_BY_VAULT_STORAGE_KEY);
+      if (!raw) return null;
+      const map = JSON.parse(raw);
+      const id = map && typeof map === "object" ? map[key] : null;
+      return typeof id === "string" && id.trim() ? id : null;
+    } catch {
+      return null;
+    }
+  },
+
+  setLastChatIdForVault(vaultPath, chatId) {
+    const key = normalizeVaultPath(vaultPath);
+    if (!key) return;
+    try {
+      const raw = localStorage.getItem(LAST_CHAT_BY_VAULT_STORAGE_KEY);
+      const map = raw ? JSON.parse(raw) : {};
+      const next = map && typeof map === "object" ? { ...map } : {};
+      if (typeof chatId === "string" && chatId.trim()) {
+        next[key] = chatId;
+      } else {
+        delete next[key];
+      }
+      localStorage.setItem(LAST_CHAT_BY_VAULT_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage access errors
+    }
+  },
+
   async ensurePrefsLoaded() {
     if (this.prefsLoaded) return;
-    try {
-      const [loaded, cachedModels, chats, skills] = await Promise.all([
-        this.invoke("get_ai_prefs"),
-        this.invoke("get_cached_models").catch(() => ({})),
-        this.invoke("ai_list_chats").catch(() => []),
-        this.invoke("ai_list_skills").catch(() => []),
-      ]);
-      if (loaded) {
-        this.prefs = syncActiveProfileFields({ ...this.prefs, ...loaded });
-      } else {
-        this.prefs = syncActiveProfileFields(this.prefs);
-      }
-      this.modelPicker.setCache(cachedModels);
-      if (Array.isArray(skills)) {
-        this.skills = skills;
-        this.skillsLoaded = true;
-      }
-      if (Array.isArray(chats)) {
-        this.historyDrawer.setChats(chats);
-        const ctx = this.getCurrentContext?.() || {};
-        this._lastSyncedVaultPath = normalizeVaultPath(ctx.vaultPath);
-        if (!this.activeChatId && this.messages.length === 0 && chats.length > 0) {
-          const targetChat = ctx.vaultPath
-            ? chats.find((c) => sameVaultPath(c.vault_path, ctx.vaultPath))
-            : chats[0];
-          if (targetChat?.id) {
-            await this.openChat(targetChat.id, false);
+    if (this._prefsLoadPromise) return this._prefsLoadPromise;
+    this._prefsLoadPromise = (async () => {
+      try {
+        const [loaded, cachedModels, chats, skills] = await Promise.all([
+          this.invoke("get_ai_prefs"),
+          this.invoke("get_cached_models").catch(() => ({})),
+          this.invoke("ai_list_chats").catch(() => []),
+          this.invoke("ai_list_skills").catch(() => []),
+        ]);
+        if (loaded) {
+          this.prefs = syncActiveProfileFields({ ...this.prefs, ...loaded });
+        } else {
+          this.prefs = syncActiveProfileFields(this.prefs);
+        }
+        this.modelPicker.setCache(cachedModels);
+        if (Array.isArray(skills)) {
+          this.skills = skills;
+          this.skillsLoaded = true;
+        }
+        if (Array.isArray(chats)) {
+          this.historyDrawer.setChats(chats);
+          const ctx = this.getCurrentContext?.() || {};
+          this._lastSyncedVaultPath = normalizeVaultPath(ctx.vaultPath);
+          if (
+            !this.activeChatId &&
+            this.messages.length === 0 &&
+            !this._intentionalNewChat &&
+            chats.length > 0
+          ) {
+            const targetChat = pickStartupChatForVault(
+              chats,
+              ctx.vaultPath,
+              this.getLastChatIdForVault(ctx.vaultPath)
+            );
+            if (targetChat?.id) {
+              await this.openChat(targetChat.id, false);
+            }
           }
         }
-      }
-      this.prefsLoaded = true;
-      this.modelPicker.updateHeader();
-      this.renderProfilesList();
-      this.renderChips();
+        this.prefsLoaded = true;
+        this.modelPicker.updateHeader();
+        this.renderProfilesList();
+        this.renderChips();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("skillweaver:ai-prefs-changed"));
+        }
 
-      const profiles = Array.isArray(this.prefs.profiles) ? this.prefs.profiles : [];
-      const active = getActiveProfile(this.prefs);
-      const preset = PROVIDER_PRESETS[active.provider] || PROVIDER_PRESETS.openai;
-      if (!profiles.length || (preset.needsKey && !active.api_key?.trim())) {
-        this.settingsDrawerEl.hidden = false;
-        this.settingsBtn?.classList.add("active");
-        this.openProfileForm(profiles.length ? active : null);
-      } else if (!this.modelPicker.isProfileCacheFresh(active)) {
-        this.modelPicker.fetchLiveModelsForProfile(active, true);
+        const profiles = Array.isArray(this.prefs.profiles) ? this.prefs.profiles : [];
+        const active = getActiveProfile(this.prefs);
+        const preset = PROVIDER_PRESETS[active.provider] || PROVIDER_PRESETS.openai;
+        if (!profiles.length || (preset.needsKey && !active.api_key?.trim())) {
+          this.settingsDrawerEl.hidden = false;
+          this.settingsBtn?.classList.add("active");
+          this.openProfileForm(profiles.length ? active : null);
+        } else if (!this.modelPicker.isProfileCacheFresh(active)) {
+          this.modelPicker.fetchLiveModelsForProfile(active, true);
+        }
+      } catch {
+        this.prefsLoaded = true;
+      } finally {
+        this._prefsLoadPromise = null;
       }
-    } catch {
-      this.prefsLoaded = true;
-    }
+    })();
+    return this._prefsLoadPromise;
   },
 
   clearChat() {
@@ -99,14 +181,22 @@ export const aiChatMethods = {
   },
 
   async syncActiveVault(vaultPath) {
+    if (this._prefsLoadPromise) {
+      await this._prefsLoadPromise;
+    }
     const nextVault = normalizeVaultPath(vaultPath);
     if (!nextVault) return;
     const switchedVault = Boolean(this._lastSyncedVaultPath && this._lastSyncedVaultPath !== nextVault);
     const activeMismatch = Boolean(
       this.activeChatVaultPath && !sameVaultPath(this.activeChatVaultPath, nextVault)
     );
+    const needsInitialLoad =
+      !this.activeChatId && this.messages.length === 0 && !this._intentionalNewChat;
     this._lastSyncedVaultPath = nextVault;
-    if (!switchedVault && !activeMismatch) return;
+    if (switchedVault) {
+      this._intentionalNewChat = false;
+    }
+    if (!switchedVault && !activeMismatch && !needsInitialLoad) return;
 
     let chats = Array.isArray(this.historyDrawer?.chats) ? this.historyDrawer.chats : [];
     try {
@@ -119,15 +209,15 @@ export const aiChatMethods = {
       // Keep cached chat list on error
     }
 
-    const match = chats.find((c) => sameVaultPath(c.vault_path, nextVault));
+    const match = pickStartupChatForVault(chats, nextVault, this.getLastChatIdForVault(nextVault));
     if (match?.id) {
       await this.openChat(match.id, false);
-    } else {
-      this.startNewChat();
+    } else if (switchedVault || activeMismatch) {
+      this.startNewChat({ intentional: false });
     }
   },
 
-  startNewChat() {
+  startNewChat({ intentional = true } = {}) {
     this.cancelPendingStreamRender();
     if (this.isStreaming) this.cancel();
     this.activeChatId = null;
@@ -136,7 +226,8 @@ export const aiChatMethods = {
     this.activeChatCreatedAt = 0;
     this.activeChatVaultPath = "";
     this.activeChatVaultName = "";
-    this._lastSyncedVaultPath = "";
+    this._lastSyncedVaultPath = normalizeVaultPath(this.getCurrentContext?.()?.vaultPath || "");
+    this._intentionalNewChat = Boolean(intentional);
     this.messages = [];
     this.pinnedAttachments = [];
     this.pinnedSkillIds = [];
@@ -154,12 +245,16 @@ export const aiChatMethods = {
     if (this.isStreaming) await this.cancel();
     try {
       const session = await this.invoke("ai_load_chat", { chatId });
+      this._intentionalNewChat = false;
       this.activeChatId = session.id;
       this.activeChatTitle = session.title || "Conversation";
       this.activeChatPinned = Boolean(session.pinned);
       this.activeChatCreatedAt = session.created_at || Math.floor(Date.now() / 1000);
       this.activeChatVaultPath = session.vault_path || "";
       this.activeChatVaultName = session.vault_name || "";
+      const resolvedVault = this.activeChatVaultPath || this.getCurrentContext?.()?.vaultPath || "";
+      this._lastSyncedVaultPath = normalizeVaultPath(resolvedVault);
+      this.setLastChatIdForVault(resolvedVault, this.activeChatId);
       this.pinnedSkillIds = Array.isArray(session.pinned_skills)
         ? session.pinned_skills.filter((id) => typeof id === "string" && id.trim())
         : [];
@@ -215,6 +310,7 @@ export const aiChatMethods = {
 
   async persistActiveChat() {
     if (!this.messages.length) return;
+    this._intentionalNewChat = false;
     const nowSec = Math.floor(Date.now() / 1000);
     if (!this.activeChatId) {
       const rand = Math.random().toString(36).slice(2, 7);
@@ -226,6 +322,10 @@ export const aiChatMethods = {
       this.activeChatVaultPath = ctx.vaultPath || "";
       this.activeChatVaultName = ctx.vaultName || "";
     }
+    this.setLastChatIdForVault(
+      this.activeChatVaultPath || this.getCurrentContext?.()?.vaultPath || "",
+      this.activeChatId
+    );
 
     const session = {
       id: this.activeChatId,

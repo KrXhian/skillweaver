@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STATIC_SYSTEM_PROMPT, buildContextPayload } from "./context.js";
+import { STATIC_SYSTEM_PROMPT, buildContextPayload, isEditIntentPrompt } from "./context.js";
 
 test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em-dashes", () => {
   assert.ok(
@@ -131,4 +131,34 @@ test("useVaultTools false preserves eager searchFolder and full current-page bod
   assert.equal(invokeCalls.filter((c) => c.cmd === "search_vault").length, 1);
   assert.ok(res.stableContext.includes("Full hero body."));
   assert.ok(res.dynamicContext.includes("Matched excerpt"));
+});
+
+test("natural edit/polish prompts trigger EDITS_SCHEMA_HINT and inject active-note blocks under useVaultTools", async () => {
+  const invoke = async () => null;
+  const ctx = {
+    vaultName: "notes",
+    currentFile: "v1.6.0.md",
+    pages: [{ rel_path: "v1.6.0.md" }],
+    blocks: [{ id: "b-3", type: "paragraph", content: "Raw draft text." }],
+  };
+
+  assert.equal(isEditIntentPrompt("make this note more cohesive and professional"), true);
+  assert.equal(isEditIntentPrompt("polish and tighten this"), true);
+  assert.equal(isEditIntentPrompt("what does this note say?"), false);
+
+  const res = await buildContextPayload({
+    ctx,
+    userPrompt: "Make this note more cohesive and professional",
+    provider: "openai",
+    includeCurrentPage: true,
+    searchFolder: true,
+    useVaultTools: true,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+
+  assert.ok(res.stableContext.includes("[b-3] TEXT (1): Raw draft text."));
+  assert.ok(res.dynamicContext.includes("Block edit schema"));
+  assert.deepEqual(res.contextPaths, ["v1.6.0.md"]);
 });

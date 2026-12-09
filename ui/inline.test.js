@@ -14,7 +14,13 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderAssistantMarkdown, renderInlineFormattedText } from "./ai/edits.js";
+import {
+  extractEditFences,
+  parseEditOps,
+  renderAssistantMarkdown,
+  renderInlineFormattedText,
+  stripEditFences,
+} from "./ai/edits.js";
 import { domToInlineMarkdown, inlineMarkdownToHtml } from "./inline.js";
 
 // Minimal DOM Node globals for testing domToInlineMarkdown in pure Node ESM
@@ -170,4 +176,46 @@ test("AI citation pills shorten path aliases, preserve human aliases, and flag u
   const ungrounded = renderAssistantMarkdown("Typo [[1.5 - done|1.5 - done]].", new Set(["1.5 - done"]));
   assert.ok(ungrounded.includes("ai-ref-link ai-inline-link-btn is-ungrounded"));
   assert.ok(ungrounded.includes('title="Not in tool results (1.5 - done)"'));
+});
+
+test("parseEditOps, extractEditFences, and stripEditFences normalize action/content aliases without touching normal JSON", () => {
+  const ops = parseEditOps('[{"action":"update","block_id":"b-3","content":"Polished text"}]');
+  assert.ok(ops);
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].op, "replace");
+  assert.equal(ops[0].block_id, "b-3");
+  assert.equal(ops[0].block.content, "Polished text");
+  assert.equal(ops[0]._preserveTargetType, true);
+
+  const jsonFenceReply = [
+    "Here is the polished edit:",
+    "",
+    "```json",
+    '[{"action":"update","block_id":"b-3","content":"Polished text"}]',
+    "```",
+    "",
+    "Example config (must stay code):",
+    "",
+    "```json",
+    '{"name":"skillweaver","version":"1.6.0"}',
+    "```",
+  ].join("\n");
+
+  const jsonFences = extractEditFences(jsonFenceReply);
+  assert.equal(jsonFences.length, 1);
+  assert.ok(jsonFences[0].rawJson.includes('"block_id":"b-3"'));
+  const strippedJson = stripEditFences(jsonFenceReply);
+  assert.ok(!strippedJson.includes('"action":"update"'));
+  assert.ok(strippedJson.includes('"name":"skillweaver"'));
+
+  const bareArrayReply = [
+    "Apply this change:",
+    "",
+    "[",
+    '  { "action": "update", "block_id": "b-3", "content": "Cleaner copy" }',
+    "]",
+  ].join("\n");
+  const bareFences = extractEditFences(bareArrayReply);
+  assert.equal(bareFences.length, 1);
+  assert.equal(stripEditFences(bareArrayReply), "Apply this change:");
 });

@@ -988,6 +988,29 @@ export const editorCardMethods = {
     return card;
   },
 
+  openImageCaption(blockId) {
+    this.flushPendingRender();
+    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
+    const caption = row?.querySelector(".block-image-caption");
+    if (!caption) return;
+    caption.hidden = false;
+    caption.classList.add("has-caption");
+    caption.focus();
+    const end = caption.value.length;
+    caption.setSelectionRange(end, end);
+  },
+
+  clearImageCaption(blockId) {
+    const curIdx = this.blocks.findIndex((b) => b.id === blockId);
+    if (curIdx === -1) return;
+    const block = this.blocks[curIdx];
+    if (!block.alt) return;
+    this.pushUndoSnapshot();
+    block.alt = "";
+    this.render(block.id, "start");
+    this.onDirty();
+  },
+
   createImageCard(block, idx) {
     const card = document.createElement("div");
     card.className = "block-image-card";
@@ -995,13 +1018,33 @@ export const editorCardMethods = {
 
     const frame = document.createElement("div");
     frame.className = "block-image-frame";
+    frame.addEventListener("mousedown", () => {
+      if (document.activeElement !== card) {
+        card.focus({ preventScroll: true });
+      }
+    });
 
     const img = document.createElement("img");
     img.className = "block-image-el";
     img.alt = block.alt || "";
     img.draggable = false;
 
+    const actionsBar = document.createElement("div");
+    actionsBar.className = "image-actions-bar";
+
+    const captionBtn = document.createElement("button");
+    captionBtn.type = "button";
+    captionBtn.className = "image-action-btn";
+    captionBtn.title = block.alt ? "Edit caption" : "Add caption";
+    captionBtn.textContent = "Caption";
+    captionBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openImageCaption(block.id);
+    });
+
     const delBtn = document.createElement("button");
+    delBtn.type = "button";
     delBtn.className = "image-delete-btn";
     delBtn.title = "Delete image";
     delBtn.textContent = "×";
@@ -1011,6 +1054,9 @@ export const editorCardMethods = {
       const curIdx = this.blocks.findIndex((b) => b.id === block.id);
       if (curIdx !== -1) this.deleteBlock(curIdx);
     });
+
+    actionsBar.appendChild(captionBtn);
+    actionsBar.appendChild(delBtn);
 
     const errBox = document.createElement("div");
     errBox.className = "block-image-error";
@@ -1044,7 +1090,7 @@ export const editorCardMethods = {
     });
 
     frame.appendChild(img);
-    frame.appendChild(delBtn);
+    frame.appendChild(actionsBar);
     frame.appendChild(errBox);
     card.appendChild(frame);
 
@@ -1053,6 +1099,7 @@ export const editorCardMethods = {
     caption.className = "block-image-caption";
     caption.placeholder = "Add a caption...";
     caption.value = block.alt || "";
+    caption.hidden = !block.alt;
     if (block.alt) caption.classList.add("has-caption");
 
     let captionUndoArmed = true;
@@ -1065,17 +1112,40 @@ export const editorCardMethods = {
       }
       b.alt = caption.value;
       img.alt = caption.value;
+      captionBtn.title = caption.value ? "Edit caption" : "Add caption";
       caption.classList.toggle("has-caption", Boolean(caption.value));
       this.onDirty();
     });
     caption.addEventListener("blur", () => {
       captionUndoArmed = true;
+      if (!caption.value.trim()) {
+        caption.hidden = true;
+        caption.classList.remove("has-caption");
+      }
     });
     caption.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
+        if (!caption.value.trim()) {
+          caption.hidden = true;
+          caption.classList.remove("has-caption");
+        }
         const curIdx = this.blocks.findIndex((x) => x.id === block.id);
-        if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+        if (curIdx !== -1) {
+          const next = this.findNextVisibleBlock(curIdx);
+          if (next && next.type === "paragraph") {
+            this.focusBlock(next.id, "start");
+          } else {
+            this.insertParagraphAfter(curIdx);
+          }
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        if (!caption.value.trim()) {
+          caption.hidden = true;
+          caption.classList.remove("has-caption");
+        }
+        card.focus();
       }
     });
 
@@ -1085,6 +1155,48 @@ export const editorCardMethods = {
       if (document.activeElement === caption) return;
       const curIdx = this.blocks.findIndex((x) => x.id === block.id);
       if (curIdx === -1) return;
+      const cur = this.blocks[curIdx];
+
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.shiftKey) {
+          if ((Number(cur.indent) || 0) > 0) {
+            e.preventDefault();
+            this.pushUndoSnapshot();
+            const nextIndent = Math.max(0, (Number(cur.indent) || 0) - 2);
+            if (nextIndent > 0) cur.indent = nextIndent;
+            else delete cur.indent;
+            this.render(cur.id, "start");
+            this.onDirty();
+            return;
+          }
+          const { depths } = this.computeVisibility();
+          if ((depths[curIdx] || 0) > 0) {
+            e.preventDefault();
+            this.pushUndoSnapshot();
+            cur.outdent = (cur.outdent || 0) + 1;
+            this.render(cur.id, "start");
+            this.onDirty();
+            this.onCollapseChange(this.getCollapsedIndices());
+            return;
+          }
+        } else if ((cur.outdent || 0) > 0) {
+          e.preventDefault();
+          this.pushUndoSnapshot();
+          if (cur.outdent > 1) cur.outdent -= 1;
+          else delete cur.outdent;
+          this.render(cur.id, "start");
+          this.onDirty();
+          this.onCollapseChange(this.getCollapsedIndices());
+          return;
+        } else if (curIdx > 0) {
+          e.preventDefault();
+          this.pushUndoSnapshot();
+          cur.indent = Math.min(12, (Number(cur.indent) || 0) + 2);
+          this.render(cur.id, "start");
+          this.onDirty();
+          return;
+        }
+      }
 
       if (e.key === "Enter") {
         e.preventDefault();
