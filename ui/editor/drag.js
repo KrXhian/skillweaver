@@ -14,7 +14,13 @@
 
 
 import { isValidColorName } from "../inline.js";
-import { INDENT_STEP_PX } from "./helpers.js";
+import {
+  INDENT_STEP_PX,
+  LIST_INDENT_STEP_PX,
+  computeMaxListIndentAt,
+  getSubtreeIndices,
+  supportsBlockIndent,
+} from "./helpers.js";
 
 /**
  * Pointer drag-and-drop ghost, drop slot targeting, and auto-scroll methods for BlockEditor.
@@ -125,12 +131,23 @@ export const editorDragMethods = {
           }
         }
       } else {
-        const singleCount =
-          this.blocks[sourceIdx].type === "heading" && this.collapsedIds.has(drag.blockId)
-            ? 1 + hiddenCounts[sourceIdx]
-            : 1;
-        for (let k = 0; k < singleCount; k++) {
-          dragIdxSet.add(sourceIdx + k);
+        const srcBlock = this.blocks[sourceIdx];
+        if (srcBlock.type === "heading" && this.collapsedIds.has(drag.blockId)) {
+          const singleCount = 1 + hiddenCounts[sourceIdx];
+          for (let k = 0; k < singleCount; k++) {
+            dragIdxSet.add(sourceIdx + k);
+          }
+        } else if (
+          srcBlock.type === "bullet_list" ||
+          srcBlock.type === "numbered_list" ||
+          srcBlock.type === "todo"
+        ) {
+          const subtree = getSubtreeIndices(this.blocks, depths, sourceIdx);
+          for (const si of subtree) {
+            dragIdxSet.add(si);
+          }
+        } else {
+          dragIdxSet.add(sourceIdx);
         }
       }
 
@@ -140,6 +157,7 @@ export const editorDragMethods = {
       drag.dragIndices = Array.from(dragIdxSet).sort((a, b) => a - b);
       drag.startDepth = depths[sourceIdx] || 0;
       drag.desiredOutdent = null;
+      drag.desiredIndent = null;
       drag.dragCount = drag.dragIndices.length;
       drag.started = true;
       this.updateBlockSelectionBar();
@@ -266,6 +284,7 @@ export const editorDragMethods = {
               (!drag.isMultiGroup || this.selectedBlockIds.has(this.blocks[i].id))
           );
     const hasNonHeading = anchorNonHeadingIdx !== undefined;
+    const canIndent = hasNonHeading && supportsBlockIndent(this.blocks[anchorNonHeadingIdx]);
     const isSameSpot = this.isDropNoOp(best.insertIdx, drag);
     const dx = clientX - drag.startX;
     const baseHandleX = drag.startX - (drag.startDepth || 0) * INDENT_STEP_PX;
@@ -275,6 +294,7 @@ export const editorDragMethods = {
         this.dropIndicatorEl.hidden = true;
         drag.insertIndex = null;
         drag.desiredOutdent = null;
+        drag.desiredIndent = null;
         return;
       }
 
@@ -285,28 +305,41 @@ export const editorDragMethods = {
         drag.dragIdxSet
       );
       const currentDepth = Math.max(0, naturalDepth - (anchorBlock.outdent || 0));
-      const candidateDepth = Math.max(
+      const maxListIndent = canIndent
+        ? computeMaxListIndentAt(this.blocks, drag.dragIndices[0], drag.dragIdxSet)
+        : 0;
+      const curIndent = Math.max(0, Number(anchorBlock.indent) || 0);
+      const curIndentLevel = Math.min(6, Math.ceil(curIndent / 2));
+      const maxIndentLevel = Math.min(6, Math.ceil(maxListIndent / 2));
+      const currentStep = currentDepth + curIndentLevel;
+      const maxStep = naturalDepth + maxIndentLevel;
+      const candidateStep = Math.max(
         0,
-        Math.min(naturalDepth, Math.round(currentDepth + dx / INDENT_STEP_PX))
+        Math.min(maxStep, Math.round(currentStep + dx / INDENT_STEP_PX))
       );
 
-      if (candidateDepth === currentDepth) {
+      if (candidateStep === currentStep) {
         this.dropIndicatorEl.hidden = true;
         drag.insertIndex = null;
         drag.desiredOutdent = null;
+        drag.desiredIndent = null;
         return;
       }
+
+      const targetDepth = candidateStep <= naturalDepth ? candidateStep : naturalDepth;
+      const targetIndentLevel = candidateStep > naturalDepth ? candidateStep - naturalDepth : 0;
 
       const visibleDraggedRows = rowInfos.filter((info) => drag.dragIdxSet.has(info.idx));
       const lastDraggedInfo = visibleDraggedRows[visibleDraggedRows.length - 1];
       const indicatorY = lastDraggedInfo ? lastDraggedInfo.rect.bottom + 1 : best.y;
-      const indentPx = candidateDepth * INDENT_STEP_PX;
+      const indentPx = targetDepth * INDENT_STEP_PX + targetIndentLevel * LIST_INDENT_STEP_PX;
       this.dropIndicatorEl.style.left = `${containerRect.left + 46 + indentPx}px`;
       this.dropIndicatorEl.style.width = `${Math.max(120, containerRect.width - 46 - indentPx)}px`;
       this.dropIndicatorEl.style.top = `${indicatorY - 1.5}px`;
       this.dropIndicatorEl.hidden = false;
       drag.insertIndex = drag.dragIndices[0];
-      drag.desiredOutdent = Math.max(0, naturalDepth - candidateDepth);
+      drag.desiredOutdent = Math.max(0, naturalDepth - targetDepth);
+      drag.desiredIndent = canIndent ? Math.min(maxListIndent, targetIndentLevel * 2) : null;
       return;
     }
 
@@ -316,21 +349,34 @@ export const editorDragMethods = {
       firstDraggedBlock,
       drag.dragIdxSet
     );
+    const maxListIndent = canIndent
+      ? computeMaxListIndentAt(this.blocks, best.insertIdx, drag.dragIdxSet)
+      : 0;
+    const cursorContentX = clientX - (containerRect.left + 46);
+    const naturalLeftX = naturalDepth * INDENT_STEP_PX;
     let targetDepth = naturalDepth;
-    if (hasNonHeading && dx <= -14) {
+    let targetIndentLevel = 0;
+    if (canIndent && maxListIndent > 0 && cursorContentX >= naturalLeftX + 16) {
+      const maxLevel = Math.min(6, Math.ceil(maxListIndent / 2));
+      targetIndentLevel = Math.max(
+        1,
+        Math.min(maxLevel, Math.round((cursorContentX - naturalLeftX) / LIST_INDENT_STEP_PX))
+      );
+    } else if (hasNonHeading && dx <= -14) {
       targetDepth = Math.max(
         0,
         Math.min(naturalDepth, Math.round((clientX - baseHandleX) / INDENT_STEP_PX))
       );
     }
 
-    const indentPx = targetDepth * INDENT_STEP_PX;
+    const indentPx = targetDepth * INDENT_STEP_PX + targetIndentLevel * LIST_INDENT_STEP_PX;
     this.dropIndicatorEl.style.left = `${containerRect.left + 46 + indentPx}px`;
     this.dropIndicatorEl.style.width = `${Math.max(120, containerRect.width - 46 - indentPx)}px`;
     this.dropIndicatorEl.style.top = `${best.y - 1.5}px`;
     this.dropIndicatorEl.hidden = false;
     drag.insertIndex = best.insertIdx;
     drag.desiredOutdent = hasNonHeading ? Math.max(0, naturalDepth - targetDepth) : null;
+    drag.desiredIndent = canIndent ? Math.min(maxListIndent, targetIndentLevel * 2) : null;
   },
 
   computeDropDepth(insertIdx, draggedBlock, dragIdxSet) {
@@ -399,7 +445,15 @@ export const editorDragMethods = {
       return;
     }
 
-    const { sourceIdx, isMultiGroup, dragIdxSet, dragIndices, insertIndex, desiredOutdent } = drag;
+    const {
+      sourceIdx,
+      isMultiGroup,
+      dragIdxSet,
+      dragIndices,
+      insertIndex,
+      desiredOutdent,
+      desiredIndent,
+    } = drag;
     this.cleanupPointerDrag();
 
     if (insertIndex === null) {
@@ -418,6 +472,18 @@ export const editorDragMethods = {
         this.blocks[i].type !== "heading" &&
         (!isMultiGroup || this.selectedBlockIds.has(this.blocks[i].id))
     );
+    const indentTargets = dragIndices.filter((i) => supportsBlockIndent(this.blocks[i]));
+    const anchorIndentIdx =
+      draggedBlock.type !== "heading" && supportsBlockIndent(draggedBlock)
+        ? sourceIdx
+        : indentTargets[0];
+    const anchorCurIndent =
+      anchorIndentIdx !== undefined ? Math.max(0, Number(this.blocks[anchorIndentIdx]?.indent) || 0) : 0;
+    const indentDelta =
+      desiredIndent !== null && desiredIndent !== undefined && anchorIndentIdx !== undefined
+        ? desiredIndent - anchorCurIndent
+        : 0;
+    const isIndentChange = indentDelta !== 0 && indentTargets.length > 0;
     const isReorder = !this.isDropNoOp(insertIndex, {
       sourceIdx,
       dragCount: dragIndices.length,
@@ -430,7 +496,7 @@ export const editorDragMethods = {
       desiredOutdent !== undefined &&
       outdentTargets.some((i) => (this.blocks[i].outdent || 0) !== desiredOutdent);
 
-    if (isReorder || isOutdentChange) {
+    if (isReorder || isOutdentChange || isIndentChange) {
       this.pushUndoSnapshot();
       if (isOutdentChange) {
         for (const idx of outdentTargets) {
@@ -438,6 +504,17 @@ export const editorDragMethods = {
             this.blocks[idx].outdent = desiredOutdent;
           } else {
             delete this.blocks[idx].outdent;
+          }
+        }
+      }
+      if (isIndentChange) {
+        for (const idx of indentTargets) {
+          const cur = Math.max(0, Number(this.blocks[idx].indent) || 0);
+          const next = Math.max(0, Math.min(12, cur + indentDelta));
+          if (next > 0) {
+            this.blocks[idx].indent = next;
+          } else {
+            delete this.blocks[idx].indent;
           }
         }
       }

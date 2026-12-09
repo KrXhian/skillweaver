@@ -41,6 +41,7 @@ pub struct UiPrefs {
     pub sidebar_collapsed: bool,
     pub terminal_height: u32,
     pub ai_panel_width: u32,
+    pub ai_panel_open: bool,
     pub zoom_percent: u32,
     pub collapsed_headings: HashMap<String, Vec<usize>>,
 }
@@ -55,6 +56,7 @@ impl Default for UiPrefs {
             sidebar_collapsed: false,
             terminal_height: 240,
             ai_panel_width: 340,
+            ai_panel_open: false,
             zoom_percent: ZOOM_DEFAULT_PERCENT,
             collapsed_headings: HashMap::new(),
         }
@@ -172,6 +174,7 @@ mod tests {
             sidebar_collapsed: true,
             terminal_height: 300,
             ai_panel_width: 360,
+            ai_panel_open: true,
             zoom_percent: 120,
             collapsed_headings: collapsed,
         };
@@ -264,6 +267,20 @@ mod tests {
 
         fs::write(&prefs_file, r#"{"zoom_percent":400}"#).unwrap();
         assert_eq!(load_prefs_from(&prefs_file).zoom_percent, ZOOM_MAX_PERCENT);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_panel_open_defaults_false_when_missing() {
+        let dir = temp_dir("ai_panel_open");
+        let prefs_file = dir.join("ui.prefs");
+
+        fs::write(&prefs_file, r#"{"theme":"dark"}"#).unwrap();
+        assert!(!load_prefs_from(&prefs_file).ai_panel_open);
+
+        fs::write(&prefs_file, r#"{"theme":"dark","ai_panel_open":true}"#).unwrap();
+        assert!(load_prefs_from(&prefs_file).ai_panel_open);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -26,10 +26,12 @@ import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "./paste.js
 import { editorCardMethods } from "./editor/cards.js";
 import { editorDragMethods } from "./editor/drag.js";
 import { editorFormatBarMethods } from "./editor/format-bar.js";
+import { InlineAiController } from "./editor/inline-ai.js";
 import {
   cloneBlock,
   cloneBlocks,
   collectLocalImageSrcs,
+  computeMaxListIndentAt,
   detectCodeLanguage,
   editableSelectionCoversAll,
   extractClipboardImage,
@@ -37,6 +39,7 @@ import {
   genAnchorBlockId,
   genBlockId,
   getCaretOffsetInText,
+  getSubtreeIndices,
   getTotalTextLength,
   insertPastedInlineMarkdown,
   isLocalAssetImageSrc,
@@ -71,6 +74,7 @@ export class BlockEditor {
       inlineCodeBtn,
       highlightBtn,
       colorSelBtn,
+      inlineAiSelBtn = null,
       askAiSelBtn,
       formatBarEl = null,
       fmtUndoBtn = null,
@@ -105,6 +109,7 @@ export class BlockEditor {
       blockMenuEl,
       blockSelectionBarEl,
       blockSelectionCountEl,
+      blocksInlineAiBtn = null,
       blocksAskAiBtn,
       blocksColorBtn,
       blocksOutdentBtn,
@@ -132,6 +137,11 @@ export class BlockEditor {
       onParseMarkdown = null,
       onToast = null,
       searchPagesRemote = null,
+      invoke = null,
+      getCurrentFile = null,
+      onOpenAiSettings = null,
+      onContinueInlineAiInSidebar = null,
+      isAiSidebarStreaming = null,
     }
   ) {
     this.containerEl = containerEl;
@@ -195,6 +205,12 @@ export class BlockEditor {
     this.onImagesRestored = onImagesRestored;
     this.onParseMarkdown = onParseMarkdown;
     this.onToast = onToast;
+    this.invoke = invoke;
+    this.getCurrentFile = getCurrentFile;
+    this.onOpenAiSettings = onOpenAiSettings;
+    this.onContinueInlineAiInSidebar = onContinueInlineAiInSidebar;
+    this.isAiSidebarStreaming = isAiSidebarStreaming;
+    this._spaceInlineAiDismissedId = null;
 
     this.blocks = [];
     this.docGen = 0;
@@ -304,6 +320,24 @@ export class BlockEditor {
           e.preventDefault();
           this.closeMathPopover();
         }
+        if (this.inlineAi?.isOpen()) {
+          e.preventDefault();
+          if (this.inlineAi.isStreaming) {
+            this.inlineAi.stop();
+          } else {
+            this.closeInlineAi(true);
+          }
+          return;
+        }
+        if (!this.blockMenuEl.hidden) {
+          e.preventDefault();
+          this.closeBlockMenu();
+          return;
+        }
+        if (this.selectedBlockIds.size > 0) {
+          e.preventDefault();
+          this.clearBlockSelection();
+        }
       }
       if (!this.tableMenuEl.hidden && this.activeTableSelection) {
         if (
@@ -363,6 +397,25 @@ export class BlockEditor {
         if (!btn.disabled) fn();
       });
     };
+    wireSelBarBtn(blocksInlineAiBtn, () => {
+      const selected = this.getSelectedBlocks();
+      if (!selected.length) return;
+      const firstRow = this.containerEl.querySelector(
+        `.block-row[data-id="${CSS.escape(selected[0].block.id)}"]`
+      );
+      const anchorRect = (firstRow?.querySelector(".block-main") || firstRow)?.getBoundingClientRect() || {
+        left: 120,
+        top: 120,
+        bottom: 148,
+      };
+      this.openInlineAi({
+        mode: "blocks",
+        trigger: "selection_bar",
+        blockIds: selected.map((s) => s.block.id),
+        selectedBlocksText: selected.map((s) => s.block.content || s.block.raw || "").filter(Boolean).join("\n\n"),
+        anchorRect,
+      });
+    });
     wireSelBarBtn(blocksAskAiBtn, () => this.onAskAiBlocks?.(this.getSelectedBlocksForAi()));
     wireSelBarBtn(blocksColorBtn, () => {
       if (!this.selectedBlockIds.size || !blocksColorBtn) return;
@@ -452,6 +505,41 @@ export class BlockEditor {
       });
     });
 
+    inlineAiSelBtn?.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const range = sel.getRangeAt(0);
+      const editable = (
+        range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? range.startContainer
+          : range.startContainer.parentElement
+      )?.closest(".block-editable");
+      if (!editable || !this.containerEl.contains(editable) || !editable.contains(range.endContainer)) {
+        return;
+      }
+      this.syncAllEditableFromDom();
+      const idx = this.findBlockIndexByEl(editable);
+      if (idx === -1) return;
+      const block = this.blocks[idx];
+      const { before, after } = extractInlineMdBeforeAndAfterCaret(editable);
+      const selWrap = document.createElement("div");
+      selWrap.appendChild(range.cloneContents());
+      const selectedMd = domToInlineMarkdown(selWrap);
+      if (!selectedMd.trim()) return;
+      const anchorRect = range.getBoundingClientRect();
+      this.hideSelectionToolbar();
+      this.openInlineAi({
+        mode: "selection",
+        trigger: "toolbar",
+        blockId: block.id,
+        beforeMd: before,
+        selectedMd,
+        afterMd: after,
+        anchorRect,
+      });
+    });
+
     askAiSelBtn?.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const selCtx = this.getSelectedTextContext();
@@ -479,6 +567,34 @@ export class BlockEditor {
 
     this.initFormatBar();
     this.initMathPopover();
+    this.inlineAi =
+      typeof document !== "undefined"
+        ? new InlineAiController(
+            {
+              containerEl: this.containerEl,
+              scrollEl: this.containerEl.closest?.(".editor-scroll") || null,
+            },
+            {
+              invoke: this.invoke,
+              getNoteContext: () => ({
+                currentFile: this.getCurrentFile?.() || "",
+              }),
+              onApplyResult: (res) => this.applyInlineAiResult(res),
+              onContinueInSidebar: (payload) => this.onContinueInlineAiInSidebar?.(payload),
+              onOpenAiSettings: () => this.onOpenAiSettings?.(),
+              onSpaceDismissed: (bid, restoreFocus) => {
+                if (bid) {
+                  this._spaceInlineAiDismissedId = bid;
+                  if (restoreFocus) {
+                    this.focusBlock(bid, "end");
+                  }
+                }
+              },
+              onToast: this.onToast,
+              isSidebarStreaming: () => Boolean(this.isAiSidebarStreaming?.()),
+            }
+          )
+        : null;
 
     document.addEventListener("mousedown", (e) => {
       if (!this.slashPopoverEl.hidden && !this.slashPopoverEl.contains(e.target)) {
@@ -766,6 +882,7 @@ export class BlockEditor {
     this.closeColorPopover();
     this.closeFormatPopover();
     this.closeMathPopover();
+    this.closeInlineAi(false);
     this.linkAutocomplete.close();
     this.hideSelectionToolbar();
     this.render();
@@ -922,6 +1039,7 @@ export class BlockEditor {
     this.closeColorPopover();
     this.closeFormatPopover();
     this.closeMathPopover();
+    this.closeInlineAi(false);
     this.linkAutocomplete.close();
     this.hideSelectionToolbar();
     this.render();
@@ -1327,8 +1445,7 @@ export class BlockEditor {
         block.type !== "frontmatter" &&
         block.type !== "raw_markdown" &&
         block.type !== "divider" &&
-        block.type !== "table" &&
-        block.type !== "image"
+        block.type !== "table"
       ) {
         if (blkIndent === 0) {
           numberedStack.length = 0;
@@ -1384,6 +1501,10 @@ export class BlockEditor {
       hydrateMathElements(this.containerEl);
     } finally {
       this.isRendering = false;
+    }
+
+    if (this.selectedBlockIds.size > 0 || this.menuTargetBlockId) {
+      this.syncSelectedClasses();
     }
 
     if (initialCount < visibleItems.length) {
@@ -1599,11 +1720,15 @@ export class BlockEditor {
 
     const addBtn = document.createElement("button");
     addBtn.className = "gutter-btn";
-    addBtn.title = "Add block below";
+    addBtn.title = "Click to add block below · Alt+Click to add above";
     addBtn.textContent = "+";
     addBtn.addEventListener("mousedown", (e) => {
       e.preventDefault();
-      this.insertParagraphAfter(idx);
+      if (e.altKey) {
+        this.insertParagraphBefore(idx);
+      } else {
+        this.insertParagraphAfter(idx);
+      }
     });
 
     const dragBtn = document.createElement("button");
@@ -1621,6 +1746,23 @@ export class BlockEditor {
         }
         window.getSelection()?.removeAllRanges();
         this.closeBlockMenu();
+        if (!e.shiftKey) {
+          const { depths } = this.computeVisibility();
+          const curIdx = this.blocks.findIndex((b) => b.id === block.id);
+          const subtree = getSubtreeIndices(this.blocks, depths, curIdx);
+          if (subtree.length > 1) {
+            const shouldSelect = !this.selectedBlockIds.has(block.id);
+            for (const si of subtree) {
+              const sid = this.blocks[si]?.id;
+              if (!sid) continue;
+              if (shouldSelect) this.selectedBlockIds.add(sid);
+              else this.selectedBlockIds.delete(sid);
+            }
+            this.lastSelectedBlockId = block.id;
+            this.syncSelectedClasses();
+            return;
+          }
+        }
         this.toggleBlockSelection(block.id, e.shiftKey);
         return;
       }
@@ -1804,37 +1946,100 @@ export class BlockEditor {
     this.syncAllEditableFromDom();
     this.pushUndoSnapshot();
 
-    let insertBlockId;
     const anchorIdx = anchorBlockId
       ? this.blocks.findIndex((b) => b.id === anchorBlockId)
       : this.blocks.length - 1;
 
-    if (anchorIdx !== -1) {
-      const anchor = this.blocks[anchorIdx];
+    const anchor = anchorIdx !== -1 ? this.blocks[anchorIdx] : null;
+    const isListAnchor =
+      anchor &&
+      (anchor.type === "bullet_list" || anchor.type === "numbered_list" || anchor.type === "todo");
+    const isEmptyListAnchor = Boolean(isListAnchor && (anchor.content || "").trim() === "" && anchorIdx > 0);
+    const anchorIndent = anchor ? Math.max(0, Number(anchor.indent) || 0) : 0;
+    const prevListIndent = isEmptyListAnchor ? computeMaxListIndentAt(this.blocks, anchorIdx) : 0;
+    const imageIndent =
+      isEmptyListAnchor && prevListIndent > 0
+        ? prevListIndent
+        : isListAnchor
+          ? Math.min(12, anchorIndent + 2)
+          : anchorIndent > 0
+            ? Math.min(12, anchorIndent)
+            : 0;
+    const anchorOutdent =
+      anchor && anchor.type !== "heading" && (Number(anchor.outdent) || 0) > 0
+        ? Number(anchor.outdent)
+        : 0;
+
+    const makeImageBlock = (id) => ({
+      id,
+      type: "image",
+      ...(imageIndent > 0 ? { indent: imageIndent } : {}),
+      ...(anchorOutdent > 0 ? { outdent: anchorOutdent } : {}),
+      src,
+      alt: "",
+    });
+    const makeFollowParagraph = () => ({
+      id: genBlockId(),
+      type: "paragraph",
+      ...(imageIndent > 0 ? { indent: imageIndent } : {}),
+      ...(anchorOutdent > 0 ? { outdent: anchorOutdent } : {}),
+      content: "",
+    });
+
+    let imageIdx;
+    if (anchorIdx !== -1 && anchor) {
       if (anchor.type === "heading" && this.collapsedIds.has(anchor.id)) {
         this.collapsedIds.delete(anchor.id);
         this.onCollapseChange(this.getCollapsedIndices());
       }
-      if (anchor.type === "paragraph" && anchor.content.trim() === "") {
-        this.blocks[anchorIdx] = { id: anchor.id, type: "image", src, alt: "" };
-        insertBlockId = anchor.id;
-        if (anchorIdx === this.blocks.length - 1) {
-          this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
-        }
+      if (
+        (anchor.type === "paragraph" && anchor.content.trim() === "") ||
+        (isEmptyListAnchor && prevListIndent > 0)
+      ) {
+        this.blocks[anchorIdx] = makeImageBlock(anchor.id);
+        imageIdx = anchorIdx;
       } else {
-        insertBlockId = genBlockId();
-        this.blocks.splice(anchorIdx + 1, 0, { id: insertBlockId, type: "image", src, alt: "" });
-        if (anchorIdx + 1 === this.blocks.length - 1) {
-          this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
-        }
+        this.blocks.splice(anchorIdx + 1, 0, makeImageBlock(genBlockId()));
+        imageIdx = anchorIdx + 1;
       }
     } else {
-      insertBlockId = genBlockId();
-      this.blocks.push({ id: insertBlockId, type: "image", src, alt: "" });
-      this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
+      this.blocks.push(makeImageBlock(genBlockId()));
+      imageIdx = this.blocks.length - 1;
     }
 
-    this.render(insertBlockId, "start");
+    const afterBlock = this.blocks[imageIdx + 1];
+    let nextFocusId;
+    if (
+      afterBlock &&
+      afterBlock.type === "paragraph" &&
+      (afterBlock.content || "").trim() === "" &&
+      (Number(afterBlock.indent) || 0) === imageIndent
+    ) {
+      nextFocusId = afterBlock.id;
+    } else {
+      const nextPara = makeFollowParagraph();
+      this.blocks.splice(imageIdx + 1, 0, nextPara);
+      nextFocusId = nextPara.id;
+    }
+
+    this.render(nextFocusId, "start");
+    this.onDirty();
+  }
+
+  adjustBlockIndent(idx, delta) {
+    const block = this.blocks[idx];
+    if (!block || block.type === "heading") return;
+    const current = Math.max(0, Number(block.indent) || 0);
+    const maxAllowed = delta > 0 ? computeMaxListIndentAt(this.blocks, idx) : 12;
+    const next = Math.max(0, Math.min(maxAllowed, current + delta));
+    if (next === current) return;
+    this.pushUndoSnapshot();
+    if (next > 0) {
+      block.indent = next;
+    } else {
+      delete block.indent;
+    }
+    this.render(block.id, "end");
     this.onDirty();
   }
 
@@ -2203,6 +2408,31 @@ export class BlockEditor {
       const idx = this.blocks.findIndex((b) => b.id === blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
+
+      if (
+        e.key === " " &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        block.type === "paragraph" &&
+        !this.slashState.active &&
+        !this.linkAutocomplete.isOpen() &&
+        this.inlineAi?.hasReadyProfile() &&
+        this._spaceInlineAiDismissedId !== block.id &&
+        domToInlineMarkdown(editable) === "" &&
+        getCaretOffsetInText(editable) === 0
+      ) {
+        const sel = window.getSelection();
+        if (sel && sel.isCollapsed) {
+          e.preventDefault();
+          this.openInlineAi({ mode: "create", blockId: block.id, trigger: "space" });
+          return;
+        }
+      }
+      if (e.key !== " ") {
+        this._spaceInlineAiDismissedId = null;
+      }
 
       // Ctrl+B -> Bold
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "b") {
@@ -2597,6 +2827,223 @@ export class BlockEditor {
     }
     this.syncAllEditableFromDom();
     this.render();
+    this.onCollapseChange(this.getCollapsedIndices());
+  }
+
+  openInlineAi(opts = {}) {
+    if (!this.inlineAi) return;
+    this.closeSlashMenu();
+    this.closeBlockMenu();
+    this.linkAutocomplete.close();
+    this.hideSelectionToolbar();
+
+    let anchorIdx = -1;
+    if (opts.blockId) {
+      anchorIdx = this.blocks.findIndex((b) => b.id === opts.blockId);
+    } else if (Array.isArray(opts.blockIds) && opts.blockIds.length) {
+      anchorIdx = this.blocks.findIndex((b) => b.id === opts.blockIds[0]);
+    }
+
+    let anchorRect = opts.anchorRect || null;
+    if (!anchorRect && anchorIdx !== -1) {
+      const targetId = this.blocks[anchorIdx].id;
+      const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(targetId)}"]`);
+      const main = row?.querySelector(".block-main") || row;
+      anchorRect = main?.getBoundingClientRect() || { left: 120, top: 120, bottom: 148 };
+    }
+
+    const beforeStart = Math.max(0, anchorIdx - 6);
+    const contextBefore =
+      anchorIdx > 0
+        ? this.blocks
+            .slice(beforeStart, anchorIdx)
+            .map((b) => b.content || b.raw || "")
+            .filter(Boolean)
+            .join("\n")
+            .slice(-1400)
+        : "";
+    const afterStart =
+      opts.mode === "blocks" && Array.isArray(opts.blockIds) && opts.blockIds.length
+        ? Math.max(
+            anchorIdx + 1,
+            ...opts.blockIds.map((id) => this.blocks.findIndex((b) => b.id === id) + 1)
+          )
+        : anchorIdx + 1;
+    const contextAfter =
+      afterStart >= 0 && afterStart < this.blocks.length
+        ? this.blocks
+            .slice(afterStart, afterStart + 4)
+            .map((b) => b.content || b.raw || "")
+            .filter(Boolean)
+            .join("\n")
+            .slice(0, 800)
+        : "";
+
+    this.inlineAi.open({
+      ...opts,
+      anchorRect,
+      contextBefore,
+      contextAfter,
+    });
+  }
+
+  closeInlineAi(restoreFocus = false) {
+    this.inlineAi?.close(restoreFocus);
+  }
+
+  async applyInlineAiResult({
+    mode = "create",
+    action = "accept",
+    blockId = null,
+    blockIds = [],
+    beforeMd = "",
+    afterMd = "",
+    markdown = "",
+  } = {}) {
+    const rawMd = String(markdown || "").trim();
+    if (!rawMd) return;
+
+    let parsed = null;
+    if (this.onParseMarkdown) {
+      try {
+        parsed = await this.onParseMarkdown(rawMd);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!Array.isArray(parsed) || !parsed.length) {
+      parsed = [{ type: "paragraph", content: rawMd }];
+    }
+    const normalized = parsed.map((b) => this.normalizeBlock(b));
+
+    this.syncAllEditableFromDom();
+    this.pushUndoSnapshot();
+
+    const touchedIds = [];
+    let focusId = null;
+
+    if (mode === "selection" && action === "replace" && blockId) {
+      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      if (idx === -1) {
+        this.blocks.push(...normalized);
+        normalized.forEach((b) => touchedIds.push(b.id));
+        focusId = normalized[normalized.length - 1]?.id || null;
+      } else {
+        const target = this.blocks[idx];
+        const canMergeInline =
+          normalized.length === 1 &&
+          normalized[0].type === "paragraph" &&
+          target.type !== "code" &&
+          target.type !== "math" &&
+          target.type !== "table" &&
+          target.type !== "image";
+        if (canMergeInline) {
+          target.content = `${beforeMd || ""}${normalized[0].content || ""}${afterMd || ""}`;
+          touchedIds.push(target.id);
+          focusId = target.id;
+        } else {
+          const replacements = [];
+          if ((beforeMd || "").trim()) {
+            replacements.push({
+              ...cloneBlock(target),
+              id: genBlockId(),
+              content: beforeMd,
+            });
+          }
+          replacements.push(...normalized);
+          if ((afterMd || "").trim()) {
+            replacements.push({
+              id: genBlockId(),
+              type: "paragraph",
+              ...(target.type !== "heading" && target.outdent > 0 ? { outdent: target.outdent } : {}),
+              content: afterMd,
+            });
+          }
+          this.blocks.splice(idx, 1, ...replacements);
+          normalized.forEach((b) => touchedIds.push(b.id));
+          focusId = normalized[normalized.length - 1]?.id || replacements[0]?.id || null;
+        }
+      }
+    } else if (mode === "blocks" && action === "replace" && blockIds.length) {
+      const idSet = new Set(blockIds);
+      const indices = [];
+      for (let i = 0; i < this.blocks.length; i++) {
+        if (idSet.has(this.blocks[i].id)) indices.push(i);
+      }
+      const firstIdx = indices.length ? indices[0] : this.blocks.length;
+      if (indices.length) {
+        this.blocks = this.blocks.filter((b) => !idSet.has(b.id));
+      }
+      this.blocks.splice(Math.min(firstIdx, this.blocks.length), 0, ...normalized);
+      this.selectedBlockIds.clear();
+      this.lastSelectedBlockId = null;
+      normalized.forEach((b) => touchedIds.push(b.id));
+      focusId = normalized[normalized.length - 1]?.id || null;
+    } else if (mode === "create" && action === "accept" && blockId) {
+      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      if (idx !== -1) {
+        const prev = this.blocks[idx];
+        if (prev.indent > 0 && normalized[0] && normalized[0].type !== "heading" && !normalized[0].indent) {
+          normalized[0].indent = prev.indent;
+        }
+        if (prev.outdent > 0 && normalized[0] && normalized[0].type !== "heading" && !normalized[0].outdent) {
+          normalized[0].outdent = prev.outdent;
+        }
+        this.blocks.splice(idx, 1, ...normalized);
+      } else {
+        this.blocks.push(...normalized);
+      }
+      normalized.forEach((b) => touchedIds.push(b.id));
+      focusId = normalized[normalized.length - 1]?.id || null;
+    } else {
+      let anchorIdx = -1;
+      if (mode === "blocks" && blockIds.length) {
+        const idSet = new Set(blockIds);
+        for (let i = this.blocks.length - 1; i >= 0; i--) {
+          if (idSet.has(this.blocks[i].id)) {
+            anchorIdx = i;
+            break;
+          }
+        }
+      } else if (blockId) {
+        anchorIdx = this.blocks.findIndex((b) => b.id === blockId);
+      }
+      const insertAt = anchorIdx !== -1 ? anchorIdx + 1 : this.blocks.length;
+      this.blocks.splice(insertAt, 0, ...normalized);
+      this.selectedBlockIds.clear();
+      this.lastSelectedBlockId = null;
+      normalized.forEach((b) => touchedIds.push(b.id));
+      focusId = normalized[normalized.length - 1]?.id || null;
+    }
+
+    if (!this.blocks.length) {
+      this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
+    }
+    this.render(focusId, "end");
+    this.syncSelectedClasses();
+    this.onDirty();
+    this.onCollapseChange(this.getCollapsedIndices());
+
+    for (const tid of touchedIds) {
+      const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(tid)}"]`);
+      if (row) {
+        row.classList.add("block-highlight-flash");
+        setTimeout(() => row.classList.remove("block-highlight-flash"), 2000);
+      }
+    }
+  }
+
+  insertParagraphBefore(idx) {
+    this.syncAllEditableFromDom();
+    this.pushUndoSnapshot();
+    const target = this.blocks[idx];
+    const nb = { id: genBlockId(), type: "paragraph", content: "" };
+    if (target && target.type !== "heading" && (target.outdent || 0) > 0) {
+      nb.outdent = target.outdent;
+    }
+    this.blocks.splice(idx, 0, nb);
+    this.render(nb.id, "start");
+    this.onDirty();
     this.onCollapseChange(this.getCollapsedIndices());
   }
 

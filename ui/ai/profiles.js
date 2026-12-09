@@ -304,6 +304,9 @@ export const aiProfileMethods = {
       this.renderProfilesList();
       this.modelPicker.updateHeader();
       this.onToast?.(`Saved "${name}"`);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("skillweaver:ai-prefs-changed"));
+      }
 
       const savedProfile =
         (saved.profiles || []).find((p) => p.id === profileId) || profileObj;

@@ -119,7 +119,8 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 && !force_paragraph_break
                 && ((kind != 0 && *prev_kind == kind)
                     || (kind != 0 && *prev_kind != 0 && (blk_indent > 0 || *prev_ind > 0))
-                    || (blk_indent > 0 && (*prev_kind != 0 || *prev_ind > 0)));
+                    || (blk_indent > 0 && (*prev_kind != 0 || *prev_ind > 0))
+                    || (kind != 0 && *prev_ind > 0));
             if tight_list_pair {
                 out.push('\n');
             } else {
@@ -559,6 +560,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
             }
             Block::Image {
                 block_id,
+                indent,
                 outdent,
                 color,
                 bg,
@@ -566,14 +568,26 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 alt,
                 ..
             } => {
-                numbered_stack.clear();
+                let blk_indent = indent.unwrap_or(0).min(24);
+                if blk_indent == 0 {
+                    numbered_stack.clear();
+                } else {
+                    while numbered_stack
+                        .last()
+                        .is_some_and(|&(lvl, _)| lvl >= blk_indent)
+                    {
+                        numbered_stack.pop();
+                    }
+                }
                 let safe_alt = alt.replace(']', "\\]");
                 let mut s = String::new();
-                write_block_prefixes(&mut s, *outdent, color.as_deref(), bg.as_deref());
+                let has_prefix =
+                    write_block_prefixes(&mut s, *outdent, color.as_deref(), bg.as_deref());
+                let pfx = indent_prefix(*indent);
                 if src.chars().any(char::is_whitespace) {
-                    let _ = write!(s, "![{safe_alt}](<{src}>)");
+                    let _ = write!(s, "{pfx}![{safe_alt}](<{src}>)");
                 } else {
-                    let _ = write!(s, "![{safe_alt}]({src})");
+                    let _ = write!(s, "{pfx}![{safe_alt}]({src})");
                 }
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, "\n^{bid}");
@@ -583,8 +597,8 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                     &mut prev_list_kind,
                     &mut prev_indent,
                     0,
-                    0,
-                    false,
+                    blk_indent,
+                    has_prefix,
                     false,
                     &s,
                 );

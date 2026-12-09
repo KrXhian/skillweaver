@@ -138,7 +138,13 @@ export const editorSlashMethods = {
     if (blockIdx === -1) return;
 
     this.pushUndoSnapshot();
-    if (item.id === "paragraph") {
+    if (item.id === "ai") {
+      this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
+      this.render(blockId, "start");
+      this.onDirty();
+      this.openInlineAi?.({ mode: "create", blockId, trigger: "slash" });
+      return;
+    } else if (item.id === "paragraph") {
       this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
     } else if (/^h[1-5]$/.test(item.id)) {
       this.blocks[blockIdx] = {
@@ -207,7 +213,8 @@ export const editorSlashMethods = {
         type === "todo" ||
         type === "quote" ||
         type === "code" ||
-        type === "math") &&
+        type === "math" ||
+        type === "image") &&
       Number.isInteger(Number(copy.indent)) &&
       Number(copy.indent) > 0
     ) {
@@ -342,7 +349,8 @@ export const editorSlashMethods = {
       type === "todo" ||
       type === "quote" ||
       type === "code" ||
-      type === "math"
+      type === "math" ||
+      type === "image"
         ? Number.isInteger(rawIndent) && rawIndent > 0
           ? Math.min(24, rawIndent)
           : Number.isInteger(fallbackIndent) && fallbackIndent > 0
@@ -537,9 +545,29 @@ export const editorSlashMethods = {
         const idx = this.findBlockIndexByAnyId(op.block_id);
         if (idx !== -1) {
           const prev = this.blocks[idx];
-          this.blocks[idx] = this.normalizeAiBlockPayload(op.block, prev.id, prev.block_id, {
+          let effectiveBlock = op.block;
+          if (op._preserveTargetType || !op.block.type) {
+            effectiveBlock = {
+              ...op.block,
+              type: prev.type,
+              ...(prev.type === "heading" && op.block.level === undefined
+                ? { level: prev.level }
+                : {}),
+              ...(prev.type === "todo" && op.block.checked === undefined
+                ? { checked: prev.checked }
+                : {}),
+              ...(prev.type === "code" && op.block.language === undefined
+                ? { language: prev.language }
+                : {}),
+              ...(prev.type === "numbered_list" && op.block.start === undefined && prev.start
+                ? { start: prev.start }
+                : {}),
+            };
+          }
+          this.blocks[idx] = this.normalizeAiBlockPayload(effectiveBlock, prev.id, prev.block_id, {
             color: prev.color,
             bg: prev.bg,
+            indent: prev.indent,
             outdent: prev.outdent,
           });
           touchedIds.push(prev.id);
