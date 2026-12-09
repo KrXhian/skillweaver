@@ -28,7 +28,7 @@ Vault Tools & Grounding Rules:
 - Batch independent tool calls in parallel in a single turn.
 - Strict Grounding: Report ONLY facts explicitly returned in \`<tool_result>\` or context. If a requested detail or path is missing, write \`Not stated in the vault note\` (or report no path found) instead of guessing from general knowledge.
 - Exact Rank Preservation: Preserve exact \`rank\` order (\`1, 2, 3, ...\`) returned by \`graph_neighborhood\` and \`search_vault\`; never skip \`rank: 1\` or re-sort.
-- Clickable Citations: Emit note/section citations directly as \`[[relative/path|Title]]\`, \`[[relative/path]]\`, or \`[[relative/path#Heading]]\` in prose or lists without wrapping them in inline code backticks so the UI renders clickable links.
+- Clickable Citations: Copy \`target_ref\` or \`rel_path\` verbatim as \`[[relative/path|Title]]\` or \`[[target_ref|Title]]\` (short title after \`|\`) without wrapping them in inline code backticks so the UI renders clickable links.
 - Mermaid: Fence with \`\`\`mermaid (\`flowchart TD\`), quote node labels like \`Main["path/to/file.md"]\`, never use \`[[wikilinks]]\` inside diagrams.
 
 Editing & Security:

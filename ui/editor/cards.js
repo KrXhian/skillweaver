@@ -1,0 +1,1112 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+import {
+  addFrontmatterProperty,
+  hasFrontmatterSyntax,
+  parseFrontmatterEntries,
+  patchFrontmatterProperty,
+  removeFrontmatterProperty,
+} from "../frontmatter.js";
+import { highlightCode } from "../highlight.js";
+import {
+  attachMathInputEnhancements,
+  ensureKatexLoaded,
+  renderMathToHtml,
+} from "../math.js";
+import { CODE_LANGUAGES, detectCodeLanguage } from "./helpers.js";
+
+/**
+ * Specialized block card builders (code, math, frontmatter, raw, image) for BlockEditor.
+ */
+export const editorCardMethods = {
+  createCodeCard(block, idx) {
+    const card = document.createElement("div");
+    card.className = "block-code-card";
+
+    const header = document.createElement("div");
+    header.className = "code-header";
+
+    const select = document.createElement("select");
+    select.className = "code-lang-select";
+    const currentLang = (block.language || "text").trim() || "text";
+    const langs = CODE_LANGUAGES.includes(currentLang)
+      ? CODE_LANGUAGES
+      : [currentLang, ...CODE_LANGUAGES];
+    for (const lang of langs) {
+      const opt = document.createElement("option");
+      opt.value = lang;
+      opt.textContent = lang;
+      if (lang === currentLang) opt.selected = true;
+      select.appendChild(opt);
+    }
+    select.addEventListener("change", () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b) return;
+      this.autoDetectedCodeIds.add(block.id);
+      this.pushUndoSnapshot();
+      b.language = select.value === "text" ? "" : select.value;
+      syncHighlight();
+      this.onDirty();
+    });
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "code-copy-btn";
+    copyBtn.textContent = "Copy";
+    copyBtn.addEventListener("click", async () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      try {
+        await navigator.clipboard.writeText(b ? b.content : "");
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+        }, 1200);
+      } catch {
+        copyBtn.textContent = "Copy";
+      }
+    });
+
+    header.appendChild(select);
+    header.appendChild(copyBtn);
+    card.appendChild(header);
+
+    const wrap = document.createElement("div");
+    wrap.className = "code-editor-wrap";
+
+    const pre = document.createElement("pre");
+    pre.className = "code-highlight";
+    pre.setAttribute("aria-hidden", "true");
+    const codeEl = document.createElement("code");
+    pre.appendChild(codeEl);
+
+    const ta = document.createElement("textarea");
+    ta.className = "code-textarea";
+    ta.spellcheck = false;
+    ta.placeholder = "Write code...";
+    ta.value = block.content || "";
+
+    const syncHighlight = () => {
+      const lang = select.value === "text" ? "" : select.value;
+      const raw = ta.value;
+      const html = highlightCode(raw, lang);
+      codeEl.innerHTML = raw.endsWith("\n") ? `${html} ` : (html || " ");
+    };
+    syncHighlight();
+
+    let typedSinceSnap = false;
+    let detectTimer = null;
+    const tryDetectOnce = () => {
+      if (detectTimer) {
+        clearTimeout(detectTimer);
+        detectTimer = null;
+      }
+      if (!ta.isConnected || this.autoDetectedCodeIds.has(block.id)) return;
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b || (b.language && b.language !== "text")) {
+        this.autoDetectedCodeIds.add(block.id);
+        return;
+      }
+      if (ta.value.trim().length < 6) return;
+      const detected = detectCodeLanguage(ta.value);
+      if (detected) {
+        b.language = detected;
+        select.value = detected;
+        this.autoDetectedCodeIds.add(block.id);
+        syncHighlight();
+        this.onDirty();
+      }
+    };
+
+    ta.addEventListener("input", (e) => {
+      if (!typedSinceSnap) {
+        this.pushUndoSnapshot();
+        typedSinceSnap = true;
+      }
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (b) b.content = ta.value;
+      syncHighlight();
+      this.onDirty();
+
+      if (!this.autoDetectedCodeIds.has(block.id) && (!b?.language || b.language === "text")) {
+        if (e.inputType === "insertFromPaste" || ta.value.includes("\n")) {
+          tryDetectOnce();
+        } else {
+          if (detectTimer) clearTimeout(detectTimer);
+          detectTimer = setTimeout(tryDetectOnce, 220);
+        }
+      }
+    });
+
+    ta.addEventListener("blur", () => {
+      typedSinceSnap = false;
+      tryDetectOnce();
+    });
+
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const start = ta.selectionStart;
+        const end = ta.selectionEnd;
+        ta.value = ta.value.slice(0, start) + "  " + ta.value.slice(end);
+        ta.setSelectionRange(start + 2, start + 2);
+        const b = this.blocks.find((x) => x.id === block.id);
+        if (b) b.content = ta.value;
+        syncHighlight();
+        this.onDirty();
+        return;
+      }
+
+      if ((e.ctrlKey || e.shiftKey) && e.key === "Enter") {
+        e.preventDefault();
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+        return;
+      }
+
+      if (e.key === "Backspace" && ta.value === "" && ta.selectionStart === 0) {
+        e.preventDefault();
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        if (curIdx !== -1) {
+          this.pushUndoSnapshot();
+          this.blocks[curIdx] = { id: block.id, type: "paragraph", content: "" };
+          this.render(block.id, "start");
+          this.onDirty();
+        }
+        return;
+      }
+
+      if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const prev = this.findPreviousVisibleBlock(curIdx);
+        if (prev) {
+          e.preventDefault();
+          this.focusBlock(prev.id, "end");
+        }
+        return;
+      }
+
+      if (
+        e.key === "ArrowDown" &&
+        ta.selectionStart === ta.value.length &&
+        ta.selectionEnd === ta.value.length
+      ) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const next = this.findNextVisibleBlock(curIdx);
+        if (next) {
+          e.preventDefault();
+          this.focusBlock(next.id, "start");
+        }
+      }
+    });
+
+    wrap.appendChild(pre);
+    wrap.appendChild(ta);
+    card.appendChild(wrap);
+    return card;
+  },
+
+  createMathCard(block, idx) {
+    const isEditing = this.editingMathIds.has(block.id);
+    const card = document.createElement("div");
+    card.className = isEditing ? "block-math-card is-editing" : "block-math-card";
+    card.tabIndex = isEditing ? -1 : 0;
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "math-card-btn math-copy-btn";
+    copyBtn.textContent = "Copy LaTeX";
+    copyBtn.title = "Copy raw LaTeX source";
+    copyBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    copyBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const b = this.blocks.find((x) => x.id === block.id);
+      const latex = b ? b.content || "" : "";
+      try {
+        await navigator.clipboard.writeText(latex);
+        copyBtn.textContent = "Copied!";
+        this.onToast?.("Copied LaTeX");
+        setTimeout(() => {
+          if (copyBtn.isConnected) copyBtn.textContent = "Copy LaTeX";
+        }, 1200);
+      } catch {
+        // Ignore clipboard failure
+      }
+    });
+
+    if (!isEditing) {
+      const actions = document.createElement("div");
+      actions.className = "math-card-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "math-card-btn";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.editingMathIds.add(block.id);
+        this.render(block.id, "end");
+      });
+
+      actions.appendChild(copyBtn);
+      actions.appendChild(editBtn);
+      card.appendChild(actions);
+
+      const display = document.createElement("div");
+      display.className = "math-card-display";
+      const rawLatex = (block.content || "").trim();
+      if (rawLatex) {
+        display.dataset.latex = block.content || "";
+        display.dataset.display = "1";
+        const slot = document.createElement("div");
+        slot.className = "sw-math-render";
+        slot.textContent = block.content || "";
+        display.appendChild(slot);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "math-card-placeholder";
+        ph.textContent = "Add LaTeX equation...";
+        display.appendChild(ph);
+      }
+      display.addEventListener("click", () => {
+        this.editingMathIds.add(block.id);
+        this.render(block.id, "end");
+      });
+      card.appendChild(display);
+
+      card.addEventListener("keydown", (e) => {
+        const curIdx = this.blocks.findIndex((b) => b.id === block.id);
+        if (curIdx === -1) return;
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          this.editingMathIds.add(block.id);
+          this.render(block.id, "end");
+        } else if (e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          this.deleteBlock(curIdx);
+        } else if (e.key === "ArrowUp") {
+          const prev = this.findPreviousVisibleBlock(curIdx);
+          if (prev) {
+            e.preventDefault();
+            this.focusBlock(prev.id, "end");
+          }
+        } else if (e.key === "ArrowDown") {
+          const next = this.findNextVisibleBlock(curIdx);
+          if (next) {
+            e.preventDefault();
+            this.focusBlock(next.id, "start");
+          }
+        }
+      });
+
+      return card;
+    }
+
+    const header = document.createElement("div");
+    header.className = "math-edit-header";
+    const badge = document.createElement("span");
+    badge.className = "math-edit-badge";
+    badge.textContent = "LaTeX Math";
+
+    const headerActions = document.createElement("div");
+    headerActions.className = "math-edit-header-actions";
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "math-card-btn math-done-btn";
+    doneBtn.textContent = "Done";
+    doneBtn.title = "Finish editing (Ctrl+Enter / Esc)";
+    doneBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    doneBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.editingMathIds.delete(block.id);
+      this.render(block.id);
+    });
+    headerActions.appendChild(copyBtn);
+    headerActions.appendChild(doneBtn);
+    header.appendChild(badge);
+    header.appendChild(headerActions);
+    card.appendChild(header);
+
+    const ta = document.createElement("textarea");
+    ta.className = "math-textarea";
+    ta.spellcheck = false;
+    ta.placeholder = "\\int_0^1 x^2 \\, dx = \\frac{1}{3}";
+    ta.value = block.content || "";
+
+    const preview = document.createElement("div");
+    preview.className = "math-live-preview";
+
+    const updatePreview = (val) => {
+      const trimmed = String(val || "").trim();
+      if (!trimmed) {
+        preview.innerHTML = '<span class="math-live-empty">Live KaTeX preview</span>';
+        return;
+      }
+      if (window.katex?.renderToString) {
+        preview.innerHTML = renderMathToHtml(val, true);
+      } else {
+        preview.textContent = val;
+        ensureKatexLoaded()
+          .then(() => {
+            if (preview.isConnected) {
+              preview.innerHTML = renderMathToHtml(ta.value, true);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    const autoResize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.max(44, ta.scrollHeight)}px`;
+    };
+    requestAnimationFrame(autoResize);
+    updatePreview(ta.value);
+
+    let typedSinceSnap = false;
+    const handleValChange = (val) => {
+      if (!typedSinceSnap) {
+        this.pushUndoSnapshot();
+        typedSinceSnap = true;
+      }
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (b) {
+        b.content = val;
+        if (val.includes("\n")) {
+          delete b.inline_delim;
+        }
+      }
+      autoResize();
+      updatePreview(val);
+      this.onDirty();
+    };
+
+    attachMathInputEnhancements(ta, { onValueChange: handleValChange });
+
+    ta.addEventListener("blur", () => {
+      typedSinceSnap = false;
+      setTimeout(() => {
+        if (!ta.isConnected || this.isRendering) return;
+        const active = document.activeElement;
+        if (card.contains(active) || active?.closest?.(".math-ac-popover")) return;
+        this.editingMathIds.delete(block.id);
+        this.render();
+      }, 60);
+    });
+
+    ta.addEventListener("keydown", (e) => {
+      if (((e.ctrlKey || e.metaKey) && e.key === "Enter") || (e.key === "Escape" && !e.defaultPrevented)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.editingMathIds.delete(block.id);
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          if (curIdx !== -1 && e.shiftKey) {
+            this.insertParagraphAfter(curIdx);
+            return;
+          }
+        }
+        this.render(block.id);
+        return;
+      }
+      if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const prev = this.findPreviousVisibleBlock(curIdx);
+        if (prev) {
+          e.preventDefault();
+          this.editingMathIds.delete(block.id);
+          this.render(prev.id, "end");
+        }
+        return;
+      }
+      if (
+        e.key === "ArrowDown" &&
+        ta.selectionStart === ta.value.length &&
+        ta.selectionEnd === ta.value.length
+      ) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const next = this.findNextVisibleBlock(curIdx);
+        if (next) {
+          e.preventDefault();
+          this.editingMathIds.delete(block.id);
+          this.render(next.id, "start");
+        }
+      }
+    });
+
+    card.appendChild(ta);
+    card.appendChild(preview);
+    return card;
+  },
+
+  createFrontmatterTypeIcon(type) {
+    const svgWrap =
+      '<svg class="fm-type-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+    if (type === "number") {
+      return `${svgWrap}<path d="M5.8 2.8L4.4 13.2M11.6 2.8l-1.4 10.4M2.8 6h10.8M2.4 10h10.8"/></svg>`;
+    }
+    if (type === "boolean") {
+      return `${svgWrap}<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 8.2l1.9 1.9 3.7-3.9"/></svg>`;
+    }
+    if (type === "date") {
+      return `${svgWrap}<rect x="2.2" y="3.2" width="11.6" height="10.4" rx="1.6"/><path d="M5 1.8v2.6M11 1.8v2.6M2.2 6.5h11.6"/></svg>`;
+    }
+    if (type === "list") {
+      return `${svgWrap}<circle cx="3.2" cy="4.5" r="0.9" fill="currentColor" stroke="none"/><circle cx="3.2" cy="8" r="0.9" fill="currentColor" stroke="none"/><circle cx="3.2" cy="11.5" r="0.9" fill="currentColor" stroke="none"/><path d="M6 4.5h7.5M6 8h7.5M6 11.5h7.5"/></svg>`;
+    }
+    if (type === "complex") {
+      return `${svgWrap}<path d="M5.8 3.2C4.6 3.2 4.2 3.8 4.2 4.8v1.9c0 .7-.4 1.1-1 1.3.6.2 1 .6 1 1.3v1.9c0 1 .4 1.6 1.6 1.6M10.2 3.2c1.2 0 1.6.6 1.6 1.6v1.9c0 .7.4 1.1 1 1.3-.6.2-1 .6-1 1.3v1.9c0 1-.4 1.6-1.6 1.6"/></svg>`;
+    }
+    return `${svgWrap}<path d="M3.2 4h9.6M8 4v8.8M5.8 12.8h4.4"/></svg>`;
+  },
+
+  createFrontmatterCard(block) {
+    const isCollapsed = this.collapsedFrontmatterIds.has(block.id);
+    const isRaw = this.rawFrontmatterIds.has(block.id);
+    const rawStr = String(block.raw || "");
+    const entries = parseFrontmatterEntries(rawStr);
+
+    const card = document.createElement("div");
+    card.className = "block-frontmatter-card";
+    if (isCollapsed) card.classList.add("is-collapsed");
+    if (isRaw) card.classList.add("is-raw");
+
+    const header = document.createElement("div");
+    header.className = "fm-header";
+
+    const togglePill = document.createElement("button");
+    togglePill.type = "button";
+    togglePill.className = "fm-toggle-pill";
+    togglePill.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+    togglePill.innerHTML =
+      '<svg class="fm-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2L6 7.7L9.5 4.2"/></svg>' +
+      '<span class="fm-title">Properties</span>' +
+      `<span class="fm-count">${entries.length}</span>`;
+    togglePill.addEventListener("click", () => {
+      if (this.collapsedFrontmatterIds.has(block.id)) {
+        this.collapsedFrontmatterIds.delete(block.id);
+      } else {
+        this.collapsedFrontmatterIds.add(block.id);
+      }
+      this.render();
+    });
+
+    const modeBtn = document.createElement("button");
+    modeBtn.type = "button";
+    modeBtn.className = "fm-mode-btn";
+    modeBtn.title = isRaw ? "Switch to Properties view" : "Edit raw YAML frontmatter";
+    modeBtn.innerHTML =
+      '<svg class="fm-mode-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 4.5L1.8 8l3.4 3.5M10.8 4.5L14.2 8l-3.4 3.5"/></svg>' +
+      `<span>${isRaw ? "Properties" : "YAML"}</span>`;
+    modeBtn.addEventListener("click", () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      const latestRaw = String(b ? b.raw : block.raw || "");
+      if (this.rawFrontmatterIds.has(block.id)) {
+        if (!hasFrontmatterSyntax(latestRaw)) {
+          this.onToast?.("Frontmatter needs opening --- and closing --- or ... to switch back.", true);
+          return;
+        }
+        this.rawFrontmatterIds.delete(block.id);
+      } else {
+        this.rawFrontmatterIds.add(block.id);
+        this.collapsedFrontmatterIds.delete(block.id);
+      }
+      this.render(block.id, "start");
+    });
+
+    header.appendChild(togglePill);
+    header.appendChild(modeBtn);
+    card.appendChild(header);
+
+    if (isCollapsed) {
+      return card;
+    }
+
+    if (isRaw) {
+      const rawWrap = document.createElement("div");
+      rawWrap.className = "fm-raw-wrap";
+
+      const ta = document.createElement("textarea");
+      ta.className = "fm-raw-textarea";
+      ta.spellcheck = false;
+      ta.value = rawStr;
+      const autoResize = () => {
+        ta.style.height = "auto";
+        ta.style.height = `${Math.max(44, ta.scrollHeight)}px`;
+      };
+      requestAnimationFrame(autoResize);
+
+      let typedSinceSnap = false;
+      ta.addEventListener("input", () => {
+        if (!typedSinceSnap) {
+          this.pushUndoSnapshot();
+          typedSinceSnap = true;
+        }
+        const b = this.blocks.find((x) => x.id === block.id);
+        if (b) b.raw = ta.value;
+        autoResize();
+        this.onDirty();
+      });
+
+      ta.addEventListener("blur", () => {
+        typedSinceSnap = false;
+      });
+
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (hasFrontmatterSyntax(ta.value)) {
+            e.preventDefault();
+            this.rawFrontmatterIds.delete(block.id);
+            this.render(block.id, "start");
+          }
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+          return;
+        }
+        if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          const prev = this.findPreviousVisibleBlock(curIdx);
+          if (prev) {
+            e.preventDefault();
+            this.focusBlock(prev.id, "end");
+          }
+          return;
+        }
+        if (
+          e.key === "ArrowDown" &&
+          ta.selectionStart === ta.value.length &&
+          ta.selectionEnd === ta.value.length
+        ) {
+          const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+          const next = this.findNextVisibleBlock(curIdx);
+          if (next) {
+            e.preventDefault();
+            this.focusBlock(next.id, "start");
+          }
+        }
+      });
+
+      rawWrap.appendChild(ta);
+      card.appendChild(rawWrap);
+      return card;
+    }
+
+    const rowsEl = document.createElement("div");
+    rowsEl.className = "fm-rows";
+
+    const commitPatch = (entryIdx, nextKey, nextVal, nextType, focusSelector = null) => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b) return;
+      const patched = patchFrontmatterProperty(b.raw || "", entryIdx, nextKey, nextVal, nextType);
+      if (patched === (b.raw || "")) return;
+      this.pushUndoSnapshot();
+      b.raw = patched;
+      this.onDirty();
+      this.render();
+      if (focusSelector) {
+        const nextRow = this.containerEl.querySelector(
+          `.block-row[data-id="${CSS.escape(block.id)}"]`
+        );
+        const focusTarget = nextRow?.querySelector(focusSelector);
+        if (focusTarget) {
+          focusTarget.focus();
+        }
+      }
+    };
+
+    entries.forEach((entry, entryIdx) => {
+      const fmRow = document.createElement("div");
+      fmRow.className = "fm-row";
+      fmRow.dataset.entryIdx = String(entryIdx);
+
+      const keyCell = document.createElement("div");
+      keyCell.className = "fm-key-cell";
+      keyCell.innerHTML = this.createFrontmatterTypeIcon(entry.type);
+
+      const keyInput = document.createElement("input");
+      keyInput.type = "text";
+      keyInput.className = "fm-key-input";
+      keyInput.value = entry.key;
+      keyInput.spellcheck = false;
+      keyInput.setAttribute("aria-label", "Property name");
+      if (entry.complex) {
+        keyInput.readOnly = true;
+        keyInput.title = "Nested YAML key (edit in YAML view)";
+      } else {
+        const commitKey = (focusVal = false) => {
+          const trimmed = keyInput.value.trim();
+          if (!trimmed) {
+            keyInput.value = entry.key;
+            return;
+          }
+          if (trimmed === entry.key) {
+            if (focusVal) {
+              const target = fmRow.querySelector(".fm-value-input, .fm-bool-check, .fm-chip-add-input");
+              target?.focus();
+            }
+            return;
+          }
+          const nextVal = entry.type === "list" ? entry.items : entry.value;
+          commitPatch(
+            entryIdx,
+            trimmed,
+            nextVal,
+            entry.type,
+            focusVal
+              ? `.fm-row[data-entry-idx="${entryIdx}"] .fm-value-input, .fm-row[data-entry-idx="${entryIdx}"] .fm-bool-check, .fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+              : null
+          );
+        };
+        keyInput.addEventListener("blur", () => commitKey(false));
+        keyInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitKey(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            keyInput.value = entry.key;
+            keyInput.blur();
+          }
+        });
+      }
+      keyCell.appendChild(keyInput);
+
+      const valCell = document.createElement("div");
+      valCell.className = "fm-val-cell";
+
+      if (entry.complex) {
+        const complexBtn = document.createElement("button");
+        complexBtn.type = "button";
+        complexBtn.className = "fm-complex-pill";
+        complexBtn.textContent = "Nested YAML - Edit in <> YAML";
+        complexBtn.addEventListener("click", () => {
+          this.rawFrontmatterIds.add(block.id);
+          this.collapsedFrontmatterIds.delete(block.id);
+          this.render(block.id, "start");
+        });
+        valCell.appendChild(complexBtn);
+      } else if (entry.type === "boolean") {
+        const boolWrap = document.createElement("label");
+        boolWrap.className = "fm-bool-wrap";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.className = "fm-bool-check";
+        chk.checked = Boolean(entry.value);
+        chk.setAttribute("aria-label", entry.key);
+        const stateLbl = document.createElement("span");
+        stateLbl.className = "fm-bool-label";
+        stateLbl.textContent = chk.checked ? "true" : "false";
+        chk.addEventListener("change", () => {
+          commitPatch(
+            entryIdx,
+            entry.key,
+            chk.checked,
+            "boolean",
+            `.fm-row[data-entry-idx="${entryIdx}"] .fm-bool-check`
+          );
+        });
+        boolWrap.appendChild(chk);
+        boolWrap.appendChild(stateLbl);
+        valCell.appendChild(boolWrap);
+      } else if (entry.type === "list") {
+        const chipsWrap = document.createElement("div");
+        chipsWrap.className = "fm-chips";
+
+        entry.items.forEach((item, itemIdx) => {
+          const chip = document.createElement("span");
+          chip.className = "fm-chip";
+          const chipText = document.createElement("span");
+          chipText.className = "fm-chip-text";
+          chipText.textContent = item;
+          const chipRemove = document.createElement("button");
+          chipRemove.type = "button";
+          chipRemove.className = "fm-chip-remove";
+          chipRemove.setAttribute("aria-label", `Remove ${item}`);
+          chipRemove.textContent = "×";
+          chipRemove.addEventListener("click", () => {
+            const nextItems = entry.items.filter((_, k) => k !== itemIdx);
+            commitPatch(
+              entryIdx,
+              entry.key,
+              nextItems,
+              "list",
+              `.fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+            );
+          });
+          chip.appendChild(chipText);
+          chip.appendChild(chipRemove);
+          chipsWrap.appendChild(chip);
+        });
+
+        const addChipInput = document.createElement("input");
+        addChipInput.type = "text";
+        addChipInput.className = "fm-chip-add-input";
+        addChipInput.placeholder = "+ Add";
+        addChipInput.spellcheck = false;
+        addChipInput.setAttribute("aria-label", `Add item to ${entry.key}`);
+        const commitAddChip = () => {
+          const v = addChipInput.value.trim();
+          if (!v) return;
+          addChipInput.value = "";
+          commitPatch(
+            entryIdx,
+            entry.key,
+            [...entry.items, v],
+            "list",
+            `.fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+          );
+        };
+        addChipInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === ",") {
+            e.preventDefault();
+            commitAddChip();
+          } else if (e.key === "Backspace" && addChipInput.value === "" && entry.items.length > 0) {
+            e.preventDefault();
+            const nextItems = entry.items.slice(0, -1);
+            commitPatch(
+              entryIdx,
+              entry.key,
+              nextItems,
+              "list",
+              `.fm-row[data-entry-idx="${entryIdx}"] .fm-chip-add-input`
+            );
+          }
+        });
+        addChipInput.addEventListener("blur", () => {
+          if (addChipInput.value.trim()) {
+            commitAddChip();
+          }
+        });
+        chipsWrap.appendChild(addChipInput);
+        valCell.appendChild(chipsWrap);
+      } else {
+        const valInput = document.createElement("input");
+        valInput.type = "text";
+        valInput.className = "fm-value-input";
+        valInput.value = entry.value === undefined || entry.value === null ? "" : String(entry.value);
+        valInput.placeholder = entry.type === "date" ? "YYYY-MM-DD" : "Empty";
+        if (entry.type === "number") {
+          valInput.inputMode = "decimal";
+        }
+        valInput.spellcheck = false;
+        valInput.setAttribute("aria-label", entry.key);
+
+        const originalStr = valInput.value;
+        const commitValue = (focusNextRow = false) => {
+          const nextRaw = valInput.value;
+          if (nextRaw === originalStr) {
+            if (focusNextRow) {
+              const nextInput = fmRow.nextElementSibling?.querySelector(
+                ".fm-value-input, .fm-key-input"
+              );
+              nextInput?.focus();
+            }
+            return;
+          }
+          let nextType = entry.type;
+          let nextVal = nextRaw;
+          if (entry.type === "number") {
+            const trimmed = nextRaw.trim();
+            if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+              nextVal = Number(trimmed);
+            } else {
+              nextType = "text";
+            }
+          }
+          const focusSel = focusNextRow
+            ? `.fm-row[data-entry-idx="${entryIdx + 1}"] .fm-value-input`
+            : null;
+          commitPatch(entryIdx, entry.key, nextVal, nextType, focusSel);
+        };
+
+        valInput.addEventListener("blur", () => commitValue(false));
+        valInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitValue(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            valInput.value = originalStr;
+            valInput.blur();
+          }
+        });
+        valCell.appendChild(valInput);
+      }
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "fm-row-delete";
+      delBtn.title = "Remove property";
+      delBtn.setAttribute("aria-label", `Remove ${entry.key}`);
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", () => {
+        const b = this.blocks.find((x) => x.id === block.id);
+        if (!b) return;
+        const nextRaw = removeFrontmatterProperty(b.raw || "", entryIdx);
+        if (nextRaw === (b.raw || "")) return;
+        this.pushUndoSnapshot();
+        b.raw = nextRaw;
+        this.onDirty();
+        this.render();
+      });
+
+      fmRow.appendChild(keyCell);
+      fmRow.appendChild(valCell);
+      fmRow.appendChild(delBtn);
+      rowsEl.appendChild(fmRow);
+    });
+
+    card.appendChild(rowsEl);
+
+    const addPropBtn = document.createElement("button");
+    addPropBtn.type = "button";
+    addPropBtn.className = "fm-add-btn";
+    addPropBtn.textContent = "+ Add property";
+    addPropBtn.addEventListener("click", () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b) return;
+      const existingKeys = new Set(parseFrontmatterEntries(b.raw || "").map((e) => e.key));
+      let newKey = "property";
+      let n = 2;
+      while (existingKeys.has(newKey)) {
+        newKey = `property_${n}`;
+        n += 1;
+      }
+      this.pushUndoSnapshot();
+      b.raw = addFrontmatterProperty(b.raw || "", newKey, "");
+      this.onDirty();
+      this.render();
+      const nextCardRow = this.containerEl.querySelector(
+        `.block-row[data-id="${CSS.escape(block.id)}"]`
+      );
+      const keyInputs = nextCardRow?.querySelectorAll(".fm-key-input");
+      const lastKeyInput = keyInputs?.[keyInputs.length - 1];
+      if (lastKeyInput) {
+        lastKeyInput.focus();
+        lastKeyInput.select();
+      }
+    });
+    card.appendChild(addPropBtn);
+
+    return card;
+  },
+
+  createRawCard(block, idx) {
+    const card = document.createElement("div");
+    card.className = "block-raw-card";
+
+    const header = document.createElement("div");
+    header.className = "raw-card-header";
+    const badge = document.createElement("span");
+    badge.className = "raw-card-badge";
+    badge.textContent = "Raw Markdown";
+    header.appendChild(badge);
+    card.appendChild(header);
+
+    const ta = document.createElement("textarea");
+    ta.className = "raw-markdown-textarea";
+    ta.spellcheck = false;
+    ta.value = block.raw || "";
+    const autoResize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.max(38, ta.scrollHeight)}px`;
+    };
+    requestAnimationFrame(autoResize);
+
+    let typedSinceSnap = false;
+    ta.addEventListener("input", () => {
+      if (!typedSinceSnap) {
+        this.pushUndoSnapshot();
+        typedSinceSnap = true;
+      }
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (b) b.raw = ta.value;
+      autoResize();
+      this.onDirty();
+    });
+
+    ta.addEventListener("blur", () => {
+      typedSinceSnap = false;
+    });
+
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+        return;
+      }
+      if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const prev = this.findPreviousVisibleBlock(curIdx);
+        if (prev) {
+          e.preventDefault();
+          this.focusBlock(prev.id, "end");
+        }
+        return;
+      }
+      if (
+        e.key === "ArrowDown" &&
+        ta.selectionStart === ta.value.length &&
+        ta.selectionEnd === ta.value.length
+      ) {
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const next = this.findNextVisibleBlock(curIdx);
+        if (next) {
+          e.preventDefault();
+          this.focusBlock(next.id, "start");
+        }
+      }
+    });
+
+    card.appendChild(ta);
+    return card;
+  },
+
+  createImageCard(block, idx) {
+    const card = document.createElement("div");
+    card.className = "block-image-card";
+    card.tabIndex = 0;
+
+    const frame = document.createElement("div");
+    frame.className = "block-image-frame";
+
+    const img = document.createElement("img");
+    img.className = "block-image-el";
+    img.alt = block.alt || "";
+    img.draggable = false;
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "image-delete-btn";
+    delBtn.title = "Delete image";
+    delBtn.textContent = "×";
+    delBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const curIdx = this.blocks.findIndex((b) => b.id === block.id);
+      if (curIdx !== -1) this.deleteBlock(curIdx);
+    });
+
+    const errBox = document.createElement("div");
+    errBox.className = "block-image-error";
+    errBox.hidden = true;
+    errBox.textContent = `Image not found: ${block.src}`;
+
+    const cached = this.getCachedImageUrl?.(block.src);
+    if (cached) {
+      img.src = cached;
+    } else if (this.onResolveImageUrl) {
+      this.onResolveImageUrl(block.src)
+        .then((url) => {
+          if (url && img.isConnected) {
+            img.src = url;
+          } else if (!url && errBox.isConnected) {
+            img.hidden = true;
+            errBox.hidden = false;
+          }
+        })
+        .catch(() => {
+          if (errBox.isConnected) {
+            img.hidden = true;
+            errBox.hidden = false;
+          }
+        });
+    }
+
+    img.addEventListener("error", () => {
+      img.hidden = true;
+      errBox.hidden = false;
+    });
+
+    frame.appendChild(img);
+    frame.appendChild(delBtn);
+    frame.appendChild(errBox);
+    card.appendChild(frame);
+
+    const caption = document.createElement("input");
+    caption.type = "text";
+    caption.className = "block-image-caption";
+    caption.placeholder = "Add a caption...";
+    caption.value = block.alt || "";
+    if (block.alt) caption.classList.add("has-caption");
+
+    let captionUndoArmed = true;
+    caption.addEventListener("input", () => {
+      const b = this.blocks.find((x) => x.id === block.id);
+      if (!b) return;
+      if (captionUndoArmed) {
+        this.pushUndoSnapshot();
+        captionUndoArmed = false;
+      }
+      b.alt = caption.value;
+      img.alt = caption.value;
+      caption.classList.toggle("has-caption", Boolean(caption.value));
+      this.onDirty();
+    });
+    caption.addEventListener("blur", () => {
+      captionUndoArmed = true;
+    });
+    caption.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        if (curIdx !== -1) this.insertParagraphAfter(curIdx);
+      }
+    });
+
+    card.appendChild(caption);
+
+    card.addEventListener("keydown", (e) => {
+      if (document.activeElement === caption) return;
+      const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+      if (curIdx === -1) return;
+
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.insertParagraphAfter(curIdx);
+      } else if (e.key === "Backspace" || e.key === "Delete") {
+        e.preventDefault();
+        this.deleteBlock(curIdx);
+      } else if (e.key === "ArrowUp") {
+        const prev = this.findPreviousVisibleBlock(curIdx);
+        if (prev) {
+          e.preventDefault();
+          this.focusBlock(prev.id, "end");
+        }
+      } else if (e.key === "ArrowDown") {
+        const next = this.findNextVisibleBlock(curIdx);
+        if (next) {
+          e.preventDefault();
+          this.focusBlock(next.id, "start");
+        }
+      }
+    });
+
+    return card;
+  },
+};

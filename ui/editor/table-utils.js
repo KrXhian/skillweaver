@@ -1,0 +1,193 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+import {
+  containsUnescapedPipe,
+  findClosingBackticks,
+  replaceBrOutsideCode,
+} from "./helpers.js";
+
+export const TABLE_COL_DRAG_STEP_PX = 80;
+export const TABLE_ROW_DRAG_STEP_PX = 34;
+export const TABLE_MIN_COL_WIDTH = 64;
+export const TABLE_MAX_COL_WIDTH = 900;
+export const TABLE_DEFAULT_COL_WIDTH = 160;
+
+export function redistributeColumnWidth(startWidths, colIdx, dx, minW, maxW) {
+  const widths = startWidths.slice();
+  if (colIdx < 0 || colIdx >= widths.length) return widths;
+  let next = Math.round(startWidths[colIdx] + dx);
+  next = Math.max(minW, Math.min(maxW, next));
+  const neighbor = colIdx + 1;
+  if (neighbor >= widths.length) {
+    widths[colIdx] = next;
+    return widths;
+  }
+  let other = startWidths[neighbor] - (next - startWidths[colIdx]);
+  if (other < minW) {
+    next -= minW - other;
+    other = minW;
+  } else if (other > maxW) {
+    next += other - maxW;
+    other = maxW;
+  }
+  widths[colIdx] = Math.max(minW, Math.min(maxW, next));
+  widths[neighbor] = other;
+  return widths;
+}
+
+export function createEmptyTableBlock(id, cols = 3, rows = 2) {
+  const c = Math.min(12, Math.max(1, Number(cols) || 3));
+  const r = Math.min(30, Math.max(1, Number(rows) || 2));
+  return {
+    id,
+    type: "table",
+    alignments: Array(c).fill(""),
+    col_widths: [],
+    rows: Array.from({ length: r }, () => Array(c).fill("")),
+  };
+}
+
+export function normalizeTableData(rawRows, rawAlignments = [], rawColWidths = []) {
+  const safeRows = Array.isArray(rawRows) && rawRows.length ? rawRows : [["", "", ""], ["", "", ""]];
+  const colCount = Math.max(
+    1,
+    Array.isArray(rawAlignments) ? rawAlignments.length : 0,
+    ...safeRows.map((r) => (Array.isArray(r) ? r.length : 0))
+  );
+  const alignments = Array.from({ length: colCount }, (_, c) => {
+    const a = rawAlignments?.[c];
+    return a === "left" || a === "center" || a === "right" ? a : "";
+  });
+  const col_widths =
+    Array.isArray(rawColWidths) && rawColWidths.length > 0
+      ? Array.from({ length: colCount }, (_, c) => {
+          const n = Number(rawColWidths[c]);
+          if (!Number.isFinite(n) || n <= 0) return TABLE_DEFAULT_COL_WIDTH;
+          return Math.min(TABLE_MAX_COL_WIDTH, Math.max(TABLE_MIN_COL_WIDTH, Math.round(n)));
+        })
+      : [];
+  const rows = safeRows.map((r) =>
+    Array.from({ length: colCount }, (_, c) => String(r?.[c] ?? ""))
+  );
+  return { alignments, col_widths, rows };
+}
+
+export function unescapeTableCell(raw) {
+  const unescaped = String(raw || "").trim().replace(/\\\|/g, "|");
+  return replaceBrOutsideCode(unescaped);
+}
+
+export function splitPipeRow(line) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed || !containsUnescapedPipe(trimmed)) return null;
+
+  let inner = trimmed.startsWith("|") ? trimmed.slice(1) : trimmed;
+  if (inner.endsWith("|")) {
+    let backslashes = 0;
+    for (let k = inner.length - 2; k >= 0 && inner[k] === "\\"; k--) {
+      backslashes += 1;
+    }
+    if (backslashes % 2 === 0) {
+      inner = inner.slice(0, -1);
+    }
+  }
+
+  const cells = [];
+  let start = 0;
+  let i = 0;
+  while (i < inner.length) {
+    if (inner[i] === "\\" && i + 1 < inner.length) {
+      i += 2;
+      continue;
+    }
+    if (inner[i] === "`") {
+      const tStart = i;
+      while (i < inner.length && inner[i] === "`") i += 1;
+      const closeEnd = findClosingBackticks(inner, i, i - tStart);
+      if (closeEnd !== -1) i = closeEnd;
+      continue;
+    }
+    if (inner[i] === "[" && inner[i + 1] === "[") {
+      const closeRel = inner.indexOf("]]", i + 2);
+      if (closeRel !== -1) {
+        i = closeRel + 2;
+        continue;
+      }
+    }
+    if (inner[i] === "|") {
+      cells.push(unescapeTableCell(inner.slice(start, i)));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  cells.push(unescapeTableCell(inner.slice(start)));
+  return cells.length ? cells : null;
+}
+
+export function parseDelimiterRow(line) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed || !trimmed.includes("|")) return null;
+  let inner = trimmed.startsWith("|") ? trimmed.slice(1) : trimmed;
+  if (inner.endsWith("|")) inner = inner.slice(0, -1);
+  if (!inner.trim()) return null;
+
+  const alignments = [];
+  for (const part of inner.split("|")) {
+    const cell = part.trim();
+    if (!/^:?-+:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    alignments.push(left && right ? "center" : left ? "left" : right ? "right" : "");
+  }
+  return alignments.length ? alignments : null;
+}
+
+export function tryParseMarkdownTable(text) {
+  const lines = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .filter((l) => l.trim() !== "");
+  if (lines.length < 2) return null;
+
+  const headers = splitPipeRow(lines[0]);
+  const alignments = parseDelimiterRow(lines[1]);
+  if (!headers || !alignments || headers.length !== alignments.length) return null;
+
+  const colCount = headers.length;
+  const rows = [headers];
+  for (let i = 2; i < lines.length; i++) {
+    const row = splitPipeRow(lines[i]);
+    if (!row) return null;
+    const normRow = Array.from({ length: colCount }, (_, c) => row[c] ?? "");
+    rows.push(normRow);
+  }
+  return { alignments, rows };
+}
+
+export function tryParseSinglePipeHeaderTrigger(line) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed.startsWith("|")) return null;
+  if (parseDelimiterRow(trimmed)) return null;
+  const cells = splitPipeRow(trimmed);
+  if (!cells || cells.length < 2) return null;
+  return cells;
+}
+
+export function serializeTableFallbackText(block) {
+  const rows = Array.isArray(block?.rows) ? block.rows : [];
+  return rows.map((r) => (Array.isArray(r) ? r.join(" | ") : "")).join("\n");
+}
