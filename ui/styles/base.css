@@ -1,0 +1,215 @@
+/*
+ * Copyright 2026 Frobbly Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+:root {
+  --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+
+  --bg-canvas: #191919;
+  --bg-sidebar: #202020;
+  --bg-surface: #252525;
+  --bg-hover: #2c2c2c;
+  --bg-active: #323232;
+  --bg-code: #222326;
+  --bg-code-header: #2a2b2f;
+  --bg-popover: #242426;
+  --bg-badge: #2c2d32;
+
+  --text-primary: #e6e6e6;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+
+  --border-subtle: #2e2e32;
+  --border-strong: #3e3e44;
+
+  --accent: #5b8def;
+  --accent-bg: rgba(91, 141, 239, 0.14);
+  --accent-border: rgba(91, 141, 239, 0.35);
+  --table-selection-bg: rgba(91, 141, 239, 0.08);
+  --danger: #e56b6f;
+  --danger-bg: rgba(229, 107, 111, 0.15);
+
+  --shadow-popover: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  /* Dark Mode Text & Background Colors */
+  --sw-text-gray: #9b9b9b;
+  --sw-text-brown: #ba856f;
+  --sw-text-orange: #c77d48;
+  --sw-text-yellow: #ca9849;
+  --sw-text-green: #529e72;
+  --sw-text-blue: #5e87c9;
+  --sw-text-purple: #9d68d3;
+  --sw-text-pink: #d15796;
+  --sw-text-red: #df5452;
+
+  --sw-bg-gray: rgba(155, 155, 155, 0.16);
+  --sw-bg-brown: rgba(186, 133, 111, 0.20);
+  --sw-bg-orange: rgba(199, 125, 72, 0.22);
+  --sw-bg-yellow: rgba(202, 152, 73, 0.22);
+  --sw-bg-green: rgba(82, 158, 114, 0.20);
+  --sw-bg-blue: rgba(94, 135, 201, 0.22);
+  --sw-bg-purple: rgba(157, 104, 211, 0.22);
+  --sw-bg-pink: rgba(209, 87, 150, 0.20);
+  --sw-bg-red: rgba(223, 84, 82, 0.22);
+
+  --sw-swatch-border-gray: rgba(155, 155, 155, 0.42);
+  --sw-swatch-border-brown: rgba(186, 133, 111, 0.45);
+  --sw-swatch-border-orange: rgba(199, 125, 72, 0.48);
+  --sw-swatch-border-yellow: rgba(202, 152, 73, 0.48);
+  --sw-swatch-border-green: rgba(82, 158, 114, 0.45);
+  --sw-swatch-border-blue: rgba(94, 135, 201, 0.48);
+  --sw-swatch-border-purple: rgba(157, 104, 211, 0.48);
+  --sw-swatch-border-pink: rgba(209, 87, 150, 0.45);
+  --sw-swatch-border-red: rgba(223, 84, 82, 0.48);
+
+  /* Syntax Highlighting (Dark) */
+  --hl-comment: #7f8c98;
+  --hl-keyword: #569cd6;
+  --hl-function: #f2778a;
+  --hl-string: #98c379;
+  --hl-number: #d19a66;
+  --hl-type: #4ec9b0;
+  --hl-operator: #d4a373;
+  --hl-punctuation: #8b949e;
+  --hl-attr: #c678dd;
+  --hl-tag: #e06c75;
+  --hl-variable: #e5c07b;
+}
+
+html[data-theme="light"] {
+  --bg-canvas: #ffffff;
+  --bg-sidebar: #f7f7f5;
+  --bg-surface: #f1f1ef;
+  --bg-hover: #eaeae7;
+  --bg-active: #e2e2de;
+  --bg-code: #f5f5f3;
+  --bg-code-header: #ebebea;
+  --bg-popover: #ffffff;
+  --bg-badge: #ececea;
+
+  --text-primary: #2f3437;
+  --text-secondary: #626669;
+  --text-muted: #9a9da0;
+
+  --border-subtle: #e6e6e3;
+  --border-strong: #d4d4d0;
+
+  --accent: #2e6be6;
+  --accent-bg: rgba(46, 107, 230, 0.10);
+  --accent-border: rgba(46, 107, 230, 0.30);
+  --table-selection-bg: rgba(46, 107, 230, 0.06);
+  --danger: #c94a4a;
+  --danger-bg: rgba(201, 74, 74, 0.12);
+
+  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.12);
+
+  /* Light Mode Text & Background Colors */
+  --sw-text-gray: #787774;
+  --sw-text-brown: #9f6b53;
+  --sw-text-orange: #d9730d;
+  --sw-text-yellow: #cb912f;
+  --sw-text-green: #448361;
+  --sw-text-blue: #337ea9;
+  --sw-text-purple: #9065b0;
+  --sw-text-pink: #c14c8a;
+  --sw-text-red: #d44c47;
+
+  --sw-bg-gray: #f1f1ef;
+  --sw-bg-brown: #f4eeee;
+  --sw-bg-orange: #fbecdd;
+  --sw-bg-yellow: #fbf3db;
+  --sw-bg-green: #edf3ec;
+  --sw-bg-blue: #e7f3f8;
+  --sw-bg-purple: #f6f3f9;
+  --sw-bg-pink: #faf1f5;
+  --sw-bg-red: #fdebec;
+
+  --sw-swatch-border-gray: rgba(120, 119, 116, 0.32);
+  --sw-swatch-border-brown: rgba(159, 107, 83, 0.35);
+  --sw-swatch-border-orange: rgba(217, 115, 13, 0.35);
+  --sw-swatch-border-yellow: rgba(203, 145, 47, 0.38);
+  --sw-swatch-border-green: rgba(68, 131, 97, 0.35);
+  --sw-swatch-border-blue: rgba(51, 126, 169, 0.35);
+  --sw-swatch-border-purple: rgba(144, 101, 176, 0.35);
+  --sw-swatch-border-pink: rgba(193, 76, 138, 0.35);
+  --sw-swatch-border-red: rgba(212, 76, 71, 0.35);
+
+  /* Syntax Highlighting (Light) */
+  --hl-comment: #708090;
+  --hl-keyword: #0077aa;
+  --hl-function: #dd4a68;
+  --hl-string: #669900;
+  --hl-number: #990055;
+  --hl-type: #267f99;
+  --hl-operator: #9a6e3a;
+  --hl-punctuation: #888888;
+  --hl-attr: #990055;
+  --hl-tag: #990055;
+  --hl-variable: #b45309;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+.icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+

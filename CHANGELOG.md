@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.5.5] - 2026-12-08
+
+### AI Chat Vault Isolation & Clean Citation Pills
+- **Cross-Vault AI Chat Isolation (`ui/ai/chats.js`, `ui/ai/panel.js`, `ui/app.js`)**: Added `normalizeVaultPath`, `sameVaultPath`, and `syncActiveVault(vaultPath)` (wired inside `applyVaultSnapshot`), and updated `ensurePrefsLoaded()` so opening a vault only auto-loads chats belonging to that active vault instead of falling back to `chats[0]` from another vault.
+- **Shortened Citation Pill Labels & Verbatim Target Rule (`ui/ai/edits.js`, `ui/ai/context.js`, `ui/styles/ai.css`, `ui/inline.test.js`)**: Added `formatAiCitationLabel` so full-path citation aliases render cleanly with their short note title while preserving full `data-target` navigation and ungrounded tooltips, tightened `.ai-ref-link.ai-inline-link-btn` horizontal padding (`0 2px`), and updated `STATIC_SYSTEM_PROMPT` to copy `target_ref` or `rel_path` verbatim.
+
+### UI & Stylesheet Modularization (Zero Behavior Change)
+- **Ordered CSS Sheets (`ui/index.html`, `ui/styles/*.css`)**: Split the 7,707-line `ui/styles.css` into 9 ordered stylesheets (`base.css`, `shell.css`, `editor.css`, `overlays.css`, `terminal.css`, `ai.css`, `graph.css`, `workspace.css`, `math.css`) with byte-for-byte identical cascade output.
+- **Native ES Module Decomposition (`ui/ai/*.js`, `ui/graph/*.js`, `ui/app/*.js`, `ui/editor/*.js`)**: Extracted focused sub-modules from `ui/ai/panel.js`, `ui/graph.js`, `ui/app.js`, and `ui/editor.js` while keeping all public facades (`AiPanel`, `GraphView`, `BlockEditor`), prototype bindings, and behavior intact, plus new unit tests in `ui/ai/chats.test.js`, `ui/graph/utils.test.js`, and `ui/editor/table-utils.test.js`.
+
 ## [1.5.4] - 2026-12-08
 
 ### Smart Multi-Block Markdown Paste
