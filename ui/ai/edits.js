@@ -381,15 +381,30 @@ function normalizeCitationTarget(raw) {
   return target.toLowerCase();
 }
 
+function formatAiCitationLabel(target, label = "") {
+  const trimmed = String(label || "").trim();
+  if (trimmed) {
+    if (trimmed.includes("/") || trimmed.includes("\\") || /\.md$/i.test(trimmed)) {
+      const normalized = trimmed.replace(/\\/g, "/");
+      const base = (normalized.split("/").pop() || normalized).replace(/\.md$/i, "");
+      if (base) return base;
+    }
+    return trimmed;
+  }
+  return displayNameForLink(target, "");
+}
+
 function renderInlineLinkButtonHtml(target, label = "", ungroundedSet = null) {
-  const display = escapeHtml(displayNameForLink(target, label));
+  const display = escapeHtml(formatAiCitationLabel(target, label));
   const escTarget = escapeHtml(target);
   const isUngrounded =
     Boolean(ungroundedSet && ungroundedSet.size > 0 && ungroundedSet.has(normalizeCitationTarget(target)));
   const cls = isUngrounded
     ? "ai-ref-link ai-inline-link-btn is-ungrounded"
     : "ai-ref-link ai-inline-link-btn";
-  const titleAttr = isUngrounded ? ` title="Not in tool results"` : ` title="${escTarget}"`;
+  const titleAttr = isUngrounded
+    ? ` title="Not in tool results (${escTarget})"`
+    : ` title="${escTarget}"`;
   return `<button class="${cls}" data-target="${escTarget}" type="button"${titleAttr}>${PAGE_LINK_ICON_SVG}<span class="ai-inline-link-label">${display}</span></button>`;
 }
 

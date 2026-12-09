@@ -22,6 +22,7 @@ test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em
     `expected prompt <= 3200 chars, got ${STATIC_SYSTEM_PROMPT.length}`
   );
   assert.ok(STATIC_SYSTEM_PROMPT.includes("[[relative/path|Title]]"));
+  assert.ok(STATIC_SYSTEM_PROMPT.includes("verbatim"));
   assert.ok(STATIC_SYSTEM_PROMPT.includes("without wrapping them in inline code backticks"));
   assert.ok(STATIC_SYSTEM_PROMPT.includes("/properties"));
   assert.ok(STATIC_SYSTEM_PROMPT.includes('Main["path/to/file.md"]'));

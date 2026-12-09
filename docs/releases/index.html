@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.5.4 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.5.5 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.5.4: smart multi-block Markdown paste, collapsible lossless YAML frontmatter Properties UI, Mermaid code highlighting, sticky formatting top-bar, offline lazy-loaded KaTeX math, H1-H5 headings, and exact vault graph counts."
+    content="Every shipped Skillweaver capability through v1.5.5: cross-vault AI chat isolation, clean citation pills, modular Native ESM UI architecture, smart multi-block Markdown paste, collapsible lossless YAML frontmatter Properties UI, Mermaid code highlighting, sticky formatting top-bar, offline lazy-loaded KaTeX math, H1-H5 headings, and exact vault graph counts."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.4.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.5.5.
       </p>
-      <div class="hero-meta">Latest: v1.5.4 (2026-12-08) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.4">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.5.5 (2026-12-08) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.5">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -236,6 +236,23 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-5-5">
+          <div class="release-meta">
+            <span class="release-ver">v1.5.5</span>
+            <span class="release-date">2026-12-08</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.5">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Cross-vault AI chat isolation, clean citation pills, and Native ESM UI modularization</h3>
+            <ul>
+              <li><strong>Cross-Vault AI Chat Isolation:</strong> Scoped AI chat auto-loading and live vault switches to the active vault path (<code>ui/ai/chats.js</code>, <code>ui/app.js</code>) so switching between vaults never loads another vault's conversation.</li>
+              <li><strong>Clean Citation Pill Labels &amp; Verbatim Target Rule:</strong> Shortened full-path citation pill aliases to clean note titles while preserving full <code>data-target</code> navigation and ungrounded tooltips (<code>ui/ai/edits.js</code>, <code>ui/styles/ai.css</code>), and tightened <code>STATIC_SYSTEM_PROMPT</code> citation guidance (<code>ui/ai/context.js</code>).</li>
+              <li><strong>Zero-Behavior-Change UI Modularization:</strong> Split monolithic UI files into 9 ordered stylesheets (<code>ui/styles/*.css</code>) and focused Native ES modules across <code>ui/ai/</code>, <code>ui/graph/</code>, <code>ui/app/</code>, and <code>ui/editor/</code> with zero circular imports and expanded Node unit test coverage.</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.5.5">v1.5.5 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-5-4">
           <div class="release-meta">
             <span class="release-ver">v1.5.4</span>

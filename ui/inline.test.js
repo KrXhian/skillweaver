@@ -150,3 +150,24 @@ test("AI markdown renders display and inline math outside code blocks/spans with
   assert.ok(!inlineUnderscoreMath.includes("<em>"));
   assert.ok(inlineUnderscoreMath.includes('data-latex="a_1 * b_2"'));
 });
+
+test("AI citation pills shorten path aliases, preserve human aliases, and flag ungrounded targets", () => {
+  const pathAlias = renderAssistantMarkdown(
+    "See [[04 - Architecture & Integrations/Architecture & Performance#Measured Benchmarks|04 - Architecture & Integrations/Architecture & Performance.md]]."
+  );
+  assert.ok(pathAlias.includes('<span class="ai-inline-link-label">Architecture &amp; Performance</span>'));
+  assert.ok(
+    pathAlias.includes(
+      'data-target="04 - Architecture &amp; Integrations/Architecture &amp; Performance#Measured Benchmarks"'
+    )
+  );
+
+  const humanAlias = renderAssistantMarkdown(
+    "See [[04 - Architecture & Integrations/Architecture & Performance|Perf Benchmarks]]."
+  );
+  assert.ok(humanAlias.includes('<span class="ai-inline-link-label">Perf Benchmarks</span>'));
+
+  const ungrounded = renderAssistantMarkdown("Typo [[1.5 - done|1.5 - done]].", new Set(["1.5 - done"]));
+  assert.ok(ungrounded.includes("ai-ref-link ai-inline-link-btn is-ungrounded"));
+  assert.ok(ungrounded.includes('title="Not in tool results (1.5 - done)"'));
+});

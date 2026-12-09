@@ -9,15 +9,23 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.5.4 (2026-12-08)
+## Latest Release: v1.5.5 (2026-12-08)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.5
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.5/SHA256SUMS.txt
+
+- **Cross-Vault AI Chat Isolation (`ui/ai/chats.js`, `ui/ai/panel.js`, `ui/app.js`)**: Scoped chat auto-loading and active vault syncing (`syncActiveVault`) so opening or switching vaults never loads another vault's conversation.
+- **Clean AI Citation Pills & Verbatim Target Rule (`ui/ai/edits.js`, `ui/ai/context.js`, `ui/styles/ai.css`)**: Added `formatAiCitationLabel` to shorten full-path aliases to note titles while keeping full `data-target` navigation and ungrounded tooltips, and updated `STATIC_SYSTEM_PROMPT` to copy `target_ref` or `rel_path` verbatim.
+- **Native ESM UI & Stylesheet Modularization (`ui/styles/*.css`, `ui/ai/`, `ui/graph/`, `ui/app/`, `ui/editor/`)**: Split large UI monoliths into focused Native ES modules and 9 ordered CSS stylesheets with zero behavior changes.
+
+## Previous Release: v1.5.4 (2026-12-08)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.5.4
-Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.4/skillweaver-windows-x64.exe
-Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.5.4/skillweaver-windows-arm64.exe
-SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.5.4/SHA256SUMS.txt
 
 - **Smart Multi-Block Markdown Paste (`ui/paste.js`, `ui/editor.js`, `ui/app.js`)**: Routes multi-line or block-level Markdown clipboard payloads through `parse_raw_markdown`, auto-fences bare `mermaid` diagram snippets while keeping `[[...]]` inside Mermaid blocks literal, splices cleanly around mid-block carets, supports single-step `Ctrl+Z` undo, and preserves `Ctrl+Shift+V` plain-text paste.
-- **Collapsible Lossless YAML Frontmatter Properties UI (`ui/frontmatter.js`, `ui/editor.js`, `ui/styles.css`, `ui/index.html`)**: Borderless collapsible `Properties` view (`Properties N` + `YAML` raw toggle) with typed inline inputs, tag chips, zero-touch open/fold/toggle behavior, `/properties` creation, and line-level YAML patching that leaves untouched keys, comments, quotes, blank lines, and `---`/`...` delimiters byte-for-byte intact.
+- **Collapsible Lossless YAML Frontmatter Properties UI (`ui/frontmatter.js`, `ui/editor.js`, `ui/styles/editor.css`, `ui/index.html`)**: Borderless collapsible `Properties` view (`Properties N` + `YAML` raw toggle) with typed inline inputs, tag chips, zero-touch open/fold/toggle behavior, `/properties` creation, and line-level YAML patching that leaves untouched keys, comments, quotes, blank lines, and `---`/`...` delimiters byte-for-byte intact.
 - **Mermaid Code Block Support (`ui/editor.js`, `ui/highlight.js`)**: Added `mermaid` (`mmd` alias) to `CODE_LANGUAGES`, `detectCodeLanguage`, and single-pass `highlightMermaid` syntax highlighting.
 
 ## Previous Release: v1.5.3 (2026-12-07)
