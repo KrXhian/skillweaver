@@ -47,9 +47,9 @@ pub use blocks::{
     sync_note_block_sidecar_from_markdown, DurableBlockAnchor, NoteBlockSidecar,
 };
 pub use cache::{
-    get_cached_note_content, invalidate_vault_cache, invalidate_vault_cache_entry,
-    mark_vault_needs_rescan, notify_vault_fs_changes, prewarm_vault_index,
-    prewarm_vault_index_with_progress, set_vault_watcher_active,
+    evict_other_vault_caches, get_cached_note_content, invalidate_vault_cache,
+    invalidate_vault_cache_entry, mark_vault_needs_rescan, notify_vault_fs_changes,
+    prewarm_vault_index, prewarm_vault_index_with_progress, set_vault_watcher_active,
 };
 pub use graph::{
     build_capped_vault_graph, build_compact_vault_graph_if_changed, build_vault_graph,

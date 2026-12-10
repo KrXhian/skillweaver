@@ -15,6 +15,7 @@
 
 import { escapeHtml } from "../inline.js";
 import { hydrateMathElements } from "../math.js";
+import { handleMermaidBlockClick, hydrateMermaidElements } from "../mermaid.js";
 import {
   STATIC_SYSTEM_PROMPT,
   buildContextPayload,
@@ -442,6 +443,7 @@ export class AiPanel {
       if (bubbleEl) {
         bubbleEl.innerHTML = renderAssistantContentHtml(msg, true);
         hydrateMathElements(bubbleEl);
+        hydrateMermaidElements(bubbleEl);
         if (this._autoScrollLocked) {
           this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
         }
@@ -896,6 +898,10 @@ export class AiPanel {
       return;
     }
 
+    if (await handleMermaidBlockClick(e, this.onToast)) {
+      return;
+    }
+
     const copyBtn = e.target.closest("[data-copy]");
     if (copyBtn) {
       const msg = this.messages.find((m) => m.id === copyBtn.dataset.copy);
@@ -1058,6 +1064,7 @@ export class AiPanel {
 
     this.turnRail.render(turns);
     hydrateMathElements(this.messagesEl);
+    hydrateMermaidElements(this.messagesEl);
 
     if (scrollToBottom) {
       this.messagesEl.scrollTop = this.messagesEl.scrollHeight;

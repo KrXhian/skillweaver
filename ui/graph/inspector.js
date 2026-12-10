@@ -152,8 +152,6 @@ export const graphInspectorMethods = {
         const shared = this.countSharedNeighbors(i, curIdx, curAdj);
         const score = Math.min(0.38, 0.22 + shared * 0.05);
         map.set(node.id, { hop: 2, score, mutual: false, shared });
-      } else {
-        map.set(node.id, { hop: 3, score: 0.12, mutual: false, shared: 0 });
       }
     }
 

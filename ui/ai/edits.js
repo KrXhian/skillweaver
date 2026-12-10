@@ -14,6 +14,7 @@
 
 import { displayNameForLink, escapeHtml } from "../inline.js";
 import { findInlineMathEnd } from "../math.js";
+import { isMermaidLanguage } from "../mermaid.js";
 import { streamRecovery, ungroundedTargets } from "./recovery.js";
 
 export const EDIT_FENCE_REGEX_SOURCE = "```skillweaver-edits[^\\n]*\\r?\\n([\\s\\S]*?)```";
@@ -892,12 +893,30 @@ export function renderAssistantMarkdown(text, ungroundedSet = null) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length && closeRe.test(lines[i])) {
+      const isClosed = i < lines.length && closeRe.test(lines[i]);
+      if (isClosed) {
         i += 1;
+      }
+      const codeText = codeLines.join("\n");
+      if (isMermaidLanguage(lang) && isClosed && codeText.trim()) {
+        const esc = escapeHtml(codeText);
+        blocks.push(
+          `<div class="sw-ai-mermaid-block" data-mermaid="${esc}">` +
+            `<div class="sw-ai-mermaid-head">` +
+            `<span>${escapeHtml(lang)}</span>` +
+            `<div class="sw-ai-mermaid-actions">` +
+            `<button type="button" class="sw-mermaid-btn" data-toggle-mermaid="1">Code</button>` +
+            `<button type="button" class="sw-mermaid-btn" data-copy-mermaid="${esc}">Copy</button>` +
+            `</div></div>` +
+            `<div class="sw-mermaid-render"><pre class="ai-md-pre"><code>${esc}</code></pre></div>` +
+            `<pre class="ai-md-pre sw-mermaid-source" hidden><code>${esc}</code></pre>` +
+            `</div>`
+        );
+        continue;
       }
       const headHtml = lang ? `<div class="ai-md-code-head">${escapeHtml(lang)}</div>` : "";
       blocks.push(
-        `<div class="ai-md-codeblock">${headHtml}<pre class="ai-md-pre"><code>${escapeHtml(codeLines.join("\n"))}</code></pre></div>`
+        `<div class="ai-md-codeblock">${headHtml}<pre class="ai-md-pre"><code>${escapeHtml(codeText)}</code></pre></div>`
       );
       continue;
     }

@@ -9,7 +9,18 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.6.0 (2026-12-09)
+## Latest Release: v1.6.1 (2026-12-10)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.1
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.1/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.1/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.6.1/SHA256SUMS.txt
+
+- **Offline Lazy-Loaded Mermaid Diagrams (`ui/mermaid.js`, `ui/editor/cards.js`, `ui/ai/`)**: Vendored Mermaid 11.4.1 offline with zero overhead on diagram-free notes, Hibi-style editor preview/edit cards, live 220 ms preview, `/mermaid` slash command, AI Chat / Inline AI rendering with `Code`/`Diagram` toggle, and Light/Dark theme sync.
+- **Knowledge Graph RAM, Hover & Physics Optimization (`ui/graph-webgl.js`, `ui/graph/`)**: Compact 8-byte WebGL2 edge vertices (`Uint8` RGBA), shader-uniform hover dimming (`u_edgeDimColor`), 2-pass CSR deduplication, lazy physics allocation, mega-hub 2D overlay batching with collision-free capped badges, unpinned `SWG1` headers, and no black-hole physics wakeup on large-graph clicks.
+- **Vault-Switch Cleanup & Compact Binary (`vault/cache.rs`, `Cargo.toml`)**: Evicts inactive vaults from Rust RAM on folder switch while preserving `.swidx`/`.swftx` disk caches, disposes WebGL2 in `GraphView.clearData()`, and ships at `6.29 MiB` with `opt-level = "s"` and `lto = "fat"`.
+
+## Previous Release: v1.6.0 (2026-12-09)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.0
 Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.0/skillweaver-windows-x64.exe

@@ -192,11 +192,15 @@ export const graphRenderer2dMethods = {
     if (!useWebGL) {
       this.glRenderer?.clear();
     } else {
-      const visualKey = `${colors.isLight ? 1 : 0}|${this.clusterMode ? 1 : 0}|${focusId || ""}|${folderHover || ""}|${activeCurrentId || ""}`;
-      if (visualKey !== this._lastGlVisualKey) {
+      const edgeVisualKey = `${colors.isLight ? 1 : 0}|${this.clusterMode ? 1 : 0}`;
+      if (edgeVisualKey !== this._lastGlEdgeVisualKey) {
         this._glEdgesDirty = true;
+        this._lastGlEdgeVisualKey = edgeVisualKey;
+      }
+      const nodeVisualKey = `${edgeVisualKey}|${focusId || ""}|${folderHover || ""}|${activeCurrentId || ""}`;
+      if (nodeVisualKey !== this._lastGlNodeVisualKey) {
         this._glNodesDirty = true;
-        this._lastGlVisualKey = visualKey;
+        this._lastGlNodeVisualKey = nodeVisualKey;
       }
       const glRgbCache = new Map();
       const getRgb = (hexOrRgb) => {
@@ -205,6 +209,16 @@ export const graphRenderer2dMethods = {
           const c = parseColorRgb(hexOrRgb);
           parsed = [c.r / 255, c.g / 255, c.b / 255];
           glRgbCache.set(hexOrRgb, parsed);
+        }
+        return parsed;
+      };
+      const glRgbBytesCache = new Map();
+      const getRgbBytes = (hexOrRgb) => {
+        let parsed = glRgbBytesCache.get(hexOrRgb);
+        if (!parsed) {
+          const c = parseColorRgb(hexOrRgb);
+          parsed = [c.r & 255, c.g & 255, c.b & 255];
+          glRgbBytesCache.set(hexOrRgb, parsed);
         }
         return parsed;
       };
@@ -227,83 +241,119 @@ export const graphRenderer2dMethods = {
 
       if (this._glEdgesDirty) {
         const edgeN = this.edgeCount;
-        const needed = edgeN * 10; // 2 endpoints * 5 floats (nodeIdx, r, g, b, a)
-        if (this._glEdgeBuf.length < needed) {
-          this._glEdgeBuf = new Float32Array(needed);
-        }
-        const buf = this._glEdgeBuf;
-        const dimAlpha = focusId ? 0.06 : folderHover ? 0.10 : 0.05;
-        const baseRgb = getRgb(colors.edgeBase);
-        const strongRgb = getRgb(colors.strongEdge);
-        const mediumRgb = getRgb(colors.mediumEdge);
+        const baseRgbBytes = getRgbBytes(colors.edgeBase);
+        const strongRgbBytes = getRgbBytes(colors.strongEdge);
+        const mediumRgbBytes = getRgbBytes(colors.mediumEdge);
         const nodes = this.nodes;
         const edgeSrc = this.edgeSrc;
         const edgeDst = this.edgeDst;
         const edgeFlags = this.edgeFlags;
 
-        // Pack edges in 3 priority tiers so zoom-adaptive LOD renders backbone edges first.
-        const hi = [];
-        const med = [];
-        const lo = [];
-
+        // Pass 1: count edges per priority tier (0=hi, 1=med, 2=lo) for zero-overhead direct pack.
+        let nHi = 0;
+        let nMed = 0;
+        let nLo = 0;
         for (let i = 0; i < edgeN; i++) {
-          const sIdx = edgeSrc[i];
-          const tIdx = edgeDst[i];
-          const src = nodes[sIdx];
-          const dst = nodes[tIdx];
+          const src = nodes[edgeSrc[i]];
+          const dst = nodes[edgeDst[i]];
           if (!src || !dst) continue;
           const flags = edgeFlags[i];
-          const srcId = src.id;
-          const dstId = dst.id;
-          const touchesFocus = Boolean(focusId && (srcId === focusId || dstId === focusId));
-          const touchesCurrent = Boolean(
-            activeCurrentId && (srcId === activeCurrentId || dstId === activeCurrentId)
-          );
-          const isFolderEdge =
-            folderHover && (src.groupKey === folderHover || dst.groupKey === folderHover);
-          if (touchesFocus || touchesCurrent || isFolderEdge) {
-            continue; // Drawn crisply with arrowheads & highlights on 2D overlay
-          }
-
-          let rgb = baseRgb;
-          let a = 0.24;
-          let tier = 2;
           const strength = flags & 3;
           const crossCommunity = (flags & 4) !== 0;
-          if (focusId || folderHover || hasActiveRest) {
-            a = dimAlpha;
-          } else if (this.clusterMode) {
+          if (this.clusterMode) {
             if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
-              rgb = getRgb(this.groupColor(src.groupKey, colors));
-              a = 0.30;
-              tier = strength >= 1 ? 0 : 1;
+              if (strength >= 1) nHi++;
+              else nMed++;
             } else {
-              a = 0.09;
-              tier = 2;
+              nLo++;
             }
           } else if (strength === 2) {
-            rgb = strongRgb;
-            a = 0.52;
-            tier = 0;
+            nHi++;
           } else if (strength === 1) {
-            rgb = mediumRgb;
-            a = 0.40;
-            tier = 1;
-          }
-
-          const targetArr = tier === 0 ? hi : tier === 1 ? med : lo;
-          targetArr.push(sIdx, rgb[0], rgb[1], rgb[2], a, tIdx, rgb[0], rgb[1], rgb[2], a);
-        }
-
-        let ptr = 0;
-        const tiers = [hi, med, lo];
-        for (let t = 0; t < tiers.length; t++) {
-          const arr = tiers[t];
-          for (let k = 0; k < arr.length; k++) {
-            buf[ptr++] = arr[k];
+            nMed++;
+          } else {
+            nLo++;
           }
         }
-        this.glRenderer.uploadEdges(buf, ptr);
+
+        const totalEdges = nHi + nMed + nLo;
+        const totalBytes = totalEdges * 16; // 2 vertices * 8 bytes (float32 nodeIdx + uint8 rgba)
+        if (totalBytes > 0) {
+          const ab = new ArrayBuffer(totalBytes);
+          const f32 = new Float32Array(ab);
+          const u8 = new Uint8Array(ab);
+          let offHi = 0;
+          let offMed = nHi * 16;
+          let offLo = (nHi + nMed) * 16;
+
+          const ALPHA_CLUSTER_TOPIC = Math.round(0.30 * 255);
+          const ALPHA_CLUSTER_OTHER = Math.round(0.09 * 255);
+          const ALPHA_STRONG = Math.round(0.52 * 255);
+          const ALPHA_MEDIUM = Math.round(0.40 * 255);
+          const ALPHA_BASE = Math.round(0.24 * 255);
+
+          // Pass 2: write packed 8-byte vertices directly by tier offset, then free staging buffer.
+          for (let i = 0; i < edgeN; i++) {
+            const sIdx = edgeSrc[i];
+            const tIdx = edgeDst[i];
+            const src = nodes[sIdx];
+            const dst = nodes[tIdx];
+            if (!src || !dst) continue;
+            const flags = edgeFlags[i];
+            const strength = flags & 3;
+            const crossCommunity = (flags & 4) !== 0;
+
+            let rgb = baseRgbBytes;
+            let aByte = ALPHA_BASE;
+            let tier = 2;
+            if (this.clusterMode) {
+              if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
+                rgb = getRgbBytes(this.groupColor(src.groupKey, colors));
+                aByte = ALPHA_CLUSTER_TOPIC;
+                tier = strength >= 1 ? 0 : 1;
+              } else {
+                aByte = ALPHA_CLUSTER_OTHER;
+                tier = 2;
+              }
+            } else if (strength === 2) {
+              rgb = strongRgbBytes;
+              aByte = ALPHA_STRONG;
+              tier = 0;
+            } else if (strength === 1) {
+              rgb = mediumRgbBytes;
+              aByte = ALPHA_MEDIUM;
+              tier = 1;
+            }
+
+            let bOff;
+            if (tier === 0) {
+              bOff = offHi;
+              offHi += 16;
+            } else if (tier === 1) {
+              bOff = offMed;
+              offMed += 16;
+            } else {
+              bOff = offLo;
+              offLo += 16;
+            }
+
+            f32[bOff >> 2] = sIdx;
+            u8[bOff + 4] = rgb[0];
+            u8[bOff + 5] = rgb[1];
+            u8[bOff + 6] = rgb[2];
+            u8[bOff + 7] = aByte;
+
+            f32[(bOff + 8) >> 2] = tIdx;
+            u8[bOff + 12] = rgb[0];
+            u8[bOff + 13] = rgb[1];
+            u8[bOff + 14] = rgb[2];
+            u8[bOff + 15] = aByte;
+          }
+
+          this.glRenderer.uploadEdges(u8, totalBytes);
+        } else {
+          this.glRenderer.uploadEdges(new Uint8Array(0), 0);
+        }
         this._glEdgesDirty = false;
       }
 
@@ -381,6 +431,13 @@ export const graphRenderer2dMethods = {
         edgeAlphaScale = 0.58 + 0.42 * t;
       }
 
+      let edgeDimColor = null;
+      if (focusId || folderHover || hasActiveRest) {
+        const baseRgb = getRgb(colors.edgeBase);
+        const dimAlpha = focusId ? 0.06 : folderHover ? 0.10 : 0.05;
+        edgeDimColor = [baseRgb[0], baseRgb[1], baseRgb[2], dimAlpha];
+      }
+
       this.glRenderer.render(
         this.camera.x,
         this.camera.y,
@@ -388,7 +445,8 @@ export const graphRenderer2dMethods = {
         this.width,
         this.height,
         maxEdgeVerts,
-        edgeAlphaScale
+        edgeAlphaScale,
+        edgeDimColor
       );
     }
 
@@ -413,14 +471,15 @@ export const graphRenderer2dMethods = {
     const viewMinY = viewCenterY - viewHalfH;
     const viewMaxY = viewCenterY + viewHalfH;
     const largeGraph = this.nodes.length > 500;
-    const ultraFastBgEdges = largeGraph && zoom < 0.75;
+    const need2dBatches = !useWebGL && largeGraph;
+    const ultraFastBgEdges = need2dBatches && zoom < 0.75;
     const minWorldLenSq = ultraFastBgEdges ? 1.44 / (zoom * zoom) : 0;
-    const bgDimBatch = largeGraph ? [] : null;
-    const bgWeakBatch = largeGraph ? [] : null;
-    const bgMediumBatch = largeGraph ? [] : null;
-    const bgStrongBatch = largeGraph ? [] : null;
-    const clusterEdgeBatches = largeGraph && this.clusterMode ? new Map() : null;
-    const clusterBridgeBatch = largeGraph && this.clusterMode ? [] : null;
+    const bgDimBatch = need2dBatches ? [] : null;
+    const bgWeakBatch = need2dBatches ? [] : null;
+    const bgMediumBatch = need2dBatches ? [] : null;
+    const bgStrongBatch = need2dBatches ? [] : null;
+    const clusterEdgeBatches = need2dBatches && this.clusterMode ? new Map() : null;
+    const clusterBridgeBatch = need2dBatches && this.clusterMode ? [] : null;
     const pushClusterBatch = (groupKey, x1, y1, x2, y2) => {
       let arr = clusterEdgeBatches.get(groupKey);
       if (!arr) {
@@ -437,9 +496,26 @@ export const graphRenderer2dMethods = {
     const edgeFwdW = this.edgeFwdW;
     const edgeBwdW = this.edgeBwdW;
     const edgeFlags = this.edgeFlags;
-    for (let i = 0; i < edgeN; i++) {
-      const src = nodes[edgeSrc[i]];
-      const dst = nodes[edgeDst[i]];
+    const overlayStrokeBatches = new Map();
+    const overlayArrowBatches = new Map();
+    const focusIdx = focusNode && typeof focusNode._idx === "number" ? focusNode._idx : -1;
+    const currentIdx = currentNode && typeof currentNode._idx === "number" ? currentNode._idx : -1;
+    const skip2dEdgeLoop = useWebGL && !folderHover && focusIdx < 0 && currentIdx < 0;
+    for (let i = 0; !skip2dEdgeLoop && i < edgeN; i++) {
+      const sIdx = edgeSrc[i];
+      const tIdx = edgeDst[i];
+      if (
+        useWebGL &&
+        !folderHover &&
+        sIdx !== focusIdx &&
+        tIdx !== focusIdx &&
+        sIdx !== currentIdx &&
+        tIdx !== currentIdx
+      ) {
+        continue;
+      }
+      const src = nodes[sIdx];
+      const dst = nodes[tIdx];
       if (!src || !dst) continue;
       const flags = edgeFlags[i];
       const bidirectional = (flags & 8) !== 0;
@@ -596,7 +672,7 @@ export const graphRenderer2dMethods = {
       const lineEndX = endTipX - ux * arrowInset;
       const lineEndY = endTipY - uy * arrowInset;
 
-      if (largeGraph && !touchesFocus && !touchesCurrent && !isFolderEdge && !drawArrow) {
+      if (need2dBatches && !touchesFocus && !touchesCurrent && !isFolderEdge && !drawArrow) {
         if (this.clusterMode && !focusId && !folderHover) {
           if (!crossCommunity && src.groupKey?.startsWith("topic:")) {
             pushClusterBatch(src.groupKey, lineStartX, lineStartY, lineEndX, lineEndY);
@@ -617,24 +693,46 @@ export const graphRenderer2dMethods = {
         }
       }
 
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = lineWidth;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(lineStartX, lineStartY);
-      ctx.lineTo(lineEndX, lineEndY);
-      ctx.stroke();
+      const qLw = Math.round(lineWidth * 4) / 4 || 0.25;
+      const strokeKey = `${strokeColor}|${alpha}|${qLw}`;
+      let strokeBucket = overlayStrokeBatches.get(strokeKey);
+      if (!strokeBucket) {
+        strokeBucket = { strokeStyle: strokeColor, alpha, lineWidth: qLw, coords: [] };
+        overlayStrokeBatches.set(strokeKey, strokeBucket);
+      }
+      strokeBucket.coords.push(lineStartX, lineStartY, lineEndX, lineEndY);
 
       if (drawArrow) {
-        ctx.fillStyle = strokeColor;
-        this.drawArrowhead(ctx, endTipX, endTipY, angle, arrowSize);
+        const arrowKey = `${strokeColor}|${alpha}`;
+        let arrowBucket = overlayArrowBatches.get(arrowKey);
+        if (!arrowBucket) {
+          arrowBucket = { fillStyle: strokeColor, alpha, tris: [] };
+          overlayArrowBatches.set(arrowKey, arrowBucket);
+        }
+        const a1 = angle - Math.PI / 7;
+        const a2 = angle + Math.PI / 7;
+        arrowBucket.tris.push(
+          endTipX,
+          endTipY,
+          endTipX - arrowSize * Math.cos(a1),
+          endTipY - arrowSize * Math.sin(a1),
+          endTipX - arrowSize * Math.cos(a2),
+          endTipY - arrowSize * Math.sin(a2)
+        );
         if (bidirectional) {
-          this.drawArrowhead(ctx, startTipX, startTipY, angle + Math.PI, arrowSize);
+          const bAngle = angle + Math.PI;
+          const b1 = bAngle - Math.PI / 7;
+          const b2 = bAngle + Math.PI / 7;
+          arrowBucket.tris.push(
+            startTipX,
+            startTipY,
+            startTipX - arrowSize * Math.cos(b1),
+            startTipY - arrowSize * Math.sin(b1),
+            startTipX - arrowSize * Math.cos(b2),
+            startTipY - arrowSize * Math.sin(b2)
+          );
         }
       }
-      ctx.restore();
 
       if (focusId && touchesFocus && totalWeight >= 2) {
         weightBadges.push({
@@ -642,6 +740,7 @@ export const graphRenderer2dMethods = {
           y: (src.y + dst.y) * 0.5,
           text: `×${totalWeight}`,
           color: strengthColor,
+          weight: totalWeight,
         });
       }
     }
@@ -668,6 +767,28 @@ export const graphRenderer2dMethods = {
     flushEdgeBatch(bgWeakBatch, colors.edgeBase, 0.36, baseLineWidth);
     flushEdgeBatch(bgMediumBatch, colors.mediumEdge, 0.44, baseLineWidth * 1.15);
     flushEdgeBatch(bgStrongBatch, colors.strongEdge, 0.58, baseLineWidth * 1.3);
+    if (overlayStrokeBatches.size > 0) {
+      ctx.lineCap = "round";
+      for (const bucket of overlayStrokeBatches.values()) {
+        flushEdgeBatch(bucket.coords, bucket.strokeStyle, bucket.alpha, bucket.lineWidth);
+      }
+    }
+    if (overlayArrowBatches.size > 0) {
+      for (const bucket of overlayArrowBatches.values()) {
+        const tris = bucket.tris;
+        if (tris.length === 0) continue;
+        ctx.globalAlpha = bucket.alpha;
+        ctx.fillStyle = bucket.fillStyle;
+        ctx.beginPath();
+        for (let i = 0; i < tris.length; i += 6) {
+          ctx.moveTo(tris[i], tris[i + 1]);
+          ctx.lineTo(tris[i + 2], tris[i + 3]);
+          ctx.lineTo(tris[i + 4], tris[i + 5]);
+          ctx.closePath();
+        }
+        ctx.fill();
+      }
+    }
     ctx.globalAlpha = 1;
 
     // 2. Draw visible nodes in viewport (batched by color/alpha on large graphs, priority nodes on top)
@@ -817,6 +938,69 @@ export const graphRenderer2dMethods = {
       return rank(a) - rank(b);
     });
 
+    if (drawOrder.length > 40 && !hasActiveRest && !folderHover) {
+      const plainNeighborFillBuckets = new Map();
+      const plainNeighborRingCoords = [];
+      const specialOnly = [];
+      for (let i = 0; i < drawOrder.length; i++) {
+        const node = drawOrder[i];
+        const isHovered = node.id === this.hoveredNodeId;
+        const isSelected = this.displayMode === "fullscreen" && node.id === this.selectedNodeId;
+        const isCurrent = Boolean(activeCurrentId && node.id === activeCurrentId);
+        const isNeighbor = Boolean(focusNeighbors && focusNeighbors.has(node.id));
+        if (
+          isNeighbor &&
+          !isCurrent &&
+          !isHovered &&
+          !isSelected &&
+          node.exists &&
+          node.kind !== "ghost" &&
+          node.kind !== "skill"
+        ) {
+          const r = this.nodeRadius(node, currentFile);
+          const col = this.nodeColor(node, colors);
+          let arr = plainNeighborFillBuckets.get(col);
+          if (!arr) {
+            arr = [];
+            plainNeighborFillBuckets.set(col, arr);
+          }
+          arr.push(node.x, node.y, r);
+          plainNeighborRingCoords.push(node.x, node.y, r);
+        } else {
+          specialOnly.push(node);
+        }
+      }
+      if (plainNeighborRingCoords.length > 0) {
+        ctx.save();
+        ctx.globalAlpha = 1;
+        for (const [col, items] of plainNeighborFillBuckets.entries()) {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          for (let j = 0; j < items.length; j += 3) {
+            const nx = items[j];
+            const ny = items[j + 1];
+            const nr = items[j + 2];
+            ctx.moveTo(nx + nr, ny);
+            ctx.arc(nx, ny, nr, 0, Math.PI * 2);
+          }
+          ctx.fill();
+        }
+        ctx.lineWidth = 1.6 / zoomScale;
+        ctx.strokeStyle = colors.bgCanvas;
+        ctx.beginPath();
+        for (let j = 0; j < plainNeighborRingCoords.length; j += 3) {
+          const nx = plainNeighborRingCoords[j];
+          const ny = plainNeighborRingCoords[j + 1];
+          const nr = plainNeighborRingCoords[j + 2];
+          ctx.moveTo(nx + nr, ny);
+          ctx.arc(nx, ny, nr, 0, Math.PI * 2);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+      drawOrder = specialOnly;
+    }
+
     for (let i = 0; i < drawOrder.length; i++) {
       const node = drawOrder[i];
       const isHovered = node.id === this.hoveredNodeId;
@@ -951,17 +1135,41 @@ export const graphRenderer2dMethods = {
 
     ctx.restore(); // End world space transform
 
-    // 2.5 Focused midpoint citation count badges (e.g. ×3)
+    // 2.5 Focused midpoint citation count badges (e.g. ×3), prioritized & collision-free
     if (weightBadges.length > 0) {
+      if (weightBadges.length > 1) {
+        weightBadges.sort((a, b) => b.weight - a.weight);
+      }
+      const placedBadgeRects = [];
+      const MAX_WEIGHT_BADGES = 28;
       ctx.save();
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       for (const b of weightBadges) {
+        if (placedBadgeRects.length >= MAX_WEIGHT_BADGES) break;
         const s = this.worldToScreen(b.x, b.y);
         const w = ctx.measureText(b.text).width + 10;
         const h = 16;
-        roundRectPath(ctx, s.x - w / 2, s.y - h / 2, w, h, 8);
+        const rect = { x: s.x - w / 2, y: s.y - h / 2, w, h };
+        if (
+          rect.x + rect.w < 0 ||
+          rect.x > this.width ||
+          rect.y + rect.h < 0 ||
+          rect.y > this.height
+        ) {
+          continue;
+        }
+        let collides = false;
+        for (let j = 0; j < placedBadgeRects.length; j++) {
+          if (rectsOverlap(rect, placedBadgeRects[j], 3, 3)) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) continue;
+        placedBadgeRects.push(rect);
+        roundRectPath(ctx, rect.x, rect.y, w, h, 8);
         ctx.fillStyle = colors.pillBg;
         ctx.fill();
         ctx.lineWidth = 1.1;

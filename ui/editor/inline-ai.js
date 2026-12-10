@@ -14,6 +14,7 @@
 
 import { escapeHtml } from "../inline.js";
 import { hydrateMathElements } from "../math.js";
+import { handleMermaidBlockClick, hydrateMermaidElements } from "../mermaid.js";
 import { renderAssistantMarkdown } from "../ai/edits.js";
 import { PROVIDER_PRESETS, getActiveProfile, syncActiveProfileFields } from "../ai/models.js";
 
@@ -208,6 +209,10 @@ export class InlineAiController {
         this.close(false);
         this.onOpenAiSettings?.();
       }
+    });
+
+    this.previewEl.addEventListener("click", (e) => {
+      handleMermaidBlockClick(e, this.onToast);
     });
 
     this.actionsEl.addEventListener("click", async (e) => {
@@ -432,6 +437,7 @@ export class InlineAiController {
       if (this.responseText) {
         this.previewEl.innerHTML = renderAssistantMarkdown(this.responseText);
         hydrateMathElements(this.previewEl);
+        hydrateMermaidElements(this.previewEl);
       } else {
         this.previewEl.innerHTML = `<span class="inline-ai-thinking">Writing...</span>`;
       }

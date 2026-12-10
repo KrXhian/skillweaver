@@ -19,6 +19,7 @@ import { FolderView } from "./folder.js";
 import { GraphView } from "./graph.js";
 import { escapeHtml } from "./inline.js";
 import { QuickSwitcher } from "./links.js";
+import { refreshMermaidTheme } from "./mermaid.js";
 import { createAssetHandlers } from "./app/assets.js";
 import { createConflictHandlers } from "./app/conflict.js";
 import { createStatusHandlers } from "./app/status.js";
@@ -236,6 +237,7 @@ function applyTheme(theme) {
   const normalized = theme === "light" ? "light" : "dark";
   state.prefs.theme = normalized;
   document.documentElement.setAttribute("data-theme", normalized);
+  refreshMermaidTheme();
   if (isGraphOpen() && typeof graphView !== "undefined") {
     graphView.renderLegend();
     graphView.renderSideFooter();

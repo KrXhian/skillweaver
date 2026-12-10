@@ -22,6 +22,7 @@ import {
 } from "./inline.js";
 import { LinkAutocomplete } from "./links.js";
 import { hydrateMathElements } from "./math.js";
+import { hydrateMermaidElements } from "./mermaid.js";
 import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "./paste.js";
 import { editorCardMethods } from "./editor/cards.js";
 import { editorDragMethods } from "./editor/drag.js";
@@ -217,6 +218,7 @@ export class BlockEditor {
     this.isRendering = false;
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
+    this.editingMermaidIds = new Set();
     this.collapsedIds = new Set();
     this.collapsedFrontmatterIds = new Set();
     this.rawFrontmatterIds = new Set();
@@ -852,6 +854,7 @@ export class BlockEditor {
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
+    this.editingMermaidIds = new Set();
     this._lastFocusedBlockId = this.blocks[0]?.id || null;
     for (const b of this.blocks) {
       if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
@@ -985,6 +988,7 @@ export class BlockEditor {
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
+    this.editingMermaidIds = new Set();
     this._lastFocusedBlockId = this.blocks[0]?.id || null;
     for (const b of this.blocks) {
       if (b.type === "code") this.autoDetectedCodeIds.add(b.id);
@@ -1499,6 +1503,7 @@ export class BlockEditor {
       }
       this.containerEl.appendChild(frag);
       hydrateMathElements(this.containerEl);
+      hydrateMermaidElements(this.containerEl);
     } finally {
       this.isRendering = false;
     }
@@ -1530,6 +1535,7 @@ export class BlockEditor {
           }
           this.containerEl.appendChild(frag);
           hydrateMathElements(this.containerEl);
+          hydrateMermaidElements(this.containerEl);
         } finally {
           this.isRendering = false;
         }
@@ -1584,6 +1590,9 @@ export class BlockEditor {
         ta.focus();
         const pos = caretMode === "start" ? 0 : ta.value.length;
         ta.setSelectionRange(pos, pos);
+      } else {
+        const card = row.querySelector(".block-mermaid-card");
+        if (card) card.focus();
       }
     } else if (block.type === "frontmatter") {
       const rawTa = row.querySelector(".fm-raw-textarea");

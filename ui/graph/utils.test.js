@@ -69,5 +69,8 @@ test("parseSwg1Buffer decodes SWG1 binary buffer header, edge triples, and posit
   assert.equal(parsed.note_count, 2);
   assert.deepEqual(Array.from(parsed.edge_triples), [0, 1, 2]);
   assert.deepEqual(Array.from(parsed.positions), [1.5, -2.5, 3.0, 4.0]);
+  assert.notEqual(parsed.edge_triples.buffer, buf);
+  assert.notEqual(parsed.positions.buffer, buf);
+  assert.notEqual(parsed.edge_triples.buffer, parsed.positions.buffer);
   assert.equal(parseSwg1Buffer(new ArrayBuffer(4)), null);
 });
