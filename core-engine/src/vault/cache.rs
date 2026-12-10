@@ -564,6 +564,17 @@ pub fn prewarm_vault_index(root: &Path) {
     prewarm_vault_index_with_progress(root, |_| {});
 }
 
+/// Evicts all inactive vaults from the in-memory cache while preserving on-disk `.swidx`/`.swftx`.
+pub fn evict_other_vault_caches(keep_root: &Path) {
+    let _test_guard = vault_test_guard();
+    let Ok(canon_keep) = fs::canonicalize(keep_root) else {
+        return;
+    };
+    if let Ok(mut map) = vault_cache_map().lock() {
+        map.retain(|k, _| k == &canon_keep);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn clear_memory_vault_cache(root: &Path) {
     let _test_guard = vault_test_guard();
@@ -1717,5 +1728,40 @@ mod tests {
 
         invalidate_vault_cache(&canon);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evict_other_vault_caches_drops_inactive_vault_ram_but_keeps_disk_cache() {
+        let v1 = temp_vault("evict_v1");
+        let v2 = temp_vault("evict_v2");
+        fs::write(v1.join("a.md"), "# V1\nNote one.\n").unwrap();
+        fs::write(v2.join("b.md"), "# V2\nNote two.\n").unwrap();
+        let canon_v1 = fs::canonicalize(&v1).unwrap();
+        let canon_v2 = fs::canonicalize(&v2).unwrap();
+
+        let _ = ensure_vault_state(&canon_v1, false).unwrap();
+        {
+            let map = vault_cache_map().lock().unwrap();
+            let entries = map.get(&canon_v1).unwrap().entries.clone();
+            drop(map);
+            save_vault_disk_cache(&canon_v1, &entries);
+        }
+        let _ = ensure_vault_state(&canon_v2, false).unwrap();
+
+        evict_other_vault_caches(&canon_v2);
+
+        {
+            let map = vault_cache_map().lock().unwrap();
+            assert!(!map.contains_key(&canon_v1));
+            assert!(map.contains_key(&canon_v2));
+        }
+        assert!(crate::vault::disk_cache::disk_cache_path(&canon_v1)
+            .unwrap()
+            .is_file());
+
+        invalidate_vault_cache(&canon_v1);
+        invalidate_vault_cache(&canon_v2);
+        let _ = fs::remove_dir_all(&v1);
+        let _ = fs::remove_dir_all(&v2);
     }
 }
