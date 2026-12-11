@@ -26,6 +26,11 @@ import {
   ensureKatexLoaded,
   renderMathToHtml,
 } from "../math.js";
+import {
+  ensureMermaidLoaded,
+  isMermaidLanguage,
+  renderMermaidToSvg,
+} from "../mermaid.js";
 import { CODE_LANGUAGES, detectCodeLanguage } from "./helpers.js";
 
 /**
@@ -33,8 +38,117 @@ import { CODE_LANGUAGES, detectCodeLanguage } from "./helpers.js";
  */
 export const editorCardMethods = {
   createCodeCard(block, idx) {
+    const isMermaid = isMermaidLanguage(block.language);
+    const hasMermaidSource = Boolean((block.content || "").trim());
+
+    if (isMermaid && !this.editingMermaidIds.has(block.id) && hasMermaidSource) {
+      const card = document.createElement("div");
+      card.className = "block-mermaid-card";
+      card.tabIndex = 0;
+
+      const actions = document.createElement("div");
+      actions.className = "mermaid-card-actions";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "math-card-btn mermaid-copy-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.title = "Copy Mermaid diagram source";
+      copyBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      copyBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const b = this.blocks.find((x) => x.id === block.id);
+        try {
+          await navigator.clipboard.writeText(b ? b.content || "" : "");
+          copyBtn.textContent = "Copied!";
+          this.onToast?.("Copied Mermaid");
+          setTimeout(() => {
+            if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+          }, 1200);
+        } catch {
+          // Ignore clipboard failure
+        }
+      });
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "math-card-btn mermaid-edit-btn";
+      editBtn.title = "Edit Mermaid diagram";
+      editBtn.setAttribute("aria-label", "Edit Mermaid diagram");
+      editBtn.innerHTML =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5 13l-3 .75L2.75 11z"/></svg><span>Edit</span>';
+      editBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.editingMermaidIds.add(block.id);
+        this.render(block.id, "end");
+      });
+
+      actions.appendChild(copyBtn);
+      actions.appendChild(editBtn);
+      card.appendChild(actions);
+
+      const display = document.createElement("div");
+      display.className = "mermaid-card-display";
+      display.dataset.mermaid = block.content || "";
+      const slot = document.createElement("div");
+      slot.className = "sw-mermaid-render";
+      const fallbackPre = document.createElement("pre");
+      fallbackPre.className = "code-highlight";
+      const fallbackCode = document.createElement("code");
+      fallbackCode.innerHTML = highlightCode(block.content || "", block.language || "mermaid");
+      fallbackPre.appendChild(fallbackCode);
+      slot.appendChild(fallbackPre);
+      display.appendChild(slot);
+
+      display.addEventListener("dblclick", () => {
+        this.editingMermaidIds.add(block.id);
+        this.render(block.id, "end");
+      });
+      display.addEventListener("click", (e) => {
+        if (e.target.closest(".sw-mermaid-error")) {
+          this.editingMermaidIds.add(block.id);
+          this.render(block.id, "end");
+        }
+      });
+      card.appendChild(display);
+
+      card.addEventListener("keydown", (e) => {
+        const curIdx = this.blocks.findIndex((b) => b.id === block.id);
+        if (curIdx === -1) return;
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          this.editingMermaidIds.add(block.id);
+          this.render(block.id, "end");
+        } else if (e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          this.deleteBlock(curIdx);
+        } else if (e.key === "ArrowUp") {
+          const prev = this.findPreviousVisibleBlock(curIdx);
+          if (prev) {
+            e.preventDefault();
+            this.focusBlock(prev.id, "end");
+          }
+        } else if (e.key === "ArrowDown") {
+          const next = this.findNextVisibleBlock(curIdx);
+          if (next) {
+            e.preventDefault();
+            this.focusBlock(next.id, "start");
+          }
+        }
+      });
+
+      return card;
+    }
+
     const card = document.createElement("div");
-    card.className = "block-code-card";
+    card.className = isMermaid ? "block-code-card is-mermaid-editing" : "block-code-card";
 
     const header = document.createElement("div");
     header.className = "code-header";
@@ -55,12 +169,27 @@ export const editorCardMethods = {
     select.addEventListener("change", () => {
       const b = this.blocks.find((x) => x.id === block.id);
       if (!b) return;
+      const wasMermaid = isMermaidLanguage(b.language);
+      const nextIsMermaid = isMermaidLanguage(select.value);
       this.autoDetectedCodeIds.add(block.id);
       this.pushUndoSnapshot();
       b.language = select.value === "text" ? "" : select.value;
-      syncHighlight();
       this.onDirty();
+      if (wasMermaid !== nextIsMermaid) {
+        if (nextIsMermaid) {
+          this.editingMermaidIds.add(block.id);
+          this.render(block.id, "end");
+        } else {
+          this.editingMermaidIds.delete(block.id);
+          this.render(block.id, "end");
+        }
+        return;
+      }
+      syncHighlight();
     });
+
+    const headerActions = document.createElement("div");
+    headerActions.className = "code-header-actions";
 
     const copyBtn = document.createElement("button");
     copyBtn.className = "code-copy-btn";
@@ -79,7 +208,26 @@ export const editorCardMethods = {
     });
 
     header.appendChild(select);
-    header.appendChild(copyBtn);
+    headerActions.appendChild(copyBtn);
+    if (isMermaid) {
+      const doneBtn = document.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "code-copy-btn mermaid-done-btn";
+      doneBtn.textContent = "Done";
+      doneBtn.title = "Render diagram (Ctrl+Enter / Esc)";
+      doneBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      doneBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!ta.value.trim()) return;
+        this.editingMermaidIds.delete(block.id);
+        this.render(block.id);
+      });
+      headerActions.appendChild(doneBtn);
+    }
+    header.appendChild(headerActions);
     card.appendChild(header);
 
     const wrap = document.createElement("div");
@@ -94,7 +242,9 @@ export const editorCardMethods = {
     const ta = document.createElement("textarea");
     ta.className = "code-textarea";
     ta.spellcheck = false;
-    ta.placeholder = "Write code...";
+    ta.placeholder = isMermaid
+      ? "graph TD\n  A[Start] --> B[End]"
+      : "Write code...";
     ta.value = block.content || "";
 
     const syncHighlight = () => {
@@ -104,6 +254,44 @@ export const editorCardMethods = {
       codeEl.innerHTML = raw.endsWith("\n") ? `${html} ` : (html || " ");
     };
     syncHighlight();
+
+    let previewEl = null;
+    let previewTimer = null;
+    let previewSeq = 0;
+    const renderLiveMermaidPreview = async (rawVal) => {
+      if (!previewEl || !previewEl.isConnected) return;
+      const seq = ++previewSeq;
+      const trimmed = String(rawVal || "").trim();
+      if (!trimmed) {
+        previewEl.innerHTML = '<span class="mermaid-live-empty">Live Mermaid preview</span>';
+        return;
+      }
+      try {
+        await ensureMermaidLoaded();
+      } catch {
+        return;
+      }
+      if (!previewEl.isConnected || seq !== previewSeq) return;
+      const res = await renderMermaidToSvg(trimmed);
+      if (!previewEl.isConnected || seq !== previewSeq) return;
+      if (res.ok) {
+        previewEl.innerHTML = `<div class="sw-mermaid-render">${res.svg}</div>`;
+      } else {
+        const msg = document.createElement("div");
+        msg.className = "sw-mermaid-error";
+        msg.textContent = res.error || "Invalid Mermaid syntax";
+        previewEl.innerHTML = "";
+        previewEl.appendChild(msg);
+      }
+    };
+    const scheduleLiveMermaidPreview = (val) => {
+      if (!isMermaid) return;
+      if (previewTimer) clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => {
+        previewTimer = null;
+        renderLiveMermaidPreview(val);
+      }, 220);
+    };
 
     let typedSinceSnap = false;
     let detectTimer = null;
@@ -124,8 +312,14 @@ export const editorCardMethods = {
         b.language = detected;
         select.value = detected;
         this.autoDetectedCodeIds.add(block.id);
-        syncHighlight();
         this.onDirty();
+        if (isMermaidLanguage(detected)) {
+          this.editingMermaidIds.add(block.id);
+          const pos = ta.selectionStart;
+          this.render(block.id, { offset: pos });
+          return;
+        }
+        syncHighlight();
       }
     };
 
@@ -137,6 +331,9 @@ export const editorCardMethods = {
       const b = this.blocks.find((x) => x.id === block.id);
       if (b) b.content = ta.value;
       syncHighlight();
+      if (isMermaid) {
+        scheduleLiveMermaidPreview(ta.value);
+      }
       this.onDirty();
 
       if (!this.autoDetectedCodeIds.has(block.id) && (!b?.language || b.language === "text")) {
@@ -152,6 +349,15 @@ export const editorCardMethods = {
     ta.addEventListener("blur", () => {
       typedSinceSnap = false;
       tryDetectOnce();
+      if (isMermaid) {
+        setTimeout(() => {
+          if (!ta.isConnected || this.isRendering) return;
+          if (card.contains(document.activeElement)) return;
+          if (!ta.value.trim()) return;
+          this.editingMermaidIds.delete(block.id);
+          this.render();
+        }, 60);
+      }
     });
 
     ta.addEventListener("keydown", (e) => {
@@ -164,8 +370,18 @@ export const editorCardMethods = {
         const b = this.blocks.find((x) => x.id === block.id);
         if (b) b.content = ta.value;
         syncHighlight();
+        if (isMermaid) scheduleLiveMermaidPreview(ta.value);
         this.onDirty();
         return;
+      }
+
+      if (isMermaid && (((e.ctrlKey || e.metaKey) && e.key === "Enter") || (e.key === "Escape" && !e.defaultPrevented))) {
+        if (ta.value.trim()) {
+          e.preventDefault();
+          this.editingMermaidIds.delete(block.id);
+          this.render(block.id);
+          return;
+        }
       }
 
       if ((e.ctrlKey || e.shiftKey) && e.key === "Enter") {
@@ -180,6 +396,7 @@ export const editorCardMethods = {
         const curIdx = this.blocks.findIndex((x) => x.id === block.id);
         if (curIdx !== -1) {
           this.pushUndoSnapshot();
+          this.editingMermaidIds.delete(block.id);
           this.blocks[curIdx] = { id: block.id, type: "paragraph", content: "" };
           this.render(block.id, "start");
           this.onDirty();
@@ -214,6 +431,12 @@ export const editorCardMethods = {
     wrap.appendChild(pre);
     wrap.appendChild(ta);
     card.appendChild(wrap);
+    if (isMermaid) {
+      previewEl = document.createElement("div");
+      previewEl.className = "mermaid-live-preview";
+      card.appendChild(previewEl);
+      renderLiveMermaidPreview(ta.value);
+    }
     return card;
   },
 

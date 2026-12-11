@@ -22,6 +22,7 @@ uniform sampler2D u_posTex;
 uniform vec4 u_cam;
 uniform vec2 u_res;
 uniform float u_edgeAlphaScale;
+uniform vec4 u_edgeDimColor;
 out vec4 v_color;
 void main() {
   int idx = int(a_nodeIdx + 0.5);
@@ -32,7 +33,8 @@ void main() {
     1.0 - (screen.y / max(1.0, u_res.y)) * 2.0
   );
   gl_Position = vec4(clip, 0.0, 1.0);
-  v_color = vec4(a_color.rgb, clamp(a_color.a * u_edgeAlphaScale, 0.0, 1.0));
+  vec4 baseColor = u_edgeDimColor.a >= 0.0 ? u_edgeDimColor : a_color;
+  v_color = vec4(baseColor.rgb, clamp(baseColor.a * u_edgeAlphaScale, 0.0, 1.0));
 }`;
 
 const EDGE_FS = `#version 300 es
@@ -132,7 +134,7 @@ export class GraphWebGLRenderer {
     this.supported = false;
     this.edgeCount = 0;
     this.nodeCount = 0;
-    this._edgeCapFloats = 0;
+    this._edgeCapBytes = 0;
     this._nodeCapFloats = 0;
     this._posTexH = 0;
     this._posScratch = new Float32Array(0);
@@ -155,6 +157,7 @@ export class GraphWebGLRenderer {
     this.uEdgeRes = gl.getUniformLocation(this.edgeProgram, "u_res");
     this.uEdgePosTex = gl.getUniformLocation(this.edgeProgram, "u_posTex");
     this.uEdgeAlphaScale = gl.getUniformLocation(this.edgeProgram, "u_edgeAlphaScale");
+    this.uEdgeDimColor = gl.getUniformLocation(this.edgeProgram, "u_edgeDimColor");
 
     this.uNodeCam = gl.getUniformLocation(this.nodeProgram, "u_cam");
     this.uNodeRes = gl.getUniformLocation(this.nodeProgram, "u_res");
@@ -181,15 +184,15 @@ export class GraphWebGLRenderer {
     );
     this._posTexH = 1;
 
-    // Edge VAO + static topology/color buffer (stride 5 floats / 20 bytes: nodeIdx, r, g, b, a)
+    // Edge VAO + static topology/color buffer (stride 8 bytes: float32 nodeIdx + normalized uint8 rgba)
     this.edgeVao = gl.createVertexArray();
     this.edgeVbo = gl.createBuffer();
     gl.bindVertexArray(this.edgeVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeVbo);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 1, gl.FLOAT, false, 20, 0);
+    gl.vertexAttribPointer(0, 1, gl.FLOAT, false, 8, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 20, 4);
+    gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 8, 4);
     gl.bindVertexArray(null);
 
     // Instanced node VAO: unit quad + per-instance buffer (stride 6 floats / 24 bytes: nodeIdx, rad, r, g, b, a)
@@ -256,18 +259,19 @@ export class GraphWebGLRenderer {
     }
   }
 
-  uploadEdges(float32Data, floatLen) {
+  uploadEdges(uint8Data, byteLen) {
     if (!this.supported || !this.gl) return;
     const gl = this.gl;
-    this.edgeCount = Math.floor(floatLen / 5);
+    this.edgeCount = Math.floor(byteLen / 8);
     if (this.edgeCount === 0) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.edgeVbo);
-    const view = float32Data.subarray(0, floatLen);
-    if (floatLen > this._edgeCapFloats) {
-      this._edgeCapFloats = Math.max(floatLen, Math.ceil(this._edgeCapFloats * 1.5));
-      gl.bufferData(gl.ARRAY_BUFFER, this._edgeCapFloats * 4, gl.STATIC_DRAW);
+    const view = uint8Data.subarray(0, byteLen);
+    if (byteLen === this._edgeCapBytes) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
+    } else {
+      this._edgeCapBytes = byteLen;
+      gl.bufferData(gl.ARRAY_BUFFER, view, gl.STATIC_DRAW);
     }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
   }
 
   uploadNodes(float32Data, floatLen) {
@@ -284,7 +288,16 @@ export class GraphWebGLRenderer {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
   }
 
-  render(camX, camY, zoom, width, height, maxEdgeVerts = this.edgeCount, edgeAlphaScale = 1.0) {
+  render(
+    camX,
+    camY,
+    zoom,
+    width,
+    height,
+    maxEdgeVerts = this.edgeCount,
+    edgeAlphaScale = 1.0,
+    edgeDimColor = null
+  ) {
     if (!this.supported || !this.gl) return;
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 0);
@@ -300,6 +313,17 @@ export class GraphWebGLRenderer {
       gl.uniform4f(this.uEdgeCam, camX, camY, zoom, 0);
       gl.uniform2f(this.uEdgeRes, width, height);
       gl.uniform1f(this.uEdgeAlphaScale, edgeAlphaScale);
+      if (edgeDimColor) {
+        gl.uniform4f(
+          this.uEdgeDimColor,
+          edgeDimColor[0],
+          edgeDimColor[1],
+          edgeDimColor[2],
+          edgeDimColor[3]
+        );
+      } else {
+        gl.uniform4f(this.uEdgeDimColor, 0, 0, 0, -1.0);
+      }
       gl.bindVertexArray(this.edgeVao);
       gl.drawArrays(gl.LINES, 0, drawVerts);
     }
@@ -345,7 +369,7 @@ export class GraphWebGLRenderer {
     this.supported = false;
     this.edgeCount = 0;
     this.nodeCount = 0;
-    this._edgeCapFloats = 0;
+    this._edgeCapBytes = 0;
     this._nodeCapFloats = 0;
     this._posTexH = 0;
     this._posScratch = new Float32Array(0);
