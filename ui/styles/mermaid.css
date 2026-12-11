@@ -1,0 +1,196 @@
+/*
+ * Copyright 2026 Frobbly Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Mermaid Diagram Cards (Editor Preview/Edit) & AI Chat Mermaid Blocks */
+.block-mermaid-card {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  margin: 6px 0;
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 14px 16px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.block-mermaid-card:hover {
+  border-color: var(--border-strong);
+}
+
+.block-mermaid-card:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.block-row.block-selected .block-mermaid-card {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-bg);
+}
+
+.mermaid-card-actions {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  z-index: 2;
+}
+
+.block-mermaid-card:hover .mermaid-card-actions,
+.block-mermaid-card:focus-within .mermaid-card-actions {
+  opacity: 1;
+}
+
+.mermaid-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mermaid-card-display {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+}
+
+.sw-mermaid-render {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.sw-mermaid-render svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+.sw-mermaid-render .code-highlight {
+  width: 100%;
+  margin: 0;
+  text-align: left;
+}
+
+.sw-mermaid-error {
+  width: 100%;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.08);
+  color: #ef4444;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.code-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mermaid-done-btn {
+  color: var(--accent);
+}
+
+.mermaid-live-preview {
+  padding: 12px 14px;
+  min-height: 44px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow-x: auto;
+}
+
+.mermaid-live-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.sw-ai-mermaid-block {
+  margin: 8px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.sw-ai-mermaid-head {
+  height: 30px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-code-header);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sw-ai-mermaid-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sw-mermaid-btn {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-popover);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.sw-mermaid-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.sw-ai-mermaid-block .sw-mermaid-render {
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+
+.sw-ai-mermaid-block .sw-mermaid-source {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.sw-mermaid-render[hidden],
+.sw-mermaid-source[hidden] {
+  display: none;
+}

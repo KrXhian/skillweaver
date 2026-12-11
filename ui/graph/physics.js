@@ -269,18 +269,32 @@ export const graphPhysicsMethods = {
     }
 
     const outTargets = new Int32Array(activeEdgeCount);
-    const outWeights = new Int32Array(activeEdgeCount);
+    const outWeights = new Uint16Array(activeEdgeCount);
     const inTargets = new Int32Array(activeEdgeCount);
-    const inWeights = new Int32Array(activeEdgeCount);
+    const inWeights = new Uint16Array(activeEdgeCount);
     const outCursor = new Int32Array(outOffsets.subarray(0, count));
     const inCursor = new Int32Array(inOffsets.subarray(0, count));
+
+    for (let k = 0; k < triples.length; k += 3) {
+      const sIdx = rawToActive[triples[k]];
+      const tIdx = rawToActive[triples[k + 1]];
+      if (sIdx < 0 || tIdx < 0 || sIdx === tIdx) continue;
+      const w = Math.max(1, triples[k + 2] | 0);
+      const storedW = w > 65535 ? 65535 : w;
+      const oPos = outCursor[sIdx]++;
+      outTargets[oPos] = tIdx;
+      outWeights[oPos] = storedW;
+      const iPos = inCursor[tIdx]++;
+      inTargets[iPos] = sIdx;
+      inWeights[iPos] = storedW;
+    }
 
     const nodeCountAll = Math.max(1, rawCount);
     const spacing = count > 1000 ? 22 : count > 200 ? 34 : 58;
     const prevNodeCount = this.nodes.length;
     const prevEdgeCount = this.edgeCount;
+    const unplaced = [];
 
-    const preparedNodes = new Array(count);
     for (let i = 0; i < count; i++) {
       const n = candidateNodes[i];
       const groupKey = this.nodeGroupKey(n);
@@ -302,77 +316,45 @@ export const graphPhysicsMethods = {
         (n.kind === "skill" ? 1500 : 0) +
         (n.exists ? 1 : 0);
 
+      n._idx = i;
+      n.groupKey = groupKey;
+      n.visDegree = visDegree;
+      n._baseRadius = baseRadius;
+      n._labelScore = labelScore;
+
       const prev = prevPositions.get(n.id);
       const rawIdx = candidateRawIdx[i];
       if (prev) {
-        preparedNodes[i] = {
-          ...n,
-          _idx: i,
-          groupKey,
-          visDegree,
-          _baseRadius: baseRadius,
-          _labelScore: labelScore,
-          x: prev.x,
-          y: prev.y,
-          vx: prev.vx,
-          vy: prev.vy,
-        };
+        n.x = prev.x;
+        n.y = prev.y;
+        n.vx = prev.vx;
+        n.vy = prev.vy;
       } else if (localFocusNorm && normalizeNodeId(n.id) === localFocusNorm) {
-        preparedNodes[i] = {
-          ...n,
-          _idx: i,
-          groupKey,
-          visDegree,
-          _baseRadius: baseRadius,
-          _labelScore: labelScore,
-          x: 0,
-          y: 0,
-          vx: 0,
-          vy: 0,
-        };
+        n.x = 0;
+        n.y = 0;
+        n.vx = 0;
+        n.vy = 0;
       } else if (!localFocusNorm && this._rawPositions.length >= rawIdx * 2 + 2) {
-        preparedNodes[i] = {
-          ...n,
-          _idx: i,
-          groupKey,
-          visDegree,
-          _baseRadius: baseRadius,
-          _labelScore: labelScore,
-          x: this._rawPositions[rawIdx * 2],
-          y: this._rawPositions[rawIdx * 2 + 1],
-          vx: 0,
-          vy: 0,
-        };
+        n.x = this._rawPositions[rawIdx * 2];
+        n.y = this._rawPositions[rawIdx * 2 + 1];
+        n.vx = 0;
+        n.vy = 0;
       } else {
-        preparedNodes[i] = {
-          ...n,
-          _idx: i,
-          groupKey,
-          visDegree,
-          _baseRadius: baseRadius,
-          _labelScore: labelScore,
-          x: 0,
-          y: 0,
-          vx: 0,
-          vy: 0,
-          _needsSpiral: true,
-        };
+        n.x = 0;
+        n.y = 0;
+        n.vx = 0;
+        n.vy = 0;
+        unplaced.push(n);
       }
     }
 
     if (this.clusterMode) {
-      this.computeCommunityAnchors(preparedNodes, spacing);
+      this.computeCommunityAnchors(candidateNodes, spacing);
     } else {
       this.communityAnchors.clear();
     }
 
     // Place newly added nodes along a compact phyllotaxis spiral (per galaxy in Clusters mode)
-    const unplaced = [];
-    for (let i = 0; i < count; i++) {
-      if (preparedNodes[i]._needsSpiral) {
-        unplaced.push(preparedNodes[i]);
-      }
-    }
     if (unplaced.length > 0) {
       unplaced.sort(
         (a, b) =>
@@ -385,7 +367,6 @@ export const graphPhysicsMethods = {
         const groupCursor = new Map();
         for (let idx = 0; idx < unplaced.length; idx++) {
           const node = unplaced[idx];
-          delete node._needsSpiral;
           const gIdx = groupCursor.get(node.groupKey) || 0;
           groupCursor.set(node.groupKey, gIdx + 1);
           const anchor = this.communityAnchors.get(node.groupKey);
@@ -399,7 +380,6 @@ export const graphPhysicsMethods = {
       } else {
         for (let idx = 0; idx < unplaced.length; idx++) {
           const node = unplaced[idx];
-          delete node._needsSpiral;
           const angle = idx * 2.399963229728653;
           const r = spacing * Math.sqrt(idx + 0.5);
           node.x = Math.cos(angle) * r;
@@ -408,8 +388,8 @@ export const graphPhysicsMethods = {
       }
     }
 
-    this.nodes = preparedNodes;
-    this.nodesByPriority = preparedNodes.slice().sort((a, b) => b._labelScore - a._labelScore);
+    this.nodes = candidateNodes;
+    this.nodesByPriority = candidateNodes.slice().sort((a, b) => b._labelScore - a._labelScore);
     this.rawToActiveIdx = rawToActive;
     this.outOffsets = outOffsets;
     this.outTargets = outTargets;
@@ -420,63 +400,109 @@ export const graphPhysicsMethods = {
 
     this.nodeMap = new Map();
     for (let i = 0; i < count; i++) {
-      this.nodeMap.set(preparedNodes[i].id, preparedNodes[i]);
+      this.nodeMap.set(candidateNodes[i].id, candidateNodes[i]);
     }
 
-    const pairIndexByKey = new Map();
-    this.ensureEdgeCapacity(Math.max(1, (triples.length / 3) | 0));
-    this.edgeCount = 0;
-    for (let k = 0; k < triples.length; k += 3) {
-      const sIdx = rawToActive[triples[k]];
-      const tIdx = rawToActive[triples[k + 1]];
-      if (sIdx < 0 || tIdx < 0 || sIdx === tIdx) continue;
-      const w = Math.max(1, triples[k + 2] | 0);
-      const storedW = w > 65535 ? 65535 : w;
-
-      const oPos = outCursor[sIdx]++;
-      outTargets[oPos] = tIdx;
-      outWeights[oPos] = w;
-      const iPos = inCursor[tIdx]++;
-      inTargets[iPos] = sIdx;
-      inWeights[iPos] = w;
-
-      const lo = sIdx < tIdx ? sIdx : tIdx;
-      const hi = sIdx < tIdx ? tIdx : sIdx;
-      const pKey = lo * count + hi;
-      let deIdx = pairIndexByKey.get(pKey);
-      if (deIdx === undefined) {
-        deIdx = this.edgeCount;
-        if (deIdx >= this.edgeSrc.length) this.ensureEdgeCapacity(deIdx + 1);
-        pairIndexByKey.set(pKey, deIdx);
-        this.edgeSrc[deIdx] = sIdx;
-        this.edgeDst[deIdx] = tIdx;
-        this.edgeFwdW[deIdx] = storedW;
-        this.edgeBwdW[deIdx] = 0;
-        this.edgeFlags[deIdx] = 0;
-        this.edgeCount = deIdx + 1;
-      } else if (this.edgeSrc[deIdx] === sIdx) {
-        const sum = this.edgeFwdW[deIdx] + storedW;
-        this.edgeFwdW[deIdx] = sum > 65535 ? 65535 : sum;
-      } else {
-        const sum = this.edgeBwdW[deIdx] + storedW;
-        this.edgeBwdW[deIdx] = sum > 65535 ? 65535 : sum;
-        this.edgeFlags[deIdx] |= 8;
+    // 2-pass CSR edge deduplication without allocating a multi-hundred-thousand entry JS Map.
+    const seenStamp = new Int32Array(count);
+    const seenEdgeIdx = new Int32Array(count);
+    let stamp = 0;
+    let uniqueEdgeCount = 0;
+    for (let u = 0; u < count; u++) {
+      stamp++;
+      for (let k = outOffsets[u]; k < outOffsets[u + 1]; k++) {
+        const v = outTargets[k];
+        if (v > u && seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          uniqueEdgeCount++;
+        }
+      }
+      for (let k = inOffsets[u]; k < inOffsets[u + 1]; k++) {
+        const v = inTargets[k];
+        if (v > u && seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          uniqueEdgeCount++;
+        }
       }
     }
 
-    const baseSpringRate = count > 500 ? 0.35 : 0.28;
+    const edgeSrc = new Int32Array(uniqueEdgeCount);
+    const edgeDst = new Int32Array(uniqueEdgeCount);
+    const edgeFwdW = new Uint16Array(uniqueEdgeCount);
+    const edgeBwdW = new Uint16Array(uniqueEdgeCount);
+    const edgeFlags = new Uint8Array(uniqueEdgeCount);
+
+    seenStamp.fill(0);
+    stamp = 0;
+    let deIdx = 0;
+    for (let u = 0; u < count; u++) {
+      stamp++;
+      for (let k = outOffsets[u]; k < outOffsets[u + 1]; k++) {
+        const v = outTargets[k];
+        if (v <= u) continue;
+        const storedW = outWeights[k];
+        if (seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          seenEdgeIdx[v] = deIdx;
+          edgeSrc[deIdx] = u;
+          edgeDst[deIdx] = v;
+          edgeFwdW[deIdx] = storedW;
+          deIdx++;
+        } else {
+          const eIdx = seenEdgeIdx[v];
+          const sum = edgeFwdW[eIdx] + storedW;
+          edgeFwdW[eIdx] = sum > 65535 ? 65535 : sum;
+        }
+      }
+      for (let k = inOffsets[u]; k < inOffsets[u + 1]; k++) {
+        const v = inTargets[k];
+        if (v <= u) continue;
+        const storedW = inWeights[k];
+        if (seenStamp[v] !== stamp) {
+          seenStamp[v] = stamp;
+          seenEdgeIdx[v] = deIdx;
+          edgeSrc[deIdx] = v;
+          edgeDst[deIdx] = u;
+          edgeFwdW[deIdx] = storedW;
+          deIdx++;
+        } else {
+          const eIdx = seenEdgeIdx[v];
+          if (edgeSrc[eIdx] === v) {
+            const sum = edgeFwdW[eIdx] + storedW;
+            edgeFwdW[eIdx] = sum > 65535 ? 65535 : sum;
+          } else {
+            const sum = edgeBwdW[eIdx] + storedW;
+            edgeBwdW[eIdx] = sum > 65535 ? 65535 : sum;
+            edgeFlags[eIdx] |= 8;
+          }
+        }
+      }
+    }
+
+    this.edgeSrc = edgeSrc;
+    this.edgeDst = edgeDst;
+    this.edgeFwdW = edgeFwdW;
+    this.edgeBwdW = edgeBwdW;
+    this.edgeFlags = edgeFlags;
+    this.edgeCount = uniqueEdgeCount;
+    this.edgeSpringK = null;
+    this.edgeTargetLen = null;
+    this.edgeBias = null;
+    this._physicsEdgesReady = false;
+
     const skipSharedAnalysis = activeEdgeCount > 4000;
     const neighborScratch = skipSharedAnalysis ? null : new Set();
+    const seenDst = skipSharedAnalysis ? null : new Set();
 
     const edgeN = this.edgeCount;
     for (let i = 0; i < edgeN; i++) {
-      const sIdx = this.edgeSrc[i];
-      const tIdx = this.edgeDst[i];
-      const srcNode = preparedNodes[sIdx];
-      const dstNode = preparedNodes[tIdx];
+      const sIdx = edgeSrc[i];
+      const tIdx = edgeDst[i];
+      const srcNode = candidateNodes[sIdx];
+      const dstNode = candidateNodes[tIdx];
       const degS = Math.max(1, srcNode.visDegree || 1);
       const degT = Math.max(1, dstNode.visDegree || 1);
-      const bidirectional = (this.edgeFlags[i] & 8) !== 0;
+      const bidirectional = (edgeFlags[i] & 8) !== 0;
 
       let shared = 0;
       if (!skipSharedAnalysis && degS <= 80 && degT <= 80) {
@@ -489,7 +515,7 @@ export const graphPhysicsMethods = {
           const nb = inTargets[k];
           if (nb !== tIdx) neighborScratch.add(nb);
         }
-        const seenDst = new Set();
+        seenDst.clear();
         for (let k = outOffsets[tIdx]; k < outOffsets[tIdx + 1]; k++) {
           const nb = outTargets[k];
           if (nb !== sIdx && neighborScratch.has(nb) && !seenDst.has(nb)) {
@@ -506,41 +532,18 @@ export const graphPhysicsMethods = {
         }
       }
 
-      const totalWeight = this.edgeFwdW[i] + this.edgeBwdW[i];
+      const totalWeight = edgeFwdW[i] + edgeBwdW[i];
       const tieScore = totalWeight + (bidirectional ? 1.5 : 0) + Math.min(2, shared * 0.45);
-
-      const bias = degS / (degS + degT);
-      const degNorm = 1 / Math.min(degS, degT);
-      const wMult =
-        1 +
-        Math.min(
-          0.6,
-          Math.log2(Math.max(1, totalWeight)) * 0.25 + (bidirectional ? 0.15 : 0)
-        );
-      const weightPull = Math.min(
-        48,
-        Math.log2(Math.max(1, totalWeight)) * 22 + (bidirectional ? 12 : 0)
-      );
       const sameTopicCluster =
         this.clusterMode &&
         srcNode.groupKey === dstNode.groupKey &&
         srcNode.groupKey.startsWith("topic:");
       const crossCommunity = this.clusterMode && !sameTopicCluster;
-      const baseTargetLen =
-        count > 1000
-          ? Math.max(36, 62 - Math.min(20, Math.log2(Math.max(1, totalWeight)) * 10))
-          : Math.max(96, 155 + Math.min(60, (degS + degT) * 2.5) - weightPull);
       let flags = bidirectional ? 8 : 0;
       if (crossCommunity) flags |= 4;
       if (tieScore >= 4.0) flags |= 2;
       else if (tieScore >= 2.5) flags |= 1;
-      this.edgeFlags[i] = flags;
-      this.edgeBias[i] = bias;
-      this.edgeTargetLen[i] = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
-      this.edgeSpringK[i] = Math.min(
-        0.45,
-        baseSpringRate * degNorm * wMult * (crossCommunity ? 0.28 : 1.0)
-      );
+      edgeFlags[i] = flags;
     }
 
     this._glEdgesDirty = true;
@@ -565,11 +568,15 @@ export const graphPhysicsMethods = {
       !localFocusNorm &&
       this._rawPositions.length >= rawCount * 2 &&
       (resetPositions || prevPositions.size === 0);
-    if (usedRustLayout && count > 1500 && this.isOpen) {
+    if (usedRustLayout && count > 1500) {
       this.energy = 0;
-      this.fitToView(false);
-      this._hasFramedView = true;
-      this.scheduleDraw();
+      if (this.isOpen) {
+        this.fitToView(false);
+        this._hasFramedView = true;
+        this.scheduleDraw();
+      } else {
+        this._hasFramedView = false;
+      }
       return;
     }
 
@@ -610,7 +617,7 @@ export const graphPhysicsMethods = {
 
     const topologyChanged =
       this.nodes.length !== prevNodeCount || this.edgeCount !== prevEdgeCount;
-    if (topologyChanged) {
+    if (topologyChanged && this.nodes.length <= 1500) {
       this.wakeSimulation(0.10);
     } else {
       this.scheduleDraw();
@@ -748,23 +755,7 @@ export const graphPhysicsMethods = {
     }
 
     if (nLen > 8000) {
-      // Initial phyllotaxis spiral already spaced nodes; run O(N + E) cluster attraction + springs
-      const gravityX = 0.004;
-      const gravityY = 0.0042;
-      for (let i = 0; i < nLen; i++) {
-        const node = nodes[i];
-        if (node === this.draggedNode) continue;
-        if (this.clusterMode && this.communityAnchors.size > 0) {
-          const anchor = this.communityAnchors.get(node.groupKey);
-          if (anchor) {
-            node.vx += (anchor.x - node.x) * gravityX * 1.6 * alpha;
-            node.vy += (anchor.y - node.y) * gravityY * 1.6 * alpha;
-          }
-        } else {
-          node.vx -= node.x * gravityX * alpha;
-          node.vy -= node.y * gravityY * alpha;
-        }
-      }
+      // Initial phyllotaxis spiral already spaced nodes; run O(N + E) springs
       this.applySpringAndIntegrate(alpha, 0.58, nLen, alphaOverride);
       return;
     }
@@ -802,35 +793,71 @@ export const graphPhysicsMethods = {
     this.edgeDst = new Int32Array(0);
     this.edgeFwdW = new Uint16Array(0);
     this.edgeBwdW = new Uint16Array(0);
-    this.edgeSpringK = new Float32Array(0);
-    this.edgeTargetLen = new Float32Array(0);
-    this.edgeBias = new Float32Array(0);
+    this.edgeSpringK = null;
+    this.edgeTargetLen = null;
+    this.edgeBias = null;
     this.edgeFlags = new Uint8Array(0);
+    this._physicsEdgesReady = false;
   },
 
-  ensureEdgeCapacity(needed) {
-    const cap = this.edgeSrc.length;
-    if (needed <= cap) return;
-    let next = cap > 0 ? cap : 1024;
-    while (next < needed) next *= 2;
-    const grow = (prev, Ctor) => {
-      const arr = new Ctor(next);
-      if (prev.length) arr.set(prev);
-      return arr;
-    };
-    this.edgeSrc = grow(this.edgeSrc, Int32Array);
-    this.edgeDst = grow(this.edgeDst, Int32Array);
-    this.edgeFwdW = grow(this.edgeFwdW, Uint16Array);
-    this.edgeBwdW = grow(this.edgeBwdW, Uint16Array);
-    this.edgeSpringK = grow(this.edgeSpringK, Float32Array);
-    this.edgeTargetLen = grow(this.edgeTargetLen, Float32Array);
-    this.edgeBias = grow(this.edgeBias, Float32Array);
-    this.edgeFlags = grow(this.edgeFlags, Uint8Array);
+  ensurePhysicsEdgeParams() {
+    const edgeN = this.edgeCount;
+    if (this._physicsEdgesReady && this.edgeSpringK && this.edgeSpringK.length >= edgeN) {
+      return;
+    }
+    const count = this.nodes.length;
+    const baseSpringRate = count > 500 ? 0.35 : 0.28;
+    const edgeSpringK = new Float32Array(edgeN);
+    const edgeTargetLen = new Float32Array(edgeN);
+    const edgeBias = new Float32Array(edgeN);
+
+    for (let i = 0; i < edgeN; i++) {
+      const srcNode = this.nodes[this.edgeSrc[i]];
+      const dstNode = this.nodes[this.edgeDst[i]];
+      const degS = Math.max(1, srcNode?.visDegree || 1);
+      const degT = Math.max(1, dstNode?.visDegree || 1);
+      const flags = this.edgeFlags[i];
+      const bidirectional = (flags & 8) !== 0;
+      const crossCommunity = (flags & 4) !== 0;
+      const totalWeight = this.edgeFwdW[i] + this.edgeBwdW[i];
+
+      const bias = degS / (degS + degT);
+      const degNorm = 1 / Math.min(degS, degT);
+      const wMult =
+        1 +
+        Math.min(
+          0.6,
+          Math.log2(Math.max(1, totalWeight)) * 0.25 + (bidirectional ? 0.15 : 0)
+        );
+      const weightPull = Math.min(
+        48,
+        Math.log2(Math.max(1, totalWeight)) * 22 + (bidirectional ? 12 : 0)
+      );
+      const baseTargetLen =
+        count > 1000
+          ? Math.max(36, 62 - Math.min(20, Math.log2(Math.max(1, totalWeight)) * 10))
+          : Math.max(96, 155 + Math.min(60, (degS + degT) * 2.5) - weightPull);
+
+      edgeBias[i] = bias;
+      edgeTargetLen[i] = crossCommunity ? baseTargetLen * 1.65 : baseTargetLen;
+      edgeSpringK[i] = Math.min(
+        0.45,
+        baseSpringRate * degNorm * wMult * (crossCommunity ? 0.28 : 1.0)
+      );
+    }
+
+    this.edgeSpringK = edgeSpringK;
+    this.edgeTargetLen = edgeTargetLen;
+    this.edgeBias = edgeBias;
+    this._physicsEdgesReady = true;
   },
 
   applySpringAndIntegrate(alpha, damping, nLen, alphaOverride) {
     const nodes = this.nodes;
     const n = this.edgeCount;
+    if (n > 0) {
+      this.ensurePhysicsEdgeParams();
+    }
     const edgeSrc = this.edgeSrc;
     const edgeDst = this.edgeDst;
     const edgeSpringK = this.edgeSpringK;

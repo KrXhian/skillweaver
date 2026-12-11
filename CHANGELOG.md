@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.6.1] - 2026-12-10
+
+### Offline Lazy-Loaded Mermaid Diagrams
+- **Zero-Overhead Offline Mermaid SVG Rendering (`ui/mermaid.js`, `ui/vendor/mermaid/mermaid.min.js`, `scripts/update-mermaid.ps1`, `ui/styles/mermaid.css`, `ui/index.html`)**: Vendored **Mermaid 11.4.1** offline with lazy injection on first diagram encounter (`0 ms` / `0 MB` overhead on diagram-free notes), serialized render queue, 48-entry theme-keyed SVG cache, automatic Light/Dark theme re-rendering (`refreshMermaidTheme()`), orphan DOM cleanup, and graceful error fallback to highlighted source.
+- **Block Editor Mermaid Cards & `/mermaid` (`ui/editor/cards.js`, `ui/editor.js`, `ui/editor/helpers.js`, `ui/editor/slash.js`)**: Non-empty `mermaid`/`mmd` code blocks render as crisp SVG diagrams inside `.block-mermaid-card` with hover-revealed `Copy` and pencil `Edit` controls, click/`Enter`/double-click edit switching with live 220 ms debounced SVG preview, `Done` / `Escape` / `Ctrl+Enter` / blur return-to-preview, and `/mermaid` slash insertion.
+- **AI Chat & Inline AI Mermaid Diagrams (`ui/ai/{edits,panel}.js`, `ui/editor/inline-ai.js`, `ui/app.js`)**: Closed ```` ```mermaid ```` / ```` ```mmd ```` fences in assistant responses and Inline AI previews render as interactive SVG diagrams with `Code`/`Diagram` view toggling and `Copy` buttons while streaming unclosed fences stay readable as code until closed.
+
+### Knowledge Graph Memory, Hover Performance & Physics Fixes
+- **Compact WebGL2 Edge Buffers & Uniform Hover Dimming (`ui/graph-webgl.js`, `ui/graph/renderer-2d.js`, `ui/graph/utils.js`)**: Packed WebGL2 edge vertices from `20` down to `8` bytes/vertex (`float32` node index + normalized `Uint8` RGBA = `16` bytes/edge) with exact-size VBO uploads, added `u_edgeDimColor` shader-uniform dimming so hovering or selecting nodes no longer rebuilds or re-uploads all edges, replaced `hi`/`med`/`lo` plain JS arrays with 2-pass direct typed-buffer packing + immediate staging buffer release, batched mega-hub 2D overlay strokes, arrowheads, and plain neighbor circles with weight-prioritized collision-free capping (`28` max) on `×N` badges, and sliced `SWG1` IPC buffers so raw JSON header bytes are freed immediately.
+- **Zero-Map CSR Deduplication, Lazy Physics & No Black-Hole Pull (`ui/graph/physics.js`, `ui/graph.js`, `ui/graph/inspector.js`)**: Replaced `pairIndexByKey` JS `Map` and power-of-2 doubling with 2-pass CSR `seenStamp` deduplication and lazy `ensurePhysicsEdgeParams()`, updated active node objects in-place without cloning or `_needsSpiral`, omitted `hop === 3` entries from `relevanceMap`, removed the duplicate gravity loop in `stepPhysics()`, and stopped clicks, prewarming, and topology filters on `> 1,500`-node Rust-laid-out graphs from waking repulsion-less JS physics.
+- **Vault-Switch RAM & GPU Cleanup (`core-engine/src/vault/{cache,mod}.rs`, `core-engine/src/commands/vault.rs`, `ui/graph.js`)**: Added `evict_other_vault_caches(keep_root)` on folder switch to free inactive vault RAM while preserving `.swidx`/`.swftx` disk caches, disposed WebGL2 context and canvas elements in `GraphView.clearData()`, and shrank closed 2D canvas buffers.
+
+### Release Binary Optimization
+- **Compact LTO Release Profile (`core-engine/Cargo.toml`)**: Enabled `opt-level = "s"` and `lto = "fat"` after verifying 10k-node release benchmarks (`leiden_only_ms = 5.58 ms`, `warm_graph_ms = 186.78 ms`, `cold_graph_ms = 585.77 ms`), shrinking `skillweaver.exe` from `8.00 MiB` (`v1.6.0`) to **`6.29 MiB`** (`6,594,048` bytes) even with offline Mermaid 11.4.1 embedded.
+
 ## [1.6.0] - 2026-12-09
 
 ### Notion-Style Inline Editor AI & Resilient AI Proposals

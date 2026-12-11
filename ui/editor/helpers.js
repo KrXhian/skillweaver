@@ -359,6 +359,7 @@ export const SLASH_ITEMS = [
   { id: "quote", label: "Quote", hint: "> Blockquote" },
   { id: "divider", label: "Divider", hint: "--- Horizontal rule" },
   { id: "code", label: "Code Block", hint: "``` Fenced code" },
+  { id: "mermaid", label: "Mermaid Diagram", hint: "Flowchart, sequence, ER diagram (/mermaid)" },
   { id: "math", label: "Math Block", hint: "$$ LaTeX equation" },
   { id: "table", label: "Table", hint: "/table or | A | B |" },
   { id: "frontmatter", label: "Properties (YAML)", hint: "/properties or /frontmatter" },

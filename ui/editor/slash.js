@@ -172,6 +172,9 @@ export const editorSlashMethods = {
       return;
     } else if (item.id === "code") {
       this.blocks[blockIdx] = { id: blockId, type: "code", language: "", content: "" };
+    } else if (item.id === "mermaid") {
+      this.blocks[blockIdx] = { id: blockId, type: "code", language: "mermaid", content: "" };
+      this.editingMermaidIds.add(blockId);
     } else if (item.id === "math") {
       this.blocks[blockIdx] = { id: blockId, type: "math", content: "" };
       this.editingMathIds.add(blockId);

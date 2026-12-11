@@ -285,7 +285,7 @@ export function parseSwg1Buffer(buf) {
   const posBytes = posCount * 4;
   if (off + edgeBytes + posBytes > buf.byteLength) return null;
 
-  header.edge_triples = new Int32Array(buf, off, edgeCount3);
-  header.positions = new Float32Array(buf, off + edgeBytes, posCount);
+  header.edge_triples = new Int32Array(buf.slice(off, off + edgeBytes));
+  header.positions = new Float32Array(buf.slice(off + edgeBytes, off + edgeBytes + posBytes));
   return header;
 }
