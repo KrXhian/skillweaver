@@ -86,7 +86,6 @@ export class GraphView {
     this.rawNodes = [];
     this.rawEdges = [];
     this.rawEdgeTriples = new Int32Array(0);
-    this.rawIdxById = new Map();
     this.rawIdxByNormId = new Map();
     this.communities = [];
     this.nodes = [];
@@ -96,18 +95,19 @@ export class GraphView {
     this.edgeDst = new Int32Array(0);
     this.edgeFwdW = new Uint16Array(0);
     this.edgeBwdW = new Uint16Array(0);
-    this.edgeSpringK = new Float32Array(0);
-    this.edgeTargetLen = new Float32Array(0);
-    this.edgeBias = new Float32Array(0);
+    this.edgeSpringK = null;
+    this.edgeTargetLen = null;
+    this.edgeBias = null;
+    this._physicsEdgesReady = false;
     this.edgeFlags = new Uint8Array(0);
     this.nodeMap = new Map();
     this.rawToActiveIdx = new Int32Array(0);
     this.outOffsets = new Int32Array(0);
     this.outTargets = new Int32Array(0);
-    this.outWeights = new Int32Array(0);
+    this.outWeights = new Uint16Array(0);
     this.inOffsets = new Int32Array(0);
     this.inTargets = new Int32Array(0);
-    this.inWeights = new Int32Array(0);
+    this.inWeights = new Uint16Array(0);
     this.folderIndexMap = new Map();
     this.communityLabelMap = new Map();
     this.communityAnchors = new Map();
@@ -117,13 +117,13 @@ export class GraphView {
     this._settledPositions = null;
     this._gpuReleaseTimer = null;
     this._rawPositions = new Float32Array(0);
-    this._glEdgeBuf = new Float32Array(0);
     this._glNodeBuf = new Float32Array(0);
     this._glPosBuf = new Float32Array(0);
     this._glEdgesDirty = true;
     this._glNodesDirty = true;
     this._glPosDirty = true;
-    this._lastGlVisualKey = "";
+    this._lastGlEdgeVisualKey = "";
+    this._lastGlNodeVisualKey = "";
     this._spatialGrid = null;
     this._spatialCellSize = 80;
     this._spatialGridDirty = true;
@@ -354,15 +354,17 @@ export class GraphView {
       this.rawToActiveIdx = new Int32Array(0);
       this.outOffsets = new Int32Array(0);
       this.outTargets = new Int32Array(0);
-      this.outWeights = new Int32Array(0);
+      this.outWeights = new Uint16Array(0);
       this.inOffsets = new Int32Array(0);
       this.inTargets = new Int32Array(0);
-      this.inWeights = new Int32Array(0);
+      this.inWeights = new Uint16Array(0);
       this._spatialGrid = null;
       this._spatialGridDirty = true;
       this._glEdgesDirty = true;
       this._glNodesDirty = true;
       this._glPosDirty = true;
+      this._lastGlEdgeVisualKey = "";
+      this._lastGlNodeVisualKey = "";
       this.relevanceMap = null;
       if (this.legendEl) this.legendEl.innerHTML = "";
       this.renderInspector();
@@ -423,7 +425,18 @@ export class GraphView {
       clearTimeout(this._prewarmTimer);
       this._prewarmTimer = null;
     }
+    if (this._gpuReleaseTimer) {
+      clearTimeout(this._gpuReleaseTimer);
+      this._gpuReleaseTimer = null;
+    }
     this.cancelIdleWarmup();
+    this.glRenderer?.dispose();
+    this.glRenderer = null;
+    if (this.glCanvasEl && this.glCanvasEl.parentNode) {
+      const freshCanvas = this.glCanvasEl.cloneNode(false);
+      this.glCanvasEl.replaceWith(freshCanvas);
+      this.glCanvasEl = freshCanvas;
+    }
     this.loadedGeneration = null;
     this.hasBuiltGraph = false;
     this._hasFramedView = false;
@@ -436,7 +449,12 @@ export class GraphView {
     this.rawNodes = [];
     this.rawEdges = [];
     this.rawEdgeTriples = new Int32Array(0);
-    this.rawIdxById.clear();
+    this._rawPositions = new Float32Array(0);
+    this._settledPositions = null;
+    this._glNodeBuf = new Float32Array(0);
+    this._glPosBuf = new Float32Array(0);
+    this._lastGlEdgeVisualKey = "";
+    this._lastGlNodeVisualKey = "";
     this.rawIdxByNormId.clear();
     this.communities = [];
     this.folderIndexMap.clear();
@@ -676,11 +694,15 @@ export class GraphView {
 
   releaseClosedGraphMemory() {
     if (this.isOpen) return;
-    const positions = new Map();
-    for (const node of this.nodes) {
-      if (node?.id) positions.set(node.id, [node.x, node.y]);
+    if (this.nodes.length <= 1500) {
+      const positions = new Map();
+      for (const node of this.nodes) {
+        if (node?.id) positions.set(node.id, [node.x, node.y]);
+      }
+      this._settledPositions = positions.size ? positions : this._settledPositions;
+    } else {
+      this._settledPositions = null;
     }
-    this._settledPositions = positions.size ? positions : this._settledPositions;
     this.glRenderer?.dispose();
     this.glRenderer = null;
     if (this.glCanvasEl && this.glCanvasEl.parentNode) {
@@ -688,11 +710,14 @@ export class GraphView {
       this.glCanvasEl.replaceWith(freshCanvas);
       this.glCanvasEl = freshCanvas;
     }
+    if (this.canvasEl) {
+      this.canvasEl.width = 1;
+      this.canvasEl.height = 1;
+    }
     this.rawNodes = [];
     this.rawEdges = [];
     this.rawEdgeTriples = new Int32Array(0);
     this._rawPositions = new Float32Array(0);
-    this.rawIdxById = new Map();
     this.rawIdxByNormId = new Map();
     this.clearDisplayEdges();
     this.nodes = [];
@@ -700,13 +725,17 @@ export class GraphView {
     this.nodeMap = new Map();
     this.outOffsets = new Int32Array(0);
     this.outTargets = new Int32Array(0);
-    this.outWeights = new Int32Array(0);
+    this.outWeights = new Uint16Array(0);
     this.inOffsets = new Int32Array(0);
     this.inTargets = new Int32Array(0);
-    this.inWeights = new Int32Array(0);
-    this._glEdgeBuf = new Float32Array(0);
+    this.inWeights = new Uint16Array(0);
+    this._spatialGrid = null;
+    this._spatialGridDirty = true;
+    this.relevanceMap = null;
     this._glNodeBuf = new Float32Array(0);
     this._glPosBuf = new Float32Array(0);
+    this._lastGlEdgeVisualKey = "";
+    this._lastGlNodeVisualKey = "";
     this.hasBuiltGraph = false;
     this._hasFramedView = false;
     this.loadedGeneration = null;
@@ -816,12 +845,10 @@ export class GraphView {
         typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
       this.rawNodes = data?.nodes || [];
       this.omittedGhostCount = Number(data?.omitted_ghost_count) || 0;
-      this.rawIdxById = new Map();
       this.rawIdxByNormId = new Map();
       let ghostCount = 0;
       for (let i = 0; i < this.rawNodes.length; i++) {
         const n = this.rawNodes[i];
-        this.rawIdxById.set(n.id, i);
         this.rawIdxByNormId.set(normalizeNodeId(n.id), i);
         if (!n.exists || n.kind === "ghost") ghostCount++;
       }
@@ -834,12 +861,16 @@ export class GraphView {
         this.rawEdges = [];
       } else {
         this.rawEdges = data?.edges || [];
+        const rawIdxById = new Map();
+        for (let i = 0; i < this.rawNodes.length; i++) {
+          rawIdxById.set(this.rawNodes[i].id, i);
+        }
         const tmp = new Int32Array(this.rawEdges.length * 3);
         let write = 0;
         for (let i = 0; i < this.rawEdges.length; i++) {
           const e = this.rawEdges[i];
-          const si = this.rawIdxById.get(e.source);
-          const ti = this.rawIdxById.get(e.target);
+          const si = rawIdxById.get(e.source);
+          const ti = rawIdxById.get(e.target);
           if (si === undefined || ti === undefined || si === ti) continue;
           tmp[write++] = si;
           tmp[write++] = ti;
@@ -1207,7 +1238,6 @@ export class GraphView {
     if (hit) {
       this.draggedNode = hit;
       this.canvasEl.style.cursor = "grabbing";
-      this.wakeSimulation(this.nodes.length > 1500 ? 0.12 : 0.25);
     } else {
       this.isPanning = true;
       this.panButton = 0;
@@ -1227,6 +1257,7 @@ export class GraphView {
     if (this.draggedNode) {
       const dist = Math.hypot(e.clientX - this.pointerStart.x, e.clientY - this.pointerStart.y);
       if (dist > 4) this.pointerMoved = true;
+      if (!this.pointerMoved) return;
       const world = this.screenToWorld(e.clientX, e.clientY);
       this.draggedNode.x = world.x;
       this.draggedNode.y = world.y;
@@ -1234,7 +1265,11 @@ export class GraphView {
       this.draggedNode.vy = 0;
       this._glPosDirty = true;
       this._spatialGridDirty = true;
-      this.wakeSimulation(this.nodes.length > 1500 ? 0.10 : 0.22);
+      if (this.nodes.length <= 1500) {
+        this.wakeSimulation(0.22);
+      } else {
+        this.scheduleDraw();
+      }
       return;
     }
 
@@ -1302,8 +1337,8 @@ export class GraphView {
             this.selectNode(clickedNode.id);
           }
         }
-      } else {
-        this.wakeSimulation(this.nodes.length > 1500 ? 0.09 : 0.18);
+      } else if (this.nodes.length <= 1500) {
+        this.wakeSimulation(0.18);
       }
       return;
     }

@@ -34,16 +34,18 @@ fn open_folder_internal(
     }
     vault::purge_asset_trash(folder);
     let scan = vault::snapshot_vault_with_known(folder, remembered_file)?;
-    {
+    let new_root = PathBuf::from(&scan.snapshot.root_path);
+    let prev_root = {
         let mut guard = state
             .vault_root
             .lock()
             .map_err(|_| "App state lock poisoned".to_string())?;
-        if let Some(prev_root) = guard.as_ref() {
-            vault::purge_asset_trash(prev_root);
-        }
-        *guard = Some(PathBuf::from(&scan.snapshot.root_path));
+        guard.replace(new_root.clone())
+    };
+    if let Some(prev_root) = prev_root {
+        vault::purge_asset_trash(&prev_root);
     }
+    vault::evict_other_vault_caches(&new_root);
     let mut ui_prefs = prefs::load_prefs();
     ui_prefs.last_folder = Some(scan.snapshot.root_path.clone());
     if remembered_file.is_none() {
