@@ -6,7 +6,7 @@
   <title>Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
   <meta
     name="description"
-    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 5.27 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI, reusable SKILL.md workflows, and a built-in MCP server."
+    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 5.58 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI, reusable SKILL.md workflows, and a built-in MCP server."
   />
   <meta
     name="keywords"
@@ -73,7 +73,7 @@
         "downloadUrl": "https://skillweaver.ai/download/",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
-        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 5.27 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
+        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 5.58 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
         "author": {
           "@type": "Organization",
           "name": "Frobbly Foundation (maintained by KrXhian)"
@@ -182,7 +182,7 @@
     <section class="hero">
       <h1>Native Markdown workspace with citation-weighted graphs.</h1>
       <p class="hero-lead">
-        Edit plain <code>.md</code> folders with draggable Notion-style blocks, cluster 10,000-note vaults in <code>5.27 ms</code> with citation-weighted Leiden &amp; Barnes-Hut physics, and walk vaults with external agents inside strict token budgets over a read-only-default MCP server.
+        Edit plain <code>.md</code> folders with draggable Notion-style blocks, cluster 10,000-note vaults in <code>5.58 ms</code> with citation-weighted Leiden &amp; Barnes-Hut physics, and walk vaults with external agents inside strict token budgets over a read-only-default MCP server.
       </p>
       <div class="hero-actions">
         <div class="cta-row">
@@ -215,7 +215,7 @@
 
     <section class="strip" aria-label="Measured 10,000-note and 20,000-note benchmarks and runtime highlights">
       <div class="strip-item">
-        <strong>0.63 ms</strong>
+        <strong>0.42 ms</strong>
         <span>Citation-authority PageRank across 10,000 notes and 49,975 links</span>
       </div>
       <div class="strip-item">
@@ -223,7 +223,7 @@
         <span>20,001-article SimpleWiki snapshot open (53.84 ms warm restart)</span>
       </div>
       <div class="strip-item">
-        <strong>11.90 ms</strong>
+        <strong>5.58 ms</strong>
         <span>Deterministic Leiden community clustering across 10,000 notes</span>
       </div>
       <div class="strip-item">
@@ -245,16 +245,19 @@
         </ul>
         <div class="code-card">
           <div class="code-card-head">
-            <span>bench_10k_vault_disk_and_cache (release --locked)</span>
+            <span>v1.6.1 &middot; bench_10k_vault_disk_and_cache (--release --locked)</span>
             <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
           </div>
-          <pre id="bench-code" class="code-box">pagerank_only_ms        =   0.77 ms  # 10,000 nodes / 49,975 edges
-leiden_only_ms          =  10.43 ms  # weighted multi-level Leiden topics
-cold_graph_ms           = 335.51 ms  # full parallel scan &amp; parse
-warm_restart_swidx_ms   = 121.83 ms  # .swidx binary disk cache reload
-warm_graph_ms           =  56.76 ms  # OnceLock DerivedVaultIndex
-list_paginated_ms       =  50.80 ms  # paginated degree summaries
-neighborhood_2hop_ms    =  52.18 ms  # depth=2, max_tokens=2000</pre>
+          <pre id="bench-code" class="code-box"># cargo test --manifest-path core-engine/Cargo.toml --release --locked -- --ignored bench_10k_vault_disk_and_cache --nocapture
+pagerank_only_ms        =   0.42 ms  # 10,000 nodes / 49,975 edges
+leiden_only_ms          =   5.58 ms  # weighted multi-level Leiden topics
+cold_graph_ms           = 585.77 ms  # full parallel scan &amp; parse
+warm_restart_swidx_ms   = 261.36 ms  # .swidx binary disk cache reload
+warm_graph_ms           = 186.78 ms  # OnceLock DerivedVaultIndex
+incremental_1edit_ms    = 230.72 ms  # 1-edit incremental graph rebuild
+list_paginated_ms       = 140.33 ms  # paginated degree summaries
+neighborhood_2hop_ms    = 142.30 ms  # depth=2, max_tokens=2000
+warm_swftx_v2_load_ms   =   3.62 ms  # .swftx v2 BM25 index load (1.75 ms delta)</pre>
         </div>
       </div>
 
@@ -321,7 +324,7 @@ neighborhood_2hop_ms    =  52.18 ms  # depth=2, max_tokens=2000</pre>
       <div class="spotlight-copy">
         <h2>Multi-key BYOK AI, Vault Tools &amp; read-only-default <code>--mcp</code></h2>
         <p>
-          Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), let the built-in AI sidebar call Skillweaver's 7 read-only vault and graph tools directly in-process, or connect Claude Code, Cursor, and Antigravity over stdio.
+          Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), let the built-in AI sidebar call Skillweaver's 8 read-only vault and graph tools directly in-process, or connect Claude Code, Cursor, and Antigravity over stdio.
         </p>
         <ul>
           <li>In-process <strong>Vault Tools</strong> agent loop across all 6 BYOK providers (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, clickable millisecond pills with output inspection, and automatic HTTP 400 fallback for local models), plus streaming-safe Markdown rendering and pinned <code>Page</code> / <code>Search Folder</code> / <code>Vault Tools</code> / <code>+ Skills</code> chips.</li>
