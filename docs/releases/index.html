@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.6.1 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.6.2 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.6.1: offline lazy-loaded Mermaid SVG diagrams, compact WebGL2 graph rendering, vault-switch memory eviction, Notion-style Inline Editor AI, per-vault startup AI chat restore, list-nested images, and collapsible YAML Properties UI."
+    content="Every shipped Skillweaver capability through v1.6.2: opt-in AI web search with SSRF-safe fetch_url, Smart Vault Grounding, right-edge outline minimap, wide page width toggle, offline lazy-loaded Mermaid SVG diagrams, and compact WebGL2 graph rendering."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,44 +100,44 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.1.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.2.
       </p>
-      <div class="hero-meta">Latest: v1.6.1 (2026-12-10) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.1">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.6.2 (2026-12-13) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.2">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
       <div class="section-heading">
         <h2>Measured 10,000-note vault benchmarks</h2>
         <p>
-          Reproducible Windows v1.6.1 release build test (<code>bench_10k_vault_disk_and_cache</code>) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges.
+          Reproducible Windows v1.6.2 release build test (<code>bench_10k_vault_disk_and_cache</code>) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges, packaged into a <code>6.37 MiB</code> single binary.
         </p>
       </div>
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.42 ms</div>
+          <div class="bench-val">0.73 ms</div>
           <div class="bench-lbl">PageRank Authority Solver</div>
-          <div class="bench-sub">5.58 ms weighted Leiden communities (10k / 49,975 links)</div>
+          <div class="bench-sub">10.29 ms weighted Leiden communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">142.30 ms</div>
+          <div class="bench-val">237.99 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
-          <div class="bench-sub">315.89 ms bidirectional BFS path walk on 20k SimpleWiki</div>
+          <div class="bench-sub">538.73 ms bidirectional BFS path walk on 20k SimpleWiki</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">32.09 ms</div>
-          <div class="bench-lbl">20k .swftx v2 Warm Load</div>
-          <div class="bench-sub">22.86 ms 1-edit delta / 5.19 ms watcher-active BM25 search (3.62 ms on 10k)</div>
+          <div class="bench-val">3.23 ms</div>
+          <div class="bench-lbl">10k .swftx v2 Warm Load</div>
+          <div class="bench-sub">3.83 ms 1-edit delta / 9.96 ms watcher-active BM25 search (41.20 ms load on 20k)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">186.78 ms</div>
+          <div class="bench-val">249.60 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">261.36 ms .swidx restart / 230.72 ms 1-edit rebuild</div>
+          <div class="bench-sub">328.41 ms .swidx restart / 319.22 ms 1-edit rebuild</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">59.88 ms</div>
-          <div class="bench-lbl">20k Cold Vault Open</div>
-          <div class="bench-sub">53.84 ms warm restart / 585.77 ms 10k cold graph build</div>
+          <div class="bench-val">575.13 ms</div>
+          <div class="bench-lbl">10k Cold Graph Build</div>
+          <div class="bench-sub">295.46 ms cold open / 119.67 ms warm restart on 20,002 SimpleWiki notes</div>
         </div>
       </div>
 
@@ -163,7 +163,7 @@
           <span class="matrix-tag">Block Editor</span>
           <h3>Structured Markdown &amp; lossless round-tripping</h3>
           <ul>
-            <li>Instant block editing for foldable headings (<code>#</code> to <code>#####</code>), sticky formatting top-bar (<code>Ctrl+Shift+T</code>) with live active-state sync, offline KaTeX math blocks &amp; currency-safe <code>$...$</code> inline math, lossless <code>~~strikethrough~~</code>, lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks.</li>
+            <li>Instant block editing for foldable headings (<code>#</code> to <code>#####</code>), sticky formatting top-bar (<code>Ctrl+Shift+T</code>) with live active-state sync, Default (<code>860px</code>) vs. persistent <code>Wide</code> surface toggle, tight Notion-style list spacing, offline KaTeX math blocks &amp; currency-safe <code>$...$</code> inline math, lossless <code>~~strikethrough~~</code>, lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks.</li>
             <li>Draggable handles, multi-block selection, <code>Shift+Tab</code> outdenting, 9 semantic colors (<code>Ctrl+Shift+H</code>), and <code>Ctrl+Shift+M</code> raw <code>.md</code> toggle.</li>
             <li>Lazy <code>^block-id</code> anchors preserved across block dragging, reordering, <code>Turn Into</code> conversions, and vault file renames.</li>
             <li>Classified, indexed <code>_assets/</code> storage (<code>images/</code>, <code>audio/</code>, <code>video/</code>, <code>files/</code>; customizable via <code>.skillweaver/config.yml</code>) with legacy <code>assets/</code> fallback and undo-safe session trash (<code>.skillweaver/.trash/</code>).</li>
@@ -187,7 +187,7 @@
           <h3>In-process Vault Tools agent loop, multi-key DPAPI AI &amp; <code>SKILL.md</code></h3>
           <ul>
             <li>Unlimited named profiles for Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI.</li>
-            <li>Built-in <strong>Vault Tools</strong> loop lets every supported provider invoke all 8 read-only vault and graph tools directly in-process, including <code>find_graph_paths</code> (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, clickable millisecond pills with <code>output_preview</code> inspection, and HTTP 400 fallback for unsupported local models).</li>
+            <li>Built-in <strong>Vault Tools</strong> &amp; opt-in <strong>Web Search</strong> loop lets every supported provider invoke all 8 read-only vault and graph tools plus zero-key DuckDuckGo / BYOK search and SSRF-hardened <code>fetch_url</code> (never exposed to <code>--mcp</code>) directly in-process, with Smart Vault Grounding fallback, clickable millisecond pills, and HTTP 400 fallback for unsupported local models.</li>
             <li>Streaming-safe AI chat Markdown renderer supporting headings, dividers, nested lists, task checkboxes, code fences, blockquotes, GFM tables, <code>[[wikilinks]]</code>, and safe browser links.</li>
             <li>Reusable <code>SKILL.md</code> workflows invoked via <code>@skill</code>, plus <code>@@page</code> and 1-hop graph cluster chips.</li>
             <li>Reviewable <code>skillweaver-edits</code> block diffs with one-click Accept / Reject, <code>&lt;tool_result&gt;</code> prompt-injection delimiters, and BPE-aware token budgets.</li>
@@ -210,7 +210,7 @@
           <h3>Virtualized explorer, outline &amp; integrated shell</h3>
           <ul>
             <li>Virtualized sidebar file tree (<code>27 px</code> fixed row windowing) and 150-row paginated Folder Hubs with parallel 2 KB title extraction, <code>.skillweaver/frontmatter.yml</code> metadata, and <code>.skillweaver/templates/*.md</code> templates.</li>
-            <li>Two-way synced Left Document Outline (<code>Ctrl+Shift+O</code>) with a resizable width, heading folding, and live word, token, and read-time telemetry.</li>
+            <li>Right-edge Outline minimap tick rail (<code>H1</code>-<code>H5</code>) with hover popover and expandable docked panel (<code>Ctrl+Shift+O</code>), heading folding, and live word, token, and read-time telemetry.</li>
             <li>Integrated PowerShell terminal (<code>Ctrl+~</code>) with UTF-8 / CP1252 support, Unicode <code>tree</code> output, and path Tab completion.</li>
             <li>Direct Git branch status badge without spawning external <code>git.exe</code> processes.</li>
           </ul>
@@ -236,6 +236,23 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-6-2">
+          <div class="release-meta">
+            <span class="release-ver">v1.6.2</span>
+            <span class="release-date">2026-12-13</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.2">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Opt-in AI web search with SSRF-safe fetch_url, Smart Vault Grounding, right-edge outline minimap, wide page width mode, and QA hardening</h3>
+            <ul>
+              <li><strong>Opt-In AI Web Search &amp; Smart Vault Grounding (<code>core-engine/src/ai/web_search.rs</code>, <code>ui/ai/</code>):</strong> Added opt-in in-app <code>web_search</code> (zero-key DuckDuckGo default plus Tavily, Brave Search, Exa, and SearXNG with DPAPI-encrypted keys) and SSRF-hardened <code>fetch_url</code> (<code>.no_proxy()</code> proxy isolation, private/loopback/metadata/CGNAT/IPv6 blocking, DNS pinning, up to 3 validated redirects, shared 12 s deadline, 256 KiB download cap, URL query redaction, and zero <code>--mcp</code> exposure), paired with general-knowledge fallback when Vault Tools finds zero matches.</li>
+              <li><strong>Editor UX &amp; Layout Polish (<code>ui/outline.js</code>, <code>ui/styles/</code>, <code>ui/app.js</code>):</strong> Tightened Notion-style list spacing, replaced the top-left outline toggle with a right-edge minimap tick rail (<code>H1</code>-<code>H5</code>) + hover popover (expandable via <code>Ctrl+Shift+O</code>), and added a persistent <code>Wide</code> page width toggle.</li>
+              <li><strong>Sequential Save Queue, Close Drain &amp; Cross-Vault Hardening (<code>ui/app/{save-queue,vault-ops,conflict}.js</code>, <code>ui/sidebar.js</code>, <code>core-engine/src/commands/{vault,notes,folders}.rs</code>, <code>watcher.rs</code>, <code>ui-tests/</code>):</strong> Eliminated concurrent save races across note/folder switches and desktop window close (<code>createCloseGuard</code> + <code>confirm_window_close</code>), separated <code>pick_folder_path</code> from <code>open_folder</code> with an activation editor lock and stale modal dismissal, added on-disk folder copy enumeration (<code>list_dir_children</code>), single-step <code>create_note_with_content</code>, short atomic temp names, server-side <code>expected_vault_root</code> checks on saves/creates/renames/deletes, active-vault watcher gating, YAML path unquoting fixes, structured <code>partial_write</code> sidecar warnings, keyboard ARIA tree navigation, iterative table column sizing, cross-vault chat banners, and separated <code>ui-tests/</code> suites (<code>6.37 MiB</code> Windows x64 binary).</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.2">v1.6.2 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-6-1">
           <div class="release-meta">
             <span class="release-ver">v1.6.1</span>

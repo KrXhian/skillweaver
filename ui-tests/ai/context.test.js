@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STATIC_SYSTEM_PROMPT, buildContextPayload, isEditIntentPrompt } from "./context.js";
+import { STATIC_SYSTEM_PROMPT, buildContextPayload, isEditIntentPrompt } from "../../ui/ai/context.js";
 
 test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em-dashes", () => {
   assert.ok(
@@ -26,6 +26,8 @@ test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em
   assert.ok(STATIC_SYSTEM_PROMPT.includes("without wrapping them in inline code backticks"));
   assert.ok(STATIC_SYSTEM_PROMPT.includes("/properties"));
   assert.ok(STATIC_SYSTEM_PROMPT.includes('Main["path/to/file.md"]'));
+  assert.ok(STATIC_SYSTEM_PROMPT.includes("General Knowledge Fallback"));
+  assert.ok(STATIC_SYSTEM_PROMPT.includes("<web_result>"));
   assert.ok(!STATIC_SYSTEM_PROMPT.includes(String.fromCharCode(0x2014)));
 });
 
@@ -161,4 +163,56 @@ test("natural edit/polish prompts trigger EDITS_SCHEMA_HINT and inject active-no
   assert.ok(res.stableContext.includes("[b-3] TEXT (1): Raw draft text."));
   assert.ok(res.dynamicContext.includes("Block edit schema"));
   assert.deepEqual(res.contextPaths, ["v1.6.0.md"]);
+});
+
+test("useWebSearch injects Vault vs Web routing guidance only when enabled", async () => {
+  const invoke = async () => null;
+  const ctx = {
+    vaultName: "notes",
+    currentFile: "hero.md",
+    pages: [{ rel_path: "hero.md" }],
+    blocks: [{ id: "b-1", type: "paragraph", content: "Private project notes." }],
+  };
+
+  const off = await buildContextPayload({
+    ctx,
+    userPrompt: "Hello",
+    provider: "openai",
+    includeCurrentPage: false,
+    searchFolder: false,
+    useVaultTools: true,
+    useWebSearch: false,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+  assert.ok(!off.stableContext.includes("Web Search is enabled"));
+
+  const both = await buildContextPayload({
+    ctx,
+    userPrompt: "Latest Tauri release?",
+    provider: "openai",
+    includeCurrentPage: false,
+    searchFolder: false,
+    useVaultTools: true,
+    useWebSearch: true,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+  assert.ok(both.stableContext.includes("Web Search is enabled alongside Vault Tools"));
+
+  const webOnly = await buildContextPayload({
+    ctx: { vaultName: "", currentFile: null, pages: [], blocks: [] },
+    userPrompt: "Latest Tauri release?",
+    provider: "openai",
+    includeCurrentPage: false,
+    searchFolder: false,
+    useVaultTools: false,
+    useWebSearch: true,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+  assert.ok(webOnly.stableContext.includes("Use web_search and fetch_url"));
 });

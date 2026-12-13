@@ -19,8 +19,8 @@ import {
   computeMaxListIndentAt,
   getSubtreeIndices,
   supportsBlockIndent,
-} from "./helpers.js";
-import { INLINE_AI_PRESETS, buildInlineAiRequest } from "./inline-ai.js";
+} from "../../ui/editor/helpers.js";
+import { INLINE_AI_PRESETS, buildInlineAiRequest } from "../../ui/editor/inline-ai.js";
 
 test("getSubtreeIndices collects nested heading subtree and stops at sibling or higher heading", () => {
   const blocks = [

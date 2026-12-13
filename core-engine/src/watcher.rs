@@ -642,11 +642,22 @@ impl VaultWatcherState {
         Ok(())
     }
 
-    /// Records an internal Skillweaver write/delete so the watcher suppresses self-triggered events.
-    pub fn record_self_write(&self, rel_path: &str, kind: SelfWriteKind) {
+    fn matches_active_root(active_root: Option<&PathBuf>, root: &Path) -> bool {
+        let Some(active) = active_root else {
+            return false;
+        };
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        active == &canon_root
+    }
+
+    /// Records an internal Skillweaver write/delete for `root` so the watcher suppresses self-triggered events.
+    pub fn record_self_write(&self, root: &Path, rel_path: &str, kind: SelfWriteKind) {
         let Ok(guard) = self.inner.lock() else {
             return;
         };
+        if !Self::matches_active_root(guard.active_root.as_ref(), root) {
+            return;
+        }
         let normalized = rel_path.replace('\\', "/").trim_matches('/').to_string();
         let key = normalized.to_ascii_lowercase();
         if key.is_empty() {
@@ -675,15 +686,19 @@ impl VaultWatcherState {
         }
     }
 
-    /// Updates the watcher's known markdown/directory snapshot from an existing vault scan without re-walking disk.
+    /// Updates the watcher's known markdown/directory snapshot only when `root` is still the active vault.
     pub fn sync_known_vault_from_scan(
         &self,
+        root: &Path,
         known_pages: HashMap<String, String>,
         known_dirs: HashSet<String>,
     ) {
         let Ok(guard) = self.inner.lock() else {
             return;
         };
+        if !Self::matches_active_root(guard.active_root.as_ref(), root) {
+            return;
+        }
         if let Ok(mut m) = guard.known_md_files.lock() {
             *m = known_pages;
         }
@@ -692,11 +707,14 @@ impl VaultWatcherState {
         };
     }
 
-    /// Refreshes the watcher's known markdown/directory snapshot after structural UI operations.
+    /// Refreshes the watcher's known markdown/directory snapshot only when `root` is still the active vault.
     pub fn sync_known_vault(&self, root: &Path) {
         let Ok(guard) = self.inner.lock() else {
             return;
         };
+        if !Self::matches_active_root(guard.active_root.as_ref(), root) {
+            return;
+        }
         let Ok(canon_root) = fs::canonicalize(root) else {
             return;
         };
@@ -893,5 +911,42 @@ mod tests {
 
         drop(debouncer);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn late_scan_from_other_vault_does_not_overwrite_active_watcher_known_files() {
+        let vault_a = temp_vault("late_scan_a");
+        let vault_b = temp_vault("late_scan_b");
+        fs::write(vault_a.join("Alpha.md"), "# A").unwrap();
+        fs::write(vault_b.join("Beta.md"), "# B").unwrap();
+
+        let watcher = VaultWatcherState::default();
+        {
+            let mut guard = watcher.inner.lock().unwrap();
+            guard.active_root = Some(vault_b.clone());
+            *guard.known_md_files.lock().unwrap() = collect_known_pages(&vault_b);
+            *guard.known_dirs.lock().unwrap() = collect_known_dirs(&vault_b);
+        }
+
+        // A late scan or self-write from Vault A must be ignored while Vault B is active.
+        let mut stale_pages = HashMap::new();
+        stale_pages.insert("alpha.md".to_string(), "Alpha.md".to_string());
+        watcher.sync_known_vault_from_scan(&vault_a, stale_pages, HashSet::new());
+        watcher.record_self_write(&vault_a, "Beta.md", SelfWriteKind::Delete);
+        watcher.sync_known_vault(&vault_a);
+
+        let guard = watcher.inner.lock().unwrap();
+        let known_after = guard.known_md_files.lock().unwrap();
+        assert_eq!(
+            known_after.get("beta.md").map(String::as_str),
+            Some("Beta.md")
+        );
+        assert!(!known_after.contains_key("alpha.md"));
+        assert!(guard.suppressed.lock().unwrap().is_empty());
+        drop(known_after);
+        drop(guard);
+
+        let _ = fs::remove_dir_all(&vault_a);
+        let _ = fs::remove_dir_all(&vault_b);
     }
 }

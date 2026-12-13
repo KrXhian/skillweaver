@@ -39,10 +39,11 @@ pub(super) enum SaveConflictMode {
     ForceOverwrite,
 }
 
-enum SavedMarkdownOutcome {
+pub(super) enum SavedMarkdownOutcome {
     Saved {
         disk_hash: String,
         mtime_ms: Option<u64>,
+        sidecar_error: Option<String>,
     },
     DeletedOnDisk,
     ModifiedOnDisk {
@@ -50,6 +51,46 @@ enum SavedMarkdownOutcome {
         disk_hash: String,
         mtime_ms: Option<u64>,
     },
+}
+
+fn normalize_vault_identity(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = vault::display_path_string(&canonical);
+    if let Some(unc) = s.strip_prefix("//?/UNC/") {
+        s = format!(r"\\{unc}");
+    } else if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    #[cfg(windows)]
+    {
+        s = s.replace('/', "\\").to_lowercase();
+    }
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() && !s.is_empty() {
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(super) fn verify_expected_vault_root(
+    active_root: &Path,
+    expected_vault_root: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = expected_vault_root else {
+        return Ok(());
+    };
+    let expected_trimmed = expected.trim();
+    if expected_trimmed.is_empty()
+        || normalize_vault_identity(active_root)
+            != normalize_vault_identity(Path::new(expected_trimmed))
+    {
+        return Err(
+            "Active folder changed before save completed; save aborted to prevent writing to the wrong folder."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn check_disk_before_save(
@@ -81,7 +122,7 @@ pub(super) fn check_disk_before_save(
     Ok(SaveConflictCheck::Proceed)
 }
 
-fn save_note_markdown_checked(
+pub(super) fn save_note_markdown_checked(
     root: &Path,
     watcher: &VaultWatcherState,
     norm_rel: &str,
@@ -111,15 +152,23 @@ fn save_note_markdown_checked(
         }
     }
 
-    let new_hash = vault::content_hash(raw_md);
-    watcher.record_self_write(norm_rel, SelfWriteKind::ContentHash(new_hash.clone()));
-    vault::write_note(root, norm_rel, raw_md)?;
-    watcher.record_self_write(norm_rel, SelfWriteKind::ContentHash(new_hash.clone()));
-    let mtime_ms = vault::read_note_mtime_ms(root, norm_rel);
+    let expected_new_hash = vault::content_hash(raw_md);
+    watcher.record_self_write(
+        root,
+        norm_rel,
+        SelfWriteKind::ContentHash(expected_new_hash),
+    );
+    let outcome = vault::write_note_detailed(root, norm_rel, raw_md)?;
+    watcher.record_self_write(
+        root,
+        norm_rel,
+        SelfWriteKind::ContentHash(outcome.content_hash.clone()),
+    );
 
     Ok(SavedMarkdownOutcome::Saved {
-        disk_hash: new_hash,
-        mtime_ms,
+        disk_hash: outcome.content_hash,
+        mtime_ms: outcome.mtime_ms,
+        sidecar_error: outcome.sidecar_error,
     })
 }
 
@@ -190,8 +239,10 @@ pub fn save_note_blocks(
     blocks: Vec<Block>,
     expected_hash: Option<String>,
     force: Option<bool>,
+    expected_vault_root: Option<String>,
 ) -> Result<SavePayload, String> {
     let root = active_root(&state)?;
+    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::normalize_rel_path(&rel_path)?;
     let raw_md = markdown::serialize_markdown(&blocks);
 
@@ -210,6 +261,7 @@ pub fn save_note_blocks(
             conflict: true,
             disk_deleted: true,
             disk_md: None,
+            sidecar_error: None,
         }),
         SavedMarkdownOutcome::ModifiedOnDisk {
             disk_md,
@@ -222,10 +274,12 @@ pub fn save_note_blocks(
             conflict: true,
             disk_deleted: false,
             disk_md: Some(disk_md),
+            sidecar_error: None,
         }),
         SavedMarkdownOutcome::Saved {
             disk_hash,
             mtime_ms,
+            sidecar_error,
         } => Ok(SavePayload {
             raw_md,
             disk_hash,
@@ -233,6 +287,7 @@ pub fn save_note_blocks(
             conflict: false,
             disk_deleted: false,
             disk_md: None,
+            sidecar_error,
         }),
     }
 }
@@ -245,8 +300,10 @@ pub fn save_note_raw(
     raw_md: String,
     expected_hash: Option<String>,
     force: Option<bool>,
+    expected_vault_root: Option<String>,
 ) -> Result<SaveRawPayload, String> {
     let root = active_root(&state)?;
+    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::normalize_rel_path(&rel_path)?;
 
     match save_note_markdown_checked(
@@ -266,6 +323,7 @@ pub fn save_note_raw(
             conflict: true,
             disk_deleted: true,
             disk_md: None,
+            sidecar_error: None,
         }),
         SavedMarkdownOutcome::ModifiedOnDisk {
             disk_md,
@@ -280,10 +338,12 @@ pub fn save_note_raw(
             conflict: true,
             disk_deleted: false,
             disk_md: Some(disk_md),
+            sidecar_error: None,
         }),
         SavedMarkdownOutcome::Saved {
             disk_hash,
             mtime_ms,
+            sidecar_error,
         } => {
             let backlinks = vault::find_backlinks(&root, &norm).unwrap_or_default();
             Ok(SaveRawPayload {
@@ -295,6 +355,7 @@ pub fn save_note_raw(
                 conflict: false,
                 disk_deleted: false,
                 disk_md: None,
+                sidecar_error,
             })
         }
     }
@@ -310,22 +371,45 @@ pub fn serialize_blocks_to_md(blocks: Vec<Block>) -> String {
     markdown::serialize_markdown(&blocks)
 }
 
+pub(super) fn create_note_for_vault(
+    root: &Path,
+    watcher: &VaultWatcherState,
+    rel_path: &str,
+    initial_md: Option<&str>,
+    expected_vault_root: Option<&str>,
+) -> Result<CreateResult, String> {
+    verify_expected_vault_root(root, expected_vault_root)?;
+    let outcome = vault::create_note_with_content(root, rel_path, initial_md.unwrap_or(""))?;
+    watcher.record_self_write(
+        root,
+        &outcome.rel_path,
+        SelfWriteKind::ContentHash(outcome.content_hash),
+    );
+    let scan = vault::snapshot_vault_with_known(root, Some(&outcome.rel_path))?;
+    watcher.sync_known_vault_from_scan(root, scan.known_pages, scan.known_dirs);
+    Ok(CreateResult {
+        rel_path: outcome.rel_path,
+        vault: scan.snapshot,
+        sidecar_error: outcome.sidecar_error,
+    })
+}
+
 #[tauri::command(async)]
 pub fn create_note(
     state: State<'_, AppState>,
     watcher: State<'_, VaultWatcherState>,
     rel_path: String,
+    initial_md: Option<String>,
+    expected_vault_root: Option<String>,
 ) -> Result<CreateResult, String> {
     let root = active_root(&state)?;
-    let empty_hash = vault::content_hash("");
-    let created = vault::create_note(&root, &rel_path)?;
-    watcher.record_self_write(&created, SelfWriteKind::ContentHash(empty_hash));
-    let scan = vault::snapshot_vault_with_known(&root, Some(&created))?;
-    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
-    Ok(CreateResult {
-        rel_path: created,
-        vault: scan.snapshot,
-    })
+    create_note_for_vault(
+        &root,
+        &watcher,
+        &rel_path,
+        initial_md.as_deref(),
+        expected_vault_root.as_deref(),
+    )
 }
 
 #[tauri::command(async)]
@@ -333,13 +417,47 @@ pub fn create_folder(
     state: State<'_, AppState>,
     watcher: State<'_, VaultWatcherState>,
     rel_path: String,
+    expected_vault_root: Option<String>,
 ) -> Result<VaultSnapshot, String> {
     let root = active_root(&state)?;
+    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::create_folder(&root, &rel_path)?;
-    watcher.record_self_write(&norm, SelfWriteKind::StructuralCreateOrUpdate);
+    watcher.record_self_write(&root, &norm, SelfWriteKind::StructuralCreateOrUpdate);
     let scan = vault::snapshot_vault_with_known(&root, None)?;
-    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
+    watcher.sync_known_vault_from_scan(&root, scan.known_pages, scan.known_dirs);
     Ok(scan.snapshot)
+}
+
+pub(super) fn rename_entry_for_vault(
+    root: &Path,
+    watcher: &VaultWatcherState,
+    old_rel: &str,
+    new_rel: &str,
+    expected_vault_root: Option<&str>,
+) -> Result<RenameResult, String> {
+    verify_expected_vault_root(root, expected_vault_root)?;
+    if let Ok(old_norm) = vault::normalize_rel_path(old_rel) {
+        watcher.record_self_write(root, &old_norm, SelfWriteKind::Delete);
+    }
+    let outcome = vault::rename_entry_tracked(root, old_rel, new_rel)?;
+    watcher.record_self_write(
+        root,
+        &outcome.new_rel_path,
+        SelfWriteKind::StructuralCreateOrUpdate,
+    );
+    for item in outcome.rewritten_notes {
+        watcher.record_self_write(
+            root,
+            &item.rel_path,
+            SelfWriteKind::ContentHash(item.content_hash),
+        );
+    }
+    let scan = vault::snapshot_vault_with_known(root, None)?;
+    watcher.sync_known_vault_from_scan(root, scan.known_pages, scan.known_dirs);
+    Ok(RenameResult {
+        new_rel: outcome.new_rel_path,
+        vault: scan.snapshot,
+    })
 }
 
 #[tauri::command(async)]
@@ -348,28 +466,32 @@ pub fn rename_entry(
     watcher: State<'_, VaultWatcherState>,
     old_rel: String,
     new_rel: String,
+    expected_vault_root: Option<String>,
 ) -> Result<RenameResult, String> {
     let root = active_root(&state)?;
-    if let Ok(old_norm) = vault::normalize_rel_path(&old_rel) {
-        watcher.record_self_write(&old_norm, SelfWriteKind::Delete);
+    rename_entry_for_vault(
+        &root,
+        &watcher,
+        &old_rel,
+        &new_rel,
+        expected_vault_root.as_deref(),
+    )
+}
+
+pub(super) fn delete_entry_for_vault(
+    root: &Path,
+    watcher: &VaultWatcherState,
+    rel_path: &str,
+    expected_vault_root: Option<&str>,
+) -> Result<VaultSnapshot, String> {
+    verify_expected_vault_root(root, expected_vault_root)?;
+    if let Ok(norm) = vault::normalize_rel_path(rel_path) {
+        watcher.record_self_write(root, &norm, SelfWriteKind::Delete);
     }
-    let outcome = vault::rename_entry_tracked(&root, &old_rel, &new_rel)?;
-    watcher.record_self_write(
-        &outcome.new_rel_path,
-        SelfWriteKind::StructuralCreateOrUpdate,
-    );
-    for item in outcome.rewritten_notes {
-        watcher.record_self_write(
-            &item.rel_path,
-            SelfWriteKind::ContentHash(item.content_hash),
-        );
-    }
-    let scan = vault::snapshot_vault_with_known(&root, None)?;
-    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
-    Ok(RenameResult {
-        new_rel: outcome.new_rel_path,
-        vault: scan.snapshot,
-    })
+    vault::delete_entry(root, rel_path)?;
+    let scan = vault::snapshot_vault_with_known(root, None)?;
+    watcher.sync_known_vault_from_scan(root, scan.known_pages, scan.known_dirs);
+    Ok(scan.snapshot)
 }
 
 #[tauri::command(async)]
@@ -377,13 +499,8 @@ pub fn delete_entry(
     state: State<'_, AppState>,
     watcher: State<'_, VaultWatcherState>,
     rel_path: String,
+    expected_vault_root: Option<String>,
 ) -> Result<VaultSnapshot, String> {
     let root = active_root(&state)?;
-    if let Ok(norm) = vault::normalize_rel_path(&rel_path) {
-        watcher.record_self_write(&norm, SelfWriteKind::Delete);
-    }
-    vault::delete_entry(&root, &rel_path)?;
-    let scan = vault::snapshot_vault_with_known(&root, None)?;
-    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
-    Ok(scan.snapshot)
+    delete_entry_for_vault(&root, &watcher, &rel_path, expected_vault_root.as_deref())
 }

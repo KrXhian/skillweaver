@@ -31,7 +31,9 @@ pub mod watcher;
 #[cfg(not(test))]
 use commands::AppState;
 #[cfg(not(test))]
-use tauri::Manager;
+use std::sync::atomic::Ordering;
+#[cfg(not(test))]
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -64,7 +66,8 @@ pub fn run() {
             .manage(watcher::VaultWatcherState::default())
             .invoke_handler(tauri::generate_handler![
                 commands::vault::get_startup_state,
-                commands::vault::pick_folder,
+                commands::vault::confirm_window_close,
+                commands::vault::pick_folder_path,
                 commands::vault::open_folder,
                 commands::vault::refresh_vault,
                 commands::notes::open_note,
@@ -95,6 +98,7 @@ pub fn run() {
                 commands::ai::ai_cancel_stream,
                 commands::ai::ai_list_models,
                 commands::ai::get_cached_models,
+                commands::ai::test_web_search,
                 commands::ai::ai_list_chats,
                 commands::ai::ai_load_chat,
                 commands::ai::ai_save_chat,
@@ -120,6 +124,15 @@ pub fn run() {
                 commands::folders::create_note_from_template,
             ])
             .on_window_event(|window, event| match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let state = window.app_handle().state::<AppState>();
+                    if state.close_guard_ready.load(Ordering::SeqCst)
+                        && !state.allow_close.load(Ordering::SeqCst)
+                    {
+                        api.prevent_close();
+                        let _ = window.app_handle().emit("app:close-requested", ());
+                    }
+                }
                 tauri::WindowEvent::Destroyed => {
                     commands::purge_active_vault_trash(window.app_handle());
                 }

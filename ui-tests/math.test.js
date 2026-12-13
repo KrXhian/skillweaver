@@ -22,7 +22,7 @@ import {
   findNextLatexPlaceholder,
   handleMathSmartBackspace,
   handleMathSmartPairInput,
-} from "./math.js";
+} from "../ui/math.js";
 
 test("LaTeX command prefix extraction and filtering prioritize prefix matches", () => {
   assert.deepEqual(extractLatexCommandPrefix("E = \\fr", 7), {

@@ -77,12 +77,7 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], durable: bool) -> std::io::Resul
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{file_name}.swtmp-{pid}-{seq}"));
+    let tmp_path = path.with_file_name(format!(".swtmp-{pid}-{seq}"));
 
     let mut guard = TempCleanupGuard {
         path: &tmp_path,
@@ -203,6 +198,19 @@ mod tests {
             };
         }
         assert!(!tmp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_durable_succeeds_for_252_char_filename() {
+        let dir = unique_test_dir("long_name");
+        let long_name = format!("{}.md", "a".repeat(249));
+        assert_eq!(long_name.len(), 252);
+        let target = dir.join(&long_name);
+
+        write_atomic_durable(&target, b"long filename body").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "long filename body");
 
         let _ = fs::remove_dir_all(&dir);
     }

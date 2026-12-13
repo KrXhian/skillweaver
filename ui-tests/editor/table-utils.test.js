@@ -26,7 +26,7 @@ import {
   tryParseMarkdownTable,
   tryParseSinglePipeHeaderTrigger,
   unescapeTableCell,
-} from "./table-utils.js";
+} from "../../ui/editor/table-utils.js";
 
 test("splitPipeRow and unescapeTableCell preserve escaped pipes, backtick pipes, and <br> outside code", () => {
   assert.equal(unescapeTableCell("a\\|b<br>c"), "a|b\nc");
@@ -95,4 +95,12 @@ test("redistributeColumnWidth clamps target width and preserves total adjacent w
 
   const clamped = redistributeColumnWidth(widths, 0, -200, 64, 900);
   assert.deepEqual(clamped, [64, 256, 160]);
+});
+
+test("QA-08: normalizeTableData handles 150,000 rows iteratively without RangeError", () => {
+  const largeRows = Array.from({ length: 150000 }, () => ["x"]);
+  const norm = normalizeTableData(largeRows, [], []);
+  assert.equal(norm.rows.length, 150000);
+  assert.equal(norm.alignments.length, 1);
+  assert.equal(norm.rows[149999][0], "x");
 });

@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { streamRecovery, ungroundedTargets } from "./recovery.js";
+import { streamRecovery, ungroundedTargets } from "../../ui/ai/recovery.js";
 
 test("streamRecovery shows continue and retry when visible text was cut off", () => {
   for (const reason of ["length", "stream_interrupted"]) {

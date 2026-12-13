@@ -20,6 +20,7 @@ use crate::vault::{
 };
 use crate::watcher::VaultWatcherState;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
 
 fn open_folder_internal(
@@ -125,6 +126,7 @@ pub fn get_startup_state(
     state: State<'_, AppState>,
     watcher: State<'_, VaultWatcherState>,
 ) -> Result<StartupPayload, String> {
+    state.close_guard_ready.store(true, Ordering::SeqCst);
     let handle_opt = state.prewarm_handle.lock().ok().and_then(|mut g| g.take());
     let prewarmed = match handle_opt {
         Some(handle) => handle.join().unwrap_or_else(|_| prepare_startup_data()),
@@ -166,11 +168,7 @@ pub fn get_startup_state(
 }
 
 #[tauri::command]
-pub async fn pick_folder(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    watcher: State<'_, VaultWatcherState>,
-) -> Result<Option<VaultSnapshot>, String> {
+pub async fn pick_folder_path(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let current = state.vault_root.lock().ok().and_then(|g| g.clone());
 
     let picked = tauri::async_runtime::spawn_blocking(move || {
@@ -185,12 +183,18 @@ pub async fn pick_folder(
     .await
     .map_err(|e| format!("Folder dialog failed: {e}"))?;
 
-    match picked {
-        Some(folder) => Ok(Some(open_folder_internal(
-            &app, &state, &watcher, &folder, None,
-        )?)),
-        None => Ok(None),
-    }
+    Ok(picked.map(|folder| vault::display_path_string(&folder)))
+}
+
+#[tauri::command]
+pub fn confirm_window_close(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.allow_close.store(true, Ordering::SeqCst);
+    window
+        .close()
+        .map_err(|e| format!("Failed to close window: {e}"))
 }
 
 #[tauri::command(async)]
@@ -211,7 +215,7 @@ pub fn refresh_vault(
     let root = active_root(&state)?;
     vault::mark_vault_needs_rescan(&root);
     let scan = vault::snapshot_vault_with_known(&root, None)?;
-    watcher.sync_known_vault_from_scan(scan.known_pages, scan.known_dirs);
+    watcher.sync_known_vault_from_scan(&root, scan.known_pages, scan.known_dirs);
     Ok(scan.snapshot)
 }
 

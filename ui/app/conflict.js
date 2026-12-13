@@ -26,8 +26,7 @@ export function createConflictHandlers(ctx) {
 
   function showConflictBanner(conflict) {
     ctx.state.externalConflict = conflict;
-    clearTimeout(ctx.state.saveTimer);
-    ctx.state.saveTimer = null;
+    ctx.clearAutoSaveTimer?.();
     ctx.setSaveStatus("conflict");
 
     if (conflict.kind === "deleted") {
@@ -125,8 +124,9 @@ export function createConflictHandlers(ctx) {
 
     if (conflict.kind === "deleted") {
       clearConflictBanner();
+      ctx.invalidateNav?.();
       ctx.state.currentFile = null;
-      ctx.state.isDirty = false;
+      ctx.resetDirty?.();
       ctx.state.lastKnownDiskHash = null;
       ctx.state.lastKnownMtimeMs = null;
       ctx.state.lastKnownDiskMd = null;
@@ -137,7 +137,12 @@ export function createConflictHandlers(ctx) {
     }
 
     try {
-      const disk = await ctx.invoke("check_note_on_disk", { relPath: ctx.state.currentFile });
+      const targetVault = ctx.state.vault?.root_path || "";
+      const targetRel = ctx.state.currentFile;
+      const disk = await ctx.invoke("check_note_on_disk", { relPath: targetRel });
+      if ((ctx.state.vault?.root_path || "") !== targetVault || ctx.state.currentFile !== targetRel) {
+        return;
+      }
       if (!disk.exists) {
         showConflictBanner({
           kind: "deleted",
@@ -152,7 +157,7 @@ export function createConflictHandlers(ctx) {
       }
       applyHotReloadFromDisk(disk);
       clearConflictBanner();
-      ctx.state.isDirty = false;
+      ctx.resetDirty?.();
       ctx.setSaveStatus("saved");
       ctx.showToast("Reloaded latest version from disk");
     } catch (err) {
@@ -164,7 +169,7 @@ export function createConflictHandlers(ctx) {
     const conflict = ctx.state.externalConflict;
     if (!conflict || !ctx.state.currentFile) return;
     const wasDeleted = conflict.kind === "deleted";
-    ctx.state.isDirty = true;
+    ctx.markDirty?.();
     const ok = await ctx.flushSave({ force: true });
     if (!ok) return;
     clearConflictBanner();
@@ -190,6 +195,7 @@ export function createConflictHandlers(ctx) {
 
   async function checkActiveNoteExternalChange() {
     if (!ctx.state.vault || !ctx.state.currentFile) return;
+    const targetVault = ctx.state.vault.root_path || "";
     const targetRel = ctx.state.currentFile;
 
     let disk;
@@ -198,10 +204,12 @@ export function createConflictHandlers(ctx) {
     } catch {
       return;
     }
-    if (ctx.state.currentFile !== targetRel) return;
+    if ((ctx.state.vault?.root_path || "") !== targetVault || ctx.state.currentFile !== targetRel) {
+      return;
+    }
 
     if (!disk.exists) {
-      if (ctx.state.isDirty) {
+      if (ctx.state.isDirty || ctx.hasInFlightSave?.()) {
         showConflictBanner({
           kind: "deleted",
           relPath: targetRel,
@@ -213,7 +221,9 @@ export function createConflictHandlers(ctx) {
         });
       } else {
         clearConflictBanner();
+        ctx.invalidateNav?.();
         ctx.state.currentFile = null;
+        ctx.resetDirty?.();
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
@@ -232,7 +242,7 @@ export function createConflictHandlers(ctx) {
       return;
     }
 
-    if (ctx.state.isDirty) {
+    if (ctx.state.isDirty || ctx.hasInFlightSave?.()) {
       showConflictBanner({
         kind: "modified",
         relPath: targetRel,

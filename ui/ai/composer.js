@@ -187,6 +187,9 @@ export const aiComposerMethods = {
     parts.push(
       `<button class="ai-chip ai-tools-chip${toolsActive ? " active" : ""}" data-chip="tools" type="button"${hasVault ? "" : " disabled"} title="${hasVault ? "Toggle read-only in-process Vault & Graph tools (search, outline, resolve_block, neighborhood, graph)" : "Open a folder to enable Vault Tools"}">Vault Tools</button>`
     );
+    parts.push(
+      `<button class="ai-chip ai-web-chip${this.enableWebSearch ? " active" : ""}" data-chip="web" type="button" title="Toggle opt-in Web Search (web_search &amp; fetch_url)">Web</button>`
+    );
 
     const skillById = new Map(this.skills.map((s) => [s.id, s]));
     const activePinnedSkills = this.pinnedSkillIds
@@ -246,6 +249,15 @@ export const aiComposerMethods = {
       this.enableVaultTools = !this.enableVaultTools;
       try {
         localStorage.setItem("skillweaver.ai.vaultTools", this.enableVaultTools ? "1" : "0");
+      } catch {
+        // Ignore storage access errors
+      }
+      this.renderChips();
+    });
+    this.chipsEl.querySelector('[data-chip="web"]')?.addEventListener("click", () => {
+      this.enableWebSearch = !this.enableWebSearch;
+      try {
+        localStorage.setItem("skillweaver.ai.webSearch", this.enableWebSearch ? "1" : "0");
       } catch {
         // Ignore storage access errors
       }

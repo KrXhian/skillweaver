@@ -87,12 +87,25 @@ export function extractOutlineEntries(blocks = [], collapsedIds = null) {
   return entries;
 }
 
+const OUTLINE_TICK_WIDTHS_PX = [22, 18, 14, 10, 7];
+
+export function getTickWidthPx(depth) {
+  const idx = Math.min(OUTLINE_TICK_WIDTHS_PX.length - 1, Math.max(0, Number(depth) || 0));
+  return OUTLINE_TICK_WIDTHS_PX[idx];
+}
+
 /**
- * Collapsible Google Colab-style left outline drawer synced two-way with editor headings.
+ * Right-edge document outline minimap tick rail + hover popover, plus docked outline drawer.
  */
 export class DocOutline {
-  constructor({ toggleBtn, panelEl, resizerEl, scrollEl, blocksContainerEl }, callbacks = {}) {
+  constructor(
+    { toggleBtn = null, minimapEl = null, ticksEl = null, popoverEl = null, panelEl, resizerEl, scrollEl, blocksContainerEl },
+    callbacks = {}
+  ) {
     this.toggleBtn = toggleBtn;
+    this.minimapEl = minimapEl;
+    this.ticksEl = ticksEl;
+    this.popoverEl = popoverEl;
     this.panelEl = panelEl;
     this.resizerEl = resizerEl;
     this.scrollEl = scrollEl;
@@ -109,17 +122,33 @@ export class DocOutline {
 
     this.visible = false;
     this.isPanelOpen = false;
+    this.popoverOpen = false;
     this.entries = [];
     this.visibleEntries = [];
     this.activeHeadingId = null;
     this._scrollRaf = null;
     this._refreshTimer = null;
+    this._closePopoverTimer = null;
 
     this.toggleBtn?.addEventListener("click", () => this.toggle());
+    this.minimapEl?.addEventListener("mouseenter", () => this.openPopover());
+    this.minimapEl?.addEventListener("mouseleave", () => this.scheduleClosePopover());
+    this.minimapEl?.addEventListener("focusin", () => this.openPopover());
+    this.minimapEl?.addEventListener("focusout", (e) => {
+      if (!this.minimapEl?.contains(e.relatedTarget)) {
+        this.scheduleClosePopover(80);
+      }
+    });
+    this.minimapEl?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this.popoverOpen) {
+        e.preventDefault();
+        this.closePopoverImmediate();
+      }
+    });
     this.scrollEl?.addEventListener(
       "scroll",
       () => {
-        if (this.visible && this.isPanelOpen) {
+        if (this.visible) {
           this.scheduleActiveUpdate();
         }
       },
@@ -127,13 +156,42 @@ export class DocOutline {
     );
   }
 
+  openPopover() {
+    clearTimeout(this._closePopoverTimer);
+    this._closePopoverTimer = null;
+    if (!this.visible || this.isPanelOpen || !this.visibleEntries.length || !this.popoverEl) {
+      return;
+    }
+    this.popoverOpen = true;
+    this.popoverEl.hidden = false;
+  }
+
+  scheduleClosePopover(delayMs = 140) {
+    clearTimeout(this._closePopoverTimer);
+    this._closePopoverTimer = setTimeout(() => {
+      this._closePopoverTimer = null;
+      this.closePopoverImmediate();
+    }, delayMs);
+  }
+
+  closePopoverImmediate() {
+    clearTimeout(this._closePopoverTimer);
+    this._closePopoverTimer = null;
+    this.popoverOpen = false;
+    if (this.popoverEl) {
+      this.popoverEl.hidden = true;
+    }
+  }
+
   toggle(forceState = null) {
     this.isPanelOpen = forceState === null ? !this.isPanelOpen : Boolean(forceState);
     if (!this.isPanelOpen) {
       clearTimeout(this._refreshTimer);
+    } else {
+      this.closePopoverImmediate();
     }
     this.syncVisibility();
-    if (this.visible && this.isPanelOpen) {
+    if (this.visible) {
       this.refresh();
     }
   }
@@ -142,9 +200,10 @@ export class DocOutline {
     this.visible = Boolean(visible);
     if (!this.visible) {
       clearTimeout(this._refreshTimer);
+      this.closePopoverImmediate();
     }
     this.syncVisibility();
-    if (this.visible && this.isPanelOpen) {
+    if (this.visible) {
       this.refresh();
     }
   }
@@ -187,8 +246,11 @@ export class DocOutline {
 
   syncVisibility() {
     const showPanel = this.visible && this.isPanelOpen;
+    const showMinimap = this.visible && !this.isPanelOpen && this.visibleEntries.length > 0;
     if (!this.visible) {
       if (this.toggleBtn) this.toggleBtn.hidden = true;
+      if (this.minimapEl) this.minimapEl.hidden = true;
+      if (this.popoverEl) this.popoverEl.hidden = true;
       if (this.panelEl) this.panelEl.hidden = true;
       if (this.resizerEl) this.resizerEl.hidden = true;
       return;
@@ -196,10 +258,14 @@ export class DocOutline {
     if (this.toggleBtn) this.toggleBtn.hidden = this.isPanelOpen;
     if (this.panelEl) this.panelEl.hidden = !showPanel;
     if (this.resizerEl) this.resizerEl.hidden = !showPanel;
+    if (this.minimapEl) this.minimapEl.hidden = !showMinimap;
+    if (!showMinimap) {
+      this.closePopoverImmediate();
+    }
   }
 
   scheduleRefresh(delayMs = 180) {
-    if (!this.visible || !this.isPanelOpen) return;
+    if (!this.visible) return;
     clearTimeout(this._refreshTimer);
     this._refreshTimer = setTimeout(() => {
       this._refreshTimer = null;
@@ -207,8 +273,69 @@ export class DocOutline {
     }, delayMs);
   }
 
+  renderOutlineListHtml(indentStepPx = 14) {
+    if (!this.visibleEntries.length) {
+      return '<div class="doc-outline-empty">No headings yet. Type <code># Title</code> to add sections.</div>';
+    }
+    return this.visibleEntries
+      .map((h) => {
+        const isActive = h.id === this.activeHeadingId;
+        const chevHtml = h.hasChildren
+          ? `<button type="button" class="doc-outline-chev${h.collapsed ? " collapsed" : ""}" data-outline-fold="${escapeHtml(
+              h.id
+            )}" title="${h.collapsed ? "Expand section" : "Collapse section"}" aria-label="${
+              h.collapsed ? "Expand section" : "Collapse section"
+            }"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 4L6 8L9.5 4z"/></svg></button>`
+          : '<span class="doc-outline-chev-spacer" aria-hidden="true"></span>';
+
+        return `
+          <div class="doc-outline-row${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
+            h.id
+          )}" style="padding-left: ${6 + h.depth * indentStepPx}px">
+            ${chevHtml}
+            <button type="button" class="doc-outline-item" data-outline-jump="${h.idx}" title="${escapeHtml(
+              h.text
+            )}">
+              <span class="doc-outline-item-dot" aria-hidden="true"></span>
+              <span class="doc-outline-item-text">${escapeHtml(h.text)}</span>
+            </button>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  bindOutlineListHandlers(rootEl, { closePopoverOnJump = false } = {}) {
+    if (!rootEl) return;
+
+    rootEl.querySelectorAll("[data-outline-fold]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const blockId = btn.dataset.outlineFold;
+        if (blockId) this.onToggleHeadingCollapse(blockId);
+      });
+    });
+
+    rootEl.querySelectorAll("[data-outline-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.outlineJump);
+        const targetEl = btn.closest("[data-outline-id]") || btn;
+        if (targetEl?.dataset.outlineId) {
+          this.activeHeadingId = targetEl.dataset.outlineId;
+          this.syncActiveClasses();
+        }
+        if (Number.isFinite(idx)) {
+          this.onJumpToBlock(idx);
+        }
+        if (closePopoverOnJump) {
+          this.closePopoverImmediate();
+        }
+      });
+    });
+  }
+
   refresh() {
-    if (!this.visible || !this.isPanelOpen || !this.panelEl) return;
+    if (!this.visible) return;
 
     const blocks = this.getBlocks();
     const collapsedIds = this.getCollapsedIds();
@@ -221,79 +348,73 @@ export class DocOutline {
         ? `${metrics.words.toLocaleString()} words · ~${metrics.tokens.toLocaleString()} tok · ${metrics.readMins} min`
         : `${metrics.words.toLocaleString()} words`;
 
-    const listHtml = this.visibleEntries.length
-      ? this.visibleEntries
-          .map((h) => {
-            const isActive = h.id === this.activeHeadingId;
-            const chevHtml = h.hasChildren
-              ? `<button type="button" class="doc-outline-chev${h.collapsed ? " collapsed" : ""}" data-outline-fold="${escapeHtml(
-                  h.id
-                )}" title="${h.collapsed ? "Expand section" : "Collapse section"}" aria-label="${
-                  h.collapsed ? "Expand section" : "Collapse section"
-                }"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 4L6 8L9.5 4z"/></svg></button>`
-              : '<span class="doc-outline-chev-spacer" aria-hidden="true"></span>';
+    this.syncVisibility();
 
-            return `
-              <div class="doc-outline-row${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
-                h.id
-              )}" style="padding-left: ${6 + h.depth * 14}px">
-                ${chevHtml}
-                <button type="button" class="doc-outline-item" data-outline-jump="${h.idx}" title="${escapeHtml(
-                  h.text
-                )}">
-                  <span class="doc-outline-item-dot" aria-hidden="true"></span>
-                  <span class="doc-outline-item-text">${escapeHtml(h.text)}</span>
-                </button>
-              </div>
-            `;
-          })
-          .join("")
-      : '<div class="doc-outline-empty">No headings yet. Type <code># Title</code> to add sections.</div>';
+    if (this.ticksEl) {
+      this.ticksEl.innerHTML = this.visibleEntries
+        .map((h) => {
+          const isActive = h.id === this.activeHeadingId;
+          const widthPx = getTickWidthPx(h.depth);
+          return `<button type="button" class="doc-outline-tick${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
+            h.id
+          )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
+            h.text
+          )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar" style="width:${widthPx}px"></span></button>`;
+        })
+        .join("");
+      this.bindOutlineListHandlers(this.ticksEl, { closePopoverOnJump: false });
+    }
 
-    this.panelEl.innerHTML = `
-      <div class="doc-outline-header">
-        <div class="doc-outline-header-left">
-          <button type="button" class="doc-outline-collapse-btn" data-outline-close="1" title="Hide Document Outline (Ctrl+Shift+O)" aria-label="Hide Document Outline">
-            <svg class="icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-              <circle cx="3.5" cy="5" r="1" fill="currentColor" stroke="none"/>
-              <path d="M7 5h8"/>
-              <path d="M7 9h7"/>
-              <path d="M7 13h5.5"/>
+    if (this.popoverEl) {
+      const listHtml = this.renderOutlineListHtml(12);
+      this.popoverEl.innerHTML = `
+        <div class="doc-outline-header">
+          <div class="doc-outline-header-left">
+            <span class="doc-outline-label">OUTLINE</span>
+            <span class="doc-outline-count">${this.entries.length}</span>
+          </div>
+          <button type="button" class="doc-outline-pin-btn" data-outline-pin="1" title="Pin Outline Panel (Ctrl+Shift+O)" aria-label="Pin Outline Panel">
+            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+              <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+              <path d="M6 2.5v11"/>
             </svg>
           </button>
-          <span class="doc-outline-label">OUTLINE</span>
-          <span class="doc-outline-count">${this.entries.length}</span>
         </div>
-      </div>
-      <div class="doc-outline-list">${listHtml}</div>
-      <div class="doc-outline-footer">${escapeHtml(metaText)}</div>
-    `;
-
-    this.panelEl.querySelector("[data-outline-close]")?.addEventListener("click", () => {
-      this.toggle(false);
-    });
-
-    this.panelEl.querySelectorAll("[data-outline-fold]").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
+        <div class="doc-outline-list">${listHtml}</div>
+        <div class="doc-outline-footer">${escapeHtml(metaText)}</div>
+      `;
+      this.popoverEl.querySelector("[data-outline-pin]")?.addEventListener("click", (e) => {
         e.stopPropagation();
-        const blockId = btn.dataset.outlineFold;
-        if (blockId) this.onToggleHeadingCollapse(blockId);
+        this.toggle(true);
       });
-    });
+      this.bindOutlineListHandlers(this.popoverEl, { closePopoverOnJump: false });
+    }
 
-    this.panelEl.querySelectorAll("[data-outline-jump]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.outlineJump);
-        const row = btn.closest("[data-outline-id]");
-        if (row?.dataset.outlineId) {
-          this.activeHeadingId = row.dataset.outlineId;
-          this.syncActiveClasses();
-        }
-        if (Number.isFinite(idx)) {
-          this.onJumpToBlock(idx);
-        }
+    if (this.panelEl && this.isPanelOpen) {
+      const listHtml = this.renderOutlineListHtml(14);
+      this.panelEl.innerHTML = `
+        <div class="doc-outline-header">
+          <div class="doc-outline-header-left">
+            <button type="button" class="doc-outline-collapse-btn" data-outline-close="1" title="Collapse Outline to Minimap (Ctrl+Shift+O)" aria-label="Collapse Outline to Minimap">
+              <svg class="icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                <circle cx="3.5" cy="5" r="1" fill="currentColor" stroke="none"/>
+                <path d="M7 5h8"/>
+                <path d="M7 9h7"/>
+                <path d="M7 13h5.5"/>
+              </svg>
+            </button>
+            <span class="doc-outline-label">OUTLINE</span>
+            <span class="doc-outline-count">${this.entries.length}</span>
+          </div>
+        </div>
+        <div class="doc-outline-list">${listHtml}</div>
+        <div class="doc-outline-footer">${escapeHtml(metaText)}</div>
+      `;
+      this.panelEl.querySelector("[data-outline-close]")?.addEventListener("click", () => {
+        this.toggle(false);
       });
-    });
+      this.bindOutlineListHandlers(this.panelEl, { closePopoverOnJump: false });
+    }
 
     this.updateActiveSection();
   }
@@ -307,7 +428,7 @@ export class DocOutline {
   }
 
   updateActiveSection() {
-    if (!this.visible || !this.isPanelOpen || !this.visibleEntries.length) return;
+    if (!this.visible || !this.visibleEntries.length) return;
     if (!this.scrollEl || !this.blocksContainerEl) return;
 
     const scrollTopLine = this.scrollEl.getBoundingClientRect().top + 96;
@@ -331,8 +452,10 @@ export class DocOutline {
   }
 
   syncActiveClasses() {
-    this.panelEl?.querySelectorAll("[data-outline-id]").forEach((row) => {
-      row.classList.toggle("active", row.dataset.outlineId === this.activeHeadingId);
-    });
+    for (const root of [this.panelEl, this.ticksEl, this.popoverEl]) {
+      root?.querySelectorAll("[data-outline-id]").forEach((row) => {
+        row.classList.toggle("active", row.dataset.outlineId === this.activeHeadingId);
+      });
+    }
   }
 }

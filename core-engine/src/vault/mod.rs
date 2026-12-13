@@ -59,8 +59,9 @@ pub use graph::{
 pub use links::{find_backlinks, resolve_link};
 pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
 pub use notes::{
-    content_hash, create_folder, create_note, delete_entry, read_note, read_note_mtime_ms,
-    rename_entry, rename_entry_tracked, write_note,
+    content_hash, create_folder, create_note, create_note_with_content, delete_entry, read_note,
+    read_note_mtime_ms, rename_entry, rename_entry_tracked, write_note, write_note_detailed,
+    CreatedNoteOutcome, WriteNoteOutcome,
 };
 pub(crate) use paths::is_ignored_name;
 pub use paths::{

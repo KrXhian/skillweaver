@@ -14,8 +14,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { highlightCode } from "./highlight.js";
-import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "./paste.js";
+import { highlightCode } from "../ui/highlight.js";
+import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "../ui/paste.js";
 
 test("shouldParseMarkdownPaste returns true for multi-line block Markdown and false for plain single-line inline text", () => {
   assert.equal(shouldParseMarkdownPaste("hello world", false), false);

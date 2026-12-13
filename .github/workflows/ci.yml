@@ -39,8 +39,24 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run recovery module tests
-        run: node --experimental-detect-module --test ui/ai/recovery.test.js
+      - name: Run frontend test suites
+        shell: powershell
+        run: |
+          $rogue = Get-ChildItem -Path ui -Recurse -Filter "*.test.js" -File
+          if ($rogue -and $rogue.Count -gt 0) {
+            Write-Error "Unexpected test files inside ui/ (keep tests in ui-tests/ so release binaries stay clean)"
+            exit 1
+          }
+          $tests = Get-ChildItem -Path ui-tests -Recurse -Filter "*.test.js" -File | Sort-Object FullName | ForEach-Object { $_.FullName }
+          if (-not $tests -or $tests.Count -eq 0) {
+            Write-Error "No frontend *.test.js files found under ui-tests/"
+            exit 1
+          }
+          Write-Host "Running $($tests.Count) frontend test files..."
+          & node --experimental-detect-module --test @tests
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
   audit:
     runs-on: ubuntu-latest

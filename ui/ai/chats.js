@@ -13,6 +13,7 @@
 // limitations under the License.
 
 
+import { escapeHtml } from "../inline.js";
 import { deriveChatTitle } from "./history.js";
 import { PROVIDER_PRESETS, getActiveProfile, syncActiveProfileFields } from "./models.js";
 
@@ -34,6 +35,33 @@ export function sameVaultPath(a, b) {
   const na = normalizeVaultPath(a);
   const nb = normalizeVaultPath(b);
   return Boolean(na && nb && na === nb);
+}
+
+function vaultFolderLabel(vaultPath, fallback = "another vault") {
+  const norm = normalizeVaultPath(vaultPath);
+  if (!norm) return fallback;
+  const parts = norm.split("/").filter(Boolean);
+  return parts[parts.length - 1] || vaultPath || fallback;
+}
+
+export function getCrossVaultChatInfo(
+  activeChatVaultPath,
+  activeChatVaultName,
+  currentVaultPath,
+  currentVaultName = ""
+) {
+  const ownerNorm = normalizeVaultPath(activeChatVaultPath);
+  const currentNorm = normalizeVaultPath(currentVaultPath);
+  if (!ownerNorm || !currentNorm || ownerNorm === currentNorm) {
+    return null;
+  }
+  return {
+    isForeign: true,
+    ownerPath: activeChatVaultPath,
+    ownerName: String(activeChatVaultName || "").trim() || vaultFolderLabel(activeChatVaultPath),
+    currentPath: currentVaultPath,
+    currentName: String(currentVaultName || "").trim() || vaultFolderLabel(currentVaultPath, "current vault"),
+  };
 }
 
 export function pickStartupChatForVault(chats, vaultPath, lastChatId = null) {
@@ -144,6 +172,8 @@ export const aiChatMethods = {
         this.prefsLoaded = true;
         this.modelPicker.updateHeader();
         this.renderProfilesList();
+        this.syncWebSearchSettingsUi?.();
+        this.renderVaultOwnershipBanner();
         this.renderChips();
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("skillweaver:ai-prefs-changed"));
@@ -214,7 +244,42 @@ export const aiChatMethods = {
       await this.openChat(match.id, false);
     } else if (switchedVault || activeMismatch) {
       this.startNewChat({ intentional: false });
+    } else {
+      this.renderVaultOwnershipBanner();
     }
+  },
+
+  renderVaultOwnershipBanner() {
+    if (!this.vaultBannerEl) return;
+    if (!this.activeChatId && !this.messages.length) {
+      this.vaultBannerEl.hidden = true;
+      this.vaultBannerEl.innerHTML = "";
+      return;
+    }
+    const ctx = this.getCurrentContext?.() || {};
+    const info = getCrossVaultChatInfo(
+      this.activeChatVaultPath,
+      this.activeChatVaultName,
+      ctx.vaultPath,
+      ctx.vaultName
+    );
+    if (!info) {
+      this.vaultBannerEl.hidden = true;
+      this.vaultBannerEl.innerHTML = "";
+      return;
+    }
+    this.vaultBannerEl.hidden = false;
+    this.vaultBannerEl.innerHTML = `
+      <span class="ai-vault-banner-text" title="Saved in ${escapeHtml(info.ownerPath)}">
+        From <strong>${escapeHtml(info.ownerName)}</strong> (auto-restores there)
+      </span>
+      <button type="button" class="ai-vault-banner-btn" data-new-current-chat="1" title="Start a conversation saved in ${escapeHtml(info.currentName)}">
+        New Conversation
+      </button>
+    `;
+    this.vaultBannerEl.querySelector("[data-new-current-chat]")?.addEventListener("click", () => {
+      this.startNewChat({ intentional: true });
+    });
   },
 
   startNewChat({ intentional = true } = {}) {
@@ -233,6 +298,7 @@ export const aiChatMethods = {
     this.pinnedSkillIds = [];
     this.turnRail.hidePreview();
     if (this.historyDrawer.isDrawerOpen()) this.historyDrawer.toggle(false);
+    this.renderVaultOwnershipBanner();
     this.renderChips();
     this.skillsDrawer.refresh();
     this.renderMessages();
@@ -253,7 +319,8 @@ export const aiChatMethods = {
       this.activeChatVaultPath = session.vault_path || "";
       this.activeChatVaultName = session.vault_name || "";
       const resolvedVault = this.activeChatVaultPath || this.getCurrentContext?.()?.vaultPath || "";
-      this._lastSyncedVaultPath = normalizeVaultPath(resolvedVault);
+      const activeWorkspaceVault = this.getCurrentContext?.()?.vaultPath || resolvedVault;
+      this._lastSyncedVaultPath = normalizeVaultPath(activeWorkspaceVault);
       this.setLastChatIdForVault(resolvedVault, this.activeChatId);
       this.pinnedSkillIds = Array.isArray(session.pinned_skills)
         ? session.pinned_skills.filter((id) => typeof id === "string" && id.trim())
@@ -299,6 +366,7 @@ export const aiChatMethods = {
       this.pinnedAttachments = [];
       this.turnRail.hidePreview();
       if (closeDrawer && this.historyDrawer.isDrawerOpen()) this.historyDrawer.toggle(false);
+      this.renderVaultOwnershipBanner();
       this.renderChips();
       this.skillsDrawer.refresh();
       this.renderMessages(true);
@@ -381,6 +449,7 @@ export const aiChatMethods = {
         this.historyDrawer.setChats(updated);
         this.historyDrawer.refresh();
       }
+      this.renderVaultOwnershipBanner();
     } catch (err) {
       console.error("Failed to persist chat:", err);
     }

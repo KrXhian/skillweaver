@@ -873,3 +873,95 @@ fn get_vault_graph_exposes_exact_note_ghost_resolved_and_raw_wikilink_counts() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn qa03_mcp_append_reports_partial_write_and_rejects_stale_hash_retry_on_sidecar_failure() {
+    let root = temp_vault("qa03_mcp_partial");
+    let opts = McpOptions { read_only: false };
+    vault::create_note(&root, "Alpha").unwrap();
+    let original = "# Alpha\n\nExisting paragraph. ^anchor\n";
+    vault::write_note(&root, "Alpha.md", original).unwrap();
+    let pre_hash = vault::content_hash(original);
+
+    // Block sidecar creation by placing a regular file at `.skillweaver/blocks`.
+    let blocks_path = root.join(".skillweaver").join("blocks");
+    if blocks_path.exists() {
+        let _ = fs::remove_dir_all(&blocks_path);
+    }
+    fs::create_dir_all(root.join(".skillweaver")).unwrap();
+    fs::write(&blocks_path, "blocking file").unwrap();
+
+    let append_req = json!({
+        "jsonrpc": "2.0",
+        "id": 301,
+        "method": "tools/call",
+        "params": {
+            "name": "append_to_note",
+            "arguments": {
+                "rel_path": "Alpha.md",
+                "content": "New paragraph.",
+                "expected_hash": pre_hash
+            }
+        }
+    });
+    let append_resp: Value = serde_json::from_str(
+        &handle_jsonrpc_line_with_options(&root, &append_req.to_string(), opts).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(append_resp["result"]["isError"], true);
+    let err_payload: Value = serde_json::from_str(
+        append_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(err_payload["status"], "partial_write");
+    assert_eq!(err_payload["markdown_committed"], true);
+    assert_eq!(err_payload["sidecar_synced"], false);
+    assert!(err_payload["sidecar_error"].as_str().is_some());
+
+    // Subsequent read_note must reflect the appended content and new hash.
+    let read_req = json!({
+        "jsonrpc": "2.0",
+        "id": 302,
+        "method": "tools/call",
+        "params": { "name": "read_note", "arguments": { "rel_path": "Alpha.md" } }
+    });
+    let read_resp: Value =
+        serde_json::from_str(&handle_jsonrpc_line(&root, &read_req.to_string()).unwrap()).unwrap();
+    let read_payload: Value =
+        serde_json::from_str(read_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let on_disk = read_payload["content"].as_str().unwrap();
+    assert!(on_disk.contains("New paragraph."));
+    assert_eq!(
+        read_payload["content_hash"].as_str().unwrap(),
+        err_payload["content_hash"].as_str().unwrap()
+    );
+
+    // Retrying with pre-append hash must be rejected, leaving a single appended copy on disk.
+    let retry_req = json!({
+        "jsonrpc": "2.0",
+        "id": 303,
+        "method": "tools/call",
+        "params": {
+            "name": "append_to_note",
+            "arguments": {
+                "rel_path": "Alpha.md",
+                "content": "New paragraph.",
+                "expected_hash": pre_hash
+            }
+        }
+    });
+    let retry_resp: Value = serde_json::from_str(
+        &handle_jsonrpc_line_with_options(&root, &retry_req.to_string(), opts).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retry_resp["result"]["isError"], true);
+    assert!(retry_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Conflict"));
+    assert_eq!(on_disk.matches("New paragraph.").count(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}

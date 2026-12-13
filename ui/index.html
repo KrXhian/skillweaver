@@ -69,7 +69,7 @@
         </div>
       </div>
 
-      <div id="file-tree" class="file-tree" role="tree"></div>
+      <div id="file-tree" class="file-tree" role="tree" aria-label="Files"></div>
 
       <div class="sidebar-footer">
         <button id="btn-quick-open" class="sidebar-footer-btn" title="Quick Switcher (Ctrl+P)">
@@ -99,6 +99,9 @@
           <span id="save-status" class="save-status" aria-live="polite"></span>
           <button id="btn-toggle-format-bar" class="top-text-btn" title="Toggle Formatting Bar (Ctrl+Shift+T)" hidden>
             Format
+          </button>
+          <button id="btn-toggle-width" class="top-text-btn" title="Toggle Wide Page Width" aria-pressed="false" hidden>
+            Wide
           </button>
           <button id="btn-toggle-fold" class="top-text-btn" title="Collapse All Headers (Ctrl+Shift+[)" hidden>
             Collapse
@@ -234,14 +237,6 @@
             <input id="fmt-image-input" type="file" accept="image/*" hidden />
           </div>
           <div class="editor-stage-body">
-            <button id="btn-toggle-outline" class="outline-toggle-btn" type="button" title="Toggle Document Outline (Ctrl+Shift+O)" aria-label="Toggle Document Outline">
-              <svg class="icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-                <circle cx="3.5" cy="5" r="1" fill="currentColor" stroke="none"/>
-                <path d="M7 5h8"/>
-                <path d="M7 9h7"/>
-                <path d="M7 13h5.5"/>
-              </svg>
-            </button>
             <aside id="doc-outline-panel" class="doc-outline-panel" aria-label="Document Outline" hidden></aside>
             <div id="outline-resizer" class="outline-resizer" role="separator" aria-orientation="vertical" aria-label="Resize outline" hidden></div>
             <div id="editor-scroll" class="editor-scroll">
@@ -266,6 +261,10 @@
                   <div id="backlinks-list" class="backlinks-list"></div>
                 </section>
               </div>
+            </div>
+            <div id="doc-outline-minimap" class="doc-outline-minimap" aria-label="Document Outline" hidden>
+              <div id="doc-outline-ticks" class="doc-outline-ticks" role="navigation" aria-label="Outline quick jump"></div>
+              <div id="doc-outline-popover" class="doc-outline-popover" role="region" aria-label="Document Outline" hidden></div>
             </div>
           </div>
         </div>
@@ -536,7 +535,41 @@
             <button id="ai-save-settings" class="primary-btn" type="button">Save Key</button>
           </div>
         </div>
+
+        <div id="ai-web-search-section" class="ai-web-search-section">
+          <div class="ai-profiles-header">
+            <span class="ai-profiles-title">Web Search (Opt-In)</span>
+          </div>
+          <label class="ai-field">
+            <span>Search Backend</span>
+            <select id="ai-web-search-provider">
+              <option value="duckduckgo">DuckDuckGo (No key)</option>
+              <option value="tavily">Tavily</option>
+              <option value="brave">Brave Search</option>
+              <option value="exa">Exa</option>
+              <option value="searxng">SearXNG (Self-hosted)</option>
+            </select>
+          </label>
+          <label id="ai-web-search-key-field" class="ai-field" hidden>
+            <span>Search API Key <small>(encrypted in ~/.skillweaver/ai.prefs)</small></span>
+            <div class="ai-key-row">
+              <input id="ai-web-search-api-key" type="password" placeholder="Paste search API key..." autocomplete="off" />
+              <button id="ai-toggle-web-search-key" class="top-text-btn" type="button" title="Show/Hide Search Key">Eye</button>
+            </div>
+          </label>
+          <label id="ai-web-search-url-field" class="ai-field" hidden>
+            <span>SearXNG URL</span>
+            <input id="ai-web-search-base-url" type="text" placeholder="http://localhost:8888" autocomplete="off" />
+          </label>
+          <div class="ai-settings-actions ai-web-search-actions">
+            <button id="ai-test-web-search" class="secondary-btn" type="button">Test Search</button>
+            <button id="ai-save-web-search" class="primary-btn" type="button">Save Search</button>
+          </div>
+          <div id="ai-web-search-status" class="ai-web-search-status" role="status" aria-live="polite" hidden></div>
+        </div>
       </div>
+
+      <div id="ai-vault-banner" class="ai-vault-banner" role="status" hidden></div>
 
       <div class="ai-messages-wrap">
         <div id="ai-turn-rail" class="ai-turn-rail" hidden aria-label="Jump to message turn"></div>
@@ -623,17 +656,17 @@
   <!-- Ctrl+P Quick Switcher Modal -->
   <div id="quick-switcher" class="modal-backdrop" hidden>
     <div class="modal-panel quick-switcher-panel" role="dialog" aria-label="Quick Switcher">
-      <input id="quick-switcher-input" class="quick-switcher-input" type="text" placeholder="Jump to markdown note..." autocomplete="off" />
+      <input id="quick-switcher-input" class="quick-switcher-input" type="text" placeholder="Jump to markdown note..." aria-label="Search notes" autocomplete="off" />
       <div id="quick-switcher-list" class="quick-switcher-list" role="listbox"></div>
     </div>
   </div>
 
   <!-- Input / Confirm Modal -->
   <div id="input-modal" class="modal-backdrop" hidden>
-    <div class="modal-panel input-modal-panel" role="dialog" aria-modal="true">
+    <div class="modal-panel input-modal-panel" role="dialog" aria-modal="true" aria-labelledby="input-modal-title">
       <h2 id="input-modal-title" class="input-modal-title"></h2>
       <p id="input-modal-desc" class="input-modal-desc" hidden></p>
-      <input id="input-modal-field" class="input-modal-field" type="text" autocomplete="off" />
+      <input id="input-modal-field" class="input-modal-field" type="text" aria-label="Name" autocomplete="off" />
       <div class="input-modal-actions">
         <button id="input-modal-cancel" class="secondary-btn">Cancel</button>
         <button id="input-modal-confirm" class="primary-btn">Confirm</button>

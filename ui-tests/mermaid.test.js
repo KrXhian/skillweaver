@@ -15,14 +15,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderAssistantMarkdown } from "./ai/edits.js";
+import { renderAssistantMarkdown } from "../ui/ai/edits.js";
 import {
   clearMermaidCache,
   hydrateMermaidElements,
   isMermaidLanguage,
   refreshMermaidTheme,
   renderMermaidToSvg,
-} from "./mermaid.js";
+} from "../ui/mermaid.js";
 
 test("isMermaidLanguage matches mermaid and mmd case-insensitively", () => {
   assert.equal(isMermaidLanguage("mermaid"), true);

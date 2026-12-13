@@ -47,6 +47,11 @@ fn tool_err_text(err: &str) -> Value {
     })
 }
 
+fn tool_err_json(val: &Value) -> Value {
+    let text = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
+    tool_err_text(&text)
+}
+
 /// Validates that an MCP relative path avoids dot-entries, build folders, and non-Markdown files.
 fn validate_mcp_rel_path(rel: &str, require_md_or_title: bool) -> Result<String, String> {
     let norm = vault::normalize_rel_path(rel)?;
@@ -440,8 +445,22 @@ fn tool_create_note(vault_root: &Path, args: &Value) -> Value {
     match vault::create_note(vault_root, &norm) {
         Ok(created) => {
             if !content.is_empty() {
-                if let Err(e) = vault::write_note(vault_root, &created, content) {
-                    return tool_err_text(&e);
+                match vault::write_note_detailed(vault_root, &created, content) {
+                    Ok(outcome) => {
+                        if let Some(sidecar_err) = outcome.sidecar_error {
+                            return tool_err_json(&json!({
+                                "status": "partial_write",
+                                "created": created,
+                                "bytes": content.len(),
+                                "content_hash": outcome.content_hash,
+                                "markdown_committed": true,
+                                "sidecar_synced": false,
+                                "sidecar_error": sidecar_err,
+                                "warning": "Markdown note was created and committed to disk, but syncing the block anchor sidecar failed. Re-read the note before modifying it.",
+                            }));
+                        }
+                    }
+                    Err(e) => return tool_err_text(&e),
                 }
             }
             tool_ok_json(&json!({
@@ -500,12 +519,26 @@ fn tool_append_to_note(vault_root: &Path, args: &Value) -> Value {
             trimmed_addition
         )
     };
-    match vault::write_note(vault_root, &norm, &next_content) {
-        Ok(()) => tool_ok_json(&json!({
-            "rel_path": norm,
-            "bytes": next_content.len(),
-            "content_hash": vault::content_hash(&next_content),
-        })),
+    match vault::write_note_detailed(vault_root, &norm, &next_content) {
+        Ok(outcome) => {
+            if let Some(sidecar_err) = outcome.sidecar_error {
+                return tool_err_json(&json!({
+                    "status": "partial_write",
+                    "rel_path": norm,
+                    "bytes": next_content.len(),
+                    "content_hash": outcome.content_hash,
+                    "markdown_committed": true,
+                    "sidecar_synced": false,
+                    "sidecar_error": sidecar_err,
+                    "warning": "Appended Markdown was committed to disk, but syncing the block anchor sidecar failed. Subsequent reads reflect the appended content and new content_hash; re-read before retrying.",
+                }));
+            }
+            tool_ok_json(&json!({
+                "rel_path": norm,
+                "bytes": next_content.len(),
+                "content_hash": outcome.content_hash,
+            }))
+        }
         Err(e) => tool_err_text(&e),
     }
 }
