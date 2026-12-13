@@ -227,11 +227,102 @@ export const aiProfileMethods = {
     this.settingsBtn?.classList.toggle("active", !nextHidden);
     if (!nextHidden) {
       this.renderProfilesList();
+      this.syncWebSearchSettingsUi();
       const hasProfiles = Array.isArray(this.prefs.profiles) && this.prefs.profiles.length > 0;
       if (!hasProfiles) {
         this.openProfileForm(null);
       } else {
         this.syncProfileFormVisibility();
+      }
+    }
+  },
+
+  syncWebSearchFieldsVisibility() {
+    const provider = (this.webSearchProviderSelect?.value || "duckduckgo").toLowerCase();
+    const needsKey = provider === "tavily" || provider === "brave" || provider === "exa";
+    const needsUrl = provider === "searxng";
+    if (this.webSearchKeyField) this.webSearchKeyField.hidden = !needsKey;
+    if (this.webSearchUrlField) this.webSearchUrlField.hidden = !needsUrl;
+  },
+
+  syncWebSearchSettingsUi() {
+    if (!this.webSearchProviderSelect) return;
+    this.webSearchProviderSelect.value = this.prefs.web_search_provider || "duckduckgo";
+    if (this.webSearchApiKeyInput) {
+      this.webSearchApiKeyInput.value = this.prefs.web_search_api_key || "";
+      this.webSearchApiKeyInput.type = "password";
+    }
+    if (this.webSearchBaseUrlInput) {
+      this.webSearchBaseUrlInput.value = this.prefs.web_search_base_url || "";
+    }
+    this.syncWebSearchFieldsVisibility();
+    this.setWebSearchStatus("", false);
+  },
+
+  setWebSearchStatus(message, isError = false) {
+    if (!this.webSearchStatusEl) return;
+    const text = String(message || "").trim();
+    if (!text) {
+      this.webSearchStatusEl.hidden = true;
+      this.webSearchStatusEl.textContent = "";
+      this.webSearchStatusEl.classList.remove("is-error");
+      return;
+    }
+    this.webSearchStatusEl.hidden = false;
+    this.webSearchStatusEl.textContent = text;
+    this.webSearchStatusEl.classList.toggle("is-error", Boolean(isError));
+  },
+
+  async saveWebSearchSettings() {
+    const web_search_provider = (this.webSearchProviderSelect?.value || "duckduckgo").trim();
+    const web_search_api_key = (this.webSearchApiKeyInput?.value || "").trim();
+    const web_search_base_url = (this.webSearchBaseUrlInput?.value || "").trim();
+
+    const nextPrefs = {
+      ...this.prefs,
+      web_search_provider,
+      web_search_api_key,
+      web_search_base_url,
+    };
+
+    try {
+      const saved = await this.invoke("save_ai_prefs", { prefs: nextPrefs });
+      this.prefs = syncActiveProfileFields(saved);
+      this.syncWebSearchSettingsUi();
+      const label =
+        this.webSearchProviderSelect?.selectedOptions?.[0]?.textContent || web_search_provider;
+      this.setWebSearchStatus(`Saved web search backend (${label}).`, false);
+      this.onToast?.(`Saved Web Search (${label})`);
+    } catch (err) {
+      const msg = `Failed to save web search settings: ${err}`;
+      this.setWebSearchStatus(msg, true);
+      this.onToast?.(msg, true);
+    }
+  },
+
+  async testWebSearchSettings() {
+    const provider = (this.webSearchProviderSelect?.value || "duckduckgo").trim();
+    const apiKey = (this.webSearchApiKeyInput?.value || "").trim();
+    const baseUrl = (this.webSearchBaseUrlInput?.value || "").trim();
+
+    if (this.testWebSearchBtn) {
+      this.testWebSearchBtn.disabled = true;
+    }
+    this.setWebSearchStatus("Testing web search...", false);
+    try {
+      const res = await this.invoke("test_web_search", {
+        provider,
+        apiKey,
+        baseUrl,
+        query: "Skillweaver markdown",
+      });
+      const sample = res?.sample_title ? ` - Top: ${res.sample_title}` : "";
+      this.setWebSearchStatus(`${res?.message || "Web search OK"}${sample}`, !res?.ok);
+    } catch (err) {
+      this.setWebSearchStatus(String(err || "Web search test failed"), true);
+    } finally {
+      if (this.testWebSearchBtn) {
+        this.testWebSearchBtn.disabled = false;
       }
     }
   },

@@ -109,6 +109,7 @@ export function syncActiveProfileFields(prefs) {
     : [];
   if (!profiles.length) {
     return {
+      ...(prefs && typeof prefs === "object" ? prefs : {}),
       provider: "openai",
       api_key: "",
       base_url: PROVIDER_PRESETS.openai.baseUrl,

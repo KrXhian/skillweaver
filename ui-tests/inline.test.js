@@ -20,8 +20,8 @@ import {
   renderAssistantMarkdown,
   renderInlineFormattedText,
   stripEditFences,
-} from "./ai/edits.js";
-import { domToInlineMarkdown, inlineMarkdownToHtml } from "./inline.js";
+} from "../ui/ai/edits.js";
+import { domToInlineMarkdown, inlineMarkdownToHtml } from "../ui/inline.js";
 
 // Minimal DOM Node globals for testing domToInlineMarkdown in pure Node ESM
 globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { displayNameForLink, escapeHtml } from "../inline.js";
+import { sameVaultPath } from "./chats.js";
 
 export function formatRelativeAge(unixSec) {
   if (!unixSec) return "";
@@ -142,10 +143,10 @@ export class AiHistoryDrawer {
 
     const pinned = filtered.filter((c) => c.pinned);
     const inVault = filtered.filter(
-      (c) => !c.pinned && activeVaultPath && c.vault_path === activeVaultPath
+      (c) => !c.pinned && activeVaultPath && sameVaultPath(c.vault_path, activeVaultPath)
     );
     const others = filtered.filter(
-      (c) => !c.pinned && (!activeVaultPath || c.vault_path !== activeVaultPath)
+      (c) => !c.pinned && (!activeVaultPath || !sameVaultPath(c.vault_path, activeVaultPath))
     );
 
     const renderGroup = (heading, items) => {
@@ -155,7 +156,7 @@ export class AiHistoryDrawer {
           const isActive = c.id === activeChatId;
           const age = formatRelativeAge(c.updated_at);
           const subTitle =
-            c.vault_name && c.vault_path !== activeVaultPath ? ` (${c.vault_name})` : "";
+            c.vault_name && !sameVaultPath(c.vault_path, activeVaultPath) ? ` (${c.vault_name})` : "";
           return `
             <div class="ai-chat-row${isActive ? " active" : ""}" data-chat-id="${escapeHtml(c.id)}" title="${escapeHtml(c.title + subTitle)}">
               <span class="ai-chat-title">${escapeHtml(c.title)}</span>

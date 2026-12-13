@@ -21,7 +21,7 @@ import {
   parseFrontmatterEntries,
   patchFrontmatterProperty,
   removeFrontmatterProperty,
-} from "./frontmatter.js";
+} from "../ui/frontmatter.js";
 
 const PAPER_FM = [
   "---",
@@ -171,4 +171,33 @@ test("addFrontmatterProperty and removeFrontmatterProperty mutate only targeted 
   );
 
   assert.equal(addFrontmatterProperty("", "title", "New Note"), "---\ntitle: New Note\n---");
+});
+
+test("QA-02: parseFrontmatterEntries and patchFrontmatterProperty preserve escaped Windows paths and intentional escapes", () => {
+  const winYaml = [
+    "---",
+    "# keep comment",
+    'path: "C:\\\\new"',
+    'deep: "C:\\\\temp\\\\readme\\\\new"',
+    "keep_other: untouched",
+    "---",
+  ].join("\n");
+
+  const entries = parseFrontmatterEntries(winYaml);
+  assert.equal(entries[0].key, "path");
+  assert.equal(entries[0].value, "C:\\new");
+  assert.equal(entries[1].key, "deep");
+  assert.equal(entries[1].value, "C:\\temp\\readme\\new");
+
+  const patchedSame = patchFrontmatterProperty(winYaml, 0, "path", entries[0].value, "text");
+  assert.equal(patchedSame, winYaml);
+
+  const patchedDeep = patchFrontmatterProperty(patchedSame, 1, "deep", entries[1].value, "text");
+  assert.equal(patchedDeep, winYaml);
+
+  const newlineYaml = '---\nnote: "line1\\nline2"\nkeep: 42\n---';
+  const nlEntries = parseFrontmatterEntries(newlineYaml);
+  assert.equal(nlEntries[0].value, "line1\nline2");
+  const patchedNl = patchFrontmatterProperty(newlineYaml, 0, "note", nlEntries[0].value, "text");
+  assert.equal(patchedNl, newlineYaml);
 });

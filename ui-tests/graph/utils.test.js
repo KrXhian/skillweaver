@@ -23,7 +23,7 @@ import {
   parseColorRgb,
   parseSwg1Buffer,
   topLevelFolder,
-} from "./utils.js";
+} from "../../ui/graph/utils.js";
 
 test("topLevelFolder, normalizeNodeId, and orderedPairKey normalize graph keys", () => {
   assert.equal(topLevelFolder("04 - Architecture/Sub/Doc.md"), "04 - Architecture");

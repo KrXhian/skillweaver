@@ -42,7 +42,8 @@ export const editorDragMethods = {
     const mainEl = sourceRow?.querySelector(".block-main");
     if (mainEl) {
       const mainRect = mainEl.getBoundingClientRect();
-      ghost.style.width = `${Math.min(694, Math.max(180, Math.round(mainRect.width)))}px`;
+      const maxGhostWidth = Math.max(320, Math.round((window?.innerWidth || 1200) * 0.72));
+      ghost.style.width = `${Math.min(maxGhostWidth, Math.max(180, Math.round(mainRect.width)))}px`;
       const clone = mainEl.cloneNode(true);
       clone.querySelectorAll("[contenteditable]").forEach((el) => {
         el.removeAttribute("contenteditable");
@@ -329,9 +330,8 @@ export const editorDragMethods = {
       const targetDepth = candidateStep <= naturalDepth ? candidateStep : naturalDepth;
       const targetIndentLevel = candidateStep > naturalDepth ? candidateStep - naturalDepth : 0;
 
-      const visibleDraggedRows = rowInfos.filter((info) => drag.dragIdxSet.has(info.idx));
-      const lastDraggedInfo = visibleDraggedRows[visibleDraggedRows.length - 1];
-      const indicatorY = lastDraggedInfo ? lastDraggedInfo.rect.bottom + 1 : best.y;
+      const destSlot = slots.find((s) => s.insertIdx === drag.dragIndices[0]) || best;
+      const indicatorY = destSlot.y;
       const indentPx = targetDepth * INDENT_STEP_PX + targetIndentLevel * LIST_INDENT_STEP_PX;
       this.dropIndicatorEl.style.left = `${containerRect.left + 46 + indentPx}px`;
       this.dropIndicatorEl.style.width = `${Math.max(120, containerRect.width - 46 - indentPx)}px`;

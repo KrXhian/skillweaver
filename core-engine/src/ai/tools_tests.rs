@@ -29,6 +29,7 @@ fn sample_req(enable_vault_tools: bool) -> AiChatRequest {
             content: "Summarize the graph.".into(),
         }],
         enable_vault_tools,
+        enable_web_search: false,
         context_paths: Vec::new(),
     }
 }
@@ -58,7 +59,7 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
         model: "gemini-2.5-flash".into(),
         ..AiPrefs::default()
     };
-    let gem = ProviderConversation::new(&gem_prefs, &req_with, true).unwrap();
+    let gem = ProviderConversation::new(&gem_prefs, &req_with, true, false).unwrap();
     let decls = gem.body["tools"][0]["functionDeclarations"]
         .as_array()
         .unwrap();
@@ -69,7 +70,7 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
     ));
     assert!(!decls.iter().any(|d| d["name"] == "create_note"));
 
-    let gem_off = ProviderConversation::new(&gem_prefs, &req_without, false).unwrap();
+    let gem_off = ProviderConversation::new(&gem_prefs, &req_without, false, false).unwrap();
     assert!(gem_off.body.get("tools").is_none());
 
     // OpenAI / OpenRouter / Ollama / Custom
@@ -85,7 +86,7 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
             model: model.into(),
             ..AiPrefs::default()
         };
-        let conv = ProviderConversation::new(&prefs, &req_with, true).unwrap();
+        let conv = ProviderConversation::new(&prefs, &req_with, true, false).unwrap();
         let oa_tools = conv.body["tools"].as_array().unwrap();
         assert_eq!(oa_tools.len(), 8, "provider {prov}");
         assert_eq!(oa_tools[0]["type"], "function");
@@ -101,10 +102,82 @@ fn provider_tool_request_builders_attach_read_only_tools_per_protocol() {
         model: "claude-sonnet-4-5".into(),
         ..AiPrefs::default()
     };
-    let ant = ProviderConversation::new(&ant_prefs, &req_with, true).unwrap();
+    let ant = ProviderConversation::new(&ant_prefs, &req_with, true, false).unwrap();
     let ant_tools = ant.body["tools"].as_array().unwrap();
     assert_eq!(ant_tools.len(), 8);
     assert!(ant_tools[0].get("input_schema").is_some());
+
+    // 4-state (Vault, Web) matrix across all providers
+    let web_only_req = AiChatRequest {
+        enable_web_search: true,
+        ..sample_req(false)
+    };
+    let both_req = AiChatRequest {
+        enable_web_search: true,
+        ..sample_req(true)
+    };
+
+    // Gemini: (false, true) -> 2 web tools; (true, true) -> 10 tools, zero additionalProperties
+    let gem_web_only = ProviderConversation::new(&gem_prefs, &web_only_req, false, true).unwrap();
+    let gem_web_decls = gem_web_only.body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(gem_web_decls.len(), 2);
+    assert!(gem_web_decls.iter().any(|d| d["name"] == "web_search"));
+    assert!(gem_web_decls.iter().any(|d| d["name"] == "fetch_url"));
+    assert!(!has_key_recursive(
+        &gem_web_only.body["tools"],
+        "additionalProperties"
+    ));
+
+    let gem_both = ProviderConversation::new(&gem_prefs, &both_req, true, true).unwrap();
+    let gem_both_decls = gem_both.body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(gem_both_decls.len(), 10);
+    assert!(!has_key_recursive(
+        &gem_both.body["tools"],
+        "additionalProperties"
+    ));
+
+    // OpenAI/OpenRouter/Ollama/Custom: (false, true) -> 2; (true, true) -> 10; (false, false) -> None
+    for (prov, key, model) in [
+        ("openai", "sk-oa", "gpt-4o-mini"),
+        ("openrouter", "sk-or", "openai/gpt-4o-mini"),
+        ("ollama", "", "llama3.2"),
+        ("custom", "", "local-model"),
+    ] {
+        let prefs = AiPrefs {
+            provider: prov.into(),
+            api_key: key.into(),
+            model: model.into(),
+            ..AiPrefs::default()
+        };
+        assert!(
+            ProviderConversation::new(&prefs, &req_without, false, false)
+                .unwrap()
+                .body
+                .get("tools")
+                .is_none()
+        );
+        let web_only = ProviderConversation::new(&prefs, &web_only_req, false, true).unwrap();
+        assert_eq!(web_only.body["tools"].as_array().unwrap().len(), 2);
+        let both = ProviderConversation::new(&prefs, &both_req, true, true).unwrap();
+        assert_eq!(both.body["tools"].as_array().unwrap().len(), 10);
+    }
+
+    // Anthropic: (false, false) -> None; (false, true) -> 2; (true, true) -> 10
+    assert!(
+        ProviderConversation::new(&ant_prefs, &req_without, false, false)
+            .unwrap()
+            .body
+            .get("tools")
+            .is_none()
+    );
+    let ant_web_only = ProviderConversation::new(&ant_prefs, &web_only_req, false, true).unwrap();
+    assert_eq!(ant_web_only.body["tools"].as_array().unwrap().len(), 2);
+    let ant_both = ProviderConversation::new(&ant_prefs, &both_req, true, true).unwrap();
+    assert_eq!(ant_both.body["tools"].as_array().unwrap().len(), 10);
 }
 
 #[test]
@@ -145,6 +218,7 @@ fn sse_tool_call_accumulators_and_round_append_work_for_all_protocols() {
         },
         &sample_req(true),
         true,
+        false,
     )
     .unwrap();
     oa_conv.append_tool_round(
@@ -211,6 +285,7 @@ fn sse_tool_call_accumulators_and_round_append_work_for_all_protocols() {
         },
         &sample_req(true),
         true,
+        false,
     )
     .unwrap();
     ant_conv.append_tool_round(
@@ -254,6 +329,7 @@ fn sse_tool_call_accumulators_and_round_append_work_for_all_protocols() {
         },
         &sample_req(true),
         true,
+        false,
     )
     .unwrap();
     gem_conv.append_tool_round(
@@ -286,7 +362,7 @@ fn agent_loop_falls_back_on_http_400_tool_unsupported_and_caps_rounds() {
     };
 
     // Fallback test: round 0 returns HTTP 400 "does not support tools" -> retries without tools
-    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true, false).unwrap();
     assert!(conv.body.get("tools").is_some());
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut seen_requests = Vec::new();
@@ -331,7 +407,7 @@ fn agent_loop_falls_back_on_http_400_tool_unsupported_and_caps_rounds() {
 
     // MAX_TOOL_ROUNDS synthesis test: after MAX_TOOL_ROUNDS (10) tool rounds, performs one final
     // wrap-up turn with tools disabled so the model synthesizes what it gathered.
-    let mut conv_cap = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut conv_cap = ProviderConversation::new(&prefs, &sample_req(true), true, false).unwrap();
     let mut exec_count = 0usize;
     let mut cap_events = Vec::new();
     let mut round_has_tools = Vec::new();
@@ -400,6 +476,7 @@ fn agent_loop_falls_back_on_http_400_tool_unsupported_and_caps_rounds() {
         },
         &sample_req(true),
         true,
+        false,
     )
     .unwrap();
     gem_syn.disable_tools_for_final_synthesis();
@@ -418,6 +495,7 @@ fn agent_loop_falls_back_on_http_400_tool_unsupported_and_caps_rounds() {
         },
         &sample_req(true),
         true,
+        false,
     )
     .unwrap();
     ant_syn.disable_tools_for_final_synthesis();
@@ -433,6 +511,7 @@ fn agent_loop_falls_back_on_http_400_tool_unsupported_and_caps_rounds() {
         },
         &sample_req(true),
         true,
+        false,
     )
     .unwrap();
     oa_syn.disable_tools_for_final_synthesis();
@@ -440,7 +519,8 @@ fn agent_loop_falls_back_on_http_400_tool_unsupported_and_caps_rounds() {
     assert!(oa_syn.body.get("tools").is_some());
 
     // Cancellation test: setting cancelled before/during tool execution stops immediately
-    let mut conv_cancel = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut conv_cancel =
+        ProviderConversation::new(&prefs, &sample_req(true), true, false).unwrap();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_for_round = Arc::clone(&cancel_flag);
     let mut cancel_execs = 0usize;
@@ -513,7 +593,7 @@ fn tool_output_preview_unwraps_envelope_truncates_utf8_and_streams_in_loop() {
         model: "gpt-4o-mini".into(),
         ..AiPrefs::default()
     };
-    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true, false).unwrap();
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut events = Vec::new();
     let mut turn_idx = 0usize;
@@ -655,7 +735,7 @@ fn finish_reason_normalization_maps_length_and_stop_aliases() {
         model: "gpt-4o-mini".into(),
         ..AiPrefs::default()
     };
-    let mut conv = ProviderConversation::new(&prefs, &sample_req(false), false).unwrap();
+    let mut conv = ProviderConversation::new(&prefs, &sample_req(false), false, false).unwrap();
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut events = Vec::new();
     tauri::async_runtime::block_on(run_tool_agent_loop(
@@ -719,7 +799,7 @@ fn evidence_guard_tool_status_and_evidence_paths_work() {
     };
 
     // Zero tool calls still seeds evidence_paths from context_paths.
-    let mut conv_zero = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut conv_zero = ProviderConversation::new(&prefs, &sample_req(true), true, false).unwrap();
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut zero_events = Vec::new();
     tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
@@ -745,7 +825,7 @@ fn evidence_guard_tool_status_and_evidence_paths_work() {
     );
 
     // Empty search attaches [EVIDENCE GUARD], while found rel_paths join evidence_paths.
-    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true).unwrap();
+    let mut conv = ProviderConversation::new(&prefs, &sample_req(true), true, false).unwrap();
     let mut events = Vec::new();
     tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
         "r-ev",
@@ -872,4 +952,205 @@ fn ai_get_vault_graph_tool_exposes_exact_breakdown_counts() {
     assert_eq!(parsed["total_edges"], 1);
 
     let _ = std::fs::remove_dir_all(&canon);
+}
+
+#[test]
+fn web_tools_unwrap_classify_guard_and_cancel_work() {
+    assert_eq!(
+        build_tool_output_preview(r#"<web_result name="web_search">{"results":[]}</web_result>"#)
+            .as_deref(),
+        Some(r#"{"results":[]}"#)
+    );
+    assert_eq!(
+        classify_tool_result(
+            "web_search",
+            false,
+            r#"<web_result name="web_search">{"provider":"duckduckgo","query":"x","result_count":0,"results":[]}</web_result>"#
+        ),
+        ("empty", true)
+    );
+    assert_eq!(
+        classify_tool_result(
+            "fetch_url",
+            false,
+            r#"<web_result name="fetch_url">{"url":"https://example.com","truncated":true,"content":"abc"}</web_result>"#
+        ),
+        ("partial", false)
+    );
+    assert_eq!(
+        summarize_tool_args("web_search", &json!({"query": "tauri v2 csp"})),
+        "tauri v2 csp"
+    );
+    assert_eq!(
+        summarize_tool_args(
+            "fetch_url",
+            &json!({"url": "https://example.com/docs/guide"})
+        ),
+        "example.com/docs/guide"
+    );
+
+    // Empty web_search attaches [WEB EVIDENCE GUARD] and does not pollute vault evidence_paths
+    let prefs = AiPrefs {
+        provider: "openai".into(),
+        api_key: "sk-test".into(),
+        model: "gpt-4o-mini".into(),
+        ..AiPrefs::default()
+    };
+    let web_req = AiChatRequest {
+        enable_web_search: true,
+        ..sample_req(false)
+    };
+    let mut conv = ProviderConversation::new(&prefs, &web_req, false, true).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut events = Vec::new();
+
+    tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
+        "r-web-guard",
+        &mut conv,
+        true,
+        &["notes/open.md".to_string()],
+        &cancelled,
+        |round, req| {
+            let body = req.body_json;
+            async move {
+                if round == 0 {
+                    Ok(SseTurnOutput {
+                        text: String::new(),
+                        finish_reason: Some("tool_calls".into()),
+                        tool_calls: vec![
+                            PendingToolCall {
+                                id: "cw-1".into(),
+                                name: "web_search".into(),
+                                args: json!({"query":"obscure"}),
+                                args_parse_error: None,
+                                gemini_has_id: false,
+                                thought_signature: None,
+                            },
+                            PendingToolCall {
+                                id: "cw-2".into(),
+                                name: "fetch_url".into(),
+                                args: json!({"url":"https://example.com/article"}),
+                                args_parse_error: None,
+                                gemini_has_id: false,
+                                thought_signature: None,
+                            },
+                        ],
+                        gemini_model_parts: Vec::new(),
+                    })
+                } else {
+                    assert!(body.contains("[WEB EVIDENCE GUARD]"));
+                    Ok(SseTurnOutput {
+                        text: "Done".into(),
+                        finish_reason: Some("stop".into()),
+                        tool_calls: Vec::new(),
+                        gemini_model_parts: Vec::new(),
+                    })
+                }
+            }
+        },
+        |name, _args| async move {
+            if name == "web_search" {
+                (
+                    Ok(r#"<web_result name="web_search">{"provider":"duckduckgo","query":"obscure","result_count":0,"results":[]}</web_result>"#.to_string()),
+                    5,
+                )
+            } else {
+                (
+                    Ok(r#"<web_result name="fetch_url">{"url":"https://example.com/article","truncated":false,"content":"Example text"}</web_result>"#.to_string()),
+                    8,
+                )
+            }
+        },
+        |ev| events.push(ev),
+    ));
+
+    let done_ev = events.last().unwrap();
+    assert_eq!(done_ev.kind, "done");
+    assert_eq!(
+        done_ev.evidence_paths.as_deref(),
+        Some(&["notes/open.md".to_string()][..])
+    );
+
+    // Mid-execution cancellation of web tool exits cleanly without stale done/error
+    let mut conv_cancel = ProviderConversation::new(&prefs, &web_req, false, true).unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_exec = Arc::clone(&cancel_flag);
+    let mut cancel_events = Vec::new();
+    tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
+        "r-web-cancel",
+        &mut conv_cancel,
+        true,
+        &[],
+        &cancel_flag,
+        |round, _req| async move {
+            assert_eq!(round, 0);
+            Ok(SseTurnOutput {
+                text: String::new(),
+                finish_reason: Some("tool_calls".into()),
+                tool_calls: vec![PendingToolCall {
+                    id: "cw-cancel".into(),
+                    name: "web_search".into(),
+                    args: json!({"query":"rust"}),
+                    args_parse_error: None,
+                    gemini_has_id: false,
+                    thought_signature: None,
+                }],
+                gemini_model_parts: Vec::new(),
+            })
+        },
+        |_name, _args| {
+            let f = Arc::clone(&cancel_exec);
+            async move {
+                f.store(true, std::sync::atomic::Ordering::SeqCst);
+                (Err("Cancelled".to_string()), 1)
+            }
+        },
+        |ev| cancel_events.push(ev),
+    ));
+    assert!(!cancel_events
+        .iter()
+        .any(|e| e.kind == "done" || e.kind == "error"));
+
+    // HTTP 400 fallback removes tools cleanly even when only web_search is enabled
+    let ollama_prefs = AiPrefs {
+        provider: "ollama".into(),
+        model: "tinyllama".into(),
+        ..AiPrefs::default()
+    };
+    let mut conv_fb = ProviderConversation::new(&ollama_prefs, &web_req, false, true).unwrap();
+    let mut seen_has_tools = Vec::new();
+    let mut fb_events = Vec::new();
+    let no_cancel = Arc::new(AtomicBool::new(false));
+    tauri::async_runtime::block_on(run_tool_agent_loop_with_context(
+        "r-web-fb",
+        &mut conv_fb,
+        true,
+        &[],
+        &no_cancel,
+        |_round, req| {
+            let body: Value = serde_json::from_str(&req.body_json).unwrap();
+            let has_tools = body.get("tools").is_some();
+            seen_has_tools.push(has_tools);
+            async move {
+                if has_tools {
+                    Err(RoundHttpError::HttpStatus {
+                        status: 400,
+                        raw_body: r#"{"error":"model does not support tools"}"#.into(),
+                        display_message: "does not support tools".into(),
+                    })
+                } else {
+                    Ok(SseTurnOutput {
+                        text: "Fallback ok".into(),
+                        finish_reason: Some("stop".into()),
+                        tool_calls: Vec::new(),
+                        gemini_model_parts: Vec::new(),
+                    })
+                }
+            }
+        },
+        |_n, _a| async { (Ok("unused".into()), 0) },
+        |ev| fb_events.push(ev),
+    ));
+    assert_eq!(seen_has_tools, vec![true, false]);
+    assert_eq!(fb_events.last().unwrap().kind, "done");
 }

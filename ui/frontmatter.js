@@ -77,13 +77,28 @@ function unquoteSingle(str) {
 }
 
 function unquoteDouble(str) {
-  return str
-    .slice(1, -1)
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/\\t/g, "\t")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, "\\");
+  const inner = str.slice(1, -1);
+  let out = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      i += 1;
+      if (next === "n") out += "\n";
+      else if (next === "r") out += "\r";
+      else if (next === "t") out += "\t";
+      else if (next === '"') out += '"';
+      else if (next === "\\") out += "\\";
+      else if (next === "/") out += "/";
+      else if (next === "0") out += "\0";
+      else if (next === "b") out += "\b";
+      else if (next === "f") out += "\f";
+      else out += `\\${next}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function parseTopLevelKeyLine(line) {

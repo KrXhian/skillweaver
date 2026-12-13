@@ -62,11 +62,13 @@ export function createEmptyTableBlock(id, cols = 3, rows = 2) {
 
 export function normalizeTableData(rawRows, rawAlignments = [], rawColWidths = []) {
   const safeRows = Array.isArray(rawRows) && rawRows.length ? rawRows : [["", "", ""], ["", "", ""]];
-  const colCount = Math.max(
-    1,
-    Array.isArray(rawAlignments) ? rawAlignments.length : 0,
-    ...safeRows.map((r) => (Array.isArray(r) ? r.length : 0))
-  );
+  let colCount = Math.max(1, Array.isArray(rawAlignments) ? rawAlignments.length : 0);
+  for (let i = 0; i < safeRows.length; i++) {
+    const r = safeRows[i];
+    if (Array.isArray(r) && r.length > colCount) {
+      colCount = r.length;
+    }
+  }
   const alignments = Array.from({ length: colCount }, (_, c) => {
     const a = rawAlignments?.[c];
     return a === "left" || a === "center" || a === "right" ? a : "";

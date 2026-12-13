@@ -1010,7 +1010,7 @@ html[data-theme="light"] .folder-entries-header {
   }
 }
 
-/* Editor Stage & Left Collapsible Outline Drawer */
+/* Editor Stage, Right-Edge Outline Minimap & Expandable Drawer */
 .editor-stage {
   position: relative;
   flex: 1;
@@ -1028,34 +1028,111 @@ html[data-theme="light"] .folder-entries-header {
   overflow: hidden;
 }
 
-.outline-toggle-btn {
+.doc-outline-minimap {
   position: absolute;
-  top: 12px;
-  left: 14px;
-  z-index: 12;
-  width: 30px;
-  height: 28px;
+  top: 50%;
+  right: 16px;
+  transform: translateY(-50%);
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  user-select: none;
+}
+
+.doc-outline-minimap[hidden],
+.doc-outline-popover[hidden],
+.doc-outline-panel[hidden],
+.outline-resizer[hidden] {
+  display: none;
+}
+
+.doc-outline-ticks {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  padding: 10px 4px 10px 14px;
+  max-height: 62vh;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.doc-outline-ticks::-webkit-scrollbar {
+  display: none;
+}
+
+.doc-outline-tick {
+  height: 9px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.doc-outline-tick-bar {
+  display: block;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  opacity: 0.42;
+  transition: width 0.14s ease, height 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+}
+
+.doc-outline-tick:hover .doc-outline-tick-bar,
+.doc-outline-tick:focus-visible .doc-outline-tick-bar {
+  opacity: 0.92;
+  background: var(--text-primary);
+}
+
+.doc-outline-tick.active .doc-outline-tick-bar {
+  height: 2.5px;
+  opacity: 1;
+  background: var(--accent);
+}
+
+.doc-outline-popover {
+  position: absolute;
+  right: 100%;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 256px;
+  max-height: min(68vh, 520px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg, 10px);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+  z-index: 20;
+}
+
+.doc-outline-pin-btn {
+  width: 24px;
+  height: 24px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-md);
-  border: 1px solid transparent;
+  border: none;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.outline-toggle-btn:hover {
+.doc-outline-pin-btn:hover {
   background: var(--bg-hover);
-  border-color: var(--border-subtle);
   color: var(--text-primary);
 }
 
-.outline-toggle-btn .icon {
-  width: 17px;
-  height: 17px;
+.doc-outline-pin-btn .icon {
+  width: 14px;
+  height: 14px;
 }
 
 .doc-outline-panel {
