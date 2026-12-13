@@ -130,6 +130,13 @@
   color: var(--text-primary);
 }
 
+.tree-row:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 .tree-row.active {
   background: var(--bg-active);
   color: var(--text-primary);

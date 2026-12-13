@@ -15,11 +15,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { GraphView } from "../graph.js";
-import { graphPhysicsMethods } from "./physics.js";
-import { graphInspectorMethods } from "./inspector.js";
-import { graphRenderer2dMethods } from "./renderer-2d.js";
-import { normalizeNodeId, topLevelFolder } from "./utils.js";
+import { GraphView } from "../../ui/graph.js";
+import { graphPhysicsMethods } from "../../ui/graph/physics.js";
+import { graphInspectorMethods } from "../../ui/graph/inspector.js";
+import { graphRenderer2dMethods } from "../../ui/graph/renderer-2d.js";
+import { normalizeNodeId, topLevelFolder } from "../../ui/graph/utils.js";
 
 function createGraphHarness({ rawNodes, triples, rawPositions = new Float32Array(0), currentFile = null }) {
   const rawIdxByNormId = new Map();

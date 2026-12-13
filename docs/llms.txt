@@ -9,7 +9,19 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.6.1 (2026-12-10)
+## Latest Release: v1.6.2 (2026-12-13)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.2
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/SHA256SUMS.txt
+
+- **Opt-In AI Web Search & SSRF-Safe `fetch_url` (`core-engine/src/ai/web_search.rs`, `ui/ai/`)**: Zero-key DuckDuckGo default plus BYOK Tavily, Brave Search, Exa, and SearXNG backends, SSRF-hardened `fetch_url` (`.no_proxy()` proxy isolation, blocking local/private/metadata/CGNAT/IPv6 ranges with DNS pinning, `<= 3` validated redirects, shared `12 s` deadline across DNS + redirects + body reads, `256 KiB` download cap, URL query redaction), Smart Vault Grounding fallback, and zero `--mcp` exposure.
+- **Editor UX & Layout Polish (`ui/outline.js`, `ui/styles/`, `ui/app.js`)**: Tighter Notion-style list spacing, right-edge outline minimap tick rail (`H1`-`H5`) + hover popover (expandable via `Ctrl+Shift+O`), and Default (`860px`) vs. `Wide` editing surface toggle.
+- **Reliability, Close Safety & Cross-Vault Isolation (`ui/app/{save-queue,vault-ops,conflict}.js`, `ui/sidebar.js`, `core-engine/src/commands/{vault,notes,folders}.rs`, `watcher.rs`, `ui-tests/`)**: Sequential save coordinator, navigation tracker, and `createCloseGuard` (`WindowEvent::CloseRequested` + `confirm_window_close`), separated `pick_folder_path` / `open_folder` with editor activation lock and stale modal dismissal, on-disk folder copy enumeration (`list_dir_children`), single-step `create_note_with_content` with short `.swtmp-` temps, server-side `expected_vault_root` verification on saves/creates/renames/deletes, active-vault watcher gating, single-pass YAML unquoting, structured `partial_write` sidecar warnings, keyboard ARIA tree navigation, iterative table sizing, cross-vault chat banners, and separated `ui-tests/` frontend suites (`6.37 MiB` single Windows x64 binary).
+- **Measured v1.6.2 `--release --locked` Benchmarks (`cargo test --manifest-path core-engine/Cargo.toml --release --locked -- --ignored bench_10k_vault_disk_and_cache --nocapture`)**: 10,000 notes / 49,975 links: `0.73 ms` PageRank, `10.29 ms` Leiden, `237.99 ms` 2-hop neighborhood, `187.82 ms` paginated list, `249.60 ms` warm graph, `328.41 ms` warm `.swidx` restart, `319.22 ms` 1-edit rebuild, `575.13 ms` cold graph, `3.23 ms` `.swftx` v2 load (`3.83 ms` 1-edit delta, `9.96 ms` watcher-active search).
+
+## Previous Release: v1.6.1 (2026-12-10)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.1
 Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.1/skillweaver-windows-x64.exe

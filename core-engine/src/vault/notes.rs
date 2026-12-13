@@ -25,7 +25,7 @@ use super::tree::list_pages;
 use super::types::{RenameOutcome, RewrittenNote};
 use crate::markdown;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -88,16 +88,52 @@ pub fn read_note_mtime_ms(root: &Path, rel_path: &str) -> Option<u64> {
     u64::try_from(millis).ok()
 }
 
-pub fn write_note(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteNoteOutcome {
+    pub content_hash: String,
+    pub mtime_ms: Option<u64>,
+    pub sidecar_error: Option<String>,
+}
+
+pub fn write_note_detailed(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<WriteNoteOutcome, String> {
     let full = resolve_vault_path(root, rel_path)?;
     crate::fs_util::write_atomic_durable(&full, content.as_bytes())
         .map_err(|e| format!("Failed to save {rel_path}: {e}"))?;
-    super::blocks::sync_note_block_sidecar_from_markdown(root, rel_path, content)?;
     invalidate_vault_cache_entry(root, rel_path);
+    let hash = content_hash(content);
+    let mtime_ms = read_note_mtime_ms(root, rel_path);
+    let sidecar_error =
+        super::blocks::sync_note_block_sidecar_from_markdown(root, rel_path, content).err();
+    Ok(WriteNoteOutcome {
+        content_hash: hash,
+        mtime_ms,
+        sidecar_error,
+    })
+}
+
+pub fn write_note(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    let outcome = write_note_detailed(root, rel_path, content)?;
+    if let Some(err) = outcome.sidecar_error {
+        return Err(err);
+    }
     Ok(())
 }
 
-pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
+pub struct CreatedNoteOutcome {
+    pub rel_path: String,
+    pub content_hash: String,
+    pub sidecar_error: Option<String>,
+}
+
+pub fn create_note_with_content(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<CreatedNoteOutcome, String> {
     let normalized = ensure_md_ext(&normalize_rel_path(rel_path)?);
     let full = resolve_vault_path(root, &normalized)?;
     if full.exists() {
@@ -108,20 +144,45 @@ pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
             .map_err(|e| format!("Failed to create parent folder for {normalized}: {e}"))?;
     }
     let rechecked = resolve_vault_path(root, &normalized)?;
-    match fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&rechecked)
     {
-        Ok(_) => {
-            invalidate_vault_structure_and_entry(root, &normalized);
-            Ok(normalized)
-        }
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(format!("Note already exists: {normalized}"))
+            return Err(format!("Note already exists: {normalized}"));
         }
-        Err(err) => Err(format!("Failed to create {normalized}: {err}")),
+        Err(err) => return Err(format!("Failed to create {normalized}: {err}")),
+    };
+    if !content.is_empty() {
+        let write_res = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        if let Err(err) = write_res {
+            drop(file);
+            let _ = fs::remove_file(&rechecked);
+            return Err(format!("Failed to save {normalized}: {err}"));
+        }
     }
+    drop(file);
+    invalidate_vault_structure_and_entry(root, &normalized);
+    let hash = content_hash(content);
+    let sidecar_error = if content.is_empty() {
+        None
+    } else {
+        super::blocks::sync_note_block_sidecar_from_markdown(root, &normalized, content).err()
+    };
+    Ok(CreatedNoteOutcome {
+        rel_path: normalized,
+        content_hash: hash,
+        sidecar_error,
+    })
+}
+
+pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
+    create_note_with_content(root, rel_path, "").map(|outcome| outcome.rel_path)
 }
 
 pub fn create_folder(root: &Path, rel_path: &str) -> Result<String, String> {

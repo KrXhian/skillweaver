@@ -31,6 +31,7 @@ use crate::prefs::UiPrefs;
 use crate::vault::{self as vault_mod, BacklinkEntry, FileTreeNode, VaultScan, VaultSnapshot};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use tauri::{AppHandle, Manager, State};
@@ -50,6 +51,8 @@ pub struct PrewarmedStartup {
 pub struct AppState {
     pub vault_root: Mutex<Option<PathBuf>>,
     pub prewarm_handle: Mutex<Option<JoinHandle<PrewarmedStartup>>>,
+    pub allow_close: AtomicBool,
+    pub close_guard_ready: AtomicBool,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,6 +81,8 @@ pub struct SavePayload {
     pub conflict: bool,
     pub disk_deleted: bool,
     pub disk_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +95,8 @@ pub struct SaveRawPayload {
     pub conflict: bool,
     pub disk_deleted: bool,
     pub disk_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,6 +115,8 @@ pub struct DiskNoteState {
 pub struct CreateResult {
     pub rel_path: String,
     pub vault: VaultSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -44,6 +44,8 @@ pub struct AiChatRequest {
     #[serde(default)]
     pub enable_vault_tools: bool,
     #[serde(default)]
+    pub enable_web_search: bool,
+    #[serde(default)]
     pub context_paths: Vec<String>,
 }
 
@@ -210,7 +212,8 @@ pub fn build_provider_http_request(
     prefs: &AiPrefs,
     req: &AiChatRequest,
 ) -> Result<ProviderHttpRequest, String> {
-    ProviderConversation::new(prefs, req, req.enable_vault_tools).map(|c| c.to_http_request())
+    ProviderConversation::new(prefs, req, req.enable_vault_tools, req.enable_web_search)
+        .map(|c| c.to_http_request())
 }
 
 /// Extracts a text delta from a single SSE `data:` JSON payload.
@@ -720,8 +723,11 @@ pub fn start_chat_stream(
 
     let prefs = load_ai_prefs();
     let api_key = prefs.api_key.clone();
-    let tools_enabled = req.enable_vault_tools && vault_root.is_some();
-    let mut conversation = ProviderConversation::new(&prefs, req, tools_enabled)?;
+    let vault_tools_enabled = req.enable_vault_tools && vault_root.is_some();
+    let web_search_enabled = req.enable_web_search;
+    let any_tools_enabled = vault_tools_enabled || web_search_enabled;
+    let mut conversation =
+        ProviderConversation::new(&prefs, req, vault_tools_enabled, web_search_enabled)?;
     let provider = prefs.provider.clone();
     let request_id = req.request_id.clone();
     let initial_context_paths = req.context_paths.clone();
@@ -756,7 +762,7 @@ pub fn start_chat_stream(
         super::tools::run_tool_agent_loop_with_context(
             &request_id,
             &mut conversation,
-            tools_enabled,
+            any_tools_enabled,
             &initial_context_paths,
             &cancelled_task,
             |round, http_req| {
@@ -775,7 +781,54 @@ pub fn start_chat_stream(
             },
             |tool_name, tool_args| {
                 let root = vault_root.clone();
+                let prefs_for_tools = prefs.clone();
+                let cancelled_for_tools = Arc::clone(&cancelled_task);
                 async move {
+                    if tool_name == "web_search" {
+                        if !web_search_enabled {
+                            return (
+                                Err("Web Search is disabled for this request".to_string()),
+                                0,
+                            );
+                        }
+                        let started = Instant::now();
+                        let res = super::web_search::execute_web_search(
+                            &prefs_for_tools,
+                            &tool_args,
+                            &cancelled_for_tools,
+                        )
+                        .await;
+                        return (res, started.elapsed().as_millis() as u64);
+                    }
+                    if tool_name == "fetch_url" {
+                        if !web_search_enabled {
+                            return (
+                                Err("Web Search is disabled for this request".to_string()),
+                                0,
+                            );
+                        }
+                        let Some(url) = tool_args
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return (
+                                Err("Missing required non-empty string argument: url".to_string()),
+                                0,
+                            );
+                        };
+                        let started = Instant::now();
+                        let res =
+                            super::web_search::execute_fetch_url(url, &cancelled_for_tools).await;
+                        return (res, started.elapsed().as_millis() as u64);
+                    }
+                    if !vault_tools_enabled {
+                        return (
+                            Err("Vault Tools are disabled or no folder is open".to_string()),
+                            0,
+                        );
+                    }
                     let Some(root_path) = root else {
                         return (Err("No folder is currently open".to_string()), 0);
                     };
@@ -844,6 +897,7 @@ mod tests {
                 content: "Hi".into(),
             }],
             enable_vault_tools: false,
+            enable_web_search: false,
             context_paths: Vec::new(),
         };
 
@@ -948,6 +1002,7 @@ mod tests {
                 },
             ],
             enable_vault_tools: false,
+            enable_web_search: false,
             context_paths: Vec::new(),
         };
 

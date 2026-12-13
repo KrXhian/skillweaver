@@ -6,7 +6,7 @@
   <title>Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
   <meta
     name="description"
-    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 5.58 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI, reusable SKILL.md workflows, and a built-in MCP server."
+    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 10.29 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, and a built-in MCP server."
   />
   <meta
     name="keywords"
@@ -64,7 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
-        "softwareVersion": "1.6.1",
+        "softwareVersion": "1.6.2",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -73,7 +73,7 @@
         "downloadUrl": "https://skillweaver.ai/download/",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
-        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 5.58 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
+        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 10.29 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
         "author": {
           "@type": "Organization",
           "name": "Frobbly Foundation (maintained by KrXhian)"
@@ -180,16 +180,16 @@
 
   <main class="wrap">
     <section class="hero">
-      <h1>Native Markdown workspace with citation-weighted graphs.</h1>
+      <h1>Plain-folder Markdown editor with a Rust graph engine and MCP server.</h1>
       <p class="hero-lead">
-        Edit plain <code>.md</code> folders with draggable Notion-style blocks, cluster 10,000-note vaults in <code>5.58 ms</code> with citation-weighted Leiden &amp; Barnes-Hut physics, and walk vaults with external agents inside strict token budgets over a read-only-default MCP server.
+        A single <code>6.37 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
       </p>
       <div class="hero-actions">
         <div class="cta-row">
           <a class="btn-primary" href="./download/">Download Windows .exe</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.6.1 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+        <div class="hero-meta">v1.6.2 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
       </div>
 
       <figure class="shot-frame shot-hero">
@@ -215,49 +215,49 @@
 
     <section class="strip" aria-label="Measured 10,000-note and 20,000-note benchmarks and runtime highlights">
       <div class="strip-item">
-        <strong>0.42 ms</strong>
+        <strong>0.73 ms</strong>
         <span>Citation-authority PageRank across 10,000 notes and 49,975 links</span>
       </div>
       <div class="strip-item">
-        <strong>59.88 ms</strong>
-        <span>20,001-article SimpleWiki snapshot open (53.84 ms warm restart)</span>
+        <strong>3.23 ms</strong>
+        <span>10k .swftx v2 BM25 search load (9.96 ms watcher-active query)</span>
       </div>
       <div class="strip-item">
-        <strong>5.58 ms</strong>
+        <strong>10.29 ms</strong>
         <span>Deterministic Leiden community clustering across 10,000 notes</span>
       </div>
       <div class="strip-item">
-        <strong>WebGL2 + RG32F</strong>
-        <span>Parallel Rust layout, <code>SWG1</code> binary IPC, lazy <code>&gt;1.5k</code> tree &amp; MCP</span>
+        <strong>6.37 MiB</strong>
+        <span>Single Windows binary: Rust, WebView2, WebGL2 graph, and <code>--mcp</code></span>
       </div>
     </section>
 
     <section id="graph" class="spotlight">
       <div class="spotlight-copy">
-        <h2>Citation weights, Leiden galaxies &amp; WebGL2 at 10k-20k scale</h2>
+        <h2>Citation-weighted graph and Leiden topic clusters</h2>
         <p>
-          Repeated <code>[[wikilinks]]</code> increase edge citation weights, while deterministic multi-level weighted Leiden community detection runs in milliseconds in Rust as a local GraphRAG-style pre-index. Press <code>Clusters</code> (<code>B</code>) to separate topic constellations cleanly without noisy hulls, reopen in 1 frame via <code>Ctrl+G</code>, toggle <code>Ghosts</code> anytime, and pan smoothly across 20,000+ notes rendered on WebGL2 + 2D Canvas.
+          Repeated <code>[[wikilinks]]</code> increase edge citation weights, while deterministic weighted Leiden clustering groups linked notes in Rust without calling an external model. Press <code>Clusters</code> (<code>B</code>) to separate topic clusters, toggle <code>Ctrl+G</code> to reopen the graph, hide or show <code>Ghosts</code>, and pan across large vaults rendered with WebGL2 and 2D Canvas.
         </p>
         <ul>
-          <li><strong>Local topic pre-index (no cloud RAG tax):</strong> Auto-names top hub communities and exposes <code>top_hubs</code> &amp; <code>bridge_communities</code> directly to AI agents via <code>get_vault_graph</code>.</li>
-          <li><strong><code>.swidx</code> restart cache &amp; instant reopen:</strong> Compact binary disk cache reloads 20,001 Wikipedia articles (1M+ links) in <code>1.61-2.05 s</code> warm restart (<code>2.99 s</code> true cold), while cooling drops idle CPU to 0%.</li>
-          <li><strong>Global link-authority &amp; skills:</strong> Breaks label collisions, shows relative <code>PR 4.2x</code> badges, and pins <code>@skill</code> nodes directly on the canvas.</li>
+          <li><strong>Local topic clustering:</strong> Labels top hub communities and exposes <code>top_hubs</code> and <code>bridge_communities</code> through <code>get_vault_graph</code>.</li>
+          <li><strong>Binary disk caches:</strong> Stores note metadata and search state in <code>.swidx</code> and <code>.swftx</code> caches on disk, while cooling drops idle graph physics to 0% CPU.</li>
+          <li><strong>Authority and skill markers:</strong> Computes relative <code>PR</code> scores, breaks label collisions, and plots <code>@skill</code> nodes directly on the canvas.</li>
         </ul>
         <div class="code-card">
           <div class="code-card-head">
-            <span>v1.6.1 &middot; bench_10k_vault_disk_and_cache (--release --locked)</span>
+            <span>v1.6.2 &middot; bench_10k_vault_disk_and_cache (--release --locked)</span>
             <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
           </div>
           <pre id="bench-code" class="code-box"># cargo test --manifest-path core-engine/Cargo.toml --release --locked -- --ignored bench_10k_vault_disk_and_cache --nocapture
-pagerank_only_ms        =   0.42 ms  # 10,000 nodes / 49,975 edges
-leiden_only_ms          =   5.58 ms  # weighted multi-level Leiden topics
-cold_graph_ms           = 585.77 ms  # full parallel scan &amp; parse
-warm_restart_swidx_ms   = 261.36 ms  # .swidx binary disk cache reload
-warm_graph_ms           = 186.78 ms  # OnceLock DerivedVaultIndex
-incremental_1edit_ms    = 230.72 ms  # 1-edit incremental graph rebuild
-list_paginated_ms       = 140.33 ms  # paginated degree summaries
-neighborhood_2hop_ms    = 142.30 ms  # depth=2, max_tokens=2000
-warm_swftx_v2_load_ms   =   3.62 ms  # .swftx v2 BM25 index load (1.75 ms delta)</pre>
+pagerank_only_ms        =   0.73 ms  # 10,000 nodes / 49,975 edges
+leiden_only_ms          =  10.29 ms  # weighted multi-level Leiden topics
+cold_graph_ms           = 575.13 ms  # full parallel scan &amp; parse
+warm_restart_swidx_ms   = 328.41 ms  # .swidx binary disk cache reload
+warm_graph_ms           = 249.60 ms  # OnceLock DerivedVaultIndex
+incremental_1edit_ms    = 319.22 ms  # 1-edit incremental graph rebuild
+list_paginated_ms       = 187.82 ms  # paginated degree summaries
+neighborhood_2hop_ms    = 237.99 ms  # depth=2, max_tokens=2000
+warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)</pre>
         </div>
       </div>
 
@@ -308,28 +308,28 @@ warm_swftx_v2_load_ms   =   3.62 ms  # .swftx v2 BM25 index load (1.75 ms delta)
       </figure>
 
       <div class="spotlight-copy">
-        <h2>Draggable blocks, virtualized explorer &amp; classified <code>_assets/</code></h2>
+        <h2>Structured block editor over plain Markdown files</h2>
         <p>
-          Every note remains a clean, readable <code>.md</code> file on disk, backed by virtualized 10,000-file sidebar/folder navigation, lazy <code>^block-id</code> anchors, and indexed <code>_assets/</code> subfolders.
+          Notes remain standard <code>.md</code> files on disk, paired with virtualized folder navigation, right-edge outline minimap navigation, Default/Wide page width modes, lazy <code>^block-id</code> anchors, and indexed <code>_assets/</code> subfolders.
         </p>
         <ul>
-          <li><strong>Classified, indexed assets:</strong> Saves pasted/dropped media cleanly under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (customizable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</li>
-          <li><strong>Lazy block anchors:</strong> Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only on linked blocks; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</li>
-          <li><strong>Vault-wide link rewrites:</strong> Renaming or moving a note rewrites incoming <code>[[wikilinks]]</code> and block anchors automatically.</li>
+          <li><strong>Classified, indexed assets:</strong> Saves pasted and dropped media under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (configurable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</li>
+          <li><strong>Lazy block anchors:</strong> Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only when linked; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</li>
+          <li><strong>Vault-wide link rewrites:</strong> Renaming or moving a note updates incoming <code>[[wikilinks]]</code> and block anchors across the folder.</li>
         </ul>
       </div>
     </section>
 
     <section id="mcp" class="spotlight">
       <div class="spotlight-copy">
-        <h2>Multi-key BYOK AI, Vault Tools &amp; read-only-default <code>--mcp</code></h2>
+        <h2>BYOK AI sidebar and read-only-default <code>--mcp</code></h2>
         <p>
-          Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), let the built-in AI sidebar call Skillweaver's 8 read-only vault and graph tools directly in-process, or connect Claude Code, Cursor, and Antigravity over stdio.
+          Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), run read-only vault tools or opt-in web search from the AI sidebar, or connect external agents over stdio.
         </p>
         <ul>
-          <li>In-process <strong>Vault Tools</strong> agent loop across all 6 BYOK providers (bounded to 10 rounds with graceful final synthesis, 32 KiB per result, clickable millisecond pills with output inspection, and automatic HTTP 400 fallback for local models), plus streaming-safe Markdown rendering and pinned <code>Page</code> / <code>Search Folder</code> / <code>Vault Tools</code> / <code>+ Skills</code> chips.</li>
-          <li>Walk huge vaults cheaply via <code>search_vault</code> (returns <code>target_ref</code>), <code>get_note_outline</code>, token-budgeted <code>graph_neighborhood</code> (1-2 hops with <code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs and includes pre-indexed Leiden <code>communities</code> (<code>top_hubs</code>, <code>bridge_communities</code>) by default.</li>
-          <li>External agents start read-only; pass <code>--allow-writes</code> for atomic creates/appends with live diff detection on dirty buffers.</li>
+          <li><strong>In-app Vault Tools &amp; opt-in Web Search:</strong> All 6 BYOK providers can call the 8 read-only vault tools and optional <code>Web</code> search (zero-key DuckDuckGo default plus Tavily, Brave Search, Exa, or SearXNG, with SSRF-hardened <code>fetch_url</code> never exposed to <code>--mcp</code>).</li>
+          <li><strong>Token-budgeted traversal:</strong> Inspect vaults using <code>search_vault</code> (<code>target_ref</code>), <code>get_note_outline</code>, <code>graph_neighborhood</code> (<code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs and includes Leiden <code>communities</code>.</li>
+          <li><strong>Read-only default MCP server:</strong> External agents start read-only; pass <code>--allow-writes</code> to enable atomic note creates and <code>expected_hash</code>-checked appends with live conflict detection in open buffers.</li>
         </ul>
         <div class="code-card">
           <div class="code-card-head">
@@ -383,7 +383,7 @@ warm_swftx_v2_load_ms   =   3.62 ms  # .swftx v2 BM25 index load (1.75 ms delta)
         <h2>Honest tradeoffs</h2>
         <ul>
           <li><strong>Windows-first:</strong> Native x64 and ARM64 executables ship today; macOS and Linux builds are not packaged yet.</li>
-          <li><strong>Built-in workflow over plugin soup:</strong> Structured blocks, weighted graphs, PowerShell terminal, and BYOK AI are compiled in instead of hosting a third-party JS plugin marketplace.</li>
+          <li><strong>Built-in features instead of a plugin runtime:</strong> Structured blocks, weighted graphs, PowerShell terminal, and BYOK AI are compiled in instead of hosting a third-party JS plugin marketplace.</li>
           <li><strong>Active-session threat model:</strong> DPAPI protects keys from other OS accounts and offline disk reads, not malware running inside your active Windows session.</li>
         </ul>
       </div>
@@ -391,8 +391,8 @@ warm_swftx_v2_load_ms   =   3.62 ms  # .swftx v2 BM25 index load (1.75 ms delta)
 
     <section class="cta-band">
       <div>
-        <h2>Inspect the code or grab v1.6.1</h2>
-        <p>Portable single Windows executable, Apache-2.0 licensed, over your own local Markdown folder.</p>
+        <h2>Download v1.6.2 or build from source</h2>
+        <p>Portable Windows x64 and ARM64 binaries, Apache-2.0 licensed, over your own local Markdown folder.</p>
       </div>
       <div class="cta-row">
         <a class="btn-primary" href="./download/">Download Windows .exe</a>
@@ -403,7 +403,7 @@ warm_swftx_v2_load_ms   =   3.62 ms  # .swftx v2 BM25 index load (1.75 ms delta)
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.6.1 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.6.2 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>

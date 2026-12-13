@@ -51,6 +51,16 @@ fn default_base_url(provider: &str) -> &'static str {
     }
 }
 
+fn norm_web_search_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tavily" => "tavily".to_string(),
+        "brave" => "brave".to_string(),
+        "exa" => "exa".to_string(),
+        "searxng" => "searxng".to_string(),
+        _ => "duckduckgo".to_string(),
+    }
+}
+
 fn norm_base_url(provider: &str, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -116,11 +126,22 @@ pub struct AiPrefs {
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub profiles: Vec<AiProviderProfile>,
+    #[serde(default)]
+    pub web_search_provider: String,
+    #[serde(default)]
+    pub web_search_api_key: String,
+    #[serde(default)]
+    pub web_search_base_url: String,
 }
 
 impl fmt::Debug for AiPrefs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let masked_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let masked_web_key = if self.web_search_api_key.is_empty() {
             ""
         } else {
             "[REDACTED]"
@@ -132,6 +153,9 @@ impl fmt::Debug for AiPrefs {
             .field("model", &self.model)
             .field("active_profile_id", &self.active_profile_id)
             .field("profiles", &self.profiles)
+            .field("web_search_provider", &self.web_search_provider)
+            .field("web_search_api_key", &masked_web_key)
+            .field("web_search_base_url", &self.web_search_base_url)
             .finish()
     }
 }
@@ -145,12 +169,22 @@ impl Default for AiPrefs {
             model: String::new(),
             active_profile_id: None,
             profiles: Vec::new(),
+            web_search_provider: "duckduckgo".to_string(),
+            web_search_api_key: String::new(),
+            web_search_base_url: String::new(),
         }
     }
 }
 
 /// Migrates legacy single-key prefs into `profiles` and keeps top-level active fields synced.
 pub fn normalize_ai_prefs(prefs: &mut AiPrefs) {
+    prefs.web_search_provider = norm_web_search_provider(&prefs.web_search_provider);
+    prefs.web_search_api_key = prefs.web_search_api_key.trim().to_string();
+    prefs.web_search_base_url = prefs
+        .web_search_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
     if prefs.profiles.is_empty() {
         let has_legacy = !prefs.api_key.trim().is_empty()
             || !prefs.model.trim().is_empty()
@@ -415,6 +449,15 @@ pub fn load_ai_prefs_from(path: &Path) -> AiPrefs {
                 migrated_plaintext = true;
             }
         }
+
+        if prefs.web_search_api_key.starts_with(DPAPI_PREFIX) {
+            match dpapi::unprotect(&prefs.web_search_api_key) {
+                Ok(plain) => prefs.web_search_api_key = plain,
+                Err(_) => prefs.web_search_api_key.clear(),
+            }
+        } else if !prefs.web_search_api_key.is_empty() {
+            migrated_plaintext = true;
+        }
     }
 
     normalize_ai_prefs(&mut prefs);
@@ -453,6 +496,11 @@ pub fn save_ai_prefs_to(path: &Path, prefs: &AiPrefs) -> Result<(), String> {
             if !profile.api_key.is_empty() && !profile.api_key.starts_with(DPAPI_PREFIX) {
                 profile.api_key = dpapi::protect(&profile.api_key)?;
             }
+        }
+        if !to_store.web_search_api_key.is_empty()
+            && !to_store.web_search_api_key.starts_with(DPAPI_PREFIX)
+        {
+            to_store.web_search_api_key = dpapi::protect(&to_store.web_search_api_key)?;
         }
     }
 
@@ -676,6 +724,39 @@ mod tests {
         assert_eq!(loaded.profiles[0].name, "Google Gemini");
         assert_eq!(loaded.profiles[0].api_key, "AIzaLegacySingle");
         assert_eq!(loaded.profiles[0].model, "gemini-3.5-flash-lite");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_search_api_key_round_trips_via_dpapi_and_is_redacted_in_debug() {
+        let dir = temp_dir("web_search_prefs");
+        let path = dir.join("ai.prefs");
+        let prefs = AiPrefs {
+            web_search_provider: "tavily".to_string(),
+            web_search_api_key: "tvly-secret-key-999".to_string(),
+            web_search_base_url: "http://localhost:8888/".to_string(),
+            ..AiPrefs::default()
+        };
+
+        let dbg = format!("{prefs:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("tvly-secret-key-999"));
+
+        save_ai_prefs_to(&path, &prefs).unwrap();
+
+        #[cfg(windows)]
+        {
+            let disk_raw = fs::read_to_string(&path).unwrap();
+            assert!(disk_raw.contains(DPAPI_PREFIX));
+            assert!(!disk_raw.contains("tvly-secret-key-999"));
+        }
+
+        let loaded = load_ai_prefs_from(&path);
+        assert_eq!(loaded.web_search_provider, "tavily");
+        assert_eq!(loaded.web_search_api_key, "tvly-secret-key-999");
+        assert_eq!(loaded.web_search_base_url, "http://localhost:8888");
+        assert!(loaded.profiles.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

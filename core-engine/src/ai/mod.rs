@@ -22,6 +22,7 @@ mod skills;
 mod sse_tools;
 mod stream;
 mod tools;
+mod web_search;
 
 pub use chats::{
     chats_dir, delete_chat, delete_chat_in, list_chats, list_chats_in, load_chat, load_chat_in,
@@ -54,4 +55,8 @@ pub use tools::{
     is_tool_unsupported_http_error, summarize_tool_args, ExecutedToolResult, PendingToolCall,
     ProviderConversation, SseTurnOutput, MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_PREVIEW_CHARS,
     MAX_TOOL_ROUNDS,
+};
+pub use web_search::{
+    execute_fetch_url, execute_web_search, test_web_search_config, web_search_tool_definitions,
+    WebSearchTestResult,
 };

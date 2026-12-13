@@ -94,6 +94,16 @@ export class AiPanel {
       fetchModelsBtn,
       cancelProfileBtn,
       saveSettingsBtn,
+      webSearchProviderSelect,
+      webSearchKeyField,
+      webSearchApiKeyInput,
+      toggleWebSearchKeyBtn,
+      webSearchUrlField,
+      webSearchBaseUrlInput,
+      testWebSearchBtn,
+      saveWebSearchBtn,
+      webSearchStatusEl,
+      vaultBannerEl,
       turnRailEl,
       turnPreviewEl,
       messagesEl,
@@ -134,6 +144,16 @@ export class AiPanel {
     this.baseUrlInput = baseUrlInput;
     this.modelInput = modelInput;
     this.cancelProfileBtn = cancelProfileBtn;
+    this.webSearchProviderSelect = webSearchProviderSelect;
+    this.webSearchKeyField = webSearchKeyField;
+    this.webSearchApiKeyInput = webSearchApiKeyInput;
+    this.toggleWebSearchKeyBtn = toggleWebSearchKeyBtn;
+    this.webSearchUrlField = webSearchUrlField;
+    this.webSearchBaseUrlInput = webSearchBaseUrlInput;
+    this.testWebSearchBtn = testWebSearchBtn;
+    this.saveWebSearchBtn = saveWebSearchBtn;
+    this.webSearchStatusEl = webSearchStatusEl;
+    this.vaultBannerEl = vaultBannerEl;
     this.messagesEl = messagesEl;
     this.chipsEl = chipsEl;
     this.inputEl = inputEl;
@@ -162,6 +182,9 @@ export class AiPanel {
       model: "",
       active_profile_id: null,
       profiles: [],
+      web_search_provider: "duckduckgo",
+      web_search_api_key: "",
+      web_search_base_url: "",
     };
     this.prefsLoaded = false;
     this._prefsLoadPromise = null;
@@ -172,10 +195,15 @@ export class AiPanel {
     this.includeCurrentPage = true;
     this.searchFolder = true;
     this.enableVaultTools = true;
+    this.enableWebSearch = false;
     try {
       const storedToolsPref = localStorage.getItem("skillweaver.ai.vaultTools");
       if (storedToolsPref === "0" || storedToolsPref === "false") {
         this.enableVaultTools = false;
+      }
+      const storedWebPref = localStorage.getItem("skillweaver.ai.webSearch");
+      if (storedWebPref === "1" || storedWebPref === "true") {
+        this.enableWebSearch = true;
       }
     } catch {
       // Ignore storage access errors
@@ -361,6 +389,18 @@ export class AiPanel {
     });
 
     saveSettingsBtn.addEventListener("click", () => this.saveSettings());
+    this.webSearchProviderSelect?.addEventListener("change", () => {
+      this.syncWebSearchFieldsVisibility?.();
+      this.setWebSearchStatus?.("", false);
+    });
+    this.toggleWebSearchKeyBtn?.addEventListener("click", () => {
+      if (this.webSearchApiKeyInput) {
+        this.webSearchApiKeyInput.type =
+          this.webSearchApiKeyInput.type === "password" ? "text" : "password";
+      }
+    });
+    this.testWebSearchBtn?.addEventListener("click", () => this.testWebSearchSettings?.());
+    this.saveWebSearchBtn?.addEventListener("click", () => this.saveWebSearchSettings?.());
 
     this.sendBtn.addEventListener("click", () => this.send());
     this.stopBtn.addEventListener("click", () => this.cancel());
@@ -409,6 +449,7 @@ export class AiPanel {
     this.initResizer();
     this.initStreamListener();
     this.modelPicker.updateHeader();
+    this.renderVaultOwnershipBanner?.();
     this.renderChips();
     this.renderMessages();
   }
@@ -592,6 +633,7 @@ export class AiPanel {
       }
     }
     this.modelPicker.updateHeader();
+    this.renderVaultOwnershipBanner?.();
     this.renderChips();
     this.inputEl.focus();
   }
@@ -655,6 +697,7 @@ export class AiPanel {
 
     const currentCtx = this.getCurrentContext?.() || {};
     const useVaultTools = Boolean(this.enableVaultTools && currentCtx.vaultPath);
+    const useWebSearch = Boolean(this.enableWebSearch);
     const sourceFile = currentCtx.currentFile || null;
     const nowMs = Date.now();
     this.messages.push({ id: `u-${nowMs}`, role: "user", content: prompt, createdAt: nowMs });
@@ -686,6 +729,7 @@ export class AiPanel {
         includeCurrentPage: this.includeCurrentPage,
         searchFolder: this.searchFolder,
         useVaultTools,
+        useWebSearch,
         liveSelectedBlocks: this.liveSelectedBlocks,
         pinnedAttachments: this.pinnedAttachments,
         skills: this.skills,
@@ -716,6 +760,7 @@ export class AiPanel {
           stable_context: ctxPayload.stableContext || null,
           messages: historyMsgs,
           enable_vault_tools: useVaultTools,
+          enable_web_search: useWebSearch,
           context_paths: Array.isArray(ctxPayload.contextPaths) ? ctxPayload.contextPaths : [],
         },
       });

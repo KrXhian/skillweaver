@@ -59,6 +59,7 @@ export class ModalDialog {
     this.fieldEl = fieldEl;
     this.cancelBtn = cancelBtn;
     this.confirmBtn = confirmBtn;
+    this.panelEl = this.backdropEl?.querySelector?.(".modal-panel") || null;
     this.resolver = null;
 
     this.cancelBtn.addEventListener("click", () => this.finish(null));
@@ -83,6 +84,16 @@ export class ModalDialog {
     });
   }
 
+  isOpen() {
+    return Boolean(this.resolver) || !this.backdropEl.hidden;
+  }
+
+  dismiss() {
+    if (this.isOpen()) {
+      this.finish(null);
+    }
+  }
+
   submit() {
     if (this.fieldEl.hidden) {
       this.finish(true);
@@ -98,17 +109,28 @@ export class ModalDialog {
     if (res) res(value);
   }
 
-  prompt({ title, description = "", defaultValue = "", placeholder = "", confirmLabel = "Confirm" }) {
+  prompt({
+    title,
+    description = "",
+    defaultValue = "",
+    placeholder = "",
+    confirmLabel = "Confirm",
+    fieldLabel = "",
+  }) {
+    if (this.resolver) this.finish(null);
     return new Promise((resolve) => {
       this.resolver = resolve;
       this.titleEl.textContent = title;
       if (description) {
         this.descEl.textContent = description;
         this.descEl.hidden = false;
+        this.panelEl?.setAttribute("aria-describedby", "input-modal-desc");
       } else {
         this.descEl.hidden = true;
+        this.panelEl?.removeAttribute("aria-describedby");
       }
       this.fieldEl.hidden = false;
+      this.fieldEl.setAttribute("aria-label", fieldLabel || title || "Input");
       this.fieldEl.value = defaultValue;
       this.fieldEl.placeholder = placeholder;
       this.confirmBtn.textContent = confirmLabel;
@@ -120,14 +142,17 @@ export class ModalDialog {
   }
 
   confirm({ title, description = "", confirmLabel = "Delete", danger = false }) {
+    if (this.resolver) this.finish(null);
     return new Promise((resolve) => {
       this.resolver = resolve;
       this.titleEl.textContent = title;
       if (description) {
         this.descEl.textContent = description;
         this.descEl.hidden = false;
+        this.panelEl?.setAttribute("aria-describedby", "input-modal-desc");
       } else {
         this.descEl.hidden = true;
+        this.panelEl?.removeAttribute("aria-describedby");
       }
       this.fieldEl.hidden = true;
       this.confirmBtn.textContent = confirmLabel;
@@ -190,6 +215,7 @@ export class SidebarController {
     this.assetsDir = "_assets";
     this.activeFile = null;
     this.activeFolder = null;
+    this.focusedRelPath = null;
     this.expandedDirs = new Set();
     this.treeDrag = null;
     this.suppressNextClick = false;
@@ -262,15 +288,30 @@ export class SidebarController {
       }
 
       if (node.is_dir) {
+        this.focusedRelPath = node.rel_path;
         this.toggleDir(node.rel_path);
       } else if (isImage) {
+        this.focusedRelPath = node.rel_path;
         this.onOpenAsset?.(node.rel_path);
       } else if (isAssetFile) {
+        this.focusedRelPath = node.rel_path;
         this.onCopyAssetMarkdown?.(node.rel_path);
       } else {
+        this.focusedRelPath = node.rel_path;
         this.onOpenFile(node.rel_path);
       }
     });
+
+    this.treeEl.addEventListener("focus", (e) => {
+      if (e.target === this.treeEl && this.flatRows.length > 0) {
+        const idx = this.resolveFocusedIndex();
+        if (idx >= 0) {
+          this.focusRowAtIndex(idx);
+        }
+      }
+    });
+
+    this.treeEl.addEventListener("keydown", (e) => this.handleTreeKeyDown(e));
 
     this.treeEl.addEventListener("dblclick", (e) => {
       const row = e.target.closest(".tree-row");
@@ -424,6 +465,7 @@ export class SidebarController {
         r.dataset.relPath === targetRel &&
         (r.dataset.isDir === "true") === targetIsDir;
       r.classList.toggle("active", match);
+      r.setAttribute("aria-selected", match ? "true" : "false");
     }
     if (targetRel) {
       const idx = this.rowIndexByRel.get(targetRel);
@@ -669,6 +711,14 @@ export class SidebarController {
     this._lastRange = { start, end };
     this._viewportEl.style.top = `${start * ROW_HEIGHT}px`;
 
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const hadTreeFocus = Boolean(activeEl && this.treeEl.contains(activeEl));
+    const focusIdx = this.resolveFocusedIndex();
+    if (focusIdx >= 0 && !this.focusedRelPath) {
+      this.focusedRelPath = this.flatRows[focusIdx]?.node.rel_path || null;
+    }
+    this.treeEl.tabIndex = focusIdx >= 0 && (focusIdx < start || focusIdx >= end) ? 0 : -1;
+
     const frag = document.createDocumentFragment();
     const draggingRel = this.treeDrag?.started ? this.treeDrag.sourceRelPath : null;
 
@@ -682,6 +732,12 @@ export class SidebarController {
       row.className = `tree-row${isActive ? " active" : ""}${draggingRel === node.rel_path ? " dragging" : ""}`;
       row.style.paddingLeft = `${8 + depth * 14}px`;
       row.setAttribute("role", "treeitem");
+      row.setAttribute("aria-level", String(depth + 1));
+      row.setAttribute("aria-selected", isActive ? "true" : "false");
+      if (node.is_dir) {
+        row.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+      }
+      row.tabIndex = i === focusIdx ? 0 : -1;
       row.dataset.flatIdx = String(i);
       row.dataset.relPath = node.rel_path;
       row.dataset.isDir = String(Boolean(node.is_dir));
@@ -727,6 +783,7 @@ export class SidebarController {
       if (node.is_dir && !inAssets) {
         const addBtn = document.createElement("button");
         addBtn.className = "tree-mini-btn";
+        addBtn.tabIndex = -1;
         addBtn.dataset.act = "new";
         addBtn.title = "New Note in Folder";
         addBtn.textContent = "+";
@@ -735,6 +792,7 @@ export class SidebarController {
 
       const moreBtn = document.createElement("button");
       moreBtn.className = "tree-mini-btn";
+      moreBtn.tabIndex = -1;
       moreBtn.dataset.act = "more";
       moreBtn.title = "Actions";
       moreBtn.textContent = "⋯";
@@ -745,6 +803,130 @@ export class SidebarController {
     }
 
     this._viewportEl.replaceChildren(frag);
+    if (hadTreeFocus && this.focusedRelPath) {
+      const targetRow = this.findRenderedRowByRel(this.focusedRelPath);
+      targetRow?.focus?.({ preventScroll: true });
+    }
+  }
+
+  resolveFocusedIndex() {
+    if (!this.flatRows.length) return -1;
+    if (this.focusedRelPath) {
+      const focusedIdx = this.rowIndexByRel.get(this.focusedRelPath);
+      if (focusedIdx !== undefined) return focusedIdx;
+    }
+    const activeRel = this.activeFolder !== null ? this.activeFolder : this.activeFile;
+    if (activeRel) {
+      const activeIdx = this.rowIndexByRel.get(activeRel);
+      if (activeIdx !== undefined) return activeIdx;
+    }
+    return 0;
+  }
+
+  findRenderedRowByRel(relPath) {
+    if (!this._viewportEl || !relPath) return null;
+    const rows = this._viewportEl.querySelectorAll(".tree-row");
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].dataset.relPath === relPath) return rows[i];
+    }
+    return null;
+  }
+
+  scrollRowIntoView(idx) {
+    if (idx < 0 || idx >= this.flatRows.length) return;
+    const top = idx * ROW_HEIGHT;
+    const bottom = top + ROW_HEIGHT;
+    const viewTop = this.treeEl.scrollTop || 0;
+    const viewH = this.treeEl.clientHeight || 0;
+    if (viewH > 0) {
+      if (top < viewTop) {
+        this.treeEl.scrollTop = top;
+      } else if (bottom > viewTop + viewH) {
+        this.treeEl.scrollTop = bottom - viewH;
+      }
+    }
+  }
+
+  focusRowAtIndex(idx) {
+    if (idx < 0 || idx >= this.flatRows.length) return;
+    const item = this.flatRows[idx];
+    if (!item) return;
+    this.focusedRelPath = item.node.rel_path;
+    this.scrollRowIntoView(idx);
+    this.renderVisibleSlice(true);
+    const row = this.findRenderedRowByRel(item.node.rel_path);
+    row?.focus?.({ preventScroll: true });
+  }
+
+  handleTreeKeyDown(e) {
+    if (!this.flatRows.length || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.target?.closest?.("input, textarea")) return;
+
+    const targetRow = e.target?.closest?.(".tree-row");
+    const rawIdx = targetRow ? Number(targetRow.dataset.flatIdx) : NaN;
+    const idx = Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < this.flatRows.length
+      ? rawIdx
+      : this.resolveFocusedIndex();
+    if (idx < 0) return;
+
+    const item = this.flatRows[idx];
+    if (!item) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      this.focusRowAtIndex(Math.min(this.flatRows.length - 1, idx + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      this.focusRowAtIndex(Math.max(0, idx - 1));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      this.focusRowAtIndex(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      this.focusRowAtIndex(this.flatRows.length - 1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (item.node.is_dir) {
+        if (!this.expandedDirs.has(item.node.rel_path)) {
+          this.focusedRelPath = item.node.rel_path;
+          this.toggleDir(item.node.rel_path);
+          this.focusRowAtIndex(this.rowIndexByRel.get(item.node.rel_path) ?? idx);
+        } else if (
+          idx + 1 < this.flatRows.length &&
+          this.flatRows[idx + 1].depth > item.depth
+        ) {
+          this.focusRowAtIndex(idx + 1);
+        }
+      }
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (item.node.is_dir && this.expandedDirs.has(item.node.rel_path)) {
+        this.focusedRelPath = item.node.rel_path;
+        this.toggleDir(item.node.rel_path);
+        this.focusRowAtIndex(this.rowIndexByRel.get(item.node.rel_path) ?? idx);
+      } else {
+        const parentRel = this.parentDir(item.node.rel_path);
+        if (parentRel) {
+          const parentIdx = this.rowIndexByRel.get(parentRel);
+          if (parentIdx !== undefined) {
+            this.focusRowAtIndex(parentIdx);
+          }
+        }
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      this.focusedRelPath = item.node.rel_path;
+      if (item.node.is_dir) {
+        this.toggleDir(item.node.rel_path);
+        this.focusRowAtIndex(this.rowIndexByRel.get(item.node.rel_path) ?? idx);
+      } else if (item.isImage) {
+        this.onOpenAsset?.(item.node.rel_path);
+      } else if (item.isAssetFile) {
+        this.onCopyAssetMarkdown?.(item.node.rel_path);
+      } else {
+        this.onOpenFile?.(item.node.rel_path);
+      }
+    }
   }
 
   parentDir(relPath) {

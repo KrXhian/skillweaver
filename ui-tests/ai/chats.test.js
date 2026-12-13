@@ -15,7 +15,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeVaultPath, pickStartupChatForVault, sameVaultPath } from "./chats.js";
+import { getCrossVaultChatInfo, normalizeVaultPath, pickStartupChatForVault, sameVaultPath } from "../../ui/ai/chats.js";
+import { syncActiveProfileFields } from "../../ui/ai/models.js";
 
 test("normalizeVaultPath normalizes slashes, trailing slashes, extended prefixes, whitespace, and case", () => {
   assert.equal(
@@ -79,4 +80,44 @@ test("pickStartupChatForVault restores lastChatId or most recently updated chat 
   );
   assert.equal(pickStartupChatForVault(chats, "C:\\Vaults\\missing-vault"), null);
   assert.equal(pickStartupChatForVault([], "C:\\Vaults\\skillweaver-md"), null);
+});
+
+test("QA-10: getCrossVaultChatInfo detects cross-vault chats and ignores equivalent vault paths", () => {
+  assert.equal(
+    getCrossVaultChatInfo("C:\\Vaults\\Alpha\\", "Alpha", "c:/vaults/alpha", "Alpha"),
+    null
+  );
+  assert.equal(getCrossVaultChatInfo("", "", "C:\\Vaults\\Beta", "Beta"), null);
+
+  const info = getCrossVaultChatInfo(
+    "C:\\Vaults\\Alpha",
+    "Alpha",
+    "C:\\Vaults\\Beta",
+    "Beta"
+  );
+  assert.deepEqual(info, {
+    isForeign: true,
+    ownerPath: "C:\\Vaults\\Alpha",
+    ownerName: "Alpha",
+    currentPath: "C:\\Vaults\\Beta",
+    currentName: "Beta",
+  });
+
+  const fallbackName = getCrossVaultChatInfo("C:\\Work\\Notes-A", "", "C:\\Work\\Notes-B", "");
+  assert.equal(fallbackName.ownerName, "notes-a");
+  assert.equal(fallbackName.currentName, "notes-b");
+});
+
+test("syncActiveProfileFields preserves web_search settings when profiles list is empty", () => {
+  const synced = syncActiveProfileFields({
+    profiles: [],
+    web_search_provider: "tavily",
+    web_search_api_key: "tvly-secret",
+    web_search_base_url: "http://localhost:8888",
+  });
+  assert.equal(synced.provider, "openai");
+  assert.deepEqual(synced.profiles, []);
+  assert.equal(synced.web_search_provider, "tavily");
+  assert.equal(synced.web_search_api_key, "tvly-secret");
+  assert.equal(synced.web_search_base_url, "http://localhost:8888");
 });

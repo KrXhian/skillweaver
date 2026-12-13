@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use super::prefs::AiPrefs;
 use super::stream::{AiChatMessage, AiChatRequest, AiStreamEvent, ProviderHttpRequest};
+use super::web_search::web_search_tool_definitions;
 use crate::mcp::read_only_tool_definitions;
 
 /// Maximum number of tool-execution rounds per user turn before forcing final synthesis.
@@ -136,9 +137,21 @@ fn sanitize_schema_for_gemini(schema: &Value) -> Value {
     }
 }
 
-/// Builds Google Gemini `tools: [{ functionDeclarations }]` payload for the 8 read-only vault tools.
-pub fn build_gemini_tools() -> Value {
-    let declarations: Vec<Value> = read_only_tool_definitions()
+/// Combines active read-only Vault Tools and/or opt-in Web Search tools based on request toggles.
+pub fn active_tool_definitions(include_vault_tools: bool, include_web_search: bool) -> Vec<Value> {
+    let mut defs = Vec::new();
+    if include_vault_tools {
+        defs.extend(read_only_tool_definitions());
+    }
+    if include_web_search {
+        defs.extend(web_search_tool_definitions());
+    }
+    defs
+}
+
+/// Builds Google Gemini `tools: [{ functionDeclarations }]` payload for enabled tools.
+pub fn build_gemini_tools(include_vault_tools: bool, include_web_search: bool) -> Value {
+    let declarations: Vec<Value> = active_tool_definitions(include_vault_tools, include_web_search)
         .into_iter()
         .map(|def| {
             let name = def.get("name").cloned().unwrap_or(Value::Null);
@@ -157,9 +170,9 @@ pub fn build_gemini_tools() -> Value {
     json!([{ "functionDeclarations": declarations }])
 }
 
-/// Builds OpenAI / OpenRouter / Ollama / Custom `tools` array for the 8 read-only vault tools.
-pub fn build_openai_tools() -> Value {
-    let tools: Vec<Value> = read_only_tool_definitions()
+/// Builds OpenAI / OpenRouter / Ollama / Custom `tools` array for enabled tools.
+pub fn build_openai_tools(include_vault_tools: bool, include_web_search: bool) -> Value {
+    let tools: Vec<Value> = active_tool_definitions(include_vault_tools, include_web_search)
         .into_iter()
         .map(|def| {
             let name = def.get("name").cloned().unwrap_or(Value::Null);
@@ -181,9 +194,9 @@ pub fn build_openai_tools() -> Value {
     Value::Array(tools)
 }
 
-/// Builds Anthropic Claude `tools` array for the 8 read-only vault tools.
-pub fn build_anthropic_tools() -> Value {
-    let tools: Vec<Value> = read_only_tool_definitions()
+/// Builds Anthropic Claude `tools` array for enabled tools.
+pub fn build_anthropic_tools(include_vault_tools: bool, include_web_search: bool) -> Value {
+    let tools: Vec<Value> = active_tool_definitions(include_vault_tools, include_web_search)
         .into_iter()
         .map(|def| {
             let name = def.get("name").cloned().unwrap_or(Value::Null);
@@ -212,8 +225,14 @@ pub struct ProviderConversation {
 }
 
 impl ProviderConversation {
-    /// Constructs the initial provider HTTP request state, attaching read-only vault tools when requested.
-    pub fn new(prefs: &AiPrefs, req: &AiChatRequest, include_tools: bool) -> Result<Self, String> {
+    /// Constructs the initial provider HTTP request state, attaching read-only vault tools and/or web search tools when requested.
+    pub fn new(
+        prefs: &AiPrefs,
+        req: &AiChatRequest,
+        include_vault_tools: bool,
+        include_web_search: bool,
+    ) -> Result<Self, String> {
+        let has_any_tools = include_vault_tools || include_web_search;
         let provider = prefs.provider.trim().to_ascii_lowercase();
         let model = prefs.model.trim();
         if model.is_empty() {
@@ -268,8 +287,8 @@ impl ProviderConversation {
                 if !system_parts.is_empty() {
                     body["system_instruction"] = json!({ "parts": system_parts });
                 }
-                if include_tools {
-                    body["tools"] = build_gemini_tools();
+                if has_any_tools {
+                    body["tools"] = build_gemini_tools(include_vault_tools, include_web_search);
                 }
                 Ok(Self {
                     provider,
@@ -316,8 +335,8 @@ impl ProviderConversation {
                 if !system_blocks.is_empty() {
                     body["system"] = Value::Array(system_blocks);
                 }
-                if include_tools {
-                    body["tools"] = build_anthropic_tools();
+                if has_any_tools {
+                    body["tools"] = build_anthropic_tools(include_vault_tools, include_web_search);
                 }
                 Ok(Self {
                     provider,
@@ -361,8 +380,8 @@ impl ProviderConversation {
                     "stream": true,
                     "messages": messages,
                 });
-                if include_tools {
-                    body["tools"] = build_openai_tools();
+                if has_any_tools {
+                    body["tools"] = build_openai_tools(include_vault_tools, include_web_search);
                 }
 
                 let mut headers =
@@ -633,6 +652,26 @@ pub fn summarize_tool_args(name: &str, args: &Value) -> String {
             Some(n) => format!("top {n}"),
             None => String::new(),
         },
+        "web_search" => args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "fetch_url" => {
+            let raw_url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            if let Ok(parsed) = reqwest::Url::parse(raw_url) {
+                let host = parsed.host_str().unwrap_or("");
+                let path = parsed.path();
+                if path.is_empty() || path == "/" {
+                    host.to_string()
+                } else {
+                    format!("{host}{path}")
+                }
+            } else {
+                raw_url.to_string()
+            }
+        }
         _ => String::new(),
     };
     clip_label(&raw, 64)
@@ -669,11 +708,16 @@ pub fn is_tool_unsupported_http_error(status: u16, raw_body: &str) -> bool {
 
 fn unwrap_tool_result_envelope(payload: &str) -> &str {
     let trimmed = payload.trim();
-    if let Some(rest) = trimmed.strip_prefix("<tool_result") {
-        if let Some(gt_idx) = rest.find('>') {
-            let inner = &rest[gt_idx + 1..];
-            let without_close = inner.strip_suffix("</tool_result>").unwrap_or(inner);
-            return without_close.trim();
+    for (open, close) in [
+        ("<tool_result", "</tool_result>"),
+        ("<web_result", "</web_result>"),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(open) {
+            if let Some(gt_idx) = rest.find('>') {
+                let inner = &rest[gt_idx + 1..];
+                let without_close = inner.strip_suffix(close).unwrap_or(inner);
+                return without_close.trim();
+            }
         }
     }
     trimmed
@@ -850,6 +894,21 @@ pub(crate) fn classify_tool_result(
                 return ("partial", false);
             }
         }
+        "web_search" => {
+            let empty_results = v
+                .get("results")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            let count_zero = v.get("result_count").and_then(Value::as_u64) == Some(0);
+            if empty_results || count_zero {
+                return ("empty", true);
+            }
+        }
+        "fetch_url" => {
+            if truncated {
+                return ("partial", false);
+            }
+        }
         _ => {
             if truncated {
                 return ("partial", false);
@@ -1011,10 +1070,11 @@ pub(super) async fn run_tool_agent_loop_with_context<FSend, FutSend, FExec, FutE
                 Ok(payload) => (false, payload, String::new()),
                 Err(err) => (true, err.clone(), clip_label(&err, 140)),
             };
+            let is_web_tool = matches!(call.name.as_str(), "web_search" | "fetch_url");
             let output_preview = build_tool_output_preview(&content);
             let (tool_status, needs_evidence_guard) =
                 classify_tool_result(&call.name, is_error, &content);
-            if !is_error {
+            if !is_error && !is_web_tool {
                 collect_evidence_paths_from_payload(
                     &content,
                     &mut evidence_paths,
@@ -1022,9 +1082,15 @@ pub(super) async fn run_tool_agent_loop_with_context<FSend, FutSend, FExec, FutE
                 );
             }
             if needs_evidence_guard {
-                content.push_str(
-                    "\n[EVIDENCE GUARD] This tool returned empty results or no connecting path within max_hops. Do not invent missing paths, neighbors, note names, or facts. Report only what the tool returned.",
-                );
+                if is_web_tool {
+                    content.push_str(
+                        "\n[WEB EVIDENCE GUARD] Web search returned no matching results. Never invent URLs, web facts, or citations that were not returned by web_search or fetch_url.",
+                    );
+                } else {
+                    content.push_str(
+                        "\n[EVIDENCE GUARD] No matching vault notes or graph paths were returned. Never invent vault note names, file paths, neighbors, or claim anything came from the vault. If this is a general question unrelated to the user's vault notes, briefly note that nothing matched in the vault and answer from general knowledge.",
+                    );
+                }
             }
 
             on_event(AiStreamEvent::tool_result(
@@ -1052,7 +1118,7 @@ pub(super) async fn run_tool_agent_loop_with_context<FSend, FutSend, FExec, FutE
         if round + 1 >= MAX_TOOL_ROUNDS {
             if let Some(last) = results.last_mut() {
                 last.content.push_str(
-                    "\n[Note: Maximum Vault Tools rounds reached. Synthesize your final answer now using all tool results gathered so far without calling any more tools.]",
+                    "\n[Note: Maximum tool rounds reached. Synthesize your final answer now using all tool results gathered so far without calling any more tools.]",
                 );
             }
             conversation.append_tool_round(&turn, &results);

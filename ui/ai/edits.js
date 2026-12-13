@@ -170,6 +170,20 @@ export function isTruncatedFinishReason(reason, hasVisibleText = false) {
   return streamRecovery(reason, hasVisibleText === true).showBanner;
 }
 
+function isWebToolName(name) {
+  return name === "web_search" || name === "fetch_url";
+}
+
+function renderToolIconSvg(name) {
+  if (name === "web_search") {
+    return '<svg class="ai-tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M2.8 8h10.4M8 2.5a7.5 7.5 0 0 1 0 11M8 2.5a7.5 7.5 0 0 0 0 11"/></svg>';
+  }
+  if (name === "fetch_url") {
+    return '<svg class="ai-tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.8 9.2a3.2 3.2 0 0 0 4.5 0l1.9-1.9a3.2 3.2 0 0 0-4.5-4.5L7.6 3.9"/><path d="M9.2 6.8a3.2 3.2 0 0 0-4.5 0L2.8 8.7a3.2 3.2 0 0 0 4.5 4.5l1.1-1.1"/></svg>';
+  }
+  return "";
+}
+
 export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
   const calls = Array.isArray(msg?.toolCalls) ? msg.toolCalls : [];
   if (!calls.length) return "";
@@ -177,16 +191,24 @@ export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
   const runningCalls = calls.filter((c) => c.status === "running");
   const totalMs = calls.reduce((sum, c) => sum + (Number(c.durationMs) || 0), 0);
   const errorCount = calls.filter((c) => c.status === "error").length;
+  const webCount = calls.filter((c) => isWebToolName(c.name)).length;
+  const vaultCount = calls.length - webCount;
 
   let summaryText;
   if (isStreamingThisMsg && runningCalls.length > 0) {
     const activeName = runningCalls[runningCalls.length - 1].name;
     summaryText = `Running ${activeName}...`;
   } else {
+    const toolGroupLabel =
+      webCount > 0 && vaultCount > 0
+        ? "Vault & Web Tools"
+        : webCount > 0
+          ? "Web Search"
+          : "Vault Tools";
     const countLabel = `${calls.length} call${calls.length === 1 ? "" : "s"}`;
     const timePart = totalMs > 0 ? ` · ${totalMs} ms` : "";
     const errPart = errorCount > 0 ? ` · ${errorCount} failed` : "";
-    summaryText = `Vault Tools (${countLabel}${timePart}${errPart})`;
+    summaryText = `${toolGroupLabel} (${countLabel}${timePart}${errPart})`;
   }
 
   const expandedMap = msg?._expandedTools || {};
@@ -203,6 +225,7 @@ export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
                 ? "partial"
                 : "done";
       const statusCls = `is-${statusKind}`;
+      const webCls = isWebToolName(c.name) ? " is-web-tool" : "";
       const isExpanded = Boolean(expandedMap[idx]);
       const argsHtml = c.args
         ? `<span class="ai-tool-args">(${escapeHtml(c.args)})</span>`
@@ -222,7 +245,9 @@ export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
               ? "0 neighbors"
               : c.name === "search_vault"
                 ? "no matches"
-                : "empty";
+                : c.name === "web_search"
+                  ? "no web results"
+                  : "empty";
         metaHtml = `<span class="ai-tool-ms">&middot; ${emptyTag}${msPart}</span>`;
       } else if (statusKind === "partial") {
         const previewStr = String(c.outputPreview || "");
@@ -239,7 +264,8 @@ export function renderToolCallsHtml(msg, isStreamingThisMsg = false) {
       if (c.error) titleParts.push(`- ${c.error}`);
       titleParts.push("(Click to inspect output)");
       const titleAttr = ` title="${escapeHtml(titleParts.join(" "))}"`;
-      return `<button type="button" class="ai-tool-pill ${statusCls}${isExpanded ? " is-selected" : ""}" data-tool-inspect="${escapeHtml(msg.id || "")}" data-tool-idx="${idx}" aria-expanded="${isExpanded ? "true" : "false"}"${titleAttr}><span class="ai-tool-dot" aria-hidden="true"></span><span class="ai-tool-name">${escapeHtml(c.name)}</span>${argsHtml}${metaHtml}</button>`;
+      const iconHtml = renderToolIconSvg(c.name);
+      return `<button type="button" class="ai-tool-pill ${statusCls}${webCls}${isExpanded ? " is-selected" : ""}" data-tool-inspect="${escapeHtml(msg.id || "")}" data-tool-idx="${idx}" aria-expanded="${isExpanded ? "true" : "false"}"${titleAttr}>${iconHtml || '<span class="ai-tool-dot" aria-hidden="true"></span>'}<span class="ai-tool-name">${escapeHtml(c.name)}</span>${argsHtml}${metaHtml}</button>`;
     })
     .join("");
 
