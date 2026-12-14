@@ -61,6 +61,8 @@ export class ModalDialog {
     this.confirmBtn = confirmBtn;
     this.panelEl = this.backdropEl?.querySelector?.(".modal-panel") || null;
     this.resolver = null;
+    this._prevFocus = null;
+    this._suspendedBackdrops = [];
 
     this.cancelBtn.addEventListener("click", () => this.finish(null));
     this.confirmBtn.addEventListener("click", () => this.submit());
@@ -73,15 +75,65 @@ export class ModalDialog {
         this.submit();
       } else if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         this.finish(null);
       }
     });
-    document.addEventListener("keydown", (e) => {
-      if (!this.backdropEl.hidden && e.key === "Escape") {
-        e.preventDefault();
-        this.finish(null);
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (!this.isOpen()) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          this.finish(null);
+          return;
+        }
+        if (e.key === "Tab" && this.panelEl?.querySelectorAll) {
+          const focusables = Array.from(
+            this.panelEl.querySelectorAll(
+              'button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])'
+            )
+          ).filter((node) => !node.hidden && node.offsetParent !== null);
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = document.activeElement;
+          if (e.shiftKey) {
+            if (active === first || !this.panelEl.contains(active)) {
+              e.preventDefault();
+              last.focus();
+            }
+          } else if (active === last || !this.panelEl.contains(active)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      },
+      { capture: true }
+    );
+  }
+
+  _suspendBackgroundLayers() {
+    this._restoreBackgroundLayers();
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+    const allBackdrops = Array.from(document.querySelectorAll(".modal-backdrop"));
+    for (const el of allBackdrops) {
+      if (el === this.backdropEl || el.hidden) continue;
+      if (!el.inert) {
+        el.inert = true;
+        this._suspendedBackdrops.push(el);
       }
-    });
+    }
+  }
+
+  _restoreBackgroundLayers() {
+    while (this._suspendedBackdrops.length) {
+      const el = this._suspendedBackdrops.pop();
+      if (el) el.inert = false;
+    }
   }
 
   isOpen() {
@@ -104,8 +156,18 @@ export class ModalDialog {
 
   finish(value) {
     this.backdropEl.hidden = true;
+    this._restoreBackgroundLayers();
     const res = this.resolver;
     this.resolver = null;
+    const prev = this._prevFocus;
+    this._prevFocus = null;
+    if (prev && typeof prev.focus === "function" && prev.isConnected !== false) {
+      try {
+        prev.focus();
+      } catch {
+        // Ignore focus restoration error
+      }
+    }
     if (res) res(value);
   }
 
@@ -119,6 +181,9 @@ export class ModalDialog {
   }) {
     if (this.resolver) this.finish(null);
     return new Promise((resolve) => {
+      this._prevFocus =
+        typeof document !== "undefined" ? document.activeElement : null;
+      this._suspendBackgroundLayers();
       this.resolver = resolve;
       this.titleEl.textContent = title;
       if (description) {
@@ -144,6 +209,9 @@ export class ModalDialog {
   confirm({ title, description = "", confirmLabel = "Delete", danger = false }) {
     if (this.resolver) this.finish(null);
     return new Promise((resolve) => {
+      this._prevFocus =
+        typeof document !== "undefined" ? document.activeElement : null;
+      this._suspendBackgroundLayers();
       this.resolver = resolve;
       this.titleEl.textContent = title;
       if (description) {

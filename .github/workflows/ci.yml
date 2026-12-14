@@ -58,6 +58,39 @@ jobs:
             exit $LASTEXITCODE
           }
 
+  check-and-test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-engine -> target
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path core-engine/Cargo.toml -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --manifest-path core-engine/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check all targets
+        run: cargo check --locked --manifest-path core-engine/Cargo.toml --all-targets
+
+      - name: Run unit tests
+        run: cargo test --locked --manifest-path core-engine/Cargo.toml
+
   audit:
     runs-on: ubuntu-latest
     steps:

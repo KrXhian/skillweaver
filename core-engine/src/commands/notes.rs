@@ -13,16 +13,17 @@
 // limitations under the License.
 
 use super::{
-    active_root, build_note_payload, note_title_from_rel, AppState, CreateResult, DiskNoteState,
-    NotePayload, RenameResult, SavePayload, SaveRawPayload,
+    active_root, build_note_payload, note_title_from_rel, AppState, CreateResult, DeleteResult,
+    DiskNoteState, NotePayload, RenameResult, SavePayload, SaveRawPayload,
 };
 use crate::markdown::{self, Block};
 use crate::prefs;
-use crate::vault::{self, VaultSnapshot};
+use crate::vault::{self, HistoryRequirement, HistoryTrigger, VaultSnapshot};
 use crate::watcher::{SelfWriteKind, VaultWatcherState};
 use std::path::Path;
 use tauri::State;
 
+#[cfg(test)]
 pub(super) enum SaveConflictCheck {
     Proceed,
     DeletedOnDisk,
@@ -33,6 +34,7 @@ pub(super) enum SaveConflictCheck {
     },
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveConflictMode {
     Check,
@@ -44,6 +46,8 @@ pub(super) enum SavedMarkdownOutcome {
         disk_hash: String,
         mtime_ms: Option<u64>,
         sidecar_error: Option<String>,
+        publish_warning: Option<String>,
+        history_warning: Option<String>,
     },
     DeletedOnDisk,
     ModifiedOnDisk {
@@ -93,6 +97,7 @@ pub(super) fn verify_expected_vault_root(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn check_disk_before_save(
     root: &Path,
     norm_rel: &str,
@@ -105,23 +110,99 @@ pub(super) fn check_disk_before_save(
     let Some(expected) = expected_hash else {
         return Ok(SaveConflictCheck::Proceed);
     };
-    let full = vault::resolve_vault_path(root, norm_rel)?;
-    if !full.is_file() {
-        return Ok(SaveConflictCheck::DeletedOnDisk);
+    match vault::hash_note_streaming(root, norm_rel) {
+        Ok(stream_hash) if stream_hash == expected => Ok(SaveConflictCheck::Proceed),
+        Ok(_) => {
+            let disk_md = match vault::read_note(root, norm_rel) {
+                Ok(txt) => txt,
+                Err(err) if err.is_not_found() => return Ok(SaveConflictCheck::DeletedOnDisk),
+                Err(err) => return Err(err.to_string()),
+            };
+            let disk_hash = vault::content_hash(&disk_md);
+            if disk_hash != expected {
+                let mtime_ms = vault::read_note_mtime_ms(root, norm_rel);
+                return Ok(SaveConflictCheck::ModifiedOnDisk {
+                    disk_md,
+                    disk_hash,
+                    mtime_ms,
+                });
+            }
+            Ok(SaveConflictCheck::Proceed)
+        }
+        Err(err) if err.is_not_found() => Ok(SaveConflictCheck::DeletedOnDisk),
+        Err(err) => Err(err.to_string()),
     }
-    let disk_md = vault::read_note(root, norm_rel)?;
-    let disk_hash = vault::content_hash(&disk_md);
-    if disk_hash != expected {
-        let mtime_ms = vault::read_note_mtime_ms(root, norm_rel);
-        return Ok(SaveConflictCheck::ModifiedOnDisk {
+}
+
+pub(super) struct SaveTriggerOpts {
+    pub trigger: HistoryTrigger,
+    pub requirement: HistoryRequirement,
+}
+
+pub(super) fn save_note_markdown_checked_with_trigger(
+    root: &Path,
+    watcher: &VaultWatcherState,
+    norm_rel: &str,
+    raw_md: &str,
+    expected_hash: Option<&str>,
+    force: Option<bool>,
+    trigger_opts: SaveTriggerOpts,
+) -> Result<SavedMarkdownOutcome, String> {
+    let SaveTriggerOpts {
+        trigger,
+        requirement,
+    } = trigger_opts;
+    let expected_new_hash = vault::content_hash(raw_md);
+    watcher.record_self_write(
+        root,
+        norm_rel,
+        SelfWriteKind::ContentHash(expected_new_hash),
+    );
+    let outcome = vault::write_note_with_history(
+        root,
+        norm_rel,
+        raw_md,
+        expected_hash,
+        force.unwrap_or(false),
+        trigger,
+        requirement,
+    )?;
+
+    match outcome {
+        vault::CheckedWriteOutcome::DeletedOnDisk => Ok(SavedMarkdownOutcome::DeletedOnDisk),
+        vault::CheckedWriteOutcome::ModifiedOnDisk {
             disk_md,
             disk_hash,
             mtime_ms,
-        });
+        } => Ok(SavedMarkdownOutcome::ModifiedOnDisk {
+            disk_md,
+            disk_hash,
+            mtime_ms,
+        }),
+        vault::CheckedWriteOutcome::Saved {
+            content_hash,
+            mtime_ms,
+            sidecar_error,
+            publish_warning,
+            history_warning,
+        } => {
+            watcher.record_self_write(
+                root,
+                norm_rel,
+                SelfWriteKind::ContentHash(content_hash.clone()),
+            );
+            Ok(SavedMarkdownOutcome::Saved {
+                disk_hash: content_hash,
+                mtime_ms,
+                sidecar_error,
+                publish_warning,
+                history_warning,
+            })
+        }
     }
-    Ok(SaveConflictCheck::Proceed)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn save_note_markdown_checked(
     root: &Path,
     watcher: &VaultWatcherState,
@@ -130,46 +211,18 @@ pub(super) fn save_note_markdown_checked(
     expected_hash: Option<&str>,
     force: Option<bool>,
 ) -> Result<SavedMarkdownOutcome, String> {
-    let conflict_mode = if force.unwrap_or(false) {
-        SaveConflictMode::ForceOverwrite
-    } else {
-        SaveConflictMode::Check
-    };
-
-    match check_disk_before_save(root, norm_rel, expected_hash, conflict_mode)? {
-        SaveConflictCheck::Proceed => {}
-        SaveConflictCheck::DeletedOnDisk => return Ok(SavedMarkdownOutcome::DeletedOnDisk),
-        SaveConflictCheck::ModifiedOnDisk {
-            disk_md,
-            disk_hash,
-            mtime_ms,
-        } => {
-            return Ok(SavedMarkdownOutcome::ModifiedOnDisk {
-                disk_md,
-                disk_hash,
-                mtime_ms,
-            });
-        }
-    }
-
-    let expected_new_hash = vault::content_hash(raw_md);
-    watcher.record_self_write(
+    save_note_markdown_checked_with_trigger(
         root,
+        watcher,
         norm_rel,
-        SelfWriteKind::ContentHash(expected_new_hash),
-    );
-    let outcome = vault::write_note_detailed(root, norm_rel, raw_md)?;
-    watcher.record_self_write(
-        root,
-        norm_rel,
-        SelfWriteKind::ContentHash(outcome.content_hash.clone()),
-    );
-
-    Ok(SavedMarkdownOutcome::Saved {
-        disk_hash: outcome.content_hash,
-        mtime_ms: outcome.mtime_ms,
-        sidecar_error: outcome.sidecar_error,
-    })
+        raw_md,
+        expected_hash,
+        force,
+        SaveTriggerOpts {
+            trigger: HistoryTrigger::AutoSave,
+            requirement: HistoryRequirement::BestEffort,
+        },
+    )
 }
 
 #[tauri::command(async)]
@@ -203,6 +256,7 @@ pub fn check_note_on_disk(
     let norm = vault::normalize_rel_path(&rel_path)?;
     let full = vault::resolve_vault_path(&root, &norm)?;
     if !full.is_file() {
+        let _ = vault::mark_paths_deleted_on_disk(&root, std::slice::from_ref(&norm));
         return Ok(DiskNoteState {
             exists: false,
             rel_path: norm.clone(),
@@ -232,6 +286,7 @@ pub fn check_note_on_disk(
 }
 
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub fn save_note_blocks(
     state: State<'_, AppState>,
     watcher: State<'_, VaultWatcherState>,
@@ -240,19 +295,31 @@ pub fn save_note_blocks(
     expected_hash: Option<String>,
     force: Option<bool>,
     expected_vault_root: Option<String>,
+    save_trigger: Option<String>,
+    require_rollback: Option<bool>,
 ) -> Result<SavePayload, String> {
     let root = active_root(&state)?;
     verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::normalize_rel_path(&rel_path)?;
     let raw_md = markdown::serialize_markdown(&blocks);
+    let (trigger, base_req) = HistoryTrigger::from_wire(save_trigger.as_deref());
+    let requirement = if require_rollback.unwrap_or(false) {
+        HistoryRequirement::RequiredRollback
+    } else {
+        base_req
+    };
 
-    match save_note_markdown_checked(
+    match save_note_markdown_checked_with_trigger(
         &root,
         &watcher,
         &norm,
         &raw_md,
         expected_hash.as_deref(),
         force,
+        SaveTriggerOpts {
+            trigger,
+            requirement,
+        },
     )? {
         SavedMarkdownOutcome::DeletedOnDisk => Ok(SavePayload {
             raw_md,
@@ -262,6 +329,8 @@ pub fn save_note_blocks(
             disk_deleted: true,
             disk_md: None,
             sidecar_error: None,
+            publish_warning: None,
+            history_warning: None,
         }),
         SavedMarkdownOutcome::ModifiedOnDisk {
             disk_md,
@@ -275,11 +344,15 @@ pub fn save_note_blocks(
             disk_deleted: false,
             disk_md: Some(disk_md),
             sidecar_error: None,
+            publish_warning: None,
+            history_warning: None,
         }),
         SavedMarkdownOutcome::Saved {
             disk_hash,
             mtime_ms,
             sidecar_error,
+            publish_warning,
+            history_warning,
         } => Ok(SavePayload {
             raw_md,
             disk_hash,
@@ -288,11 +361,14 @@ pub fn save_note_blocks(
             disk_deleted: false,
             disk_md: None,
             sidecar_error,
+            publish_warning,
+            history_warning,
         }),
     }
 }
 
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub fn save_note_raw(
     state: State<'_, AppState>,
     watcher: State<'_, VaultWatcherState>,
@@ -301,18 +377,30 @@ pub fn save_note_raw(
     expected_hash: Option<String>,
     force: Option<bool>,
     expected_vault_root: Option<String>,
+    save_trigger: Option<String>,
+    require_rollback: Option<bool>,
 ) -> Result<SaveRawPayload, String> {
     let root = active_root(&state)?;
     verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::normalize_rel_path(&rel_path)?;
+    let (trigger, base_req) = HistoryTrigger::from_wire(save_trigger.as_deref());
+    let requirement = if require_rollback.unwrap_or(false) {
+        HistoryRequirement::RequiredRollback
+    } else {
+        base_req
+    };
 
-    match save_note_markdown_checked(
+    match save_note_markdown_checked_with_trigger(
         &root,
         &watcher,
         &norm,
         &raw_md,
         expected_hash.as_deref(),
         force,
+        SaveTriggerOpts {
+            trigger,
+            requirement,
+        },
     )? {
         SavedMarkdownOutcome::DeletedOnDisk => Ok(SaveRawPayload {
             rel_path: norm,
@@ -324,6 +412,8 @@ pub fn save_note_raw(
             disk_deleted: true,
             disk_md: None,
             sidecar_error: None,
+            publish_warning: None,
+            history_warning: None,
         }),
         SavedMarkdownOutcome::ModifiedOnDisk {
             disk_md,
@@ -339,11 +429,15 @@ pub fn save_note_raw(
             disk_deleted: false,
             disk_md: Some(disk_md),
             sidecar_error: None,
+            publish_warning: None,
+            history_warning: None,
         }),
         SavedMarkdownOutcome::Saved {
             disk_hash,
             mtime_ms,
             sidecar_error,
+            publish_warning,
+            history_warning,
         } => {
             let backlinks = vault::find_backlinks(&root, &norm).unwrap_or_default();
             Ok(SaveRawPayload {
@@ -356,6 +450,8 @@ pub fn save_note_raw(
                 disk_deleted: false,
                 disk_md: None,
                 sidecar_error,
+                publish_warning,
+                history_warning,
             })
         }
     }
@@ -391,6 +487,7 @@ pub(super) fn create_note_for_vault(
         rel_path: outcome.rel_path,
         vault: scan.snapshot,
         sidecar_error: outcome.sidecar_error,
+        publish_warning: outcome.publish_warning,
     })
 }
 
@@ -457,6 +554,7 @@ pub(super) fn rename_entry_for_vault(
     Ok(RenameResult {
         new_rel: outcome.new_rel_path,
         vault: scan.snapshot,
+        warnings: outcome.warnings,
     })
 }
 
@@ -478,20 +576,35 @@ pub fn rename_entry(
     )
 }
 
+pub(super) fn delete_entry_for_vault_with_options(
+    root: &Path,
+    watcher: &VaultWatcherState,
+    rel_path: &str,
+    expected_vault_root: Option<&str>,
+    allow_missing_history: bool,
+) -> Result<DeleteResult, String> {
+    verify_expected_vault_root(root, expected_vault_root)?;
+    let outcome = vault::delete_entry_with_options(root, rel_path, allow_missing_history)?;
+    if let Ok(norm) = vault::normalize_rel_path(rel_path) {
+        watcher.record_self_write(root, &norm, SelfWriteKind::Delete);
+    }
+    let scan = vault::snapshot_vault_with_known(root, None)?;
+    watcher.sync_known_vault_from_scan(root, scan.known_pages, scan.known_dirs);
+    Ok(DeleteResult {
+        vault: scan.snapshot,
+        warnings: outcome.warnings,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn delete_entry_for_vault(
     root: &Path,
     watcher: &VaultWatcherState,
     rel_path: &str,
     expected_vault_root: Option<&str>,
-) -> Result<VaultSnapshot, String> {
-    verify_expected_vault_root(root, expected_vault_root)?;
-    if let Ok(norm) = vault::normalize_rel_path(rel_path) {
-        watcher.record_self_write(root, &norm, SelfWriteKind::Delete);
-    }
-    vault::delete_entry(root, rel_path)?;
-    let scan = vault::snapshot_vault_with_known(root, None)?;
-    watcher.sync_known_vault_from_scan(root, scan.known_pages, scan.known_dirs);
-    Ok(scan.snapshot)
+) -> Result<crate::vault::VaultSnapshot, String> {
+    delete_entry_for_vault_with_options(root, watcher, rel_path, expected_vault_root, true)
+        .map(|res| res.vault)
 }
 
 #[tauri::command(async)]
@@ -500,7 +613,14 @@ pub fn delete_entry(
     watcher: State<'_, VaultWatcherState>,
     rel_path: String,
     expected_vault_root: Option<String>,
-) -> Result<VaultSnapshot, String> {
+    allow_missing_history: Option<bool>,
+) -> Result<DeleteResult, String> {
     let root = active_root(&state)?;
-    delete_entry_for_vault(&root, &watcher, &rel_path, expected_vault_root.as_deref())
+    delete_entry_for_vault_with_options(
+        &root,
+        &watcher,
+        &rel_path,
+        expected_vault_root.as_deref(),
+        allow_missing_history.unwrap_or(false),
+    )
 }

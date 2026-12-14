@@ -519,3 +519,153 @@ test("Copy Note surfaces sidecar_error warning toast instead of masking anchor s
   assert.equal(toasts[0].isErr, true);
   assert.match(toasts[0].msg, /block anchor sync failed: disk full on sidecar/);
 });
+
+test("QA-12: DELETE_MISSING_HISTORY prompts second confirmation and passes allowMissingHistory when confirmed", async () => {
+  for (const confirmMissing of [true, false]) {
+    const toasts = [];
+    const confirms = [];
+    const deleteCalls = [];
+    let clearedConflict = false;
+    let resetDirty = false;
+    let appliedSnap = null;
+    const rawTextarea = { value: "Large note body" };
+
+    const state = {
+      vault: { root_path: "C:\\VaultA", assets_dir: "_assets" },
+      currentFile: "Huge.md",
+      currentFolderView: null,
+      externalConflict: null,
+      activatingVault: false,
+      lastKnownDiskHash: "h1",
+      lastKnownMtimeMs: 10,
+      lastKnownDiskMd: "Large note body",
+      prefs: { collapsed_headings: {} },
+    };
+
+    const ops = createVaultOpsHandlers({
+      state,
+      modal: {
+        confirm: async (opts) => {
+          confirms.push(opts);
+          return confirms.length === 1 ? true : confirmMissing;
+        },
+      },
+      el: { rawTextarea },
+      editor: {},
+      sidebar: { setActiveFolder: () => {} },
+      assets: {
+        invalidateAssetEntry: () => {},
+        imageCacheClear: () => {},
+        closeAssetPreview: () => {},
+      },
+      clearConflictBanner: () => {
+        clearedConflict = true;
+      },
+      invalidateNav: () => {},
+      resetDirty: () => {
+        resetDirty = true;
+      },
+      onHistoryInvalidate: () => {},
+      updateViewVisibility: () => {},
+      showToast: (msg, isErr) => toasts.push({ msg, isErr }),
+      flushSave: async () => true,
+      applyVaultSnapshot: async (snap) => {
+        appliedSnap = snap;
+      },
+      openNote: async () => {},
+      refreshCurrentFolderView: async () => {},
+      foldKey: (rel) => `${state.vault?.root_path || ""}::${rel}`,
+      persistPrefs: () => {},
+      invoke: async (cmd, args) => {
+        if (cmd === "delete_entry") {
+          deleteCalls.push(args);
+          if (!args.allowMissingHistory) {
+            throw new Error("DELETE_MISSING_HISTORY: Note exceeds the 4 MiB snapshot cap.");
+          }
+          return {
+            root_path: "C:\\VaultA",
+            tree: [],
+            warnings: ["History backup skipped because note exceeded cap."],
+          };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    });
+
+    await ops.promptDeleteEntry({ rel_path: "Huge.md", name: "Huge.md", is_dir: false });
+
+    assert.equal(confirms.length, 2);
+    assert.match(confirms[1].title, /Delete Without Recovery Copy/);
+    if (confirmMissing) {
+      assert.equal(deleteCalls.length, 2);
+      assert.equal(deleteCalls[1].allowMissingHistory, true);
+      assert.equal(clearedConflict, true);
+      assert.equal(resetDirty, true);
+      assert.equal(state.currentFile, null);
+      assert.equal(rawTextarea.value, "");
+      assert.equal(appliedSnap?.root_path, "C:\\VaultA");
+      assert.deepEqual(appliedSnap?.tree, []);
+      assert.equal(toasts[0]?.isErr, true);
+      assert.match(toasts[0]?.msg || "", /Deleted with warning: History backup skipped/);
+    } else {
+      assert.equal(deleteCalls.length, 1);
+      assert.equal(state.currentFile, "Huge.md");
+      assert.equal(rawTextarea.value, "Large note body");
+    }
+  }
+});
+
+test("Copy Note combines sidecar_error and publish_warning into one warning toast", async () => {
+  const toasts = [];
+  const state = {
+    vault: { root_path: "C:\\VaultA", assets_dir: "_assets" },
+    currentFile: "Note.md",
+    currentFolderView: null,
+    externalConflict: null,
+    activatingVault: false,
+    prefs: { collapsed_headings: {} },
+  };
+
+  const ops = createVaultOpsHandlers({
+    state,
+    modal: {},
+    editor: {},
+    sidebar: {},
+    assets: {},
+    showToast: (msg, isErr) => toasts.push({ msg, isErr }),
+    flushSave: async () => true,
+    applyVaultSnapshot: async () => {},
+    openNote: async () => {},
+    refreshCurrentFolderView: async () => {},
+    foldKey: (rel) => `${state.vault?.root_path || ""}::${rel}`,
+    persistPrefs: () => {},
+    invoke: async (cmd, args) => {
+      if (cmd === "check_note_on_disk") {
+        if (args.relPath === "Note copy.md") return { exists: false };
+        return { exists: true, raw_md: "Body ^anc2" };
+      }
+      if (cmd === "create_note") {
+        return {
+          rel_path: "Note copy.md",
+          vault: { root_path: "C:\\VaultA", tree: [] },
+          sidecar_error: "sidecar write error",
+          publish_warning: "non-durable rename fallback",
+        };
+      }
+      if (cmd === "refresh_vault") {
+        return { root_path: "C:\\VaultA", tree: [] };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    },
+  });
+
+  await ops.duplicateEntryInto(
+    { rel_path: "Note.md", name: "Note.md", is_dir: false },
+    ""
+  );
+
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].isErr, true);
+  assert.match(toasts[0].msg, /block anchor sync failed: sidecar write error/);
+  assert.match(toasts[0].msg, /non-durable rename fallback/);
+});

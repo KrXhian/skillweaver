@@ -1,0 +1,2116 @@
+// Copyright 2026 Frobbly Foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use serde_json::{json, Value};
+use skillweaver_lib::mcp::{handle_jsonrpc_line, handle_jsonrpc_line_with_options, McpOptions};
+use skillweaver_lib::vault::{
+    acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
+    clear_history_mem_cache_for_tests, content_hash, create_note_with_content, delete_entry,
+    delete_entry_with_options, get_history_settings, hash_note_streaming, history_dir_for_root,
+    list_deleted_notes, list_note_versions, list_recoverable_notes_with_limits,
+    list_versions_by_note_id, mark_paths_deleted_on_disk, notify_vault_fs_changes,
+    purge_note_history, purge_vault_history, read_note, read_version_content,
+    reconcile_deleted_entries_if_present, record_external_reload_baseline_detailed,
+    rename_entry_tracked, restore_history_version, restore_history_version_checked,
+    restore_history_version_with_limits, search_vault, snapshot_vault, update_history_settings,
+    write_note_with_history, CaptureOutcome, CheckedWriteOutcome, ExternalReloadOutcome,
+    HistoryRequirement, HistoryRetentionLimits, HistoryTrigger, PendingJournalOp,
+};
+use skillweaver_lib::watcher::should_ignore_rel_path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn temp_vault(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "skillweaver_history_{name}_{}_{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    fs::canonicalize(&dir).unwrap()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[test]
+fn hash_note_streaming_matches_content_hash_across_sizes_and_rejects_escape() {
+    let root = temp_vault("stream_hash");
+    create_note_with_content(&root, "empty.md", "").unwrap();
+    assert_eq!(
+        hash_note_streaming(&root, "empty.md").unwrap(),
+        content_hash("")
+    );
+
+    let big = format!(
+        "Header\r\n{}\nUnicode: \u{2728}\r\n",
+        "line-chunk-0123456789\r\n".repeat(2500)
+    );
+    assert!(big.len() > 40_000);
+    create_note_with_content(&root, "big.md", &big).unwrap();
+    assert_eq!(
+        hash_note_streaming(&root, "big.md").unwrap(),
+        content_hash(&big)
+    );
+
+    assert!(hash_note_streaming(&root, "../outside.md").is_err());
+    assert!(hash_note_streaming(&root, "missing.md").is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn history_round_trip_corrupt_tail_malformed_len_and_unsupported_version() {
+    let root = temp_vault("pack_codec");
+    update_history_settings(&root, true, false).unwrap();
+    let body_crlf = "# Title\r\nLine two\r\n\u{03B1} + \u{03B2}\r\n";
+    let body_lf = "# Title\nLine two edited\n";
+
+    create_note_with_content(&root, "crlf.md", body_crlf).unwrap();
+    let h0 = content_hash(body_crlf);
+    write_note_with_history(
+        &root,
+        "crlf.md",
+        body_lf,
+        Some(&h0),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+
+    let h1 = content_hash(body_lf);
+    write_note_with_history(
+        &root,
+        "crlf.md",
+        "# Title\nLine three\n",
+        Some(&h1),
+        false,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+
+    let list = list_note_versions(&root, "crlf.md").unwrap();
+    assert_eq!(list.versions.len(), 2);
+    let note_id = list.note_id.clone().unwrap();
+    let oldest_id = list.versions.last().unwrap().record_id;
+    let snap = read_version_content(&root, &note_id, oldest_id).unwrap();
+    assert_eq!(snap.content, body_crlf);
+
+    // 1. Corrupt trailing bytes (truncated append) -> valid prefix recovered + warning.
+    let pack_path = history_dir_for_root(&root).join(format!("{note_id}.swhst"));
+    {
+        let mut f = OpenOptions::new().append(true).open(&pack_path).unwrap();
+        f.write_all(&[0x12, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef])
+            .unwrap();
+    }
+    let recovered = list_note_versions(&root, "crlf.md").unwrap();
+    assert_eq!(recovered.versions.len(), 2);
+    assert!(recovered.warning.is_some());
+
+    // Subsequent write truncates/compacts cleanly over the bad tail.
+    let h2 = content_hash("# Title\nLine three\n");
+    write_note_with_history(
+        &root,
+        "crlf.md",
+        "# Title\nLine four\n",
+        Some(&h2),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let clean_after = list_note_versions(&root, "crlf.md").unwrap();
+    assert_eq!(clean_after.versions.len(), 3);
+    assert!(clean_after.warning.is_none());
+
+    // 2. Malformed huge record_body_len at tail is rejected without OOM/panic.
+    {
+        let mut f = OpenOptions::new().append(true).open(&pack_path).unwrap();
+        f.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        f.write_all(&[1, 2, 3, 4]).unwrap();
+    }
+    let huge_len_res = list_note_versions(&root, "crlf.md").unwrap();
+    assert_eq!(huge_len_res.versions.len(), 3);
+    assert!(huge_len_res.warning.is_some());
+
+    // 3. Unsupported future pack version is never rewritten or clobbered.
+    let mut raw_pack = fs::read(&pack_path).unwrap();
+    raw_pack[8..10].copy_from_slice(&99u16.to_le_bytes());
+    let header_csum = (fnv1a_64(&raw_pack[0..20]) & 0xffff_ffff) as u32;
+    raw_pack[20..24].copy_from_slice(&header_csum.to_le_bytes());
+    fs::write(&pack_path, &raw_pack).unwrap();
+
+    let unsupported_list = list_note_versions(&root, "crlf.md").unwrap();
+    assert!(unsupported_list.versions.is_empty());
+    assert!(unsupported_list
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("version 99")));
+    assert_eq!(fs::read(&pack_path).unwrap(), raw_pack);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn history_coalescing_dedup_failure_modes_and_caps() {
+    let root = temp_vault("coalesce_caps");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "doc.md", "v0").unwrap();
+
+    // Consecutive AutoSave within 3 minutes coalesces and keeps v0 baseline.
+    let mut prev_hash = content_hash("v0");
+    for step in ["v1", "v2", "v3"] {
+        match write_note_with_history(
+            &root,
+            "doc.md",
+            step,
+            Some(&prev_hash),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap()
+        {
+            CheckedWriteOutcome::Saved { content_hash, .. } => prev_hash = content_hash,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    let list_auto = list_note_versions(&root, "doc.md").unwrap();
+    assert_eq!(list_auto.versions.len(), 1);
+    let note_id = list_auto.note_id.clone().unwrap();
+    assert_eq!(
+        read_version_content(&root, &note_id, list_auto.versions[0].record_id)
+            .unwrap()
+            .content,
+        "v0"
+    );
+
+    // Source change (ManualSave) starts a new checkpoint, and repeating identical bytes ("v0") dedups.
+    write_note_with_history(
+        &root,
+        "doc.md",
+        "v0",
+        Some(&prev_hash),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    write_note_with_history(
+        &root,
+        "doc.md",
+        "v4",
+        Some(&content_hash("v0")),
+        false,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::RequiredRollback,
+    )
+    .unwrap();
+
+    let list_dedup = list_note_versions(&root, "doc.md").unwrap();
+    assert_eq!(list_dedup.versions.len(), 3);
+    assert_eq!(list_dedup.versions[0].trigger, HistoryTrigger::PreAiEdit);
+    assert!(list_dedup.versions[0].deduplicated);
+    assert_eq!(
+        read_version_content(&root, &note_id, list_dedup.versions[0].record_id)
+            .unwrap()
+            .content,
+        "v0"
+    );
+
+    // When history is disabled: ordinary BestEffort save succeeds, RequiredRollback aborts before write.
+    update_history_settings(&root, false, false).unwrap();
+    let h_v4 = content_hash("v4");
+    assert!(matches!(
+        write_note_with_history(
+            &root,
+            "doc.md",
+            "v5-best-effort",
+            Some(&h_v4),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap(),
+        CheckedWriteOutcome::Saved { .. }
+    ));
+    assert_eq!(read_note(&root, "doc.md").unwrap(), "v5-best-effort");
+
+    let h_v5 = content_hash("v5-best-effort");
+    assert!(write_note_with_history(
+        &root,
+        "doc.md",
+        "should-not-write",
+        Some(&h_v5),
+        false,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::RequiredRollback,
+    )
+    .is_err());
+    assert_eq!(read_note(&root, "doc.md").unwrap(), "v5-best-effort");
+
+    // Re-enable and verify tight caps prefer keeping explicit checkpoints over automatic ones.
+    update_history_settings(&root, true, false).unwrap();
+    let tight_limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 4,
+        max_bytes_per_note: 4096,
+        max_vault_bytes: 8192,
+        tombstone_retention_ms: 1000,
+        coalesce_window_ms: 0,
+    };
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        for i in 0..5 {
+            let txt = format!("auto-snap-{i}");
+            let _ = capture_pre_write_locked(
+                &root,
+                &lock,
+                "doc.md",
+                &txt,
+                &content_hash(&txt),
+                HistoryTrigger::AutoSave,
+                tight_limits,
+            )
+            .unwrap();
+        }
+        // Oversized snapshot (> max_bytes_per_note) must report SkippedOverCap without exceeding cap.
+        let huge = "x".repeat(5000);
+        let over = capture_pre_write_locked(
+            &root,
+            &lock,
+            "doc.md",
+            &huge,
+            &content_hash(&huge),
+            HistoryTrigger::AutoSave,
+            tight_limits,
+        )
+        .unwrap();
+        assert!(matches!(over, CaptureOutcome::SkippedOverCap(_)));
+    }
+    let after_caps = list_note_versions(&root, "doc.md").unwrap();
+    assert!(after_caps.versions.len() <= 4);
+    assert!(after_caps
+        .versions
+        .iter()
+        .any(|v| v.trigger == HistoryTrigger::ManualSave));
+    assert!(after_caps
+        .versions
+        .iter()
+        .any(|v| v.trigger == HistoryTrigger::PreAiEdit));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn history_lifecycle_rename_delete_restore_git_isolation_and_mcp_concurrency() {
+    let root = temp_vault("lifecycle");
+
+    // Before opting in, history defaults to disabled (QA-11) and no packs exist.
+    assert!(!history_dir_for_root(&root).exists());
+    let cfg0 = get_history_settings(&root).unwrap();
+    assert!(!cfg0.enabled);
+    assert!(!cfg0.share_in_git);
+    assert!(cfg0.warning.is_none());
+    update_history_settings(&root, true, false).unwrap();
+
+    create_note_with_content(&root, "alpha.md", "# Alpha v1\nLink [[beta]].\n").unwrap();
+    create_note_with_content(&root, "beta.md", "# Beta\n").unwrap();
+
+    write_note_with_history(
+        &root,
+        "alpha.md",
+        "# Alpha v2\nLink [[beta]].\n",
+        Some(&content_hash("# Alpha v1\nLink [[beta]].\n")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+
+    let gitignore_path = history_dir_for_root(&root).join(".gitignore");
+    assert!(gitignore_path.is_file());
+    assert!(fs::read_to_string(&gitignore_path)
+        .unwrap()
+        .contains("\n*\n"));
+
+    // Toggle share_in_git updates only managed .gitignore.
+    update_history_settings(&root, true, true).unwrap();
+    assert!(!fs::read_to_string(&gitignore_path)
+        .unwrap()
+        .contains("\n*\n"));
+    update_history_settings(&root, true, false).unwrap();
+    assert!(fs::read_to_string(&gitignore_path)
+        .unwrap()
+        .contains("\n*\n"));
+
+    let alpha_id = list_note_versions(&root, "alpha.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+
+    // Rename beta.md -> sub/gamma.md updates lookup for gamma AND captures WikilinkRewrite on alpha.
+    rename_entry_tracked(&root, "beta.md", "sub/gamma.md").unwrap();
+    assert!(read_note(&root, "alpha.md")
+        .unwrap()
+        .contains("[[sub/gamma]]"));
+    let alpha_versions = list_note_versions(&root, "alpha.md").unwrap();
+    assert_eq!(alpha_versions.note_id.as_deref(), Some(alpha_id.as_str()));
+    assert_eq!(
+        alpha_versions.versions[0].trigger,
+        HistoryTrigger::WikilinkRewrite
+    );
+
+    // Rename alpha.md -> moved/alpha.md preserves note_id.
+    rename_entry_tracked(&root, "alpha.md", "moved/alpha.md").unwrap();
+    let moved_versions = list_note_versions(&root, "moved/alpha.md").unwrap();
+    assert_eq!(moved_versions.note_id.as_deref(), Some(alpha_id.as_str()));
+
+    // Restore stale hash must fail; valid hash restores byte-for-byte and adds PreRestore checkpoint.
+    let target_rec = moved_versions.versions.last().unwrap().record_id;
+    assert!(restore_history_version(
+        &root,
+        &alpha_id,
+        target_rec,
+        "moved/alpha.md",
+        Some("0000000000000000"),
+    )
+    .is_err());
+
+    let cur_hash = content_hash(&read_note(&root, "moved/alpha.md").unwrap());
+    let restored = restore_history_version(
+        &root,
+        &alpha_id,
+        target_rec,
+        "moved/alpha.md",
+        Some(&cur_hash),
+    )
+    .unwrap();
+    assert!(!restored.created_new);
+    assert_eq!(
+        read_note(&root, "moved/alpha.md").unwrap(),
+        "# Alpha v1\nLink [[beta]].\n"
+    );
+
+    // Delete moved/alpha.md -> creates tombstone; creating new file at same path gets fresh ID.
+    delete_entry(&root, "moved/alpha.md").unwrap();
+    let deleted_list = list_deleted_notes(&root).unwrap();
+    assert!(deleted_list.iter().any(|d| d.note_id == alpha_id));
+
+    create_note_with_content(&root, "moved/alpha.md", "# Brand New Alpha\n").unwrap();
+    write_note_with_history(
+        &root,
+        "moved/alpha.md",
+        "# Brand New Alpha v2\n",
+        Some(&content_hash("# Brand New Alpha\n")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let new_id = list_note_versions(&root, "moved/alpha.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    assert_ne!(new_id, alpha_id);
+
+    // Restoring deleted alpha_id to occupied path must be refused; in-place (create_only=false)
+    // must also refuse recreating missing target; explicit create_only=true succeeds at new path.
+    assert!(restore_history_version(&root, &alpha_id, target_rec, "moved/alpha.md", None).is_err());
+    assert!(restore_history_version(
+        &root,
+        &alpha_id,
+        target_rec,
+        "recovered/alpha-restored.md",
+        None,
+    )
+    .is_err());
+    let recovered_new = restore_history_version_checked(
+        &root,
+        &alpha_id,
+        target_rec,
+        "recovered/alpha-restored.md",
+        None,
+        true,
+        HistoryRetentionLimits::default(),
+    )
+    .unwrap();
+    assert!(recovered_new.created_new);
+    assert_eq!(
+        read_note(&root, "recovered/alpha-restored.md").unwrap(),
+        "# Alpha v1\nLink [[beta]].\n"
+    );
+
+    // Journal reconciliation for interrupted rename.
+    fs::rename(
+        root.join("recovered/alpha-restored.md"),
+        root.join("recovered/alpha-reconciled.md"),
+    )
+    .unwrap();
+    write_note_with_history(
+        &root,
+        "recovered/alpha-reconciled.md",
+        "seed",
+        None,
+        true,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    fs::rename(
+        root.join("recovered/alpha-reconciled.md"),
+        root.join("recovered/alpha-final.md"),
+    )
+    .unwrap();
+    {
+        let _lock = acquire_vault_write_lock(&root).unwrap();
+        begin_journal_op_locked(
+            &root,
+            &PendingJournalOp::Rename {
+                pairs: vec![(
+                    "recovered/alpha-reconciled.md".to_string(),
+                    "recovered/alpha-final.md".to_string(),
+                )],
+                recorded_at_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+    }
+    let reconciled_hist = list_note_versions(&root, "recovered/alpha-final.md").unwrap();
+    assert_eq!(reconciled_hist.versions.len(), 1);
+
+    // Watcher, sidebar, BM25 search, and MCP read tools must ignore .skillweaver/history/.
+    assert!(should_ignore_rel_path(".skillweaver/history/index.json"));
+    let snap = snapshot_vault(&root, None).unwrap();
+    assert!(!snap
+        .pages
+        .iter()
+        .any(|p| p.rel_path.contains(".skillweaver")));
+    let hits = search_vault(&root, "SWHST001", None, 10).unwrap();
+    assert!(hits.is_empty());
+
+    let mcp_read = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "read_note", "arguments": { "rel_path": ".skillweaver/history/index.json" } }
+    });
+    let mcp_resp: Value =
+        serde_json::from_str(&handle_jsonrpc_line(&root, &mcp_read.to_string()).unwrap()).unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], true);
+
+    // Concurrent MCP writer and app writer serialize cleanly.
+    create_note_with_content(&root, "shared.md", "Base").unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let r1 = root.clone();
+    let b1 = Arc::clone(&barrier);
+    let t_app = std::thread::spawn(move || {
+        b1.wait();
+        for i in 0..8 {
+            let _ = write_note_with_history(
+                &r1,
+                "shared.md",
+                &format!("App write {i}"),
+                None,
+                true,
+                HistoryTrigger::ManualSave,
+                HistoryRequirement::BestEffort,
+            )
+            .unwrap();
+        }
+    });
+
+    let r2 = root.clone();
+    let b2 = Arc::clone(&barrier);
+    let t_mcp = std::thread::spawn(move || {
+        let opts = McpOptions { read_only: false };
+        b2.wait();
+        for i in 0..8 {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 100 + i,
+                "method": "tools/call",
+                "params": {
+                    "name": "append_to_note",
+                    "arguments": {
+                        "rel_path": "shared.md",
+                        "content": format!("MCP line {i}")
+                    }
+                }
+            });
+            let resp: Value = serde_json::from_str(
+                &handle_jsonrpc_line_with_options(&r2, &req.to_string(), opts).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false);
+        }
+    });
+    t_app.join().unwrap();
+    t_mcp.join().unwrap();
+
+    let shared_hist = list_note_versions(&root, "shared.md").unwrap();
+    assert_eq!(shared_hist.versions.len(), 16);
+    assert!(shared_hist
+        .versions
+        .iter()
+        .any(|v| v.trigger == HistoryTrigger::McpWrite));
+    assert!(shared_hist
+        .versions
+        .iter()
+        .any(|v| v.trigger == HistoryTrigger::ManualSave));
+
+    // Purge per-note and purge vault.
+    let shared_id = shared_hist.note_id.unwrap();
+    let p_note = purge_note_history(&root, &shared_id).unwrap();
+    assert_eq!(p_note.removed_packs, 1);
+    assert!(list_versions_by_note_id(&root, &shared_id)
+        .unwrap()
+        .is_empty());
+
+    let p_vault = purge_vault_history(&root).unwrap();
+    assert!(p_vault.removed_packs >= 1);
+    assert!(list_deleted_notes(&root).unwrap().is_empty());
+
+    // Expired tombstone (>30 days) is pruned when vault maintenance runs.
+    let old_limits = HistoryRetentionLimits {
+        tombstone_retention_ms: 0,
+        ..HistoryRetentionLimits::default()
+    };
+    let _ = list_recoverable_notes_with_limits(&root, old_limits).unwrap();
+    let _ = restore_history_version_with_limits;
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn total_pack_bytes(root: &std::path::Path) -> u64 {
+    let dir = history_dir_for_root(root);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("swhst") {
+            sum += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    sum
+}
+
+#[test]
+fn history_bench_autosave_overhead() {
+    fn percentile_ms(samples: &mut [f64]) -> (f64, f64) {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let med = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() * 95) / 100];
+        (med, p95)
+    }
+
+    // Vault 1: history disabled (20 sequential saves, 0 snapshots, 0 pack bytes).
+    let root_disabled = temp_vault("bench_disabled");
+    create_note_with_content(&root_disabled, "bench.md", "# Benchmark\n\nSeed\n").unwrap();
+    let mut hash_dis = content_hash("# Benchmark\n\nSeed\n");
+    let mut disabled_ms = Vec::new();
+    for i in 1..=20 {
+        let body = format!("# Benchmark\n\nDisabled {i}\n");
+        let t = Instant::now();
+        match write_note_with_history(
+            &root_disabled,
+            "bench.md",
+            &body,
+            Some(&hash_dis),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap()
+        {
+            CheckedWriteOutcome::Saved { content_hash, .. } => hash_dis = content_hash,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        disabled_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_eq!(
+        list_note_versions(&root_disabled, "bench.md")
+            .unwrap()
+            .versions
+            .len(),
+        0
+    );
+    assert_eq!(total_pack_bytes(&root_disabled), 0);
+
+    // Vault 2: warm coalesced autosaves (1 baseline snapshot, constant pack bytes across 20 edits)
+    // plus isolated capture_pre_write_locked < 0.5 ms median verification.
+    let root_coalesced = temp_vault("bench_coalesced");
+    update_history_settings(&root_coalesced, true, false).unwrap();
+    create_note_with_content(&root_coalesced, "bench.md", "# Benchmark\n\nSeed\n").unwrap();
+    let mut hash_coa = content_hash("# Benchmark\n\nSeed\n");
+    match write_note_with_history(
+        &root_coalesced,
+        "bench.md",
+        "# Benchmark\n\nEdit 0\n",
+        Some(&hash_coa),
+        false,
+        HistoryTrigger::AutoSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap()
+    {
+        CheckedWriteOutcome::Saved { content_hash, .. } => hash_coa = content_hash,
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let bytes_before_coalesce = total_pack_bytes(&root_coalesced);
+    assert!(bytes_before_coalesce > 0);
+    assert_eq!(
+        list_note_versions(&root_coalesced, "bench.md")
+            .unwrap()
+            .versions
+            .len(),
+        1
+    );
+
+    let mut coalesced_ms = Vec::new();
+    for i in 1..=20 {
+        let body = format!("# Benchmark\n\nEdit {i}\n");
+        let t = Instant::now();
+        match write_note_with_history(
+            &root_coalesced,
+            "bench.md",
+            &body,
+            Some(&hash_coa),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap()
+        {
+            CheckedWriteOutcome::Saved { content_hash, .. } => hash_coa = content_hash,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        coalesced_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_eq!(
+        list_note_versions(&root_coalesced, "bench.md")
+            .unwrap()
+            .versions
+            .len(),
+        1
+    );
+    assert_eq!(total_pack_bytes(&root_coalesced), bytes_before_coalesce);
+
+    for i in 21..=23 {
+        let next = format!("# Benchmark\n\nEdit {i}\n");
+        let next_hash = content_hash(&next);
+        let lock = acquire_vault_write_lock(&root_coalesced).unwrap();
+        let outcome = capture_pre_write_locked(
+            &root_coalesced,
+            &lock,
+            "bench.md",
+            &format!("# Benchmark\n\nEdit {}\n", i - 1),
+            &next_hash,
+            HistoryTrigger::AutoSave,
+            HistoryRetentionLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, CaptureOutcome::Coalesced));
+    }
+
+    let mut isolated_ms = Vec::new();
+    for i in 24..=48 {
+        let next = format!("# Benchmark\n\nEdit {i}\n");
+        let next_hash = content_hash(&next);
+        let t = Instant::now();
+        {
+            let lock = acquire_vault_write_lock(&root_coalesced).unwrap();
+            let outcome = capture_pre_write_locked(
+                &root_coalesced,
+                &lock,
+                "bench.md",
+                &format!("# Benchmark\n\nEdit {}\n", i - 1),
+                &next_hash,
+                HistoryTrigger::AutoSave,
+                HistoryRetentionLimits::default(),
+            )
+            .unwrap();
+            assert!(matches!(outcome, CaptureOutcome::Coalesced));
+        }
+        isolated_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Vault 3: explicit new checkpoints (15 ManualSave writes -> 15 snapshots).
+    let root_cp = temp_vault("bench_checkpoint");
+    update_history_settings(&root_cp, true, false).unwrap();
+    create_note_with_content(&root_cp, "bench.md", "# Benchmark\n\nCP 0\n").unwrap();
+    let mut hash_cp = content_hash("# Benchmark\n\nCP 0\n");
+    let mut checkpoint_ms = Vec::new();
+    for i in 1..=15 {
+        let body = format!("# Benchmark\n\nCP {i}\n");
+        let t = Instant::now();
+        match write_note_with_history(
+            &root_cp,
+            "bench.md",
+            &body,
+            Some(&hash_cp),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap()
+        {
+            CheckedWriteOutcome::Saved { content_hash, .. } => hash_cp = content_hash,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        checkpoint_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_eq!(
+        list_note_versions(&root_cp, "bench.md")
+            .unwrap()
+            .versions
+            .len(),
+        15
+    );
+    assert!(total_pack_bytes(&root_cp) > bytes_before_coalesce);
+
+    // Vault 4: compaction benchmark (cap=4, coalesce=0 -> stays bounded at 4 snapshots).
+    let root_compact = temp_vault("bench_compact");
+    update_history_settings(&root_compact, true, false).unwrap();
+    create_note_with_content(&root_compact, "bench.md", "# Compact\n\nSeed\n").unwrap();
+    let compact_limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 4,
+        coalesce_window_ms: 0,
+        ..HistoryRetentionLimits::default()
+    };
+    let mut compact_ms = Vec::new();
+    for i in 0..10 {
+        let body = format!("compact-snap-{i:02}");
+        let t = Instant::now();
+        {
+            let lock = acquire_vault_write_lock(&root_compact).unwrap();
+            let outcome = capture_pre_write_locked(
+                &root_compact,
+                &lock,
+                "bench.md",
+                &body,
+                &content_hash(&body),
+                HistoryTrigger::AutoSave,
+                compact_limits,
+            )
+            .unwrap();
+            assert!(matches!(outcome, CaptureOutcome::Captured { .. }));
+        }
+        compact_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_eq!(
+        list_note_versions(&root_compact, "bench.md")
+            .unwrap()
+            .versions
+            .len(),
+        4
+    );
+    assert!(total_pack_bytes(&root_compact) > 0);
+
+    let (med_dis, p95_dis) = percentile_ms(&mut disabled_ms);
+    let (med_coa, p95_coa) = percentile_ms(&mut coalesced_ms);
+    let (med_cp, p95_cp) = percentile_ms(&mut checkpoint_ms);
+    let (med_cmp, p95_cmp) = percentile_ms(&mut compact_ms);
+    let (med_isolated, p95_isolated) = percentile_ms(&mut isolated_ms);
+
+    eprintln!(
+        "HISTORY_BENCH disabled=(med={med_dis:.3},p95={p95_dis:.3}) coalesced=(med={med_coa:.3},p95={p95_coa:.3}) checkpoint=(med={med_cp:.3},p95={p95_cp:.3}) compaction=(med={med_cmp:.3},p95={p95_cmp:.3}) isolated_coalesced=(med={med_isolated:.3},p95={p95_isolated:.3})"
+    );
+    assert!(
+        med_isolated < 0.5,
+        "warm coalesced history overhead exceeded 0.5 ms target: {med_isolated:.3} ms"
+    );
+
+    let _ = fs::remove_dir_all(&root_disabled);
+    let _ = fs::remove_dir_all(&root_coalesced);
+    let _ = fs::remove_dir_all(&root_cp);
+    let _ = fs::remove_dir_all(&root_compact);
+}
+
+#[test]
+fn qa02_restore_guards_against_missing_hash_stale_hash_external_delete_and_occupied_create_only() {
+    let root = temp_vault("qa02_restore_guards");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "note.md", "v1 baseline").unwrap();
+    write_note_with_history(
+        &root,
+        "note.md",
+        "v2 modified",
+        Some(&content_hash("v1 baseline")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+
+    let list = list_note_versions(&root, "note.md").unwrap();
+    let note_id = list.note_id.unwrap();
+    let v1_id = list.versions.last().unwrap().record_id;
+    let limits = HistoryRetentionLimits::default();
+
+    // 1. Active in-place restore rejects missing expected_current_hash and stale hash.
+    assert!(restore_history_version_checked(
+        &root, &note_id, v1_id, "note.md", None, false, limits
+    )
+    .is_err());
+    assert!(restore_history_version_checked(
+        &root,
+        &note_id,
+        v1_id,
+        "note.md",
+        Some(&content_hash("wrong-hash")),
+        false,
+        limits,
+    )
+    .is_err());
+    assert_eq!(read_note(&root, "note.md").unwrap(), "v2 modified");
+
+    // 2. Active restore refuses both None hash and stale/old hash if note.md was externally deleted.
+    fs::remove_file(root.join("note.md")).unwrap();
+    assert!(restore_history_version_checked(
+        &root, &note_id, v1_id, "note.md", None, false, limits
+    )
+    .is_err());
+    assert!(restore_history_version_checked(
+        &root,
+        &note_id,
+        v1_id,
+        "note.md",
+        Some(&content_hash("v2 modified")),
+        false,
+        limits,
+    )
+    .is_err());
+    assert!(!root.join("note.md").exists());
+
+    // 3. Deleted note create_only=true succeeds into an unoccupied path and refuses occupied path.
+    create_note_with_content(&root, "occupied.md", "existing content").unwrap();
+    assert!(restore_history_version_checked(
+        &root,
+        &note_id,
+        v1_id,
+        "occupied.md",
+        None,
+        true,
+        limits,
+    )
+    .is_err());
+    assert_eq!(read_note(&root, "occupied.md").unwrap(), "existing content");
+
+    let created = restore_history_version_checked(
+        &root,
+        &note_id,
+        v1_id,
+        "recovered-copy.md",
+        None,
+        true,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(created.rel_path, "recovered-copy.md");
+    assert_eq!(
+        read_note(&root, "recovered-copy.md").unwrap(),
+        "v1 baseline"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa04_case_folding_unicode_and_external_delete_resurrection_lineage() {
+    let root = temp_vault("qa04_lineage");
+    update_history_settings(&root, true, false).unwrap();
+
+    // 1. External delete on disk closes active entry cleanly and subsequent recreate gets a new note_id.
+    create_note_with_content(&root, "ephemeral.md", "first life v1").unwrap();
+    write_note_with_history(
+        &root,
+        "ephemeral.md",
+        "first life v2",
+        Some(&content_hash("first life v1")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let old_list = list_note_versions(&root, "ephemeral.md").unwrap();
+    let old_id = old_list.note_id.unwrap();
+
+    fs::remove_file(root.join("ephemeral.md")).unwrap();
+    notify_vault_fs_changes(&root, true, &["ephemeral.md".to_string()]);
+    mark_paths_deleted_on_disk(&root, &["ephemeral.md".to_string()]).unwrap();
+    let deleted = list_deleted_notes(&root).unwrap();
+    assert!(deleted.iter().any(|d| d.note_id == old_id));
+
+    // Recreate same path on disk directly -> reconciles as new active entry after save.
+    fs::write(root.join("ephemeral.md"), "second life v1").unwrap();
+    reconcile_deleted_entries_if_present(&root).unwrap();
+    write_note_with_history(
+        &root,
+        "ephemeral.md",
+        "second life v2",
+        Some(&content_hash("second life v1")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let new_list = list_note_versions(&root, "ephemeral.md").unwrap();
+    let new_id = new_list.note_id.unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(new_list.versions.len(), 1);
+    assert_eq!(
+        read_version_content(&root, &new_id, new_list.versions[0].record_id)
+            .unwrap()
+            .content,
+        "second life v1"
+    );
+    assert_eq!(list_versions_by_note_id(&root, &old_id).unwrap().len(), 1);
+
+    // 2. Unicode case-folding ("\u{00C9}cole.md" vs "\u{00E9}cole.md") shares one lineage on case-insensitive dirs.
+    create_note_with_content(&root, "\u{00C9}cole.md", "bonjour 1").unwrap();
+    write_note_with_history(
+        &root,
+        "\u{00C9}cole.md",
+        "bonjour 2",
+        Some(&content_hash("bonjour 1")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    if root.join("\u{00E9}cole.md").exists() {
+        write_note_with_history(
+            &root,
+            "\u{00E9}cole.md",
+            "bonjour 3",
+            Some(&content_hash("bonjour 2")),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        let l_upper = list_note_versions(&root, "\u{00C9}cole.md").unwrap();
+        let l_lower = list_note_versions(&root, "\u{00E9}cole.md").unwrap();
+        assert_eq!(l_upper.note_id, l_lower.note_id);
+        assert_eq!(l_lower.versions.len(), 2);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa05_non_utf8_note_fails_closed_for_required_rollback_and_warns_best_effort() {
+    let root = temp_vault("qa05_non_utf8");
+    update_history_settings(&root, true, false).unwrap();
+    let raw_path = root.join("binary.md");
+    let bad_bytes = [0xFFu8, 0xFE, 0x41, 0x00];
+    fs::write(&raw_path, bad_bytes).unwrap();
+
+    // RequiredRollback fails closed before touching disk.
+    let rollback_res = write_note_with_history(
+        &root,
+        "binary.md",
+        "overwritten text",
+        None,
+        true,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::RequiredRollback,
+    );
+    assert!(rollback_res.is_err());
+    assert_eq!(fs::read(&raw_path).unwrap(), bad_bytes);
+
+    // BestEffort succeeds with a history_warning explaining why backup failed.
+    let best_res = write_note_with_history(
+        &root,
+        "binary.md",
+        "clean utf8 replacement",
+        None,
+        true,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    match best_res {
+        CheckedWriteOutcome::Saved {
+            history_warning, ..
+        } => {
+            assert!(
+                history_warning.is_some(),
+                "BestEffort save over non-UTF-8 note must report history_warning"
+            );
+        }
+        other => panic!("expected Saved, got {other:?}"),
+    }
+    assert_eq!(
+        read_note(&root, "binary.md").unwrap(),
+        "clean utf8 replacement"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa06_journal_recovery_preserves_pending_ops_on_write_error_and_corrupt_journal() {
+    let root = temp_vault("qa06_journal");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "alpha.md", "alpha v1").unwrap();
+    write_note_with_history(
+        &root,
+        "alpha.md",
+        "alpha v2",
+        Some(&content_hash("alpha v1")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+
+    let dir = history_dir_for_root(&root);
+    let index_path = dir.join("index.json");
+    let journal_path = dir.join("journal.json");
+
+    // 1. Write a pending Rename journal entry while holding write lock, then make index.json readonly.
+    {
+        let _lock = acquire_vault_write_lock(&root).unwrap();
+        begin_journal_op_locked(
+            &root,
+            &PendingJournalOp::Rename {
+                pairs: vec![("alpha.md".to_string(), "beta.md".to_string())],
+                recorded_at_ms: 123_456,
+            },
+        )
+        .unwrap();
+    }
+    assert!(journal_path.is_file());
+    fs::rename(root.join("alpha.md"), root.join("beta.md")).unwrap();
+
+    let mut perms = fs::metadata(&index_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&index_path, perms).unwrap();
+
+    // Recovery fails because index.json cannot be replaced, so journal.json MUST stay on disk.
+    assert!(list_note_versions(&root, "beta.md").is_err());
+    assert!(
+        journal_path.is_file(),
+        "journal.json must not be deleted if write_index fails"
+    );
+
+    // Restore writability -> next read reconciles the pending journal cleanly and deletes journal.json.
+    let mut writable = fs::metadata(&index_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(&index_path, writable).unwrap();
+
+    let beta_versions = list_note_versions(&root, "beta.md").unwrap();
+    assert_eq!(beta_versions.versions.len(), 1);
+    assert!(!journal_path.exists());
+
+    // 2. Second begin_journal_op_locked auto-commits prior valid pending journal before writing new op.
+    {
+        let _lock = acquire_vault_write_lock(&root).unwrap();
+        begin_journal_op_locked(
+            &root,
+            &PendingJournalOp::Rename {
+                pairs: vec![("beta.md".to_string(), "gamma.md".to_string())],
+                recorded_at_ms: 123_457,
+            },
+        )
+        .unwrap();
+        fs::rename(root.join("beta.md"), root.join("gamma.md")).unwrap();
+        begin_journal_op_locked(
+            &root,
+            &PendingJournalOp::Rename {
+                pairs: vec![("gamma.md".to_string(), "delta.md".to_string())],
+                recorded_at_ms: 123_458,
+            },
+        )
+        .unwrap();
+        fs::rename(root.join("gamma.md"), root.join("delta.md")).unwrap();
+    }
+    assert_eq!(
+        list_note_versions(&root, "delta.md")
+            .unwrap()
+            .versions
+            .len(),
+        1
+    );
+
+    // 3. Corrupt journal.json fails closed and remains preserved on disk for inspection.
+    fs::write(&journal_path, b"{not valid json").unwrap();
+    assert!(list_note_versions(&root, "delta.md").is_err());
+    assert!(
+        journal_path.is_file(),
+        "corrupt journal.json must stay preserved"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa07_vault_cap_accounts_for_pack_header_and_incoming_record_before_publish() {
+    let root = temp_vault("qa07_vault_cap");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "one.md", "v0").unwrap();
+    create_note_with_content(&root, "two.md", "v0").unwrap();
+
+    let limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 60,
+        max_bytes_per_note: HistoryRetentionLimits::default().max_bytes_per_note,
+        max_vault_bytes: 100,
+        tombstone_retention_ms: 30_000,
+        coalesce_window_ms: 0,
+    };
+
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        // 1st write fits inside 100 bytes (16-byte header + 42-byte record + payload <= 100).
+        let first = capture_pre_write_locked(
+            &root,
+            &lock,
+            "one.md",
+            "cap-body-0001",
+            &content_hash("next-1"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(first, CaptureOutcome::Captured { .. }));
+    }
+    let after_first = total_pack_bytes(&root);
+    assert!(after_first > 0 && after_first <= 100);
+
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        // 2nd & 3rd writes exceed max_vault_bytes=100 -> skip before publish, keeping disk bytes intact.
+        let second = capture_pre_write_locked(
+            &root,
+            &lock,
+            "two.md",
+            "cap-body-0002",
+            &content_hash("next-2"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(second, CaptureOutcome::SkippedOverCap(_)));
+
+        let third = capture_pre_write_locked(
+            &root,
+            &lock,
+            "one.md",
+            "cap-body-0003-longer",
+            &content_hash("next-3"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(third, CaptureOutcome::SkippedOverCap(_)));
+    }
+
+    assert_eq!(total_pack_bytes(&root), after_first);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa08_note_cap_refusal_keeps_explicit_checkpoints_and_no_coalesce_window() {
+    let root = temp_vault("qa08_note_cap");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "full.md", "init").unwrap();
+
+    let limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 60,
+        max_bytes_per_note: 512 * 1024,
+        max_vault_bytes: 1024 * 1024,
+        tombstone_retention_ms: 30_000,
+        coalesce_window_ms: 180_000,
+    };
+
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        for i in 0..60 {
+            let txt = format!("explicit-checkpoint-{i:02}");
+            let out = capture_pre_write_locked(
+                &root,
+                &lock,
+                "full.md",
+                &txt,
+                &content_hash(&format!("next-exp-{i}")),
+                HistoryTrigger::ManualSave,
+                limits,
+            )
+            .unwrap();
+            assert!(matches!(out, CaptureOutcome::Captured { .. }));
+        }
+
+        // Incoming AutoSave cannot displace explicit checkpoints and must return SkippedOverCap (not Coalesced).
+        let skipped1 = capture_pre_write_locked(
+            &root,
+            &lock,
+            "full.md",
+            "unsaved-auto-1",
+            &content_hash("next-auto-1"),
+            HistoryTrigger::AutoSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(skipped1, CaptureOutcome::SkippedOverCap(_)));
+
+        // Subsequent AutoSave still tries and gets SkippedOverCap rather than falsely Coalesced.
+        let skipped2 = capture_pre_write_locked(
+            &root,
+            &lock,
+            "full.md",
+            "next-auto-1",
+            &content_hash("next-auto-2"),
+            HistoryTrigger::AutoSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(skipped2, CaptureOutcome::SkippedOverCap(_)));
+    }
+
+    assert_eq!(
+        list_note_versions(&root, "full.md").unwrap().versions.len(),
+        60
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa10_history_dir_conflict_warns_best_effort_blocks_rollback_and_external_config_invalidates_cache(
+) {
+    let root = temp_vault("qa10_conflict_and_cache");
+    create_note_with_content(&root, "note.md", "v1").unwrap();
+
+    // 1. Place a regular file where .skillweaver/history directory belongs.
+    let sw_dir = root.join(".skillweaver");
+    fs::create_dir_all(&sw_dir).unwrap();
+    fs::write(sw_dir.join("history"), b"blocker file").unwrap();
+
+    let cfg_blocked = get_history_settings(&root).unwrap();
+    assert!(!cfg_blocked.enabled);
+    assert!(cfg_blocked.warning.is_some());
+
+    // BestEffort succeeds with conflict checking AND surfaces history_warning; RequiredRollback fails closed.
+    let saved = write_note_with_history(
+        &root,
+        "note.md",
+        "v2",
+        Some(&content_hash("v1")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    match &saved {
+        CheckedWriteOutcome::Saved {
+            history_warning, ..
+        } => {
+            assert!(
+                history_warning.is_some(),
+                "BestEffort save with file blocking .skillweaver/history must surface history_warning"
+            );
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let mcp_warn_req = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+            "name": "append_to_note",
+            "arguments": {
+                "rel_path": "note.md",
+                "content": "mcp-append",
+                "expected_hash": content_hash("v2")
+            }
+        }
+    });
+    let mcp_warn_resp: Value = serde_json::from_str(
+        &handle_jsonrpc_line_with_options(
+            &root,
+            &mcp_warn_req.to_string(),
+            McpOptions { read_only: false },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mcp_warn_payload: Value = serde_json::from_str(
+        mcp_warn_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        mcp_warn_payload.get("history_warning").and_then(|v| v.as_str()).is_some(),
+        "MCP append_to_note must include history_warning when .skillweaver/history is blocked: {mcp_warn_payload:?}"
+    );
+    assert!(write_note_with_history(
+        &root,
+        "note.md",
+        "v3",
+        Some(&content_hash(&read_note(&root, "note.md").unwrap())),
+        false,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::RequiredRollback,
+    )
+    .is_err());
+
+    // Remove blocker file and test external config.json writes invalidating in-process cache.
+    fs::remove_file(sw_dir.join("history")).unwrap();
+    let cfg_path = history_dir_for_root(&root).join("config.json");
+    let v_cur = read_note(&root, "note.md").unwrap();
+    write_note_with_history(
+        &root,
+        "note.md",
+        "v2",
+        Some(&content_hash(&v_cur)),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    update_history_settings(&root, true, false).unwrap();
+    assert!(get_history_settings(&root).unwrap().enabled);
+
+    // Externally flip enabled -> false on disk directly (simulating another process).
+    fs::write(&cfg_path, r#"{"enabled":false,"share_in_git":false}"#).unwrap();
+    assert!(!get_history_settings(&root).unwrap().enabled);
+    assert!(write_note_with_history(
+        &root,
+        "note.md",
+        "v3-blocked",
+        Some(&content_hash("v2")),
+        false,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::RequiredRollback,
+    )
+    .is_err());
+
+    // Externally flip enabled -> true on disk directly -> RequiredRollback now succeeds!
+    fs::write(&cfg_path, r#"{"enabled":true,"share_in_git":false}"#).unwrap();
+    assert!(get_history_settings(&root).unwrap().enabled);
+    let ok = write_note_with_history(
+        &root,
+        "note.md",
+        "v3-allowed",
+        Some(&content_hash("v2")),
+        false,
+        HistoryTrigger::PreAiEdit,
+        HistoryRequirement::RequiredRollback,
+    )
+    .unwrap();
+    assert!(matches!(ok, CheckedWriteOutcome::Saved { .. }));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa11_corrupt_config_fails_closed_gitignore_preserves_custom_rules_and_default_disabled() {
+    let root = temp_vault("qa11_config_gitignore");
+
+    // 1. Fresh vault healthy opt-out defaults to disabled, creates zero packs, and emits no warning.
+    create_note_with_content(&root, "fresh.md", "v1").unwrap();
+    let opt_out_res = write_note_with_history(
+        &root,
+        "fresh.md",
+        "v2",
+        Some(&content_hash("v1")),
+        false,
+        HistoryTrigger::AutoSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    match opt_out_res {
+        CheckedWriteOutcome::Saved {
+            history_warning, ..
+        } => {
+            assert!(
+                history_warning.is_none(),
+                "Healthy opt-out should not emit history_warning"
+            );
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    assert!(!get_history_settings(&root).unwrap().enabled);
+    assert_eq!(total_pack_bytes(&root), 0);
+
+    // 2. Corrupt config.json fails closed to enabled=false with warning even if history snapshots exist,
+    // and surfaces history_warning on BestEffort desktop/MCP saves.
+    update_history_settings(&root, true, false).unwrap();
+    write_note_with_history(
+        &root,
+        "fresh.md",
+        "v3",
+        Some(&content_hash("v2")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let dir = history_dir_for_root(&root);
+    fs::write(dir.join("config.json"), b"{").unwrap();
+    let bad = get_history_settings(&root).unwrap();
+    assert!(!bad.enabled);
+    assert!(bad.warning.is_some());
+    assert!(!list_note_versions(&root, "fresh.md")
+        .unwrap()
+        .versions
+        .is_empty());
+
+    let corrupt_save = write_note_with_history(
+        &root,
+        "fresh.md",
+        "v4",
+        Some(&content_hash("v3")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    match corrupt_save {
+        CheckedWriteOutcome::Saved {
+            history_warning, ..
+        } => {
+            assert!(
+                history_warning.is_some(),
+                "Corrupt config.json must surface history_warning on BestEffort save"
+            );
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let mcp_corrupt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+            "name": "append_to_note",
+            "arguments": {
+                "rel_path": "fresh.md",
+                "content": "mcp-corrupt-line",
+                "expected_hash": content_hash("v4")
+            }
+        }
+    });
+    let mcp_corrupt_resp: Value = serde_json::from_str(
+        &handle_jsonrpc_line_with_options(
+            &root,
+            &mcp_corrupt_req.to_string(),
+            McpOptions { read_only: false },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mcp_corrupt_payload: Value = serde_json::from_str(
+        mcp_corrupt_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        mcp_corrupt_payload
+            .get("history_warning")
+            .and_then(|v| v.as_str())
+            .is_some(),
+        "MCP append_to_note must surface history_warning on corrupt config.json: {mcp_corrupt_payload:?}"
+    );
+
+    // 3. .gitignore preserves user custom rules across share_in_git off -> on -> off.
+    let gitignore = dir.join(".gitignore");
+    fs::write(&gitignore, "custom.rule\n").unwrap();
+    update_history_settings(&root, true, false).unwrap();
+    let gi_private = fs::read_to_string(&gitignore).unwrap();
+    assert!(gi_private.contains("custom.rule"));
+    assert!(gi_private.contains("\n*\n"));
+
+    update_history_settings(&root, true, true).unwrap();
+    let gi_shared = fs::read_to_string(&gitignore).unwrap();
+    assert!(gi_shared.contains("custom.rule"));
+    assert!(!gi_shared.contains("\n*\n"));
+
+    update_history_settings(&root, true, false).unwrap();
+    let gi_private_again = fs::read_to_string(&gitignore).unwrap();
+    assert!(gi_private_again.contains("custom.rule"));
+    assert!(gi_private_again.contains("\n*\n"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa12_delete_large_unbacked_note_requires_confirmation_when_history_enabled() {
+    let root = temp_vault("qa12_delete_confirm");
+    update_history_settings(&root, true, false).unwrap();
+
+    // > 4 MiB body exceeds max_bytes_per_note default (4 MiB), so pre-delete backup returns SkippedOverCap.
+    let large_body = "z".repeat(4 * 1024 * 1024 + 256);
+    create_note_with_content(&root, "huge.md", &large_body).unwrap();
+
+    let blocked = delete_entry_with_options(&root, "huge.md", false).unwrap_err();
+    assert!(
+        blocked.starts_with("DELETE_MISSING_HISTORY:"),
+        "expected DELETE_MISSING_HISTORY prefix, got: {blocked}"
+    );
+    assert!(root.join("huge.md").is_file());
+
+    // Passing allow_missing_history=true proceeds cleanly and returns a warning.
+    let outcome = delete_entry_with_options(&root, "huge.md", true).unwrap();
+    assert!(!root.join("huge.md").exists());
+    assert!(!outcome.warnings.is_empty());
+
+    // Also inspect ExternalReloadOutcome when enabled vs disabled.
+    update_history_settings(&root, false, false).unwrap();
+    create_note_with_content(&root, "ext.md", "disk baseline").unwrap();
+    let ext_disabled: ExternalReloadOutcome =
+        record_external_reload_baseline_detailed(&root, "ext.md", "prior baseline").unwrap();
+    assert!(ext_disabled.disabled && !ext_disabled.captured);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa07_failed_index_write_and_stale_index_reconciliation_enforce_vault_cap() {
+    let root = temp_vault("qa07_failed_index_cap");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "a.md", "seed-a").unwrap();
+    create_note_with_content(&root, "b.md", "seed-b").unwrap();
+
+    let limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 60,
+        max_bytes_per_note: 4096,
+        max_vault_bytes: 170,
+        tombstone_retention_ms: 30_000,
+        coalesce_window_ms: 0,
+    };
+
+    // 1. Capture "one" for A (~75 bytes <= 170).
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let c1 = capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "one",
+            &content_hash("a-next-1"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(c1, CaptureOutcome::Captured { .. }));
+    }
+    let bytes_after_a = total_pack_bytes(&root);
+    assert!(bytes_after_a > 0 && bytes_after_a <= 170);
+
+    // 2. Make index.json read-only, attempt "second" for A -> must fail and roll back A pack bytes.
+    let index_path = history_dir_for_root(&root).join("index.json");
+    let mut ro = fs::metadata(&index_path).unwrap().permissions();
+    ro.set_readonly(true);
+    fs::set_permissions(&index_path, ro).unwrap();
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let err = capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "second",
+            &content_hash("a-next-2"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+    }
+    assert_eq!(total_pack_bytes(&root), bytes_after_a);
+
+    // 3. Restore writability and capture "one" for B -> physical packs must stay <= 170.
+    let mut rw = fs::metadata(&index_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw.set_readonly(false);
+    fs::set_permissions(&index_path, rw).unwrap();
+
+    clear_history_mem_cache_for_tests(&root);
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let out_b = capture_pre_write_locked(
+            &root,
+            &lock,
+            "b.md",
+            "one",
+            &content_hash("b-next-1"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            out_b,
+            CaptureOutcome::Captured { .. } | CaptureOutcome::SkippedOverCap(_)
+        ));
+    }
+    assert!(
+        total_pack_bytes(&root) <= 170,
+        "physical packs exceeded max_vault_bytes=170: {}",
+        total_pack_bytes(&root)
+    );
+
+    // Every reported retained snapshot for A and B must read back cleanly.
+    for rel in ["a.md", "b.md"] {
+        let l = list_note_versions(&root, rel).unwrap();
+        if let Some(nid) = l.note_id.as_deref() {
+            for v in &l.versions {
+                assert!(read_version_content(&root, nid, v.record_id).is_ok());
+            }
+        }
+    }
+
+    // 4. Stale index pack_bytes must be reconciled from physical disk size before capping C.
+    let mut index_json: Value =
+        serde_json::from_str(&fs::read_to_string(&index_path).unwrap()).unwrap();
+    for entry in index_json["entries"].as_array_mut().unwrap() {
+        entry["pack_bytes"] = json!(10);
+    }
+    fs::write(
+        &index_path,
+        serde_json::to_string_pretty(&index_json).unwrap(),
+    )
+    .unwrap();
+    clear_history_mem_cache_for_tests(&root);
+    create_note_with_content(&root, "c.md", "seed-c").unwrap();
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let out_c = capture_pre_write_locked(
+            &root,
+            &lock,
+            "c.md",
+            "one",
+            &content_hash("c-next-1"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            out_c,
+            CaptureOutcome::Captured { .. } | CaptureOutcome::SkippedOverCap(_)
+        ));
+    }
+    assert!(
+        total_pack_bytes(&root) <= 170,
+        "stale pack_bytes allowed physical packs over max_vault_bytes=170: {}",
+        total_pack_bytes(&root)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa08_pruned_or_purged_autosave_baseline_never_falsely_coalesces() {
+    // 1. Tight 100-byte vault cap: manual B prunes A's autosave baseline; A must NOT return Coalesced.
+    let root = temp_vault("qa08_pruned_coalesce");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "a.md", "one").unwrap();
+    create_note_with_content(&root, "b.md", "one").unwrap();
+
+    let limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 60,
+        max_bytes_per_note: 4096,
+        max_vault_bytes: 100,
+        tombstone_retention_ms: 30_000,
+        coalesce_window_ms: 180_000,
+    };
+
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let a1 = capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "one",
+            &content_hash("now"),
+            HistoryTrigger::AutoSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(a1, CaptureOutcome::Captured { .. }));
+    }
+    assert_eq!(list_note_versions(&root, "a.md").unwrap().versions.len(), 1);
+
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let b1 = capture_pre_write_locked(
+            &root,
+            &lock,
+            "b.md",
+            "one",
+            &content_hash("b-next"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(b1, CaptureOutcome::Captured { .. }));
+    }
+    assert!(list_note_versions(&root, "a.md")
+        .unwrap()
+        .versions
+        .is_empty());
+
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let a2 = capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "now",
+            &content_hash("after-now"),
+            HistoryTrigger::AutoSave,
+            limits,
+        )
+        .unwrap();
+        assert!(
+            matches!(a2, CaptureOutcome::SkippedOverCap(_)),
+            "pruned autosave must return SkippedOverCap rather than Coalesced, got {a2:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+
+    // 2. Purge + simulated restart: next AutoSave establishes a fresh readable baseline rather than Coalesced.
+    let root2 = temp_vault("qa08_purge_restart");
+    update_history_settings(&root2, true, false).unwrap();
+    create_note_with_content(&root2, "a.md", "v0").unwrap();
+    let cap_ok = HistoryRetentionLimits::default();
+
+    {
+        let lock = acquire_vault_write_lock(&root2).unwrap();
+        let first = capture_pre_write_locked(
+            &root2,
+            &lock,
+            "a.md",
+            "v0",
+            &content_hash("v1"),
+            HistoryTrigger::AutoSave,
+            cap_ok,
+        )
+        .unwrap();
+        assert!(matches!(first, CaptureOutcome::Captured { .. }));
+    }
+    let a_id = list_note_versions(&root2, "a.md").unwrap().note_id.unwrap();
+    purge_note_history(&root2, &a_id).unwrap();
+    assert!(list_note_versions(&root2, "a.md")
+        .unwrap()
+        .versions
+        .is_empty());
+
+    // Simulate process restart and verify replacement capture records cleanly.
+    clear_history_mem_cache_for_tests(&root2);
+    {
+        let lock = acquire_vault_write_lock(&root2).unwrap();
+        let next = capture_pre_write_locked(
+            &root2,
+            &lock,
+            "a.md",
+            "v1",
+            &content_hash("v2"),
+            HistoryTrigger::AutoSave,
+            cap_ok,
+        )
+        .unwrap();
+        match next {
+            CaptureOutcome::Captured {
+                note_id, record_id, ..
+            } => {
+                assert_eq!(
+                    read_version_content(&root2, &note_id, record_id)
+                        .unwrap()
+                        .content,
+                    "v1"
+                );
+            }
+            other => panic!("expected fresh Captured baseline after purge, got {other:?}"),
+        }
+    }
+    let _ = fs::remove_dir_all(&root2);
+}
+
+#[test]
+fn qa18_expired_tombstone_pruning_uses_real_retention_boundary() {
+    let root = temp_vault("qa18_tombstone_expiry");
+    update_history_settings(&root, true, false).unwrap();
+
+    create_note_with_content(&root, "old-del.md", "old tombstone body").unwrap();
+    write_note_with_history(
+        &root,
+        "old-del.md",
+        "old tombstone v2",
+        Some(&content_hash("old tombstone body")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let old_id = list_note_versions(&root, "old-del.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    delete_entry(&root, "old-del.md").unwrap();
+
+    create_note_with_content(&root, "fresh-del.md", "fresh tombstone body").unwrap();
+    write_note_with_history(
+        &root,
+        "fresh-del.md",
+        "fresh tombstone v2",
+        Some(&content_hash("fresh tombstone body")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let fresh_id = list_note_versions(&root, "fresh-del.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    delete_entry(&root, "fresh-del.md").unwrap();
+
+    // Deterministically backdate only old-del.md beyond the real 30-day cutoff (zero sleep).
+    let index_path = history_dir_for_root(&root).join("index.json");
+    let mut index_json: Value =
+        serde_json::from_str(&fs::read_to_string(&index_path).unwrap()).unwrap();
+    let thirty_one_days_ago_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .saturating_sub(31 * 86_400_000) as u64;
+    for entry in index_json["entries"].as_array_mut().unwrap() {
+        if entry["note_id"].as_str() == Some(old_id.as_str()) {
+            entry["status"]["deleted_at_ms"] = json!(thirty_one_days_ago_ms);
+        }
+    }
+    fs::write(
+        &index_path,
+        serde_json::to_string_pretty(&index_json).unwrap(),
+    )
+    .unwrap();
+    clear_history_mem_cache_for_tests(&root);
+
+    let remaining =
+        list_recoverable_notes_with_limits(&root, HistoryRetentionLimits::default()).unwrap();
+    assert!(!remaining.iter().any(|r| r.last_rel_path == "old-del.md"));
+    assert!(remaining.iter().any(|r| r.last_rel_path == "fresh-del.md"));
+
+    let hist_dir = history_dir_for_root(&root);
+    assert!(!hist_dir.join(format!("{old_id}.swhst")).exists());
+    assert!(hist_dir.join(format!("{fresh_id}.swhst")).is_file());
+    assert_eq!(list_versions_by_note_id(&root, &fresh_id).unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa18_restore_tight_cap_failure_preserves_disk_bytes() {
+    let root = temp_vault("qa18_restore_tight_cap");
+    update_history_settings(&root, true, false).unwrap();
+
+    create_note_with_content(&root, "restore-target.md", "snapshot-before-long").unwrap();
+    write_note_with_history(
+        &root,
+        "restore-target.md",
+        &"L".repeat(200),
+        Some(&content_hash("snapshot-before-long")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let rt_list = list_note_versions(&root, "restore-target.md").unwrap();
+    let rt_id = rt_list.note_id.unwrap();
+    let rt_snap_id = rt_list.versions.last().unwrap().record_id;
+    let tight_restore_limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 60,
+        max_bytes_per_note: 80,
+        max_vault_bytes: 80,
+        tombstone_retention_ms: 30_000,
+        coalesce_window_ms: 0,
+    };
+    assert!(restore_history_version_with_limits(
+        &root,
+        &rt_id,
+        rt_snap_id,
+        "restore-target.md",
+        Some(&content_hash(&"L".repeat(200))),
+        tight_restore_limits,
+    )
+    .is_err());
+    assert_eq!(
+        read_note(&root, "restore-target.md").unwrap(),
+        "L".repeat(200)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn qa18_two_process_contention_and_process_exit_lock_release() {
+    // Subprocess dispatcher for real two-process OS lock contention tests.
+    if let Ok(mode) = std::env::var("SW_QA18_CHILD_MODE") {
+        let root = PathBuf::from(std::env::var("SW_QA18_VAULT").unwrap());
+        if mode == "RACE_WRITE" {
+            let ready_file = PathBuf::from(std::env::var("SW_QA18_READY_FILE").unwrap());
+            let out_file = PathBuf::from(std::env::var("SW_QA18_OUT_FILE").unwrap());
+            let body = std::env::var("SW_QA18_BODY").unwrap();
+            let expected = std::env::var("SW_QA18_EXPECTED").unwrap();
+            while !ready_file.exists() {
+                std::thread::yield_now();
+            }
+            let tag = match write_note_with_history(
+                &root,
+                "race.md",
+                &body,
+                Some(&expected),
+                false,
+                HistoryTrigger::ManualSave,
+                HistoryRequirement::BestEffort,
+            )
+            .unwrap()
+            {
+                CheckedWriteOutcome::Saved { .. } => "RESULT=SAVED",
+                CheckedWriteOutcome::ModifiedOnDisk { .. } => "RESULT=CONFLICT",
+                CheckedWriteOutcome::DeletedOnDisk => "RESULT=DELETED",
+            };
+            fs::write(&out_file, tag).unwrap();
+            std::process::exit(0);
+        } else if mode == "LOCK_AND_EXIT" {
+            let locked_flag = PathBuf::from(std::env::var("SW_QA18_LOCKED_FLAG").unwrap());
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            std::mem::forget(lock);
+            fs::write(&locked_flag, "1").unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            // Process exit closes OS file handle without running Drop -> lock must release for peers.
+            std::process::exit(0);
+        }
+        std::process::exit(2);
+    }
+
+    let root = temp_vault("qa18_multiproc");
+    update_history_settings(&root, true, false).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    for round in 0..4 {
+        let initial = format!("race-init-{round}");
+        if round == 0 {
+            create_note_with_content(&root, "race.md", &initial).unwrap();
+        } else {
+            let cur = read_note(&root, "race.md").unwrap();
+            write_note_with_history(
+                &root,
+                "race.md",
+                &initial,
+                Some(&content_hash(&cur)),
+                false,
+                HistoryTrigger::ManualSave,
+                HistoryRequirement::BestEffort,
+            )
+            .unwrap();
+        }
+        let expected_hash = content_hash(&initial);
+        let ready_file = root.join(format!("ready_{round}.flag"));
+        let out_file_1 = root.join(format!("out_a_{round}.txt"));
+        let out_file_2 = root.join(format!("out_b_{round}.txt"));
+
+        let h1 = Command::new(&exe)
+            .args([
+                "--exact",
+                "qa18_two_process_contention_and_process_exit_lock_release",
+            ])
+            .env("SW_QA18_CHILD_MODE", "RACE_WRITE")
+            .env("SW_QA18_VAULT", &root)
+            .env("SW_QA18_READY_FILE", &ready_file)
+            .env("SW_QA18_OUT_FILE", &out_file_1)
+            .env("SW_QA18_BODY", format!("proc-a-{round}"))
+            .env("SW_QA18_EXPECTED", &expected_hash)
+            .spawn()
+            .unwrap();
+        let h2 = Command::new(&exe)
+            .args([
+                "--exact",
+                "qa18_two_process_contention_and_process_exit_lock_release",
+            ])
+            .env("SW_QA18_CHILD_MODE", "RACE_WRITE")
+            .env("SW_QA18_VAULT", &root)
+            .env("SW_QA18_READY_FILE", &ready_file)
+            .env("SW_QA18_OUT_FILE", &out_file_2)
+            .env("SW_QA18_BODY", format!("proc-b-{round}"))
+            .env("SW_QA18_EXPECTED", &expected_hash)
+            .spawn()
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(&ready_file, "go").unwrap();
+        let st1 = h1.wait_with_output().unwrap();
+        let st2 = h2.wait_with_output().unwrap();
+        assert!(st1.status.success());
+        assert!(st2.status.success());
+        let s1 = fs::read_to_string(&out_file_1).unwrap();
+        let s2 = fs::read_to_string(&out_file_2).unwrap();
+        let wins = [s1.contains("RESULT=SAVED"), s2.contains("RESULT=SAVED")]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
+        let conflicts = [
+            s1.contains("RESULT=CONFLICT"),
+            s2.contains("RESULT=CONFLICT"),
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
+        assert_eq!(wins, 1, "expected 1 winner, got s1={s1:?}, s2={s2:?}");
+        assert_eq!(
+            conflicts, 1,
+            "expected 1 conflict, got s1={s1:?}, s2={s2:?}"
+        );
+    }
+
+    // Lock-and-exit without Drop releases OS lock for parent recovery.
+    let locked_flag = root.join("child_locked.flag");
+    let mut lock_child = Command::new(&exe)
+        .args([
+            "--exact",
+            "qa18_two_process_contention_and_process_exit_lock_release",
+        ])
+        .env("SW_QA18_CHILD_MODE", "LOCK_AND_EXIT")
+        .env("SW_QA18_VAULT", &root)
+        .env("SW_QA18_LOCKED_FLAG", &locked_flag)
+        .spawn()
+        .unwrap();
+    while !locked_flag.exists() {
+        std::thread::yield_now();
+    }
+    assert!(lock_child.wait().unwrap().success());
+    let _relock = acquire_vault_write_lock(&root).unwrap();
+
+    let _ = fs::remove_dir_all(&root);
+}

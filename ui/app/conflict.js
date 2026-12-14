@@ -28,6 +28,7 @@ export function createConflictHandlers(ctx) {
     ctx.state.externalConflict = conflict;
     ctx.clearAutoSaveTimer?.();
     ctx.setSaveStatus("conflict");
+    ctx.onHistoryInvalidate?.("Disk conflict detected. Resolve the conflict and refresh history.");
 
     if (conflict.kind === "deleted") {
       ctx.el.conflictBannerText.textContent =
@@ -79,9 +80,48 @@ export function createConflictHandlers(ctx) {
   }
 
   function applyHotReloadFromDisk(disk) {
+    const prevDiskMd = ctx.state.lastKnownDiskMd;
+    const nextDiskMd = disk.raw_md ?? "";
+    ctx.onHistoryInvalidate?.("Note changed on disk. Click Refresh to review the latest version.");
+    if (ctx.state.currentFile && prevDiskMd !== nextDiskMd) {
+      if (typeof prevDiskMd === "string") {
+        ctx
+          .invoke("history_record_external_reload", {
+            relPath: ctx.state.currentFile,
+            previousMd: prevDiskMd,
+            expectedVaultRoot: ctx.state.vault?.root_path || null,
+          })
+          .then((res) => {
+            if (res?.warning) {
+              ctx.showToast(
+                `Note reloaded, but version history could not save previous text: ${res.warning}`,
+                true
+              );
+            }
+          })
+          .catch((err) => {
+            ctx.showToast(
+              `Note reloaded, but version history failed to record previous text: ${err}`,
+              true
+            );
+          });
+      } else {
+        ctx
+          .invoke("history_get_settings")
+          .then((cfg) => {
+            if (cfg?.enabled) {
+              ctx.showToast(
+                "Note reloaded from disk; previous text was unavailable for version history",
+                true
+              );
+            }
+          })
+          .catch(() => {});
+      }
+    }
     ctx.state.lastKnownDiskHash = disk.disk_hash || null;
     ctx.state.lastKnownMtimeMs = disk.mtime_ms ?? null;
-    ctx.state.lastKnownDiskMd = disk.raw_md ?? "";
+    ctx.state.lastKnownDiskMd = nextDiskMd;
     ctx.state.docMetricsDirty = true;
     ctx.state.cachedDocMetrics = null;
 
@@ -99,7 +139,7 @@ export function createConflictHandlers(ctx) {
       ta.scrollTop = scrollTop;
     } else {
       const viewState = ctx.editor.captureViewState();
-      ctx.el.rawTextarea.value = disk.raw_md ?? "";
+      if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       ctx.editor.hotReloadDocument(disk.blocks || [], viewState);
       if (ctx.state.currentFile) {
         const collapsed = ctx.editor.getCollapsedIndices();
@@ -130,6 +170,7 @@ export function createConflictHandlers(ctx) {
       ctx.state.lastKnownDiskHash = null;
       ctx.state.lastKnownMtimeMs = null;
       ctx.state.lastKnownDiskMd = null;
+      if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       await ctx.handleRefreshVault();
       ctx.updateViewVisibility();
       ctx.showToast("Closed deleted note");
@@ -227,6 +268,8 @@ export function createConflictHandlers(ctx) {
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
+        if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+        ctx.onHistoryInvalidate?.("Active note was deleted on disk");
         ctx.updateViewVisibility();
         ctx.showToast("Active note was deleted on disk");
       }

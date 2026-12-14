@@ -21,7 +21,7 @@ import {
   tryAutoFormatInline,
 } from "./inline.js";
 import { LinkAutocomplete } from "./links.js";
-import { hydrateMathElements } from "./math.js";
+import { cancelMathHydration, hydrateMathElements } from "./math.js";
 import { hydrateMermaidElements } from "./mermaid.js";
 import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "./paste.js";
 import { editorCardMethods } from "./editor/cards.js";
@@ -60,6 +60,141 @@ import {
   tryParseMarkdownTable,
   tryParseSinglePipeHeaderTrigger,
 } from "./editor/table-utils.js";
+
+const MAX_HISTORY_ENTRIES = 100;
+const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB combined undo/redo budget
+
+function estimateValueBytes(val) {
+  if (typeof val === "string") return val.length * 2 + 8;
+  if (!Array.isArray(val)) return 8;
+  let total = 32;
+  for (let i = 0; i < val.length; i++) {
+    total += estimateValueBytes(val[i]);
+  }
+  return total;
+}
+
+export function estimateBlockBytes(block) {
+  if (!block || typeof block !== "object") return 32;
+  let bytes = 96;
+  const keys = Object.keys(block);
+  for (let k = 0; k < keys.length; k++) {
+    const val = block[keys[k]];
+    if (typeof val === "string") {
+      bytes += val.length * 2;
+    } else if (Array.isArray(val)) {
+      bytes += estimateValueBytes(val);
+    }
+  }
+  return bytes;
+}
+
+export function estimateBlocksBytes(blocks) {
+  if (!Array.isArray(blocks)) return 0;
+  let total = 64;
+  for (let i = 0; i < blocks.length; i++) {
+    total += estimateBlockBytes(blocks[i]);
+  }
+  return total;
+}
+
+function valuesEqual(va, vb) {
+  if (va === vb) return true;
+  if (!Array.isArray(va) || !Array.isArray(vb) || va.length !== vb.length) return false;
+  for (let i = 0; i < va.length; i++) {
+    if (!valuesEqual(va[i], vb[i])) return false;
+  }
+  return true;
+}
+
+export function blocksStructurallyEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ba = a[i];
+    const bb = b[i];
+    if (ba === bb) continue;
+    if (!ba || !bb) return false;
+    const keysA = Object.keys(ba);
+    const keysB = Object.keys(bb);
+    if (keysA.length !== keysB.length) return false;
+    for (let k = 0; k < keysA.length; k++) {
+      const key = keysA[k];
+      if (!Object.prototype.hasOwnProperty.call(bb, key)) return false;
+      if (!valuesEqual(ba[key], bb[key])) return false;
+    }
+  }
+  return true;
+}
+
+export function classifyInlineAiEdit({
+  mode = "create",
+  action = "accept",
+  blockId = null,
+  blockIds = [],
+  beforeMd = "",
+  afterMd = "",
+  blocks = [],
+  insertedBlocks = [],
+} = {}) {
+  const totalExisting = Array.isArray(blocks) ? blocks.length : 0;
+  const hasParsedList = Array.isArray(insertedBlocks) && insertedBlocks.length > 0;
+  const insertedCount = hasParsedList ? insertedBlocks.length : 1;
+
+  if (hasParsedList && insertedCount > 1) {
+    return { isBulk: true };
+  }
+
+  if (mode === "blocks" && action === "replace") {
+    const existingIds = new Set((blocks || []).map((b) => b?.id).filter(Boolean));
+    const uniqueTargets = new Set(blockIds || []).size;
+    const matchedRemoved = new Set((blockIds || []).filter((id) => existingIds.has(id))).size;
+    const wholeNote =
+      totalExisting <= 1 || (matchedRemoved > 0 && matchedRemoved >= totalExisting);
+    return {
+      isBulk: uniqueTargets > 1 || matchedRemoved > 1 || wholeNote,
+    };
+  }
+
+  if (mode === "selection" && action === "replace") {
+    const emptyBefore = !String(beforeMd || "").trim();
+    const emptyAfter = !String(afterMd || "").trim();
+    const target = blockId ? (blocks || []).find((b) => b?.id === blockId) : null;
+    const insertedParagraph = !hasParsedList || insertedBlocks[0]?.type === "paragraph";
+    const canMergeInline =
+      insertedCount === 1 &&
+      insertedParagraph &&
+      (!target ||
+        (target.type !== "code" &&
+          target.type !== "math" &&
+          target.type !== "table" &&
+          target.type !== "image"));
+    const actualSpan = canMergeInline
+      ? 1
+      : (emptyBefore ? 0 : 1) + insertedCount + (emptyAfter ? 0 : 1);
+    const wholeNoteSelection = totalExisting <= 1 && emptyBefore && emptyAfter;
+    return {
+      isBulk: wholeNoteSelection || actualSpan > 1,
+    };
+  }
+
+  if (mode === "create" && action === "accept") {
+    const target = blockId ? (blocks || []).find((b) => b?.id === blockId) : null;
+    const replacesNonEmptySoleBlock =
+      totalExisting <= 1 &&
+      Boolean(
+        target &&
+          (String(target.content || "").trim() ||
+            String(target.raw || "").trim() ||
+            (Array.isArray(target.rows) && target.rows.length))
+      );
+    return {
+      isBulk: replacesNonEmptySoleBlock,
+    };
+  }
+
+  return { isBulk: false };
+}
 
 /**
  * Block-based structured Markdown editor with inline formatting, collapse, drag-reorder, and AI edits.
@@ -143,6 +278,8 @@ export class BlockEditor {
       onOpenAiSettings = null,
       onContinueInlineAiInSidebar = null,
       isAiSidebarStreaming = null,
+      ensureBulkAiRollbackReady = null,
+      getDocContext = null,
     }
   ) {
     this.containerEl = containerEl;
@@ -211,10 +348,13 @@ export class BlockEditor {
     this.onOpenAiSettings = onOpenAiSettings;
     this.onContinueInlineAiInSidebar = onContinueInlineAiInSidebar;
     this.isAiSidebarStreaming = isAiSidebarStreaming;
+    this.ensureBulkAiRollbackReady = ensureBulkAiRollbackReady;
+    this.getDocContext = getDocContext;
     this._spaceInlineAiDismissedId = null;
 
     this.blocks = [];
     this.docGen = 0;
+    this._docRevision = 0;
     this.isRendering = false;
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
@@ -233,6 +373,7 @@ export class BlockEditor {
     this.menuTargetBlockId = null;
     this.undoStack = [];
     this.redoStack = [];
+    this._undoOverflowNotified = false;
     this.pointerDrag = null;
     this.tableResizeDrag = null;
     this.tableColResize = null;
@@ -823,6 +964,7 @@ export class BlockEditor {
       this._renderChunkRaf = null;
     }
     this._pendingRenderFlush = null;
+    cancelMathHydration(this.containerEl);
   }
 
   flushPendingRender() {
@@ -846,9 +988,14 @@ export class BlockEditor {
     return this._cachedPageLookup;
   }
 
+  getDocRevision() {
+    return this._docRevision;
+  }
+
   loadDocument(blocks, collapsedIndices = []) {
     this.cancelPendingRender();
     this.docGen += 1;
+    this._docRevision += 1;
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
@@ -876,6 +1023,7 @@ export class BlockEditor {
     }
     this.undoStack = [];
     this.redoStack = [];
+    this._undoOverflowNotified = false;
     this.cleanupPointerDrag();
     this.cleanupTableResizeDrag();
     this.cleanupTableColResize(false);
@@ -983,6 +1131,7 @@ export class BlockEditor {
     const fmWasRaw = Boolean(prevFm && this.rawFrontmatterIds.has(prevFm.id));
 
     this.docGen += 1;
+    this._docRevision += 1;
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
@@ -1208,20 +1357,65 @@ export class BlockEditor {
     this.onCollapseChange(this.getCollapsedIndices());
   }
 
-  pushUndoSnapshot() {
-    const snapshot = {
-      blocks: cloneBlocks(this.blocks),
-      collapsed: Array.from(this.collapsedIds),
-    };
-    const last = this.undoStack[this.undoStack.length - 1];
-    if (last && JSON.stringify(last.blocks) === JSON.stringify(snapshot.blocks)) {
-      return;
+  _totalHistoryBytes() {
+    let total = 0;
+    for (let i = 0; i < this.undoStack.length; i++) {
+      total += this.undoStack[i].bytes || 0;
     }
-    this.undoStack.push(snapshot);
-    if (this.undoStack.length > 100) {
+    for (let i = 0; i < this.redoStack.length; i++) {
+      total += this.redoStack[i].bytes || 0;
+    }
+    return total;
+  }
+
+  _trimHistoryBudget(preferDropRedo = false) {
+    while (this.undoStack.length > MAX_HISTORY_ENTRIES) {
       this.undoStack.shift();
     }
+    while (this.redoStack.length > MAX_HISTORY_ENTRIES) {
+      this.redoStack.shift();
+    }
+    while (this._totalHistoryBytes() > MAX_HISTORY_BYTES) {
+      if (preferDropRedo) {
+        if (this.redoStack.length > 0) {
+          this.redoStack.shift();
+        } else if (this.undoStack.length > 0) {
+          this.undoStack.shift();
+        } else {
+          break;
+        }
+      } else if (this.undoStack.length > 0) {
+        this.undoStack.shift();
+      } else if (this.redoStack.length > 0) {
+        this.redoStack.shift();
+      } else {
+        break;
+      }
+    }
+  }
+
+  pushUndoSnapshot() {
+    const last = this.undoStack[this.undoStack.length - 1];
+    if (last && blocksStructurallyEqual(last.blocks, this.blocks)) {
+      return;
+    }
+    const bytes = estimateBlocksBytes(this.blocks);
     this.redoStack = [];
+    if (bytes > MAX_HISTORY_BYTES) {
+      if (!this._undoOverflowNotified) {
+        this._undoOverflowNotified = true;
+        this.onToast?.("Undo snapshot skipped: note exceeds 8 MiB history limit", false);
+      }
+      this.scheduleFormatBarSync();
+      return;
+    }
+    this._docRevision += 1;
+    this.undoStack.push({
+      blocks: cloneBlocks(this.blocks),
+      collapsed: Array.from(this.collapsedIds),
+      bytes,
+    });
+    this._trimHistoryBudget(true);
     this.scheduleFormatBarSync();
   }
 
@@ -1241,15 +1435,24 @@ export class BlockEditor {
   undo() {
     if (!this.undoStack.length) return false;
     this.syncAllEditableFromDom();
-    this.redoStack.push({
-      blocks: cloneBlocks(this.blocks),
-      collapsed: Array.from(this.collapsedIds),
-    });
     const prev = this.undoStack.pop();
+    const curBytes = estimateBlocksBytes(this.blocks);
+    if (curBytes > MAX_HISTORY_BYTES) {
+      this.redoStack = [];
+      this.onToast?.("Redo unavailable: current note state exceeds 8 MiB history limit", false);
+    } else {
+      this.redoStack.push({
+        blocks: cloneBlocks(this.blocks),
+        collapsed: Array.from(this.collapsedIds),
+        bytes: curBytes,
+      });
+      this._trimHistoryBudget(false);
+    }
     const hasImg =
       this.blocks.some((b) => b.type === "image") ||
       (prev.blocks || []).some((b) => b.type === "image");
     const beforeSrcs = hasImg ? collectLocalImageSrcs(this.blocks) : null;
+    this._docRevision += 1;
     this.blocks = cloneBlocks(prev.blocks);
     this.collapsedIds = new Set(prev.collapsed);
     if (hasImg) {
@@ -1265,15 +1468,25 @@ export class BlockEditor {
   redo() {
     if (!this.redoStack.length) return false;
     this.syncAllEditableFromDom();
-    this.undoStack.push({
-      blocks: cloneBlocks(this.blocks),
-      collapsed: Array.from(this.collapsedIds),
-    });
     const next = this.redoStack.pop();
+    const curBytes = estimateBlocksBytes(this.blocks);
+    if (curBytes > MAX_HISTORY_BYTES) {
+      this.undoStack = [];
+      this.onToast?.("Undo unavailable: current note state exceeds 8 MiB history limit", false);
+    } else {
+      this._docRevision += 1;
+    this.undoStack.push({
+        blocks: cloneBlocks(this.blocks),
+        collapsed: Array.from(this.collapsedIds),
+        bytes: curBytes,
+      });
+      this._trimHistoryBudget(true);
+    }
     const hasImg =
       this.blocks.some((b) => b.type === "image") ||
       (next.blocks || []).some((b) => b.type === "image");
     const beforeSrcs = hasImg ? collectLocalImageSrcs(this.blocks) : null;
+    this._docRevision += 1;
     this.blocks = cloneBlocks(next.blocks);
     this.collapsedIds = new Set(next.collapsed);
     if (hasImg) {
@@ -1502,7 +1715,10 @@ export class BlockEditor {
         );
       }
       this.containerEl.appendChild(frag);
-      hydrateMathElements(this.containerEl);
+      hydrateMathElements(this.containerEl, {
+        scrollRoot: this.containerEl.closest?.(".editor-scroll") || null,
+        owner: this.containerEl,
+      });
       hydrateMermaidElements(this.containerEl);
     } finally {
       this.isRendering = false;
@@ -1534,7 +1750,10 @@ export class BlockEditor {
             );
           }
           this.containerEl.appendChild(frag);
-          hydrateMathElements(this.containerEl);
+          hydrateMathElements(this.containerEl, {
+            scrollRoot: this.containerEl.closest?.(".editor-scroll") || null,
+            owner: this.containerEl,
+          });
           hydrateMermaidElements(this.containerEl);
         } finally {
           this.isRendering = false;
@@ -2910,7 +3129,30 @@ export class BlockEditor {
     markdown = "",
   } = {}) {
     const rawMd = String(markdown || "").trim();
-    if (!rawMd) return;
+    if (!rawMd) return { ok: false };
+
+    const startDocGen = this.docGen;
+    const startRev = this._docRevision;
+    const startCtx = this.getDocContext?.() || null;
+    this.syncAllEditableFromDom();
+    const startBlocks = cloneBlocks(this.blocks);
+
+    const hasContextDrifted = () => {
+      if (this.docGen !== startDocGen || this._docRevision !== startRev) return true;
+      if (startCtx && this.getDocContext) {
+        const nowCtx = this.getDocContext() || {};
+        if (
+          nowCtx.vaultRoot !== startCtx.vaultRoot ||
+          nowCtx.currentFile !== startCtx.currentFile ||
+          Boolean(nowCtx.rawMode) !== Boolean(startCtx.rawMode) ||
+          Boolean(nowCtx.activatingVault)
+        ) {
+          return true;
+        }
+      }
+      this.syncAllEditableFromDom();
+      return !blocksStructurallyEqual(this.blocks, startBlocks);
+    };
 
     let parsed = null;
     if (this.onParseMarkdown) {
@@ -2920,13 +3162,35 @@ export class BlockEditor {
         parsed = null;
       }
     }
+    if (hasContextDrifted()) {
+      this.onToast?.("Note changed before AI edit could be applied", true);
+      return { ok: false, cancelled: true };
+    }
     if (!Array.isArray(parsed) || !parsed.length) {
       parsed = [{ type: "paragraph", content: rawMd }];
     }
     const normalized = parsed.map((b) => this.normalizeBlock(b));
 
-    this.syncAllEditableFromDom();
+    const { isBulk } = classifyInlineAiEdit({
+      mode,
+      action,
+      blockId,
+      blockIds,
+      beforeMd,
+      afterMd,
+      blocks: this.blocks,
+      insertedBlocks: normalized,
+    });
+    if (isBulk && this.ensureBulkAiRollbackReady) {
+      const ready = await this.ensureBulkAiRollbackReady();
+      if (!ready) return { ok: false, cancelled: true };
+      if (hasContextDrifted()) {
+        this.onToast?.("Note changed during rollback authorization; AI edit cancelled", true);
+        return { ok: false, cancelled: true };
+      }
+    }
     this.pushUndoSnapshot();
+    this._docRevision += 1;
 
     const touchedIds = [];
     let focusId = null;
@@ -3030,7 +3294,7 @@ export class BlockEditor {
     }
     this.render(focusId, "end");
     this.syncSelectedClasses();
-    this.onDirty();
+    this.onDirty(isBulk ? "ai_rollback" : "ai");
     this.onCollapseChange(this.getCollapsedIndices());
 
     for (const tid of touchedIds) {
@@ -3040,6 +3304,7 @@ export class BlockEditor {
         setTimeout(() => row.classList.remove("block-highlight-flash"), 2000);
       }
     }
+    return { ok: true, isBulk };
   }
 
   insertParagraphBefore(idx) {

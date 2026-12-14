@@ -442,32 +442,37 @@ fn tool_create_note(vault_root: &Path, args: &Value) -> Value {
         return tool_err_text(&e);
     }
     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-    match vault::create_note(vault_root, &norm) {
-        Ok(created) => {
-            if !content.is_empty() {
-                match vault::write_note_detailed(vault_root, &created, content) {
-                    Ok(outcome) => {
-                        if let Some(sidecar_err) = outcome.sidecar_error {
-                            return tool_err_json(&json!({
-                                "status": "partial_write",
-                                "created": created,
-                                "bytes": content.len(),
-                                "content_hash": outcome.content_hash,
-                                "markdown_committed": true,
-                                "sidecar_synced": false,
-                                "sidecar_error": sidecar_err,
-                                "warning": "Markdown note was created and committed to disk, but syncing the block anchor sidecar failed. Re-read the note before modifying it.",
-                            }));
-                        }
+    match vault::create_note_with_content(vault_root, &norm, content) {
+        Ok(outcome) => {
+            if let Some(sidecar_err) = outcome.sidecar_error {
+                let mut payload = json!({
+                    "status": "partial_write",
+                    "created": outcome.rel_path,
+                    "bytes": content.len(),
+                    "content_hash": outcome.content_hash,
+                    "markdown_committed": true,
+                    "sidecar_synced": false,
+                    "sidecar_error": sidecar_err,
+                    "warning": "Markdown note was created and committed to disk, but syncing the block anchor sidecar failed. Re-read the note before modifying it.",
+                });
+                if let Some(pub_warn) = outcome.publish_warning {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("publish_warning".to_string(), Value::String(pub_warn));
                     }
-                    Err(e) => return tool_err_text(&e),
+                }
+                return tool_err_json(&payload);
+            }
+            let mut payload = json!({
+                "created": outcome.rel_path,
+                "bytes": content.len(),
+                "content_hash": outcome.content_hash,
+            });
+            if let Some(pub_warn) = outcome.publish_warning {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("publish_warning".to_string(), Value::String(pub_warn));
                 }
             }
-            tool_ok_json(&json!({
-                "created": created,
-                "bytes": content.len(),
-                "content_hash": vault::content_hash(content),
-            }))
+            tool_ok_json(&payload)
         }
         Err(e) => tool_err_text(&e),
     }
@@ -497,47 +502,53 @@ fn tool_append_to_note(vault_root: &Path, args: &Value) -> Value {
     if let Err(e) = verify_mcp_canonical_path(vault_root, &norm, true) {
         return tool_err_text(&e);
     }
-    let existing = match vault::read_note(vault_root, &norm) {
-        Ok(txt) => txt,
-        Err(e) => return tool_err_text(&e.to_string()),
-    };
-    if let Some(expected) = expected_hash {
-        let actual_hash = vault::content_hash(&existing);
-        if actual_hash != expected {
-            return tool_err_text(
-                "Conflict: note was modified on disk since expected_hash was read. Re-read the note and retry.",
-            );
-        }
-    }
-    let trimmed_addition = addition.trim_start_matches(['\r', '\n']);
-    let next_content = if existing.trim().is_empty() {
-        trimmed_addition.to_string()
-    } else {
-        format!(
-            "{}\n\n{}",
-            existing.trim_end_matches(['\r', '\n']),
-            trimmed_addition
-        )
-    };
-    match vault::write_note_detailed(vault_root, &norm, &next_content) {
-        Ok(outcome) => {
-            if let Some(sidecar_err) = outcome.sidecar_error {
-                return tool_err_json(&json!({
+    match vault::append_to_note_with_history(vault_root, &norm, addition, expected_hash) {
+        Ok(vault::AppendNoteOutcome::Conflict) => tool_err_text(
+            "Conflict: note was modified on disk since expected_hash was read. Re-read the note and retry.",
+        ),
+        Ok(vault::AppendNoteOutcome::Appended {
+            rel_path,
+            bytes,
+            content_hash,
+            sidecar_error,
+            publish_warning,
+            history_warning,
+        }) => {
+            if let Some(sidecar_err) = sidecar_error {
+                let mut payload = json!({
                     "status": "partial_write",
-                    "rel_path": norm,
-                    "bytes": next_content.len(),
-                    "content_hash": outcome.content_hash,
+                    "rel_path": rel_path,
+                    "bytes": bytes,
+                    "content_hash": content_hash,
                     "markdown_committed": true,
                     "sidecar_synced": false,
                     "sidecar_error": sidecar_err,
                     "warning": "Appended Markdown was committed to disk, but syncing the block anchor sidecar failed. Subsequent reads reflect the appended content and new content_hash; re-read before retrying.",
-                }));
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Some(w) = publish_warning {
+                        obj.insert("publish_warning".to_string(), Value::String(w));
+                    }
+                    if let Some(w) = history_warning {
+                        obj.insert("history_warning".to_string(), Value::String(w));
+                    }
+                }
+                return tool_err_json(&payload);
             }
-            tool_ok_json(&json!({
-                "rel_path": norm,
-                "bytes": next_content.len(),
-                "content_hash": outcome.content_hash,
-            }))
+            let mut payload = json!({
+                "rel_path": rel_path,
+                "bytes": bytes,
+                "content_hash": content_hash,
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(w) = publish_warning {
+                    obj.insert("publish_warning".to_string(), Value::String(w));
+                }
+                if let Some(w) = history_warning {
+                    obj.insert("history_warning".to_string(), Value::String(w));
+                }
+            }
+            tool_ok_json(&payload)
         }
         Err(e) => tool_err_text(&e),
     }

@@ -20,10 +20,11 @@ import {
   patchFrontmatterProperty,
   removeFrontmatterProperty,
 } from "../frontmatter.js";
-import { highlightCode } from "../highlight.js";
+import { highlightCode, ensurePrismLoaded, isPrismReady } from "../highlight.js";
 import {
   attachMathInputEnhancements,
   ensureKatexLoaded,
+  isKatexReady,
   renderMathToHtml,
 } from "../math.js";
 import {
@@ -252,6 +253,18 @@ export const editorCardMethods = {
       const raw = ta.value;
       const html = highlightCode(raw, lang);
       codeEl.innerHTML = raw.endsWith("\n") ? `${html} ` : (html || " ");
+      if (raw && lang && lang !== "text" && lang !== "mermaid" && !isPrismReady()) {
+        ensurePrismLoaded()
+          .then(() => {
+            if (codeEl.isConnected) {
+              const updatedLang = select.value === "text" ? "" : select.value;
+              const updatedRaw = ta.value;
+              const updatedHtml = highlightCode(updatedRaw, updatedLang);
+              codeEl.innerHTML = updatedRaw.endsWith("\n") ? `${updatedHtml} ` : (updatedHtml || " ");
+            }
+          })
+          .catch(() => {});
+      }
     };
     syncHighlight();
 
@@ -501,7 +514,13 @@ export const editorCardMethods = {
         display.dataset.display = "1";
         const slot = document.createElement("div");
         slot.className = "sw-math-render";
-        slot.textContent = block.content || "";
+        if (isKatexReady()) {
+          slot.innerHTML = renderMathToHtml(block.content || "", true);
+          display.dataset.mathRendered = "1";
+          display.classList.add("is-katex-ready");
+        } else {
+          slot.textContent = block.content || "";
+        }
         display.appendChild(slot);
       } else {
         const ph = document.createElement("div");

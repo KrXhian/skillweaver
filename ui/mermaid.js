@@ -20,7 +20,13 @@ import { escapeHtml } from "./inline.js";
  */
 
 const MERMAID_CACHE_MAX = 48;
+const MERMAID_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const svgCache = new Map();
+let svgCacheBytes = 0;
+
+function estimateSvgBytes(svg) {
+  return String(svg || "").length * 2;
+}
 
 let mermaidLoadPromise = null;
 let initializedTheme = null;
@@ -46,18 +52,24 @@ export function getMermaidTheme() {
 }
 
 function cacheRemember(key, svg) {
+  const bytes = estimateSvgBytes(svg);
+  if (bytes > MERMAID_CACHE_MAX_BYTES) return;
   if (svgCache.has(key)) {
+    svgCacheBytes = Math.max(0, svgCacheBytes - estimateSvgBytes(svgCache.get(key)));
     svgCache.delete(key);
   }
   svgCache.set(key, svg);
-  while (svgCache.size > MERMAID_CACHE_MAX) {
+  svgCacheBytes += bytes;
+  while ((svgCache.size > MERMAID_CACHE_MAX || svgCacheBytes > MERMAID_CACHE_MAX_BYTES) && svgCache.size > 0) {
     const oldest = svgCache.keys().next().value;
+    svgCacheBytes = Math.max(0, svgCacheBytes - estimateSvgBytes(svgCache.get(oldest)));
     svgCache.delete(oldest);
   }
 }
 
 export function clearMermaidCache() {
   svgCache.clear();
+  svgCacheBytes = 0;
   initializedTheme = null;
 }
 

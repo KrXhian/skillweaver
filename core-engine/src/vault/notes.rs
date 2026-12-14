@@ -16,16 +16,24 @@ use super::assets::invalidate_asset_index;
 use super::cache::{
     invalidate_vault_cache, invalidate_vault_cache_entry, invalidate_vault_structure_and_entry,
 };
+use super::history::{
+    acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
+    clear_journal_op_locked, close_active_entry_for_new_file_locked, commit_delete_locked,
+    commit_rename_locked, current_unix_ms, history_index_exists, is_history_enabled,
+    read_history_config_for_root, try_fast_coalesced_hit_for_write, verify_captured_record_bytes,
+    CaptureOutcome, HistoryRequirement, HistoryRetentionLimits, HistoryTrigger, PendingJournalOp,
+    VaultWriteLock,
+};
 #[cfg(windows)]
 use super::paths::win_handle;
 use super::paths::{
     ensure_md_ext, is_markdown_file, normalize_rel_path, resolve_vault_path, strip_md_ext,
 };
 use super::tree::list_pages;
-use super::types::{RenameOutcome, RewrittenNote};
+use super::types::{DeleteOutcome, RenameOutcome, RewrittenNote};
 use crate::markdown;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -79,6 +87,68 @@ pub fn content_hash(content: &str) -> String {
     format!("{hash:016x}")
 }
 
+fn hash_resolved_file(
+    canon_root: &Path,
+    full: &Path,
+    rel_path: &str,
+) -> crate::error::Result<String> {
+    if full.is_dir() {
+        return Err(crate::error::Error::InvalidPath(format!(
+            "Path is not a file: {rel_path}"
+        )));
+    }
+    let mut file = match fs::File::open(full) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(crate::error::Error::NotFound(format!(
+                "Note does not exist: {rel_path}"
+            )));
+        }
+        Err(err) => return Err(crate::error::Error::from(err)),
+    };
+    let meta = file.metadata().map_err(crate::error::Error::from)?;
+    if !meta.is_file() {
+        return Err(crate::error::Error::InvalidPath(format!(
+            "Path is not a file: {rel_path}"
+        )));
+    }
+    #[cfg(windows)]
+    {
+        let final_path =
+            win_handle::final_path_of_file(&file).map_err(crate::error::Error::from)?;
+        if !final_path.starts_with(canon_root) {
+            return Err(crate::error::Error::InvalidPath(
+                "Access denied: file handle escapes vault root".to_string(),
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = canon_root;
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).map_err(crate::error::Error::from)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Streams note bytes through an 8 KiB stack buffer to compute the FNV-1a hash
+/// without allocating the entire note contents on the heap.
+pub fn hash_note_streaming(root: &Path, rel_path: &str) -> crate::error::Result<String> {
+    let canon_root = fs::canonicalize(root).map_err(crate::error::Error::from)?;
+    let full =
+        resolve_vault_path(&canon_root, rel_path).map_err(crate::error::Error::InvalidPath)?;
+    hash_resolved_file(&canon_root, &full, rel_path)
+}
+
 /// Returns the file modification timestamp in Unix epoch milliseconds, if available.
 pub fn read_note_mtime_ms(root: &Path, rel_path: &str) -> Option<u64> {
     let full = resolve_vault_path(root, rel_path).ok()?;
@@ -93,6 +163,7 @@ pub struct WriteNoteOutcome {
     pub content_hash: String,
     pub mtime_ms: Option<u64>,
     pub sidecar_error: Option<String>,
+    pub publish_warning: Option<String>,
 }
 
 pub fn write_note_detailed(
@@ -101,7 +172,7 @@ pub fn write_note_detailed(
     content: &str,
 ) -> Result<WriteNoteOutcome, String> {
     let full = resolve_vault_path(root, rel_path)?;
-    crate::fs_util::write_atomic_durable(&full, content.as_bytes())
+    let publish_outcome = crate::fs_util::write_atomic_durable_detailed(&full, content.as_bytes())
         .map_err(|e| format!("Failed to save {rel_path}: {e}"))?;
     invalidate_vault_cache_entry(root, rel_path);
     let hash = content_hash(content);
@@ -112,6 +183,7 @@ pub fn write_note_detailed(
         content_hash: hash,
         mtime_ms,
         sidecar_error,
+        publish_warning: publish_outcome.combined_warning(),
     })
 }
 
@@ -123,10 +195,363 @@ pub fn write_note(root: &Path, rel_path: &str, content: &str) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedWriteOutcome {
+    Saved {
+        content_hash: String,
+        mtime_ms: Option<u64>,
+        sidecar_error: Option<String>,
+        publish_warning: Option<String>,
+        history_warning: Option<String>,
+    },
+    DeletedOnDisk,
+    ModifiedOnDisk {
+        disk_md: String,
+        disk_hash: String,
+        mtime_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppendNoteOutcome {
+    Appended {
+        rel_path: String,
+        bytes: usize,
+        content_hash: String,
+        sidecar_error: Option<String>,
+        publish_warning: Option<String>,
+        history_warning: Option<String>,
+    },
+    Conflict,
+}
+
+struct WriteWithHistoryOpts<'a> {
+    expected_hash: Option<&'a str>,
+    force: bool,
+    trigger: HistoryTrigger,
+    requirement: HistoryRequirement,
+}
+
+fn write_note_with_history_locked(
+    canon_root: &Path,
+    lock: &VaultWriteLock,
+    norm_rel: &str,
+    content: &str,
+    opts: WriteWithHistoryOpts<'_>,
+) -> Result<CheckedWriteOutcome, String> {
+    let WriteWithHistoryOpts {
+        expected_hash,
+        force,
+        trigger,
+        requirement,
+    } = opts;
+    let full = resolve_vault_path(canon_root, norm_rel)?;
+    let mut verified_disk_hash: Option<String> = None;
+
+    if !force {
+        if let Some(expected) = expected_hash {
+            match hash_resolved_file(canon_root, &full, norm_rel) {
+                Ok(stream_hash) => {
+                    if stream_hash == expected {
+                        verified_disk_hash = Some(stream_hash);
+                    } else {
+                        let disk_md = match read_note(canon_root, norm_rel) {
+                            Ok(txt) => txt,
+                            Err(err) if err.is_not_found() => {
+                                return Ok(CheckedWriteOutcome::DeletedOnDisk);
+                            }
+                            Err(err) => return Err(err.to_string()),
+                        };
+                        let disk_hash = content_hash(&disk_md);
+                        if disk_hash != expected {
+                            let mtime_ms = read_note_mtime_ms(canon_root, norm_rel);
+                            return Ok(CheckedWriteOutcome::ModifiedOnDisk {
+                                disk_md,
+                                disk_hash,
+                                mtime_ms,
+                            });
+                        }
+                        verified_disk_hash = Some(disk_hash);
+                    }
+                }
+                Err(err) if err.is_not_found() => return Ok(CheckedWriteOutcome::DeletedOnDisk),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+
+    let new_hash = content_hash(content);
+    let mut history_warning: Option<String> = None;
+
+    if full.is_file() {
+        let fast_hit = verified_disk_hash
+            .as_deref()
+            .and_then(|h| try_fast_coalesced_hit_for_write(canon_root, norm_rel, h, trigger));
+
+        match fast_hit {
+            Some(CaptureOutcome::Coalesced) => {
+                if requirement == HistoryRequirement::RequiredRollback {
+                    return Err(
+                        "Write aborted: mandatory rollback checkpoint cannot reuse an automatic coalescing window."
+                            .to_string(),
+                    );
+                }
+                super::history::update_coalesce_post_write_hash(canon_root, norm_rel, &new_hash);
+            }
+            Some(CaptureOutcome::Disabled) => {
+                if requirement == HistoryRequirement::RequiredRollback {
+                    return Err(
+                        "Write aborted: version history capture is disabled so a required rollback checkpoint could not be recorded."
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {
+                let cfg = read_history_config_for_root(canon_root);
+                let history_needed =
+                    requirement == HistoryRequirement::RequiredRollback || cfg.enabled;
+                if let Some(cfg_warn) = cfg.warning {
+                    if requirement == HistoryRequirement::RequiredRollback {
+                        return Err(format!(
+                            "Write aborted: required rollback checkpoint failed ({cfg_warn})"
+                        ));
+                    }
+                    history_warning = Some(cfg_warn);
+                } else if history_needed {
+                    match read_note(canon_root, norm_rel) {
+                        Ok(prev_md) => {
+                            if prev_md != content {
+                                match capture_pre_write_locked(
+                                    canon_root,
+                                    lock,
+                                    norm_rel,
+                                    &prev_md,
+                                    &new_hash,
+                                    trigger,
+                                    HistoryRetentionLimits::default(),
+                                ) {
+                                    Ok(CaptureOutcome::Captured {
+                                        note_id, record_id, ..
+                                    }) => {
+                                        if requirement == HistoryRequirement::RequiredRollback {
+                                            if let Err(err) = verify_captured_record_bytes(
+                                                canon_root, &note_id, record_id, &prev_md,
+                                            ) {
+                                                return Err(format!("Write aborted: {err}"));
+                                            }
+                                        }
+                                    }
+                                    Ok(CaptureOutcome::Coalesced) => {
+                                        if requirement == HistoryRequirement::RequiredRollback {
+                                            return Err(
+                                                "Write aborted: mandatory rollback checkpoint was not recorded cleanly."
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                    Ok(CaptureOutcome::Disabled) => {
+                                        if requirement == HistoryRequirement::RequiredRollback {
+                                            return Err(
+                                                "Write aborted: version history capture is disabled so a required rollback checkpoint could not be recorded."
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                    Ok(CaptureOutcome::SkippedOverCap(reason)) => {
+                                        if requirement == HistoryRequirement::RequiredRollback {
+                                            return Err(format!(
+                                                "Write aborted: required rollback checkpoint failed ({reason})"
+                                            ));
+                                        }
+                                        history_warning = Some(reason);
+                                    }
+                                    Err(err) => {
+                                        if requirement == HistoryRequirement::RequiredRollback {
+                                            return Err(format!(
+                                                "Write aborted: required rollback checkpoint failed ({err})"
+                                            ));
+                                        }
+                                        history_warning = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if requirement == HistoryRequirement::RequiredRollback {
+                                return Err(format!(
+                                    "Write aborted: required rollback checkpoint could not read existing bytes ({err})"
+                                ));
+                            }
+                            history_warning = Some(format!(
+                                "Version history skipped because previous bytes could not be read as UTF-8 ({err})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let publish_outcome = crate::fs_util::write_atomic_durable_detailed(&full, content.as_bytes())
+        .map_err(|e| format!("Failed to save {norm_rel}: {e}"))?;
+    invalidate_vault_cache_entry(canon_root, norm_rel);
+    let mtime_ms = read_note_mtime_ms(canon_root, norm_rel);
+    let sidecar_error =
+        super::blocks::sync_note_block_sidecar_from_markdown(canon_root, norm_rel, content).err();
+
+    Ok(CheckedWriteOutcome::Saved {
+        content_hash: new_hash,
+        mtime_ms,
+        sidecar_error,
+        publish_warning: publish_outcome.combined_warning(),
+        history_warning,
+    })
+}
+
+/// Captures pre-overwrite version history and performs conflict-checked atomic durable save
+/// under the cross-process vault write lock.
+pub fn write_note_with_history(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    force: bool,
+    trigger: HistoryTrigger,
+    requirement: HistoryRequirement,
+) -> Result<CheckedWriteOutcome, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let norm_rel = normalize_rel_path(rel_path)?;
+    let lock = acquire_vault_write_lock(&canon_root)?;
+    write_note_with_history_locked(
+        &canon_root,
+        &lock,
+        &norm_rel,
+        content,
+        WriteWithHistoryOpts {
+            expected_hash,
+            force,
+            trigger,
+            requirement,
+        },
+    )
+}
+
+/// Atomically reads, checks `expected_hash`, captures `McpWrite` history, and appends to a note
+/// under the cross-process vault lock.
+pub fn append_to_note_with_history(
+    root: &Path,
+    rel_path: &str,
+    addition: &str,
+    expected_hash: Option<&str>,
+) -> Result<AppendNoteOutcome, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let norm = normalize_rel_path(rel_path)?;
+    let lock = acquire_vault_write_lock(&canon_root)?;
+    let existing = read_note(&canon_root, &norm).map_err(|e| e.to_string())?;
+    let actual_hash = content_hash(&existing);
+    if let Some(expected) = expected_hash {
+        if actual_hash != expected {
+            return Ok(AppendNoteOutcome::Conflict);
+        }
+    }
+
+    let trimmed_addition = addition.trim_start_matches(['\r', '\n']);
+    let next_content = if existing.trim().is_empty() {
+        trimmed_addition.to_string()
+    } else {
+        format!(
+            "{}\n\n{}",
+            existing.trim_end_matches(['\r', '\n']),
+            trimmed_addition
+        )
+    };
+    let byte_len = next_content.len();
+
+    match write_note_with_history_locked(
+        &canon_root,
+        &lock,
+        &norm,
+        &next_content,
+        WriteWithHistoryOpts {
+            expected_hash: Some(&actual_hash),
+            force: true,
+            trigger: HistoryTrigger::McpWrite,
+            requirement: HistoryRequirement::BestEffort,
+        },
+    )? {
+        CheckedWriteOutcome::Saved {
+            content_hash,
+            sidecar_error,
+            publish_warning,
+            history_warning,
+            ..
+        } => Ok(AppendNoteOutcome::Appended {
+            rel_path: norm,
+            bytes: byte_len,
+            content_hash,
+            sidecar_error,
+            publish_warning,
+            history_warning,
+        }),
+        CheckedWriteOutcome::DeletedOnDisk | CheckedWriteOutcome::ModifiedOnDisk { .. } => {
+            Ok(AppendNoteOutcome::Conflict)
+        }
+    }
+}
+
 pub struct CreatedNoteOutcome {
     pub rel_path: String,
     pub content_hash: String,
     pub sidecar_error: Option<String>,
+    pub publish_warning: Option<String>,
+}
+
+pub fn create_note_with_content_locked(
+    canon_root: &Path,
+    lock: &VaultWriteLock,
+    rel_path: &str,
+    content: &str,
+) -> Result<CreatedNoteOutcome, String> {
+    let normalized = ensure_md_ext(&normalize_rel_path(rel_path)?);
+    let full = resolve_vault_path(canon_root, &normalized)?;
+    if full.symlink_metadata().is_ok() {
+        return Err(format!("Note already exists: {normalized}"));
+    }
+    close_active_entry_for_new_file_locked(canon_root, lock, &normalized)?;
+    if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent folder for {normalized}: {e}"))?;
+    }
+    let rechecked = resolve_vault_path(canon_root, &normalized)?;
+    let publish_outcome =
+        crate::fs_util::create_file_atomic_durable(&rechecked, content.as_bytes()).map_err(
+            |err| match err {
+                crate::fs_util::ExclusiveCreateError::AlreadyExists => {
+                    format!("Note already exists: {normalized}")
+                }
+                crate::fs_util::ExclusiveCreateError::UnsupportedPublication(io_err) => format!(
+                    "Safe atomic note creation is not supported on this filesystem for {normalized}: {io_err}"
+                ),
+                crate::fs_util::ExclusiveCreateError::Io(io_err) => {
+                    format!("Failed to create {normalized}: {io_err}")
+                }
+            },
+        )?;
+    invalidate_vault_structure_and_entry(canon_root, &normalized);
+    let hash = content_hash(content);
+    let sidecar_error = if content.is_empty() {
+        None
+    } else {
+        super::blocks::sync_note_block_sidecar_from_markdown(canon_root, &normalized, content).err()
+    };
+    Ok(CreatedNoteOutcome {
+        rel_path: normalized,
+        content_hash: hash,
+        sidecar_error,
+        publish_warning: publish_outcome.combined_warning(),
+    })
 }
 
 pub fn create_note_with_content(
@@ -134,51 +559,10 @@ pub fn create_note_with_content(
     rel_path: &str,
     content: &str,
 ) -> Result<CreatedNoteOutcome, String> {
-    let normalized = ensure_md_ext(&normalize_rel_path(rel_path)?);
-    let full = resolve_vault_path(root, &normalized)?;
-    if full.exists() {
-        return Err(format!("Note already exists: {normalized}"));
-    }
-    if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent folder for {normalized}: {e}"))?;
-    }
-    let rechecked = resolve_vault_path(root, &normalized)?;
-    let mut file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&rechecked)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(format!("Note already exists: {normalized}"));
-        }
-        Err(err) => return Err(format!("Failed to create {normalized}: {err}")),
-    };
-    if !content.is_empty() {
-        let write_res = file
-            .write_all(content.as_bytes())
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_all());
-        if let Err(err) = write_res {
-            drop(file);
-            let _ = fs::remove_file(&rechecked);
-            return Err(format!("Failed to save {normalized}: {err}"));
-        }
-    }
-    drop(file);
-    invalidate_vault_structure_and_entry(root, &normalized);
-    let hash = content_hash(content);
-    let sidecar_error = if content.is_empty() {
-        None
-    } else {
-        super::blocks::sync_note_block_sidecar_from_markdown(root, &normalized, content).err()
-    };
-    Ok(CreatedNoteOutcome {
-        rel_path: normalized,
-        content_hash: hash,
-        sidecar_error,
-    })
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let lock = acquire_vault_write_lock(&canon_root)?;
+    create_note_with_content_locked(&canon_root, &lock, rel_path, content)
 }
 
 pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
@@ -202,17 +586,19 @@ struct LinkRewriteSpec {
     basename_match: markdown::BasenameMatch,
 }
 
-fn rewrite_links_across_vault_batch(
-    root: &Path,
+fn rewrite_links_across_vault_batch_locked(
+    canon_root: &Path,
+    lock: &VaultWriteLock,
     specs: &[LinkRewriteSpec],
-) -> Result<Vec<RewrittenNote>, String> {
+) -> Result<(Vec<RewrittenNote>, Vec<String>), String> {
     if specs.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let pages = list_pages(root)?;
+    let pages = list_pages(canon_root)?;
     let mut rewritten = Vec::new();
+    let mut warnings = Vec::new();
     for page in pages {
-        let Ok(original) = read_note(root, &page.rel_path) else {
+        let Ok(original) = read_note(canon_root, &page.rel_path) else {
             continue;
         };
         let mut current = original;
@@ -231,26 +617,61 @@ fn rewrite_links_across_vault_batch(
             }
         }
         if any_changed {
-            write_note(root, &page.rel_path, &current)?;
-            rewritten.push(RewrittenNote {
-                rel_path: page.rel_path,
-                content_hash: content_hash(&current),
-            });
+            match write_note_with_history_locked(
+                canon_root,
+                lock,
+                &page.rel_path,
+                &current,
+                WriteWithHistoryOpts {
+                    expected_hash: None,
+                    force: true,
+                    trigger: HistoryTrigger::WikilinkRewrite,
+                    requirement: HistoryRequirement::BestEffort,
+                },
+            )? {
+                CheckedWriteOutcome::Saved {
+                    content_hash,
+                    sidecar_error,
+                    publish_warning,
+                    history_warning,
+                    ..
+                } => {
+                    if let Some(err) = sidecar_error {
+                        warnings.push(format!("{}: {err}", page.rel_path));
+                    }
+                    if let Some(w) = publish_warning {
+                        warnings.push(format!("{}: {w}", page.rel_path));
+                    }
+                    if let Some(w) = history_warning {
+                        warnings.push(format!("{}: {w}", page.rel_path));
+                    }
+                    rewritten.push(RewrittenNote {
+                        rel_path: page.rel_path,
+                        content_hash,
+                    });
+                }
+                CheckedWriteOutcome::DeletedOnDisk | CheckedWriteOutcome::ModifiedOnDisk { .. } => {
+                }
+            }
         }
     }
-    Ok(rewritten)
+    Ok((rewritten, warnings))
 }
 
 /// Renames a `.md` file or folder inside the vault, updating incoming `[[wikilinks]]`
-/// in a single vault pass and returning the new path alongside hashes of rewritten notes.
+/// under the cross-process vault write lock with non-overwriting publication.
 pub fn rename_entry_tracked(
     root: &Path,
     old_rel: &str,
     new_rel: &str,
 ) -> Result<RenameOutcome, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let old_norm = normalize_rel_path(old_rel)?;
-    let old_full = resolve_vault_path(root, &old_norm)?;
-    if !old_full.exists() {
+    let lock = acquire_vault_write_lock(&canon_root)?;
+
+    let old_full = resolve_vault_path(&canon_root, &old_norm)?;
+    if old_full.symlink_metadata().is_err() {
         return Err(format!("Path does not exist: {old_norm}"));
     }
 
@@ -262,25 +683,47 @@ pub fn rename_entry_tracked(
         ensure_md_ext(&normalize_rel_path(new_rel)?)
     };
 
-    if old_norm.eq_ignore_ascii_case(&new_norm) && old_norm == new_norm {
+    if old_norm == new_norm {
         return Ok(RenameOutcome {
             new_rel_path: new_norm,
             rewritten_notes: Vec::new(),
+            warnings: Vec::new(),
         });
     }
 
-    if is_dir
-        && new_norm
-            .to_ascii_lowercase()
-            .starts_with(&format!("{}/", old_norm.to_ascii_lowercase()))
-    {
-        return Err("Cannot move a folder into itself".to_string());
+    let new_full = resolve_vault_path(&canon_root, &new_norm)?;
+    let dest_exists = new_full.symlink_metadata().is_ok();
+    let mut same_file_case_rename = false;
+    if dest_exists {
+        same_file_case_rename = crate::fs_util::is_same_file(&old_full, &new_full).unwrap_or(false);
+        if !same_file_case_rename {
+            return Err(format!("Destination already exists: {new_norm}"));
+        }
     }
 
-    let new_full = resolve_vault_path(root, &new_norm)?;
-    // Allow case-only renames on Windows where old_full and new_full refer to the same file.
-    if new_full.exists() && !old_norm.eq_ignore_ascii_case(&new_norm) {
-        return Err(format!("Destination already exists: {new_norm}"));
+    if is_dir && !same_file_case_rename {
+        let exact_prefix = new_norm.starts_with(&format!("{old_norm}/"));
+        let fold_prefix = !exact_prefix
+            && new_norm
+                .to_lowercase()
+                .starts_with(&format!("{}/", old_norm.to_lowercase()));
+        let fold_same_parent = if fold_prefix {
+            let depth = old_norm.split('/').count();
+            let prefix_rel: String = new_norm
+                .split('/')
+                .take(depth)
+                .collect::<Vec<_>>()
+                .join("/");
+            resolve_vault_path(&canon_root, &prefix_rel)
+                .ok()
+                .and_then(|cand| crate::fs_util::is_same_file(&old_full, &cand).ok())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if exact_prefix || fold_same_parent {
+            return Err("Cannot move a folder into itself".to_string());
+        }
     }
 
     if let Some(parent) = new_full.parent() {
@@ -288,23 +731,126 @@ pub fn rename_entry_tracked(
             .map_err(|e| format!("Failed to create destination folder: {e}"))?;
     }
 
-    // Collect pre-rename page metadata so we can update wikilinks accurately.
-    let pages_before = list_pages(root)?;
-
-    fs::rename(&old_full, &new_full)
-        .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
-
+    let mut warnings = Vec::new();
     if !is_dir && !is_md {
-        invalidate_asset_index(root);
+        if same_file_case_rename {
+            crate::fs_util::rename_with_transient_retry(&old_full, &new_full)
+                .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
+        } else {
+            match crate::fs_util::rename_no_replace(&old_full, &new_full) {
+                Ok(out) => {
+                    if let Some(w) = out.combined_warning() {
+                        warnings.push(w);
+                    }
+                }
+                Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
+                    return Err(format!("Destination already exists: {new_norm}"));
+                }
+                Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(_))
+                    if new_full.symlink_metadata().is_err() =>
+                {
+                    crate::fs_util::rename_with_transient_retry(&old_full, &new_full)
+                        .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
+                }
+                Err(err) => {
+                    return Err(format!("Failed to rename {old_norm} to {new_norm}: {err}"))
+                }
+            }
+        }
+        invalidate_asset_index(&canon_root);
         return Ok(RenameOutcome {
             new_rel_path: new_norm,
             rewritten_notes: Vec::new(),
+            warnings,
         });
+    }
+
+    // Collect pre-rename page metadata so we can update wikilinks and history lookup accurately.
+    let pages_before = list_pages(&canon_root)?;
+    let mut history_pairs: Vec<(String, String)> = Vec::new();
+    if !is_dir && is_md {
+        history_pairs.push((old_norm.clone(), new_norm.clone()));
+    } else if is_dir {
+        let prefix = format!("{old_norm}/");
+        for page in &pages_before {
+            if let Some(rest) = page.rel_path.strip_prefix(&prefix) {
+                history_pairs.push((page.rel_path.clone(), format!("{new_norm}/{rest}")));
+            }
+        }
+    }
+
+    let track_history = !history_pairs.is_empty()
+        && (is_history_enabled(&canon_root) || history_index_exists(&canon_root));
+    if track_history {
+        begin_journal_op_locked(
+            &canon_root,
+            &PendingJournalOp::Rename {
+                pairs: history_pairs.clone(),
+                recorded_at_ms: current_unix_ms(),
+            },
+        )?;
+    }
+
+    let move_outcome: Result<Option<String>, (String, bool)> = if !same_file_case_rename {
+        match crate::fs_util::rename_no_replace(&old_full, &new_full) {
+            Ok(out) => Ok(out.combined_warning()),
+            Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
+                Err((format!("Destination already exists: {new_norm}"), true))
+            }
+            Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(io_err)) => Err((
+                format!(
+                    "Safe atomic no-replace rename is not supported on this filesystem for {old_norm} to {new_norm}: {io_err}"
+                ),
+                true,
+            )),
+            Err(crate::fs_util::ExclusiveCreateError::Io(io_err)) => {
+                let guaranteed_noop =
+                    old_full.symlink_metadata().is_ok() && new_full.symlink_metadata().is_err();
+                Err((
+                    format!("Failed to rename {old_norm} to {new_norm}: {io_err}"),
+                    guaranteed_noop,
+                ))
+            }
+        }
+    } else {
+        crate::fs_util::rename_with_transient_retry(&old_full, &new_full)
+            .map(|()| None)
+            .map_err(|e| {
+                let guaranteed_noop = old_full.symlink_metadata().is_ok();
+                (
+                    format!("Failed to rename {old_norm} to {new_norm}: {e}"),
+                    guaranteed_noop,
+                )
+            })
+    };
+
+    match move_outcome {
+        Ok(Some(w)) => warnings.push(w),
+        Ok(None) => {}
+        Err((err, guaranteed_noop)) => {
+            if track_history && guaranteed_noop {
+                clear_journal_op_locked(&canon_root);
+            }
+            if track_history && !guaranteed_noop {
+                return Err(format!(
+                    "{err} (retained version history journal entry for crash/conflict recovery)"
+                ));
+            }
+            return Err(err);
+        }
+    }
+
+    if track_history {
+        if let Err(err) = commit_rename_locked(&canon_root, &history_pairs) {
+            warnings.push(format!(
+                "Note moved on disk, but version history metadata update deferred: {err}"
+            ));
+        }
     }
 
     let mut specs = Vec::new();
     if !is_dir && is_markdown_file(&new_full) {
-        super::blocks::migrate_sidecar_on_rename(root, &old_norm, &new_norm);
+        super::blocks::migrate_sidecar_on_rename(&canon_root, &old_norm, &new_norm);
         let old_target = strip_md_ext(&old_norm);
         let new_target = strip_md_ext(&new_norm);
         let old_basename = old_target.rsplit('/').next().unwrap_or(&old_target);
@@ -328,7 +874,11 @@ pub fn rename_entry_tracked(
             if let Some(rest) = page.rel_path.strip_prefix(&prefix) {
                 let old_target = strip_md_ext(&page.rel_path);
                 let new_rel_child = format!("{new_norm}/{rest}");
-                super::blocks::migrate_sidecar_on_rename(root, &page.rel_path, &new_rel_child);
+                super::blocks::migrate_sidecar_on_rename(
+                    &canon_root,
+                    &page.rel_path,
+                    &new_rel_child,
+                );
                 let new_target = strip_md_ext(&new_rel_child);
                 let old_basename = old_target.rsplit('/').next().unwrap_or(&old_target);
                 let basename_count = pages_before
@@ -349,11 +899,14 @@ pub fn rename_entry_tracked(
         }
     }
 
-    let rewritten_notes = rewrite_links_across_vault_batch(root, &specs)?;
-    invalidate_vault_cache(root);
+    let (rewritten_notes, rewrite_warnings) =
+        rewrite_links_across_vault_batch_locked(&canon_root, &lock, &specs)?;
+    warnings.extend(rewrite_warnings);
+    invalidate_vault_cache(&canon_root);
     Ok(RenameOutcome {
         new_rel_path: new_norm,
         rewritten_notes,
+        warnings,
     })
 }
 
@@ -363,36 +916,239 @@ pub fn rename_entry(root: &Path, old_rel: &str, new_rel: &str) -> Result<String,
 }
 
 pub fn delete_entry(root: &Path, rel_path: &str) -> Result<(), String> {
+    delete_entry_with_options(root, rel_path, false).map(|_| ())
+}
+
+pub fn delete_entry_with_options(
+    root: &Path,
+    rel_path: &str,
+    allow_missing_history: bool,
+) -> Result<DeleteOutcome, String> {
     let norm = normalize_rel_path(rel_path)?;
-    let full = resolve_vault_path(root, &norm)?;
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let lock = acquire_vault_write_lock(&canon_root)?;
+    let full = resolve_vault_path(&canon_root, &norm)?;
     if full == canon_root {
         return Err("Cannot delete the vault root folder".to_string());
     }
     if !full.exists() {
         return Err(format!("Path does not exist: {norm}"));
     }
+
+    let mut warnings = Vec::new();
+    let cfg = read_history_config_for_root(&canon_root);
+    let has_idx = history_index_exists(&canon_root);
+
     if full.is_dir() {
         let prefix = format!("{norm}/");
-        let removed_md_rels: Vec<String> = list_pages(root)
-            .unwrap_or_default()
+        let pages = list_pages(&canon_root)?;
+        let removed_md_rels: Vec<String> = pages
             .into_iter()
             .filter(|p| p.rel_path.starts_with(&prefix))
             .map(|p| p.rel_path)
             .collect();
-        fs::remove_dir_all(&full).map_err(|e| format!("Failed to delete folder {norm}: {e}"))?;
-        super::blocks::delete_sidecars_for_folder(root, &removed_md_rels);
-        invalidate_vault_cache(root);
+
+        if !removed_md_rels.is_empty() {
+            if let Some(cfg_warn) = cfg.warning.filter(|_| !allow_missing_history) {
+                return Err(format!(
+                    "DELETE_MISSING_HISTORY: Version history settings error prevents pre-delete backup of {}: {cfg_warn}",
+                    removed_md_rels.join(", ")
+                ));
+            }
+            if cfg.enabled {
+                let mut missing = Vec::new();
+                for child_rel in &removed_md_rels {
+                    match read_note(&canon_root, child_rel) {
+                        Ok(prev_md) => {
+                            match capture_pre_write_locked(
+                                &canon_root,
+                                &lock,
+                                child_rel,
+                                &prev_md,
+                                "",
+                                HistoryTrigger::PreDelete,
+                                HistoryRetentionLimits::default(),
+                            ) {
+                                Ok(CaptureOutcome::Captured { .. }) => {}
+                                Ok(CaptureOutcome::Disabled) => {
+                                    missing.push(format!("{child_rel} (history disabled)"));
+                                }
+                                Ok(CaptureOutcome::Coalesced) => {
+                                    missing
+                                        .push(format!("{child_rel} (coalesced without baseline)"));
+                                }
+                                Ok(CaptureOutcome::SkippedOverCap(reason)) => {
+                                    missing.push(format!("{child_rel} ({reason})"));
+                                }
+                                Err(err) => missing.push(format!("{child_rel} ({err})")),
+                            }
+                        }
+                        Err(err) => missing.push(format!("{child_rel} ({err})")),
+                    }
+                }
+                if !missing.is_empty() {
+                    let msg = format!(
+                        "Version history could not back up {} before permanent deletion: {}",
+                        removed_md_rels.join(", "),
+                        missing.join("; ")
+                    );
+                    if !allow_missing_history {
+                        return Err(format!("DELETE_MISSING_HISTORY: {msg}"));
+                    }
+                    warnings.push(msg);
+                }
+            }
+        }
+
+        let track_history = !removed_md_rels.is_empty() && (cfg.enabled || has_idx);
+        let mut journal_armed = false;
+        if track_history {
+            match begin_journal_op_locked(
+                &canon_root,
+                &PendingJournalOp::Delete {
+                    rel_paths: removed_md_rels.clone(),
+                    recorded_at_ms: current_unix_ms(),
+                },
+            ) {
+                Ok(()) => journal_armed = true,
+                Err(err) if !allow_missing_history => return Err(err),
+                Err(err) => warnings.push(format!(
+                    "Version history delete journal unavailable ({err}); folder was still deleted."
+                )),
+            }
+        }
+
+        if let Err(err) = fs::remove_dir_all(&full) {
+            if journal_armed {
+                clear_journal_op_locked(&canon_root);
+            }
+            return Err(format!("Failed to delete folder {norm}: {err}"));
+        }
+
+        if journal_armed {
+            if let Err(err) = commit_delete_locked(&canon_root, &removed_md_rels) {
+                warnings.push(format!(
+                    "Deleted folder on disk, but version history tombstone update deferred: {err}"
+                ));
+            }
+        }
+
+        super::blocks::delete_sidecars_for_folder(&canon_root, &removed_md_rels);
+        invalidate_vault_cache(&canon_root);
     } else {
         let was_md = is_markdown_file(&full);
-        fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
         if was_md {
-            super::blocks::delete_sidecar_for_note(root, &norm);
-            invalidate_vault_structure_and_entry(root, &norm);
+            if cfg.warning.is_some() && !allow_missing_history {
+                return Err(format!(
+                    "DELETE_MISSING_HISTORY: Version history settings error prevents pre-delete backup of {norm}: {}",
+                    cfg.warning.unwrap_or_default()
+                ));
+            }
+            if cfg.enabled {
+                let backup_issue = match read_note(&canon_root, &norm) {
+                    Ok(prev_md) => {
+                        match capture_pre_write_locked(
+                            &canon_root,
+                            &lock,
+                            &norm,
+                            &prev_md,
+                            "",
+                            HistoryTrigger::PreDelete,
+                            HistoryRetentionLimits::default(),
+                        ) {
+                            Ok(CaptureOutcome::Captured { .. }) => None,
+                            Ok(CaptureOutcome::Disabled) => {
+                                Some("version history capture is disabled".to_string())
+                            }
+                            Ok(CaptureOutcome::Coalesced) => {
+                                Some("pre-delete baseline was not stored cleanly".to_string())
+                            }
+                            Ok(CaptureOutcome::SkippedOverCap(reason)) => Some(reason),
+                            Err(err) => Some(err),
+                        }
+                    }
+                    Err(err) => Some(err.to_string()),
+                };
+                if let Some(reason) = backup_issue {
+                    let msg = format!(
+                        "Version history cannot back up {norm} before permanent deletion ({reason})."
+                    );
+                    if !allow_missing_history {
+                        return Err(format!("DELETE_MISSING_HISTORY: {msg}"));
+                    }
+                    warnings.push(msg);
+                }
+            }
+            let rels = vec![norm.clone()];
+            let track_history = cfg.enabled || has_idx;
+            let mut journal_armed = false;
+            if track_history {
+                match begin_journal_op_locked(
+                    &canon_root,
+                    &PendingJournalOp::Delete {
+                        rel_paths: rels.clone(),
+                        recorded_at_ms: current_unix_ms(),
+                    },
+                ) {
+                    Ok(()) => journal_armed = true,
+                    Err(err) if !allow_missing_history => return Err(err),
+                    Err(err) => warnings.push(format!(
+                        "Version history delete journal unavailable ({err}); file was still deleted."
+                    )),
+                }
+            }
+
+            if let Err(err) = fs::remove_file(&full) {
+                if journal_armed {
+                    clear_journal_op_locked(&canon_root);
+                }
+                return Err(format!("Failed to delete file {norm}: {err}"));
+            }
+            if journal_armed {
+                if let Err(err) = commit_delete_locked(&canon_root, &rels) {
+                    warnings.push(format!(
+                        "Deleted {norm} on disk, but version history tombstone update deferred: {err}"
+                    ));
+                }
+            }
+            super::blocks::delete_sidecar_for_note(&canon_root, &norm);
+            invalidate_vault_structure_and_entry(&canon_root, &norm);
         } else {
-            invalidate_asset_index(root);
+            fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
+            invalidate_asset_index(&canon_root);
         }
     }
-    Ok(())
+    Ok(DeleteOutcome { warnings })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rename_entry_tracked_refuses_unsupported_no_replace_without_overwrite_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_notes_unsup_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        super::super::history::update_history_settings(&root, true, false).unwrap();
+        create_note_with_content(&root, "src.md", "original src\n").unwrap();
+
+        let err = crate::fs_util::with_injected_unsupported_hardlink(|| {
+            rename_entry_tracked(&root, "src.md", "dst.md").unwrap_err()
+        });
+        assert!(err.contains("Safe atomic no-replace rename is not supported"));
+        assert_eq!(read_note(&root, "src.md").unwrap(), "original src\n");
+        assert!(!root.join("dst.md").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

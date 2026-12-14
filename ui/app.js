@@ -15,11 +15,14 @@
 import { AiPanel } from "./ai.js";
 import { DiffModal } from "./diff.js";
 import { BlockEditor } from "./editor.js";
+import { classifyAiEditOps } from "./editor/slash.js";
 import { FolderView } from "./folder.js";
 import { GraphView } from "./graph.js";
+import { HistoryModal } from "./history.js";
 import { escapeHtml } from "./inline.js";
 import { QuickSwitcher } from "./links.js";
-import { refreshMermaidTheme } from "./mermaid.js";
+import { clearMathCache } from "./math.js";
+import { clearMermaidCache, refreshMermaidTheme } from "./mermaid.js";
 import { createAssetHandlers } from "./app/assets.js";
 import { createConflictHandlers } from "./app/conflict.js";
 import {
@@ -62,6 +65,7 @@ const el = {
   btnToggleWidth: document.getElementById("btn-toggle-width"),
   btnToggleFold: document.getElementById("btn-toggle-fold"),
   btnToggleRaw: document.getElementById("btn-toggle-raw"),
+  btnHistory: document.getElementById("btn-history"),
   btnToggleGraph: document.getElementById("btn-toggle-graph"),
   btnToggleTerminal: document.getElementById("btn-toggle-terminal"),
   btnToggleAi: document.getElementById("btn-toggle-ai"),
@@ -445,10 +449,11 @@ const editor = new BlockEditor(
   {
     getPages: () => state.vault?.pages || [],
     onParseMarkdown: (rawMd) => invoke("parse_raw_markdown", { rawMd }),
-    onDirty: () => {
+    onDirty: (source = "auto") => {
       if (state.activatingVault) return;
       state.docMetricsDirty = true;
-      scheduleAutoSave();
+      historyModal?.invalidatePreview?.("Note edited in the editor. Click Refresh before restoring.");
+      scheduleAutoSave(source);
       const largeNote = editor.blocks.length > 300;
       status.scheduleStatusMetricsUpdate(largeNote ? 240 : 120);
       docOutline.scheduleRefresh(largeNote ? 300 : 180);
@@ -566,6 +571,13 @@ const editor = new BlockEditor(
       await aiPanel.open();
       aiPanel.toggleSettings(true);
     },
+    ensureBulkAiRollbackReady: () => ensureBulkAiRollbackReady(),
+    getDocContext: () => ({
+      vaultRoot: state.vault?.root_path || null,
+      currentFile: state.currentFile || null,
+      rawMode: Boolean(state.rawMode),
+      activatingVault: Boolean(state.activatingVault),
+    }),
     onContinueInlineAiInSidebar: (payload) => aiPanel.continueFromInlineAi(payload),
     isAiSidebarStreaming: () => aiPanel.isStreaming,
     onAskAiBlock: (block) => aiPanel.attachBlock(block),
@@ -718,6 +730,22 @@ const aiPanel = new AiPanel(
         showToast("Switch to a note in block view to apply edits", true);
         return { ok: false };
       }
+      const { isBulk } = classifyAiEditOps(ops, editor.blocks);
+      const targetFile = state.currentFile;
+      const startRev = editor.getDocRevision();
+      if (isBulk) {
+        const ready = await ensureBulkAiRollbackReady();
+        if (
+          !ready ||
+          state.activatingVault ||
+          (state.vault?.root_path || "") !== targetVault ||
+          state.currentFile !== targetFile ||
+          state.rawMode ||
+          editor.getDocRevision() !== startRev
+        ) {
+          return { ok: false, cancelled: true };
+        }
+      }
       const res = editor.applyAiEdits(ops);
       if (!res?.ok && res?.error) {
         showToast(res.error, true);
@@ -725,13 +753,41 @@ const aiPanel = new AiPanel(
       return res;
     },
     onInsertMarkdown: async (md) => {
-      if (!state.currentFile || state.rawMode) {
+      const targetVault = state.vault?.root_path || "";
+      const targetFile = state.currentFile || null;
+      if (!targetFile || state.rawMode) {
         showToast("Open a note in block view first", true);
         return;
       }
+      const startRev = editor.getDocRevision();
       try {
         const blocks = await invoke("parse_raw_markdown", { rawMd: md });
-        editor.appendBlocks(blocks);
+        if (
+          !Array.isArray(blocks) ||
+          !blocks.length ||
+          state.activatingVault ||
+          (state.vault?.root_path || "") !== targetVault ||
+          state.currentFile !== targetFile ||
+          state.rawMode ||
+          editor.getDocRevision() !== startRev
+        ) {
+          return;
+        }
+        const isBulk = blocks.length > 1;
+        if (isBulk) {
+          const ready = await ensureBulkAiRollbackReady();
+          if (
+            !ready ||
+            state.activatingVault ||
+            (state.vault?.root_path || "") !== targetVault ||
+            state.currentFile !== targetFile ||
+            state.rawMode ||
+            editor.getDocRevision() !== startRev
+          ) {
+            return;
+          }
+        }
+        editor.appendBlocks(blocks, { trigger: isBulk ? "ai_rollback" : "ai" });
       } catch (err) {
         showToast(`Failed to insert response: ${err}`, true);
       }
@@ -766,8 +822,7 @@ const aiPanel = new AiPanel(
       }),
     onBeforeOpen: () => {
       if (isGraphSide()) {
-        state.graphDisplayMode = "closed";
-        updateViewVisibility();
+        setGraphDisplayMode("closed");
       }
     },
     onOpenStateChange: (isOpen) => {
@@ -897,6 +952,95 @@ const diffModal = new DiffModal(
   }
 );
 
+const historyModal = new HistoryModal(
+  {
+    backdropEl: document.getElementById("history-modal"),
+    subtitleEl: document.getElementById("history-modal-subtitle"),
+    closeBtn: document.getElementById("history-modal-close"),
+    tabNoteBtn: document.getElementById("history-tab-note"),
+    tabDeletedBtn: document.getElementById("history-tab-deleted"),
+    settingsToggleBtn: document.getElementById("history-btn-settings"),
+    settingsPanelEl: document.getElementById("history-settings-panel"),
+    enabledToggleEl: document.getElementById("history-toggle-enabled"),
+    shareGitToggleEl: document.getElementById("history-toggle-share-git"),
+    purgeNoteBtn: document.getElementById("history-purge-note"),
+    purgeVaultBtn: document.getElementById("history-purge-vault"),
+    introBannerEl: document.getElementById("history-intro-banner"),
+    introEnableBtn: document.getElementById("history-intro-enable"),
+    introDismissBtn: document.getElementById("history-intro-dismiss"),
+    warningBannerEl: document.getElementById("history-warning-banner"),
+    warningTextEl: document.getElementById("history-warning-text"),
+    warningRefreshBtn: document.getElementById("history-warning-refresh"),
+    listEl: document.getElementById("history-rev-list"),
+    previewMetaEl: document.getElementById("history-preview-meta"),
+    viewPreviewBtn: document.getElementById("history-view-preview"),
+    viewDiffBtn: document.getElementById("history-view-diff"),
+    copyBtn: document.getElementById("history-btn-copy"),
+    restoreBtn: document.getElementById("history-btn-restore"),
+    bodyEl: document.getElementById("history-preview-body"),
+  },
+  {
+    invoke,
+    modal,
+    getState: () => state,
+    getCurrentMarkdown: async () => {
+      if (!state.currentFile) return "";
+      if (state.rawMode) return el.rawTextarea.value;
+      return invoke("serialize_blocks_to_md", { blocks: editor.getBlocks() });
+    },
+    flushSave: (...args) => flushSave(...args),
+    hasConflict: () => Boolean(state.externalConflict),
+    isDirty: () => saveCoordinator.isDirty(),
+    showToast,
+    onRestored: async (outcome) => {
+      if (outcome.created_new) {
+        await handleRefreshVault();
+      }
+      if (outcome.rel_path) {
+        await openNote(outcome.rel_path);
+      }
+    },
+  }
+);
+
+async function ensureBulkAiRollbackReady(
+  description = "This AI edit modifies multiple blocks or rewrites the note and requires a verified rollback checkpoint before changing disk."
+) {
+  const vaultRoot = state.vault?.root_path || null;
+  if (!vaultRoot) return false;
+  let cfg;
+  try {
+    cfg = await invoke("history_get_settings");
+  } catch (err) {
+    showToast(`Could not check version history settings: ${err}`, true);
+    return false;
+  }
+  if ((state.vault?.root_path || null) !== vaultRoot) return false;
+  if (cfg?.enabled) return true;
+
+  const warningNote = cfg?.warning ? `${cfg.warning} ` : "";
+  const confirmed = await modal.confirm({
+    title: "Enable Version History for Bulk AI Edit?",
+    description: `${warningNote}${description} Enable local version history for this folder and apply these edits?`,
+    confirmLabel: "Enable & Apply",
+    danger: false,
+  });
+  if (!confirmed || (state.vault?.root_path || null) !== vaultRoot) {
+    return false;
+  }
+  try {
+    await invoke("history_update_settings", {
+      enabled: true,
+      shareInGit: Boolean(cfg?.share_in_git),
+      expectedVaultRoot: vaultRoot,
+    });
+    return true;
+  } catch (err) {
+    showToast(`Could not enable version history: ${err}`, true);
+    return false;
+  }
+}
+
 const status = createStatusHandlers({
   invoke,
   el,
@@ -935,6 +1079,7 @@ const conflict = createConflictHandlers({
   refreshCurrentFolderView: (...args) => refreshCurrentFolderView(...args),
   applyVaultSnapshot: (...args) => applyVaultSnapshot(...args),
   handleRefreshVault: (...args) => handleRefreshVault(...args),
+  onHistoryInvalidate: (reason) => historyModal.invalidatePreview(reason),
 });
 
 const vaultOps = createVaultOpsHandlers({
@@ -956,6 +1101,8 @@ const vaultOps = createVaultOpsHandlers({
   refreshCurrentFolderView: (...args) => refreshCurrentFolderView(...args),
   applyVaultSnapshot: (...args) => applyVaultSnapshot(...args),
   openNote: (...args) => openNote(...args),
+  onHistoryInvalidate: (reason) => historyModal.invalidatePreview(reason),
+  el,
 });
 
 function extractLinkSignature(md) {
@@ -981,7 +1128,17 @@ const saveCoordinator = createSaveCoordinator({
     state.isDirty = dirty;
   },
   setSaveStatus: (mode) => setSaveStatus(mode),
-  invokeSave: async ({ vaultPath, relPath, mode, rawMd, blocks, expectedHash, force }) => {
+  invokeSave: async ({
+    vaultPath,
+    relPath,
+    mode,
+    rawMd,
+    blocks,
+    expectedHash,
+    force,
+    saveTrigger,
+    requireRollback,
+  }) => {
     const expectedVaultRoot = vaultPath || null;
     if (mode === "raw") {
       return invoke("save_note_raw", {
@@ -990,6 +1147,8 @@ const saveCoordinator = createSaveCoordinator({
         expectedHash,
         force,
         expectedVaultRoot,
+        saveTrigger,
+        requireRollback: Boolean(requireRollback),
       });
     }
     return invoke("save_note_blocks", {
@@ -998,6 +1157,8 @@ const saveCoordinator = createSaveCoordinator({
       expectedHash,
       force,
       expectedVaultRoot,
+      saveTrigger,
+      requireRollback: Boolean(requireRollback),
     });
   },
   onConflict: async ({ relPath, res }) => {
@@ -1038,8 +1199,12 @@ const saveCoordinator = createSaveCoordinator({
     if (mode === "raw" && Array.isArray(res.backlinks)) {
       status.renderBacklinks(res.backlinks);
     }
-    if (res.sidecar_error) {
-      showToast(`Markdown saved to disk, but block anchor sync failed: ${res.sidecar_error}`, true);
+    const warnParts = [];
+    if (res.sidecar_error) warnParts.push(`block anchor sync failed (${res.sidecar_error})`);
+    if (res.publish_warning) warnParts.push(res.publish_warning);
+    if (res.history_warning) warnParts.push(`version history skipped (${res.history_warning})`);
+    if (warnParts.length) {
+      showToast(`Markdown saved with warning: ${warnParts.join("; ")}`, true);
     }
     if (isGraphOpen() && prevLinkSig !== nextLinkSig) {
       graphView.loadAndRender(false);
@@ -1050,8 +1215,8 @@ const saveCoordinator = createSaveCoordinator({
   },
 });
 
-function scheduleAutoSave() {
-  saveCoordinator.scheduleAutoSave();
+function scheduleAutoSave(trigger = null) {
+  saveCoordinator.scheduleAutoSave(trigger);
 }
 
 async function flushSave(opts = {}) {
@@ -1141,6 +1306,9 @@ function updateViewVisibility() {
   }
   el.btnToggleRaw.hidden = !hasFile || showFullGraph || showFolder;
   el.btnToggleRaw.classList.toggle("active", state.rawMode);
+  if (el.btnHistory) {
+    el.btnHistory.hidden = !hasVault || showFullGraph;
+  }
   el.btnToggleGraph.classList.toggle("active", showFullGraph || showSideGraph);
 
   const bar = document.getElementById("block-selection-bar");
@@ -1222,6 +1390,7 @@ function updateViewVisibility() {
 }
 
 function applyOpenedNotePayload(payload) {
+  historyModal.invalidatePreview("Active note switched. Refresh to view the current note's history.");
   conflict.clearConflictBanner();
   state.currentFolderView = null;
   state.currentFile = payload.rel_path;
@@ -1238,7 +1407,9 @@ function applyOpenedNotePayload(payload) {
 
   el.docTitle.textContent = payload.title;
   el.docPathHint.textContent = payload.rel_path;
-  el.rawTextarea.value = payload.raw_md;
+  if (el.rawTextarea) {
+    el.rawTextarea.value = state.rawMode ? (payload.raw_md ?? "") : "";
+  }
 
   const collapsedIndices = state.prefs.collapsed_headings[foldKey(payload.rel_path)] || [];
   editor.loadDocument(payload.blocks, collapsedIndices);
@@ -1281,6 +1452,7 @@ async function openFolderView(folderRel = "") {
     onConflictBlocked: () => showToast("Resolve the disk conflict before switching folders", true),
     load: () => invoke("get_folder_overview", { folderRel: normalized }),
     apply: (overview) => {
+      historyModal.close();
       conflict.clearConflictBanner();
       state.currentFile = null;
       if (isGraphFullscreen()) {
@@ -1290,6 +1462,7 @@ async function openFolderView(folderRel = "") {
       state.lastKnownDiskHash = null;
       state.lastKnownMtimeMs = null;
       state.lastKnownDiskMd = null;
+      if (el.rawTextarea) el.rawTextarea.value = "";
       state.currentFolderView = overview.folder_rel;
 
       folderView.setOverview(overview);
@@ -1311,6 +1484,7 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
     state.currentFolderView = null;
     saveCoordinator.resetForNote("", null);
     state.prefs.last_folder = null;
+    if (el.rawTextarea) el.rawTextarea.value = "";
     el.vaultName.textContent = "No Folder";
     sidebar.setTree([], null);
     sidebar.setActiveFolder(null);
@@ -1400,6 +1574,7 @@ function setVaultActivationLocked(locked) {
 function dismissTransientDialogs() {
   modal.dismiss();
   diffModal.close();
+  historyModal.close();
   quickSwitcher.close();
   assets.closeAssetPreview();
   sidebar.closeContextMenu();
@@ -1424,6 +1599,8 @@ async function handleOpenFolder() {
         conflict.clearConflictBanner();
         sidebar.entryClipboard = null;
         assets.imageCacheClear();
+        clearMathCache();
+        clearMermaidCache();
         state.currentFile = null;
         state.currentFolderView = null;
         saveCoordinator.resetForNote(snapshot.root_path, null);
@@ -1432,6 +1609,7 @@ async function handleOpenFolder() {
         state.lastKnownMtimeMs = null;
         state.lastKnownDiskMd = null;
         state.rawMode = false;
+        if (el.rawTextarea) el.rawTextarea.value = "";
         state.graphDisplayMode = "closed";
         graphView.clearData();
         state.prefs.last_folder = snapshot.root_path;
@@ -1505,6 +1683,7 @@ async function toggleRawMode() {
     const collapsedIndices = state.prefs.collapsed_headings[foldKey(state.currentFile)] || [];
     editor.loadDocument(blocks, collapsedIndices);
     state.rawMode = false;
+    el.rawTextarea.value = "";
     state.docMetricsDirty = true;
     updateViewVisibility();
     if (state.isDirty) {
@@ -1571,8 +1750,12 @@ async function setGraphDisplayMode(mode) {
   if (mode === "side" && aiPanel.isOpen()) {
     aiPanel.close();
   }
+  const wasOpen = isGraphOpen();
   state.graphDisplayMode = mode;
   updateViewVisibility();
+  if (mode === "closed" && wasOpen) {
+    invoke("notify_graph_closed").catch(() => {});
+  }
 }
 
 function toggleGraphMode() {
@@ -1608,6 +1791,7 @@ el.btnToggleFormatBar?.addEventListener("click", toggleFormatBar);
 el.btnToggleWidth?.addEventListener("click", toggleEditorWidthMode);
 el.btnToggleFold.addEventListener("click", () => editor.toggleCollapseAll());
 el.btnToggleRaw.addEventListener("click", toggleRawMode);
+el.btnHistory?.addEventListener("click", () => historyModal.open());
 el.btnToggleGraph.addEventListener("click", toggleGraphMode);
 el.btnToggleTerminal.addEventListener("click", () => terminal.toggle());
 el.btnToggleAi.addEventListener("click", () => aiPanel.toggle());
@@ -1635,11 +1819,12 @@ el.backlinksToggle.addEventListener("click", () => {
 });
 
 el.rawTextarea.addEventListener("input", () => {
-  if (state.activatingVault) {
-    el.rawTextarea.value = state.lastKnownDiskMd ?? "";
+  if (!state.rawMode || state.activatingVault) {
+    el.rawTextarea.value = state.rawMode ? (state.lastKnownDiskMd ?? "") : "";
     return;
   }
   state.docMetricsDirty = true;
+  historyModal?.invalidatePreview?.("Note edited in raw mode. Click Refresh before restoring.");
   scheduleAutoSave();
   status.scheduleStatusMetricsUpdate();
 });
@@ -1720,6 +1905,20 @@ document.addEventListener("keydown", (e) => {
       const bid = editor.ensureBlockId(focused.idx);
       if (bid) vaultOps.copyBlockLink(bid);
     }
+    return;
+  }
+
+  if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "h") {
+    if (state.vault) {
+      e.preventDefault();
+      historyModal.open();
+    }
+    return;
+  }
+
+  if (e.key === "Escape" && historyModal.isOpen() && !modal.isOpen()) {
+    e.preventDefault();
+    historyModal.close();
     return;
   }
 
@@ -1866,8 +2065,8 @@ document.addEventListener("keydown", (e) => {
       showToast("Resolve the disk conflict banner to save", true);
       return;
     }
-    saveCoordinator.markDirty();
-    flushSave({ drainNewer: false });
+    saveCoordinator.markDirty("manual");
+    flushSave({ drainNewer: false, trigger: "manual" });
   } else if ((key === "p" || key === "k") && !e.shiftKey) {
     e.preventDefault();
     if (state.vault) quickSwitcher.open();

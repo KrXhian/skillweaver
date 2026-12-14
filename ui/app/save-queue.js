@@ -39,6 +39,53 @@ export function createSaveCoordinator({
   let saveTimer = null;
   let inFlightPromise = null;
   let pendingForce = false;
+  let pendingTrigger = "auto";
+  let pendingRequiresRollback = false;
+
+  function triggerRank(trigger) {
+    if (trigger === "ai") return 2;
+    if (trigger === "manual") return 1;
+    return 0;
+  }
+
+  function normalizeTriggerInput(incoming) {
+    if (incoming && typeof incoming === "object") {
+      const raw = String(incoming.trigger || "auto").trim();
+      const requiresRollback = Boolean(incoming.requiresRollback) || raw === "ai_rollback";
+      const normalized =
+        raw === "ai_rollback" || raw === "ai"
+          ? "ai"
+          : raw === "manual"
+            ? "manual"
+            : "auto";
+      return { trigger: normalized, requiresRollback };
+    }
+    const raw = String(incoming || "auto").trim();
+    if (raw === "ai_rollback") {
+      return { trigger: "ai", requiresRollback: true };
+    }
+    if (raw === "ai") {
+      return { trigger: "ai", requiresRollback: false };
+    }
+    if (raw === "manual") {
+      return { trigger: "manual", requiresRollback: false };
+    }
+    return { trigger: "auto", requiresRollback: false };
+  }
+
+  function mergeSaveTrigger(current, incoming) {
+    const curNorm = normalizeTriggerInput(current).trigger;
+    const incNorm = normalizeTriggerInput(incoming).trigger;
+    return triggerRank(incNorm) > triggerRank(curNorm) ? incNorm : curNorm;
+  }
+
+  function recordTriggerRequirement(incoming, explicitRequireRollback = false) {
+    const { trigger, requiresRollback } = normalizeTriggerInput(incoming);
+    pendingTrigger = mergeSaveTrigger(pendingTrigger, trigger);
+    if (requiresRollback || explicitRequireRollback) {
+      pendingRequiresRollback = true;
+    }
+  }
 
   function matchesTarget(vaultPath, relPath) {
     return activeVaultPath === (vaultPath || "") && activeRelPath === (relPath || null);
@@ -81,21 +128,24 @@ export function createSaveCoordinator({
     activeRelPath = relPath || null;
     editRev = 0;
     savedRev = 0;
+    pendingTrigger = "auto";
+    pendingRequiresRollback = false;
     setDirtyFlag?.(false);
   }
 
-  function markDirty() {
+  function markDirty(trigger = null, { requireRollback = false } = {}) {
     if (isLocked?.()) return false;
     const target = syncActiveIdentity();
     if (!target.relPath) return false;
     editRev += 1;
+    recordTriggerRequirement(trigger, requireRollback);
     setDirtyFlag?.(true);
     return true;
   }
 
-  function scheduleAutoSave() {
+  function scheduleAutoSave(trigger = null, opts = {}) {
     if (isLocked?.()) return;
-    if (!markDirty()) return;
+    if (!markDirty(trigger, opts)) return;
     if (isBlockedByConflict?.()) {
       clearAutosaveTimer();
       setSaveStatus?.("conflict");
@@ -123,6 +173,11 @@ export function createSaveCoordinator({
     const submittedRev = editRev;
     const expectedHash = force ? null : getExpectedHash?.() ?? null;
     const payload = capturePayload?.() || {};
+    const submittedTrigger = pendingTrigger || "auto";
+    const submittedRequiresRollback = Boolean(pendingRequiresRollback);
+    const saveTrigger = submittedRequiresRollback ? "ai_rollback" : submittedTrigger;
+    pendingTrigger = "auto";
+    pendingRequiresRollback = false;
     setSaveStatus?.("saving");
 
     const promise = (async () => {
@@ -135,12 +190,19 @@ export function createSaveCoordinator({
           blocks: payload.blocks,
           expectedHash,
           force,
+          saveTrigger,
+          requireRollback: submittedRequiresRollback,
         });
 
         const stillSameNote = matchesTarget(vaultToSave, fileToSave);
 
         if (res?.conflict) {
           if (stillSameNote) {
+            // Preserve the uncommitted trigger & mandatory rollback guarantee across conflict resolution.
+            pendingTrigger = mergeSaveTrigger(pendingTrigger, submittedTrigger);
+            if (submittedRequiresRollback) {
+              pendingRequiresRollback = true;
+            }
             setDirtyFlag?.(editRev > savedRev);
             await onConflict?.({ relPath: fileToSave, res });
           }
@@ -172,6 +234,11 @@ export function createSaveCoordinator({
       } catch (err) {
         const stillSameNote = matchesTarget(vaultToSave, fileToSave);
         if (stillSameNote) {
+          // Restore trigger & mandatory rollback guarantee so subsequent retries never downgrade.
+          pendingTrigger = mergeSaveTrigger(pendingTrigger, submittedTrigger);
+          if (submittedRequiresRollback) {
+            pendingRequiresRollback = true;
+          }
           setDirtyFlag?.(editRev > savedRev);
           setSaveStatus?.(isBlockedByConflict?.() ? "conflict" : "unsaved");
           onSaveError?.({ vaultPath: vaultToSave, relPath: fileToSave, err });
@@ -190,10 +257,18 @@ export function createSaveCoordinator({
     }
   }
 
-  async function flushSave({ force = false, drainNewer = true } = {}) {
+  async function flushSave({
+    force = false,
+    drainNewer = true,
+    trigger = null,
+    requireRollback = false,
+  } = {}) {
     clearAutosaveTimer();
     if (force) {
       pendingForce = true;
+    }
+    if (trigger || requireRollback) {
+      recordTriggerRequirement(trigger, requireRollback);
     }
 
     while (true) {

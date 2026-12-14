@@ -17,7 +17,17 @@
  * built-in LaTeX command autocomplete, and smart math pair helpers.
  */
 
+const MAX_MATH_CACHE_CHARS = 1_048_576; // ~2 MiB UTF-16 ceiling for rendered KaTeX HTML
+const FONT_LOAD_TIMEOUT_MS = 350;
+const VISIBLE_FRAME_BUDGET_MS = 8;
+const IDLE_FRAME_BUDGET_MS = 4;
+
 let katexLoadPromise = null;
+let katexAssetsReady = false;
+const ownerStates = new Map();
+
+const mathHtmlCache = new Map();
+let mathCacheChars = 0;
 
 function escapeAttrAndHtml(str) {
   return String(str || "")
@@ -27,37 +37,77 @@ function escapeAttrAndHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-export function isKatexReady() {
-  return typeof window !== "undefined" && Boolean(window.katex?.renderToString);
+function rememberMathHtml(key, html) {
+  if (!html || html.length > MAX_MATH_CACHE_CHARS) return;
+  if (mathHtmlCache.has(key)) {
+    const prev = mathHtmlCache.get(key) || "";
+    mathCacheChars = Math.max(0, mathCacheChars - prev.length);
+    mathHtmlCache.delete(key);
+  }
+  mathHtmlCache.set(key, html);
+  mathCacheChars += html.length;
+  while (mathCacheChars > MAX_MATH_CACHE_CHARS && mathHtmlCache.size > 0) {
+    const oldestKey = mathHtmlCache.keys().next().value;
+    const oldestVal = mathHtmlCache.get(oldestKey) || "";
+    mathCacheChars = Math.max(0, mathCacheChars - oldestVal.length);
+    mathHtmlCache.delete(oldestKey);
+  }
 }
 
-/**
- * Lazily injects vendored KaTeX CSS & JS once on the first math expression.
- * Zero network requests, zero CDN URLs, zero RAM overhead on math-free notes.
- */
-export function ensureKatexLoaded() {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return Promise.resolve(null);
+export function clearMathCache() {
+  mathHtmlCache.clear();
+  mathCacheChars = 0;
+}
+
+export function isKatexReady() {
+  if (typeof window === "undefined" || !window.katex?.renderToString) {
+    return false;
   }
+  if (katexLoadPromise && !katexAssetsReady) {
+    return false;
+  }
+  return true;
+}
+
+function waitForStylesheet(head) {
+  let link = head.querySelector('link[data-sw-katex="css"]');
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "vendor/katex/katex.min.css";
+    link.dataset.swKatex = "css";
+    head.appendChild(link);
+  }
+  if (link.sheet) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = () => resolve();
+    link.addEventListener("load", done, { once: true });
+    link.addEventListener("error", done, { once: true });
+    setTimeout(done, FONT_LOAD_TIMEOUT_MS);
+  });
+}
+
+function waitForKatexFonts() {
+  if (typeof document === "undefined" || !document.fonts || typeof document.fonts.load !== "function") {
+    return Promise.resolve();
+  }
+  const fontPromises = Promise.allSettled([
+    document.fonts.load("1em KaTeX_Main"),
+    document.fonts.load("1em KaTeX_Math"),
+  ]);
+  const timeout = new Promise((resolve) => setTimeout(resolve, FONT_LOAD_TIMEOUT_MS));
+  return Promise.race([fontPromises, timeout]);
+}
+
+function waitForKatexScript(head) {
   if (window.katex?.renderToString) {
     return Promise.resolve(window.katex);
   }
-  if (katexLoadPromise) {
-    return katexLoadPromise;
-  }
-
-  katexLoadPromise = new Promise((resolve, reject) => {
-    const head = document.head || document.documentElement;
-    if (!head.querySelector('link[data-sw-katex="css"]')) {
-      const link = document.createElement("link");
-      link.rel = "stylesheet";
-      link.href = "vendor/katex/katex.min.css";
-      link.dataset.swKatex = "css";
-      head.appendChild(link);
-    }
-
-    const existingScript = head.querySelector('script[data-sw-katex="js"]');
-    if (existingScript) {
+  const existingScript = head.querySelector('script[data-sw-katex="js"]');
+  if (existingScript) {
+    return new Promise((resolve, reject) => {
       if (window.katex?.renderToString) {
         resolve(window.katex);
         return;
@@ -68,9 +118,10 @@ export function ensureKatexLoaded() {
         () => reject(new Error("Failed to load vendored KaTeX script")),
         { once: true }
       );
-      return;
-    }
+    });
+  }
 
+  return new Promise((resolve, reject) => {
     const script = document.createElement("script");
     script.src = "vendor/katex/katex.min.js";
     script.async = true;
@@ -78,14 +129,41 @@ export function ensureKatexLoaded() {
     script.addEventListener("load", () => resolve(window.katex), { once: true });
     script.addEventListener(
       "error",
-      () => {
-        katexLoadPromise = null;
-        reject(new Error("Failed to load vendored KaTeX script"));
-      },
+      () => reject(new Error("Failed to load vendored KaTeX script")),
       { once: true }
     );
     head.appendChild(script);
   });
+}
+
+/**
+ * Lazily injects vendored KaTeX CSS & JS once on the first math expression,
+ * waiting for both stylesheet and font readiness (with a 350ms fallback).
+ */
+export function ensureKatexLoaded() {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return Promise.resolve(null);
+  }
+  if (window.katex?.renderToString && katexAssetsReady) {
+    return Promise.resolve(window.katex);
+  }
+  if (katexLoadPromise) {
+    return katexLoadPromise;
+  }
+
+  katexLoadPromise = (async () => {
+    const head = document.head || document.documentElement;
+    try {
+      const [katex] = await Promise.all([waitForKatexScript(head), waitForStylesheet(head)]);
+      await waitForKatexFonts();
+      katexAssetsReady = Boolean(katex?.renderToString || window.katex?.renderToString);
+      return katex || window.katex || null;
+    } catch (err) {
+      katexLoadPromise = null;
+      katexAssetsReady = false;
+      throw err;
+    }
+  })();
 
   return katexLoadPromise;
 }
@@ -100,45 +178,245 @@ export function renderMathToHtml(latex, displayMode = false) {
   if (!isKatexReady()) {
     return `<code class="sw-math-fallback">${escapeAttrAndHtml(raw)}</code>`;
   }
+  const key = `${displayMode ? "1" : "0"}\0${raw}`;
+  const cached = mathHtmlCache.get(key);
+  if (cached !== undefined) {
+    mathHtmlCache.delete(key);
+    mathHtmlCache.set(key, cached);
+    return cached;
+  }
   try {
-    return window.katex.renderToString(raw, {
+    const html = window.katex.renderToString(raw, {
       displayMode: Boolean(displayMode),
       throwOnError: true,
       strict: "ignore",
       output: "html",
     });
+    rememberMathHtml(key, html);
+    return html;
   } catch (err) {
     const msg = err?.message ? String(err.message) : "Invalid LaTeX";
     return `<span class="sw-math-error" title="${escapeAttrAndHtml(msg)}">${escapeAttrAndHtml(raw)}</span>`;
   }
 }
 
+function hydrateSingleMathElement(el) {
+  if (!el || !el.isConnected || el.dataset.mathRendered === "1") return;
+  const latex = el.dataset.latex || "";
+  const displayMode = el.dataset.display === "1";
+  const renderSlot =
+    el.querySelector(".sw-inline-math-render, .sw-math-render") || el;
+  renderSlot.innerHTML = renderMathToHtml(latex, displayMode);
+  el.dataset.mathRendered = "1";
+  el.classList.add("is-katex-ready");
+}
+
+function clearOwnerScheduledHydration(ownerState) {
+  if (!ownerState) return;
+  if (ownerState.observer) {
+    ownerState.observer.disconnect();
+    ownerState.observer = null;
+  }
+  if (ownerState.frameHandle !== null) {
+    if (typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(ownerState.frameHandle);
+    } else {
+      clearTimeout(ownerState.frameHandle);
+    }
+    ownerState.frameHandle = null;
+  }
+  if (ownerState.idleHandle !== null) {
+    if (!ownerState.idleIsTimeout && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(ownerState.idleHandle);
+    } else {
+      clearTimeout(ownerState.idleHandle);
+    }
+    ownerState.idleHandle = null;
+    ownerState.idleIsTimeout = false;
+  }
+  ownerState.priorityQueue.length = 0;
+  ownerState.deferredQueue.length = 0;
+  ownerState.queued.clear();
+  ownerState.observed.clear();
+}
+
+function getOrCreateOwnerState(ownerKey, scrollRoot) {
+  let state = ownerStates.get(ownerKey);
+  if (!state) {
+    state = {
+      gen: 1,
+      scrollRoot: scrollRoot || null,
+      observer: null,
+      frameHandle: null,
+      idleHandle: null,
+      idleIsTimeout: false,
+      priorityQueue: [],
+      deferredQueue: [],
+      queued: new Set(),
+      observed: new Set(),
+    };
+    ownerStates.set(ownerKey, state);
+  } else if (scrollRoot !== undefined && state.scrollRoot !== scrollRoot) {
+    state.scrollRoot = scrollRoot || null;
+  }
+  return state;
+}
+
+export function cancelMathHydration(owner = null) {
+  if (owner === null) {
+    for (const [key, state] of ownerStates.entries()) {
+      state.gen += 1;
+      clearOwnerScheduledHydration(state);
+      ownerStates.delete(key);
+    }
+    return;
+  }
+  const state = ownerStates.get(owner);
+  if (state) {
+    state.gen += 1;
+    clearOwnerScheduledHydration(state);
+    ownerStates.delete(owner);
+  }
+}
+
 /**
  * Upgrades `[data-latex]` placeholders inside `container` using lazy-loaded KaTeX.
- * Returns immediately without loading KaTeX when no math elements are present.
+ * Hydration is scoped by `owner` (defaulting to `container`) so concurrent owners
+ * such as editor chunks and AI chat bubbles never cancel one another.
  */
-export async function hydrateMathElements(container) {
+export async function hydrateMathElements(container, { scrollRoot, owner = null } = {}) {
   if (!container || typeof container.querySelectorAll !== "function") return;
   const targets = Array.from(container.querySelectorAll("[data-latex]")).filter(
     (el) => el.dataset.mathRendered !== "1"
   );
   if (targets.length === 0) return;
 
+  const ownerKey = owner || container;
+  const ownerState = getOrCreateOwnerState(ownerKey, scrollRoot);
+  const gen = ownerState.gen;
+
   try {
     await ensureKatexLoaded();
   } catch {
     return;
   }
+  if (gen !== ownerState.gen) return;
 
-  for (const el of targets) {
-    if (!el.isConnected) continue;
-    const latex = el.dataset.latex || "";
-    const displayMode = el.dataset.display === "1";
-    const renderSlot =
-      el.querySelector(".sw-inline-math-render, .sw-math-render") || el;
-    renderSlot.innerHTML = renderMathToHtml(latex, displayMode);
-    el.dataset.mathRendered = "1";
-    el.classList.add("is-katex-ready");
+  const scheduleFrame = (fn) =>
+    typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame(fn)
+      : setTimeout(fn, 0);
+
+  const scheduleIdle = (fn) => {
+    if (typeof requestIdleCallback === "function") {
+      ownerState.idleIsTimeout = false;
+      return requestIdleCallback(fn, { timeout: 120 });
+    }
+    ownerState.idleIsTimeout = true;
+    return setTimeout(fn, 16);
+  };
+
+  const nowMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+  const maybeFinishOwner = () => {
+    if (ownerState.priorityQueue.length === 0 && ownerState.deferredQueue.length === 0) {
+      if (ownerState.observer) {
+        ownerState.observer.disconnect();
+        ownerState.observer = null;
+      }
+      ownerState.queued.clear();
+      ownerState.observed.clear();
+      if (ownerStates.get(ownerKey) === ownerState) {
+        ownerStates.delete(ownerKey);
+      }
+    }
+  };
+
+  const drainPriority = () => {
+    ownerState.frameHandle = null;
+    if (gen !== ownerState.gen) return;
+    const start = nowMs();
+    while (ownerState.priorityQueue.length > 0) {
+      const el = ownerState.priorityQueue.shift();
+      ownerState.queued.delete(el);
+      hydrateSingleMathElement(el);
+      if (nowMs() - start >= VISIBLE_FRAME_BUDGET_MS && ownerState.priorityQueue.length > 0) {
+        ownerState.frameHandle = scheduleFrame(drainPriority);
+        return;
+      }
+    }
+    if (ownerState.deferredQueue.length > 0 && ownerState.idleHandle === null) {
+      ownerState.idleHandle = scheduleIdle(drainDeferred);
+    } else {
+      maybeFinishOwner();
+    }
+  };
+
+  const drainDeferred = () => {
+    ownerState.idleHandle = null;
+    ownerState.idleIsTimeout = false;
+    if (gen !== ownerState.gen) return;
+    const start = nowMs();
+    while (ownerState.deferredQueue.length > 0) {
+      const el = ownerState.deferredQueue.shift();
+      ownerState.observed.delete(el);
+      if (!el.isConnected || el.dataset.mathRendered === "1") continue;
+      if (ownerState.observer) ownerState.observer.unobserve(el);
+      hydrateSingleMathElement(el);
+      if (nowMs() - start >= IDLE_FRAME_BUDGET_MS && ownerState.deferredQueue.length > 0) {
+        ownerState.idleHandle = scheduleIdle(drainDeferred);
+        return;
+      }
+    }
+    maybeFinishOwner();
+  };
+
+  if (typeof IntersectionObserver === "function") {
+    if (!ownerState.observer) {
+      ownerState.observer = new IntersectionObserver(
+        (entries) => {
+          if (gen !== ownerState.gen) return;
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const el = entry.target;
+            if (ownerState.observer) ownerState.observer.unobserve(el);
+            ownerState.observed.delete(el);
+            if (el.dataset.mathRendered !== "1" && !ownerState.queued.has(el)) {
+              ownerState.queued.add(el);
+              ownerState.priorityQueue.push(el);
+            }
+          }
+          if (ownerState.priorityQueue.length > 0 && ownerState.frameHandle === null) {
+            ownerState.frameHandle = scheduleFrame(drainPriority);
+          }
+        },
+        { root: ownerState.scrollRoot || null, rootMargin: "300px 0px" }
+      );
+    }
+    for (const el of targets) {
+      if (!el.isConnected || el.dataset.mathRendered === "1") continue;
+      if (!ownerState.observed.has(el) && !ownerState.queued.has(el)) {
+        ownerState.observed.add(el);
+        ownerState.deferredQueue.push(el);
+        ownerState.observer.observe(el);
+      }
+    }
+    if (ownerState.deferredQueue.length > 0 && ownerState.idleHandle === null) {
+      ownerState.idleHandle = scheduleIdle(drainDeferred);
+    }
+  } else {
+    for (const el of targets) {
+      if (el.isConnected && el.dataset.mathRendered !== "1" && !ownerState.queued.has(el)) {
+        ownerState.queued.add(el);
+        ownerState.priorityQueue.push(el);
+      }
+    }
+    if (ownerState.priorityQueue.length > 0 && ownerState.frameHandle === null) {
+      ownerState.frameHandle = scheduleFrame(drainPriority);
+    }
   }
 }
 
