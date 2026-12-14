@@ -21,8 +21,9 @@
 
 use super::paths::{ensure_md_ext, normalize_rel_path};
 use crate::fs_util::{
-    create_exclusive_sibling_temp, publish_staged_temp_durable, write_atomic_durable,
-    write_atomic_durable_detailed, DurablePublishOutcome,
+    create_exclusive_sibling_temp, publish_staged_temp_durable, rename_with_transient_retry,
+    sync_parent_dir, write_atomic_durable, write_atomic_durable_detailed, DurablePublishOutcome,
+    OwnedTempGuard,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,7 @@ const VAULT_META_DIR: &str = ".skillweaver";
 const CONFIG_FILE_NAME: &str = "config.json";
 const INDEX_FILE_NAME: &str = "index.json";
 const JOURNAL_FILE_NAME: &str = "journal.json";
+const PRUNE_TXN_FILE_NAME: &str = "prune-txn.json";
 const LOCK_FILE_NAME: &str = "vault.lock";
 const GITIGNORE_FILE_NAME: &str = ".gitignore";
 const GITIGNORE_BLOCK_BEGIN: &str = "# >>> Skillweaver managed history ignore >>>";
@@ -178,6 +180,8 @@ pub struct NoteHistoryEntry {
     pub last_trigger: Option<HistoryTrigger>,
     pub auto_window_start_ms: Option<u64>,
     pub auto_window_last_ms: Option<u64>,
+    #[serde(default)]
+    pub auto_window_record_id: Option<u64>,
     pub snapshot_count: usize,
     pub pack_bytes: u64,
 }
@@ -330,6 +334,7 @@ impl std::fmt::Display for PackError {
 #[derive(Debug, Clone)]
 struct CoalesceEntry {
     pack_path: PathBuf,
+    pack_stamp: (u128, u64),
     window_start_ms: u64,
     last_trigger: HistoryTrigger,
     last_saved_hash: String,
@@ -880,6 +885,25 @@ fn write_index(history_dir: &Path, index: &HistoryIndex) -> Result<DurablePublis
         .map_err(|e| format!("Failed to save history index: {e}"))
 }
 
+fn stage_index_temp(history_dir: &Path, index: &HistoryIndex) -> Result<OwnedTempGuard, String> {
+    let json = serde_json::to_string_pretty(index)
+        .map_err(|e| format!("Failed to serialize history index: {e}"))?;
+    create_exclusive_sibling_temp(history_dir, json.as_bytes(), true)
+        .map_err(|e| format!("Failed to stage history index: {e}"))
+}
+
+fn publish_staged_index(
+    history_dir: &Path,
+    guard: &mut OwnedTempGuard,
+) -> Result<DurablePublishOutcome, String> {
+    #[cfg(test)]
+    if INJECT_INDEX_WRITE_FAILURE.with(|flag| flag.get()) {
+        return Err("Failed to save history index: injected write failure".to_string());
+    }
+    publish_staged_temp_durable(guard, &history_dir.join(INDEX_FILE_NAME), true)
+        .map_err(|e| format!("Failed to save history index: {e}"))
+}
+
 fn encode_pack_header(note_id: u64) -> [u8; SWHST_HEADER_LEN] {
     let mut header = [0u8; SWHST_HEADER_LEN];
     header[0..8].copy_from_slice(SWHST_MAGIC);
@@ -1250,6 +1274,25 @@ fn select_retained_records_with_incoming(
     }
 }
 
+fn stage_validated_pack(
+    history_dir: &Path,
+    note_id: u64,
+    encoded_bytes: &[u8],
+    limits: HistoryRetentionLimits,
+) -> Result<OwnedTempGuard, String> {
+    if (encoded_bytes.len() as u64) > limits.max_bytes_per_note.saturating_add(64 * 1024) {
+        return Err("Compacted history pack exceeds staging byte bound".to_string());
+    }
+    let guard = create_exclusive_sibling_temp(history_dir, encoded_bytes, true)
+        .map_err(|e| format!("Failed to stage history pack: {e}"))?;
+    let staged_res = read_pack_file(&guard.path, note_id)
+        .map_err(|e| format!("Staged history pack validation failed: {e}"))?;
+    if staged_res.truncated_tail {
+        return Err("Staged history pack failed completeness check".to_string());
+    }
+    Ok(guard)
+}
+
 fn write_validated_pack_atomic(
     history_dir: &Path,
     pack_file: &Path,
@@ -1257,16 +1300,7 @@ fn write_validated_pack_atomic(
     encoded_bytes: &[u8],
     limits: HistoryRetentionLimits,
 ) -> Result<(), String> {
-    if (encoded_bytes.len() as u64) > limits.max_bytes_per_note.saturating_add(64 * 1024) {
-        return Err("Compacted history pack exceeds staging byte bound".to_string());
-    }
-    let mut guard = create_exclusive_sibling_temp(history_dir, encoded_bytes, true)
-        .map_err(|e| format!("Failed to stage history pack: {e}"))?;
-    let staged_res = read_pack_file(&guard.path, note_id)
-        .map_err(|e| format!("Staged history pack validation failed: {e}"))?;
-    if staged_res.truncated_tail {
-        return Err("Staged history pack failed completeness check".to_string());
-    }
+    let mut guard = stage_validated_pack(history_dir, note_id, encoded_bytes, limits)?;
     publish_staged_temp_durable(&mut guard, pack_file, true)
         .map_err(|e| format!("Failed to publish compacted history pack: {e}"))?;
     Ok(())
@@ -1389,6 +1423,7 @@ fn prepare_note_pack_plan(
 fn clear_entry_coalesce_state(entry: &mut NoteHistoryEntry) {
     entry.auto_window_start_ms = None;
     entry.auto_window_last_ms = None;
+    entry.auto_window_record_id = None;
     entry.last_trigger = None;
     entry.last_content_hash = None;
 }
@@ -1455,15 +1490,498 @@ fn reconcile_physical_pack_bytes_and_orphans(history_dir: &Path, index: &mut His
     orphan_bytes
 }
 
-fn plan_and_apply_vault_prune_locked(
+enum StagedPruneOp {
+    ReplacePack {
+        note_id: String,
+        pack_path: PathBuf,
+        staged: OwnedTempGuard,
+        backup_guard: Option<OwnedTempGuard>,
+    },
+    RemovePack {
+        note_id: String,
+        pack_path: PathBuf,
+        backup_guard: Option<OwnedTempGuard>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PersistedPruneOp {
+    ReplacePack {
+        note_id: String,
+        staged_file_name: String,
+        #[serde(default)]
+        backup_file_name: Option<String>,
+    },
+    RemovePack {
+        note_id: String,
+        #[serde(default)]
+        backup_file_name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum PersistedPrunePhase {
+    #[default]
+    Committing,
+    RollingBack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedPruneTxn {
+    version: u32,
+    #[serde(default)]
+    phase: PersistedPrunePhase,
+    max_vault_bytes: u64,
+    target_note_id: String,
+    target_pack_created: bool,
+    target_prev_len: Option<u64>,
+    target_backup_file_name: Option<String>,
+    #[serde(default)]
+    staged_index_file_name: Option<String>,
+    #[serde(default)]
+    rollback_index_file_name: Option<String>,
+    #[serde(default)]
+    rollback_temp_file_name: Option<String>,
+    ops: Vec<PersistedPruneOp>,
+    pre_commit_index: HistoryIndex,
+    committed_index: HistoryIndex,
+}
+
+fn is_owned_temp_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.starts_with(".swtmp-")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+fn owned_guard_file_name(guard: Option<&OwnedTempGuard>) -> Result<Option<String>, String> {
+    let Some(g) = guard else {
+        return Ok(None);
+    };
+    let fname = g
+        .path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Invalid staged temp filename".to_string())?;
+    if !is_owned_temp_filename(fname) {
+        return Err(format!("Unexpected staged temp filename: {fname}"));
+    }
+    Ok(Some(fname.to_string()))
+}
+
+fn stage_pack_backup_guard(
     history_dir: &Path,
-    index: &mut HistoryIndex,
+    original_bytes: Option<&[u8]>,
+) -> Result<Option<OwnedTempGuard>, String> {
+    let Some(bytes) = original_bytes else {
+        return Ok(None);
+    };
+    create_exclusive_sibling_temp(history_dir, bytes, true)
+        .map(Some)
+        .map_err(|e| format!("Failed to stage pruned pack backup: {e}"))
+}
+
+fn remove_owned_temp_file(history_dir: &Path, opt_name: Option<&str>) {
+    if let Some(name) = opt_name {
+        if is_owned_temp_filename(name) {
+            let _ = fs::remove_file(history_dir.join(name));
+        }
+    }
+}
+
+fn cleanup_prune_txn_temp_files(history_dir: &Path, txn: &PersistedPruneTxn, include_staged: bool) {
+    remove_owned_temp_file(history_dir, txn.staged_index_file_name.as_deref());
+    remove_owned_temp_file(history_dir, txn.rollback_index_file_name.as_deref());
+    remove_owned_temp_file(history_dir, txn.rollback_temp_file_name.as_deref());
+    remove_owned_temp_file(history_dir, txn.target_backup_file_name.as_deref());
+    for op in &txn.ops {
+        match op {
+            PersistedPruneOp::ReplacePack {
+                staged_file_name,
+                backup_file_name,
+                ..
+            } => {
+                if include_staged {
+                    remove_owned_temp_file(history_dir, Some(staged_file_name.as_str()));
+                }
+                remove_owned_temp_file(history_dir, backup_file_name.as_deref());
+            }
+            PersistedPruneOp::RemovePack {
+                backup_file_name, ..
+            } => {
+                remove_owned_temp_file(history_dir, backup_file_name.as_deref());
+            }
+        }
+    }
+}
+
+fn verify_index_packs_intact(history_dir: &Path, index: &HistoryIndex) -> Result<(), String> {
+    for entry in &index.entries {
+        if entry.snapshot_count == 0 {
+            continue;
+        }
+        let note_id_u64 = parse_note_id_hex(&entry.note_id)?;
+        let p = pack_path(history_dir, &entry.note_id)?;
+        if !p.is_file() {
+            return Err(format!(
+                "Expected pre-commit history pack {} for {} is missing",
+                p.display(),
+                entry.note_id
+            ));
+        }
+        let read_res = read_pack_file(&p, note_id_u64).map_err(|e| {
+            format!(
+                "Pre-commit history pack {} validation failed: {e}",
+                p.display()
+            )
+        })?;
+        if read_res.truncated_tail || read_res.records.len() != entry.snapshot_count {
+            return Err(format!(
+                "Pre-commit history pack {} count mismatch (expected {}, found {}, truncated={})",
+                p.display(),
+                entry.snapshot_count,
+                read_res.records.len(),
+                read_res.truncated_tail
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn persist_txn_file(txn_path: &Path, txn: &PersistedPruneTxn) -> Result<(), String> {
+    let txn_bytes = serde_json::to_vec_pretty(txn)
+        .map_err(|e| format!("Failed to serialize prune transaction: {e}"))?;
+    write_atomic_durable(txn_path, &txn_bytes)
+        .map_err(|e| format!("Failed to persist prune transaction: {e}"))
+}
+
+fn restore_pack_from_backup_file(
+    history_dir: &Path,
+    txn_path: &Path,
+    txn: &mut PersistedPruneTxn,
+    dest_pack: &Path,
+    opt_backup_name: Option<&str>,
+) -> Result<(), String> {
+    let Some(bak_name) = opt_backup_name else {
+        return Ok(());
+    };
+    if !is_owned_temp_filename(bak_name) {
+        return Err(format!(
+            "Invalid backup temp filename in prune transaction: {bak_name}"
+        ));
+    }
+    let bak_path = history_dir.join(bak_name);
+    if !bak_path.is_file() {
+        if dest_pack.is_file() {
+            return Ok(());
+        }
+        return Err(format!(
+            "Rollback backup {} for {} is missing",
+            bak_path.display(),
+            dest_pack.display()
+        ));
+    }
+    let bak_bytes = fs::read(&bak_path)
+        .map_err(|e| format!("Failed to read rollback backup {}: {e}", bak_path.display()))?;
+    if fs::read(dest_pack).ok().as_deref() == Some(bak_bytes.as_slice()) {
+        return Ok(());
+    }
+    remove_owned_temp_file(history_dir, txn.rollback_temp_file_name.as_deref());
+    let mut guard = create_exclusive_sibling_temp(history_dir, &bak_bytes, true)
+        .map_err(|e| format!("Failed to stage rollback pack {}: {e}", dest_pack.display()))?;
+    txn.rollback_temp_file_name = owned_guard_file_name(Some(&guard))?;
+    persist_txn_file(txn_path, txn)?;
+    publish_staged_temp_durable(&mut guard, dest_pack, true).map_err(|e| {
+        format!(
+            "Failed to restore history pack {} during rollback: {e}",
+            dest_pack.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn execute_prune_rollback_locked(
+    canon_root: &Path,
+    history_dir: &Path,
+    txn_path: &Path,
+    txn: &mut PersistedPruneTxn,
+) -> Result<HistoryIndex, String> {
+    // R1: Restore any pruned/compacted packs on other notes in reverse order.
+    let ops_snapshot = txn.ops.clone();
+    for op in ops_snapshot.iter().rev() {
+        let (note_id, bak_name) = match op {
+            PersistedPruneOp::ReplacePack {
+                note_id,
+                backup_file_name,
+                ..
+            } => (note_id, backup_file_name.as_deref()),
+            PersistedPruneOp::RemovePack {
+                note_id,
+                backup_file_name,
+            } => (note_id, backup_file_name.as_deref()),
+        };
+        let dest_pack = pack_path(history_dir, note_id)?;
+        restore_pack_from_backup_file(history_dir, txn_path, txn, &dest_pack, bak_name)?;
+    }
+
+    // R2: Undo the target note pack change with explicit error propagation.
+    let target_pack = pack_path(history_dir, &txn.target_note_id)?;
+    if txn.target_pack_created {
+        match fs::remove_file(&target_pack) {
+            Ok(()) => {
+                let _ = sync_parent_dir(&target_pack);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed to remove target pack {} during rollback: {err}",
+                    target_pack.display()
+                ));
+            }
+        }
+    } else if let Some(prev_len) = txn.target_prev_len {
+        if target_pack.is_file() {
+            let cur_len = fs::metadata(&target_pack)
+                .map_err(|e| {
+                    format!(
+                        "Failed to stat target pack {} during rollback: {e}",
+                        target_pack.display()
+                    )
+                })?
+                .len();
+            if cur_len != prev_len {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&target_pack)
+                    .map_err(|e| {
+                        format!(
+                            "Failed to open target pack {} for rollback truncation: {e}",
+                            target_pack.display()
+                        )
+                    })?;
+                file.set_len(prev_len)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| {
+                        format!(
+                            "Failed to truncate target pack {} during rollback: {e}",
+                            target_pack.display()
+                        )
+                    })?;
+            }
+        }
+    } else {
+        let target_bak = txn.target_backup_file_name.clone();
+        restore_pack_from_backup_file(
+            history_dir,
+            txn_path,
+            txn,
+            &target_pack,
+            target_bak.as_deref(),
+        )?;
+    }
+
+    // R3: Ensure any newly created target pack is gone and verify all pre-commit packs on disk.
+    if txn.target_pack_created && target_pack.exists() {
+        return Err(format!(
+            "Target history pack {} still exists before restoring pre-commit index",
+            target_pack.display()
+        ));
+    }
+    verify_index_packs_intact(history_dir, &txn.pre_commit_index)?;
+    let mut restored_index = txn.pre_commit_index.clone();
+    reconcile_physical_pack_bytes_and_orphans(history_dir, &mut restored_index);
+    let current_disk_index = read_index(history_dir).ok();
+    if current_disk_index.as_ref() != Some(&restored_index) {
+        let existing_rb_name = (restored_index == txn.pre_commit_index)
+            .then_some(txn.rollback_index_file_name.as_deref())
+            .flatten()
+            .filter(|name| is_owned_temp_filename(name))
+            .map(str::to_string)
+            .filter(|name| history_dir.join(name).is_file());
+
+        if let Some(name) = existing_rb_name {
+            let mut existing_guard = OwnedTempGuard {
+                path: history_dir.join(name),
+                armed: false,
+            };
+            publish_staged_index(history_dir, &mut existing_guard)?;
+        } else {
+            remove_owned_temp_file(history_dir, txn.rollback_index_file_name.as_deref());
+            let mut rollback_idx_guard = stage_index_temp(history_dir, &restored_index)?;
+            txn.rollback_index_file_name = owned_guard_file_name(Some(&rollback_idx_guard))?;
+            persist_txn_file(txn_path, txn)?;
+            rollback_idx_guard.armed = false;
+            publish_staged_index(history_dir, &mut rollback_idx_guard)?;
+        }
+    }
+
+    // R4: Remove only owned tx temps and clear prune-txn.json.
+    cleanup_prune_txn_temp_files(history_dir, txn, true);
+    match fs::remove_file(txn_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "Failed to clear rolled-back prune transaction {}: {err}",
+                txn_path.display()
+            ));
+        }
+    }
+    if let Ok(mut map) = history_mem_map().lock() {
+        map.remove(canon_root);
+    }
+    Ok(restored_index)
+}
+
+struct VaultPrunePlan {
+    next_index: HistoryIndex,
+    changed: bool,
+    ops: Vec<StagedPruneOp>,
+}
+
+fn sum_physical_swhst_bytes(history_dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(history_dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for item in rd.flatten() {
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("swhst") {
+            sum = sum.saturating_add(item.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    sum
+}
+
+impl VaultPrunePlan {
+    fn to_persisted_ops(&self) -> Result<Vec<PersistedPruneOp>, String> {
+        let mut out = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            match op {
+                StagedPruneOp::ReplacePack {
+                    note_id,
+                    staged,
+                    backup_guard,
+                    ..
+                } => {
+                    let staged_file_name = owned_guard_file_name(Some(staged))?
+                        .ok_or_else(|| "Missing staged pack filename".to_string())?;
+                    let backup_file_name = owned_guard_file_name(backup_guard.as_ref())?;
+                    out.push(PersistedPruneOp::ReplacePack {
+                        note_id: note_id.clone(),
+                        staged_file_name,
+                        backup_file_name,
+                    });
+                }
+                StagedPruneOp::RemovePack {
+                    note_id,
+                    backup_guard,
+                    ..
+                } => {
+                    let backup_file_name = owned_guard_file_name(backup_guard.as_ref())?;
+                    out.push(PersistedPruneOp::RemovePack {
+                        note_id: note_id.clone(),
+                        backup_file_name,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn disarm_all(&mut self) {
+        for op in &mut self.ops {
+            match op {
+                StagedPruneOp::ReplacePack {
+                    staged,
+                    backup_guard,
+                    ..
+                } => {
+                    staged.armed = false;
+                    if let Some(ref mut g) = backup_guard {
+                        g.armed = false;
+                    }
+                }
+                StagedPruneOp::RemovePack { backup_guard, .. } => {
+                    if let Some(ref mut g) = backup_guard {
+                        g.armed = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_ops_checked(
+        &mut self,
+        history_dir: &Path,
+        max_vault_bytes: u64,
+    ) -> Result<(), String> {
+        for op in &mut self.ops {
+            match op {
+                StagedPruneOp::ReplacePack {
+                    pack_path, staged, ..
+                } => {
+                    publish_staged_temp_durable(staged, pack_path, true).map_err(|err| {
+                        format!(
+                            "Failed to publish pruned pack {}: {err}",
+                            pack_path.display()
+                        )
+                    })?;
+                }
+                StagedPruneOp::RemovePack { pack_path, .. } => {
+                    match fs::remove_file(pack_path.as_path()) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "Failed to remove pruned pack {}: {err}",
+                                pack_path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let physical_total = sum_physical_swhst_bytes(history_dir);
+        if physical_total > max_vault_bytes {
+            return Err(format!(
+                "Verified physical history bytes ({physical_total}) exceed vault limit ({max_vault_bytes}) after pruning"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_pack_backup_if_present(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn can_modify_pack_path(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => !meta.permissions().readonly(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn plan_vault_prune_locked(
+    history_dir: &Path,
+    index: &HistoryIndex,
     target_note_id: &str,
     projected_target_bytes: u64,
     limits: HistoryRetentionLimits,
     now_ms: u64,
-) -> Result<bool, String> {
-    let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(history_dir, index);
+) -> Result<VaultPrunePlan, String> {
+    let mut next_index = index.clone();
+    let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(history_dir, &mut next_index);
 
     let other_total = |idx: &HistoryIndex| -> u64 {
         idx.entries
@@ -1474,29 +1992,38 @@ fn plan_and_apply_vault_prune_locked(
             .saturating_add(orphan_bytes)
     };
 
-    if other_total(index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
-        return Ok(false);
+    if other_total(&next_index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
+        return Ok(VaultPrunePlan {
+            next_index,
+            changed: false,
+            ops: Vec::new(),
+        });
     }
 
     let mut any_index_change = false;
+    let mut ops = Vec::new();
 
-    // 1. Prune expired tombstones (> tombstone_retention_ms) with verified pack removal.
-    let mut kept_entries = Vec::with_capacity(index.entries.len());
-    for entry in index.entries.drain(..) {
+    // 1. Plan expired tombstone removals (> tombstone_retention_ms) without touching disk yet.
+    let mut kept_entries = Vec::with_capacity(next_index.entries.len());
+    for entry in next_index.entries.drain(..) {
         if entry.note_id != target_note_id {
             if let NoteHistoryStatus::Deleted { deleted_at_ms } = entry.status {
                 if now_ms.saturating_sub(deleted_at_ms) >= limits.tombstone_retention_ms {
                     if let Ok(p) = pack_path(history_dir, &entry.note_id) {
-                        match fs::remove_file(&p) {
-                            Ok(()) => {
+                        if can_modify_pack_path(&p) {
+                            if let Ok(original_bytes) = read_pack_backup_if_present(&p) {
+                                let backup_guard = stage_pack_backup_guard(
+                                    history_dir,
+                                    original_bytes.as_deref(),
+                                )?;
+                                ops.push(StagedPruneOp::RemovePack {
+                                    note_id: entry.note_id.clone(),
+                                    pack_path: p,
+                                    backup_guard,
+                                });
                                 any_index_change = true;
                                 continue;
                             }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                any_index_change = true;
-                                continue;
-                            }
-                            Err(_) => {}
                         }
                     }
                 }
@@ -1504,36 +2031,46 @@ fn plan_and_apply_vault_prune_locked(
         }
         kept_entries.push(entry);
     }
-    index.entries = kept_entries;
+    next_index.entries = kept_entries;
 
-    if other_total(index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
-        return Ok(any_index_change);
+    if other_total(&next_index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
+        return Ok(VaultPrunePlan {
+            next_index,
+            changed: any_index_change,
+            ops,
+        });
     }
 
-    // 2. Prune oldest automatic revisions across other notes (deleted first, then active),
-    // updating entry accounting only after verified disk compaction/deletion succeeds.
-    let mut order: Vec<usize> = (0..index.entries.len())
-        .filter(|&i| index.entries[i].note_id != target_note_id)
+    // 2. Plan oldest automatic revisions across other notes (deleted first, then active),
+    // staging compacted packs to temporary files while keeping original packs intact until commit.
+    let mut order: Vec<usize> = (0..next_index.entries.len())
+        .filter(|&i| next_index.entries[i].note_id != target_note_id)
         .collect();
     order.sort_by_key(|&idx| {
-        let e = &index.entries[idx];
+        let e = &next_index.entries[idx];
         let is_deleted = matches!(e.status, NoteHistoryStatus::Deleted { .. });
         (!is_deleted, e.last_updated_ms)
     });
 
     for idx in order {
-        let mut current_total = other_total(index).saturating_add(projected_target_bytes);
+        let mut current_total = other_total(&next_index).saturating_add(projected_target_bytes);
         if current_total <= limits.max_vault_bytes {
             break;
         }
-        let other_baseline = other_total(index)
-            .saturating_sub(index.entries[idx].pack_bytes)
+        let other_baseline = other_total(&next_index)
+            .saturating_sub(next_index.entries[idx].pack_bytes)
             .saturating_add(projected_target_bytes);
-        let entry = &mut index.entries[idx];
+        let entry = &mut next_index.entries[idx];
         let Ok(note_id_u64) = parse_note_id_hex(&entry.note_id) else {
             continue;
         };
         let Ok(p_path) = pack_path(history_dir, &entry.note_id) else {
+            continue;
+        };
+        if !can_modify_pack_path(&p_path) {
+            continue;
+        }
+        let Ok(original_bytes) = read_pack_backup_if_present(&p_path) else {
             continue;
         };
         let Ok(read_res) = read_pack_file(&p_path, note_id_u64) else {
@@ -1571,44 +2108,49 @@ fn plan_and_apply_vault_prune_locked(
         }
 
         if records.is_empty() {
-            match fs::remove_file(&p_path) {
-                Ok(()) => {
-                    entry.pack_bytes = 0;
-                    entry.snapshot_count = 0;
-                    clear_entry_coalesce_state(entry);
-                    any_index_change = true;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    entry.pack_bytes = 0;
-                    entry.snapshot_count = 0;
-                    clear_entry_coalesce_state(entry);
-                    any_index_change = true;
-                }
-                Err(_) => {}
-            }
+            let backup_guard = stage_pack_backup_guard(history_dir, original_bytes.as_deref())?;
+            ops.push(StagedPruneOp::RemovePack {
+                note_id: entry.note_id.clone(),
+                pack_path: p_path,
+                backup_guard,
+            });
+            entry.pack_bytes = 0;
+            entry.snapshot_count = 0;
+            clear_entry_coalesce_state(entry);
+            any_index_change = true;
         } else if let Some(encoded) = candidate_encoded {
-            if write_validated_pack_atomic(history_dir, &p_path, note_id_u64, &encoded, limits)
-                .is_ok()
-            {
-                entry.snapshot_count = records.len();
-                entry.pack_bytes = fs::metadata(&p_path)
+            if let Ok(staged) = stage_validated_pack(history_dir, note_id_u64, &encoded, limits) {
+                let staged_len = fs::metadata(&staged.path)
                     .map(|m| m.len())
                     .unwrap_or(encoded.len() as u64);
+                let backup_guard = stage_pack_backup_guard(history_dir, original_bytes.as_deref())?;
+                ops.push(StagedPruneOp::ReplacePack {
+                    note_id: entry.note_id.clone(),
+                    pack_path: p_path,
+                    staged,
+                    backup_guard,
+                });
+                entry.snapshot_count = records.len();
+                entry.pack_bytes = staged_len;
                 clear_entry_coalesce_state(entry);
                 any_index_change = true;
             }
         }
     }
 
-    if other_total(index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
-        index.entries.retain(|e| {
+    if other_total(&next_index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
+        next_index.entries.retain(|e| {
             !matches!(e.status, NoteHistoryStatus::Deleted { .. }) || e.snapshot_count > 0
         });
-        return Ok(any_index_change);
+        return Ok(VaultPrunePlan {
+            next_index,
+            changed: any_index_change,
+            ops,
+        });
     }
 
-    // 3. Remove oldest non-protected tombstones only if physical removal succeeds.
-    let mut tombstones: Vec<usize> = index
+    // 3. Plan removal of oldest non-protected tombstones without touching disk yet.
+    let mut tombstones: Vec<usize> = next_index
         .entries
         .iter()
         .enumerate()
@@ -1621,57 +2163,61 @@ fn plan_and_apply_vault_prune_locked(
             }
         })
         .collect();
-    tombstones.sort_by_key(|&i| index.entries[i].last_updated_ms);
+    tombstones.sort_by_key(|&i| next_index.entries[i].last_updated_ms);
     let mut removed_indices = HashSet::new();
-    let mut running_other = other_total(index);
+    let mut running_other = other_total(&next_index);
 
     for idx in tombstones {
         if running_other.saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
             break;
         }
-        let entry = &index.entries[idx];
-        let removed_ok = match pack_path(history_dir, &entry.note_id) {
-            Ok(p) => match fs::remove_file(&p) {
-                Ok(()) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => false,
-            },
-            Err(_) => false,
-        };
-        if removed_ok {
-            running_other = running_other.saturating_sub(entry.pack_bytes);
-            removed_indices.insert(idx);
-            any_index_change = true;
+        let entry = &next_index.entries[idx];
+        if let Ok(p) = pack_path(history_dir, &entry.note_id) {
+            if can_modify_pack_path(&p) {
+                if let Ok(original_bytes) = read_pack_backup_if_present(&p) {
+                    let backup_guard =
+                        stage_pack_backup_guard(history_dir, original_bytes.as_deref())?;
+                    ops.push(StagedPruneOp::RemovePack {
+                        note_id: entry.note_id.clone(),
+                        pack_path: p,
+                        backup_guard,
+                    });
+                    running_other = running_other.saturating_sub(entry.pack_bytes);
+                    removed_indices.insert(idx);
+                    any_index_change = true;
+                }
+            }
         }
     }
     if !removed_indices.is_empty() {
-        let mut next = Vec::with_capacity(index.entries.len() - removed_indices.len());
-        for (i, e) in index.entries.drain(..).enumerate() {
+        let mut next = Vec::with_capacity(next_index.entries.len() - removed_indices.len());
+        for (i, e) in next_index.entries.drain(..).enumerate() {
             if !removed_indices.contains(&i) {
                 next.push(e);
             }
         }
-        index.entries = next;
+        next_index.entries = next;
     }
 
-    let before_len = index.entries.len();
-    index
+    let before_len = next_index.entries.len();
+    next_index
         .entries
         .retain(|e| !matches!(e.status, NoteHistoryStatus::Deleted { .. }) || e.snapshot_count > 0);
-    if index.entries.len() != before_len {
+    if next_index.entries.len() != before_len {
         any_index_change = true;
     }
 
-    if other_total(index).saturating_add(projected_target_bytes) > limits.max_vault_bytes {
-        if any_index_change {
-            let _ = write_index(history_dir, index);
-        }
+    if other_total(&next_index).saturating_add(projected_target_bytes) > limits.max_vault_bytes {
         return Err(
             "Vault history cap reached and no eligible revisions could be pruned".to_string(),
         );
     }
 
-    Ok(any_index_change)
+    Ok(VaultPrunePlan {
+        next_index,
+        changed: any_index_change,
+        ops,
+    })
 }
 
 fn reconcile_journal_into_index(
@@ -1766,18 +2312,233 @@ fn reconcile_journal_into_index(
     Ok(true)
 }
 
+fn recover_pending_prune_txn_locked(
+    canon_root: &Path,
+    history_dir: &Path,
+    index: &mut HistoryIndex,
+) -> Result<bool, String> {
+    let txn_path = history_dir.join(PRUNE_TXN_FILE_NAME);
+    if !txn_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&txn_path).map_err(|e| {
+        format!(
+            "Failed to read pending history compaction transaction {} (preserved for recovery): {e}",
+            txn_path.display()
+        )
+    })?;
+    let mut txn = serde_json::from_str::<PersistedPruneTxn>(&raw).map_err(|e| {
+        format!(
+            "Pending history compaction transaction {} is corrupted (preserved for recovery): {e}",
+            txn_path.display()
+        )
+    })?;
+    if txn.version != 1 {
+        return Err(format!(
+            "Unsupported history compaction transaction version {}",
+            txn.version
+        ));
+    }
+
+    if txn.phase == PersistedPrunePhase::RollingBack {
+        *index = execute_prune_rollback_locked(canon_root, history_dir, &txn_path, &mut txn)?;
+        return Ok(true);
+    }
+
+    if *index == txn.committed_index {
+        let target_u64 = parse_note_id_hex(&txn.target_note_id)?;
+        let target_pack = pack_path(history_dir, &txn.target_note_id)?;
+        if !target_pack.is_file() {
+            if txn.target_pack_created {
+                match verify_index_packs_intact(history_dir, &txn.pre_commit_index) {
+                    Ok(()) => {
+                        *index = execute_prune_rollback_locked(
+                            canon_root,
+                            history_dir,
+                            &txn_path,
+                            &mut txn,
+                        )?;
+                        return Ok(true);
+                    }
+                    Err(verify_err) => {
+                        return Err(format!(
+                            "Committed target history pack {} is missing during compaction recovery (pre-commit packs not intact: {verify_err})",
+                            target_pack.display()
+                        ));
+                    }
+                }
+            }
+            return Err(format!(
+                "Committed target history pack {} is missing during compaction recovery",
+                target_pack.display()
+            ));
+        }
+        let target_res = read_pack_file(&target_pack, target_u64).map_err(|e| {
+            format!("Committed target history pack validation failed during recovery: {e}")
+        })?;
+        if target_res.truncated_tail || target_res.records.is_empty() {
+            return Err(
+                "Committed target history pack failed completeness check during recovery"
+                    .to_string(),
+            );
+        }
+        let committed_target_count = txn
+            .committed_index
+            .entries
+            .iter()
+            .find(|e| e.note_id == txn.target_note_id)
+            .map(|e| e.snapshot_count);
+        if let Some(expected_count) = committed_target_count {
+            if target_res.records.len() != expected_count {
+                match verify_index_packs_intact(history_dir, &txn.pre_commit_index) {
+                    Ok(()) => {
+                        *index = execute_prune_rollback_locked(
+                            canon_root,
+                            history_dir,
+                            &txn_path,
+                            &mut txn,
+                        )?;
+                        return Ok(true);
+                    }
+                    Err(verify_err) => {
+                        return Err(format!(
+                            "Committed target history pack {} count mismatch (expected {}, found {}) during compaction recovery (pre-commit packs not intact: {verify_err})",
+                            target_pack.display(),
+                            expected_count,
+                            target_res.records.len()
+                        ));
+                    }
+                }
+            }
+        }
+
+        for op in &txn.ops {
+            match op {
+                PersistedPruneOp::ReplacePack {
+                    note_id,
+                    staged_file_name,
+                    ..
+                } => {
+                    if !is_owned_temp_filename(staged_file_name) {
+                        return Err(format!(
+                            "Invalid staged temp filename in prune transaction: {staged_file_name}"
+                        ));
+                    }
+                    let note_id_u64 = parse_note_id_hex(note_id)?;
+                    let staged_path = history_dir.join(staged_file_name);
+                    let dest_pack = pack_path(history_dir, note_id)?;
+                    if staged_path.is_file() {
+                        let staged_res =
+                            read_pack_file(&staged_path, note_id_u64).map_err(|e| {
+                                format!(
+                                    "Staged compacted pack {} validation failed during recovery: {e}",
+                                    staged_path.display()
+                                )
+                            })?;
+                        if staged_res.truncated_tail {
+                            return Err(format!(
+                                "Staged compacted pack {} failed completeness check",
+                                staged_path.display()
+                            ));
+                        }
+                        rename_with_transient_retry(&staged_path, &dest_pack).map_err(|e| {
+                            format!(
+                                "Failed to finalize compacted pack {} during recovery: {e}",
+                                dest_pack.display()
+                            )
+                        })?;
+                        let _ = sync_parent_dir(&dest_pack);
+                    }
+                    if !dest_pack.is_file() {
+                        return Err(format!(
+                            "Compacted history pack {} missing during recovery",
+                            dest_pack.display()
+                        ));
+                    }
+                    let dest_res = read_pack_file(&dest_pack, note_id_u64).map_err(|e| {
+                        format!(
+                            "Compacted history pack {} decode failed during recovery: {e}",
+                            dest_pack.display()
+                        )
+                    })?;
+                    let expected_op_count = txn
+                        .committed_index
+                        .entries
+                        .iter()
+                        .find(|e| e.note_id == *note_id)
+                        .map(|e| e.snapshot_count);
+                    if dest_res.truncated_tail
+                        || dest_res.records.is_empty()
+                        || expected_op_count.is_some_and(|exp| dest_res.records.len() != exp)
+                    {
+                        return Err(format!(
+                            "Compacted history pack {} is incomplete after recovery",
+                            dest_pack.display()
+                        ));
+                    }
+                }
+                PersistedPruneOp::RemovePack { note_id, .. } => {
+                    let dest_pack = pack_path(history_dir, note_id)?;
+                    match fs::remove_file(&dest_pack) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "Failed to remove pruned pack {} during recovery: {err}",
+                                dest_pack.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        cleanup_prune_txn_temp_files(history_dir, &txn, false);
+
+        reconcile_physical_pack_bytes_and_orphans(history_dir, index);
+        let physical_total = sum_physical_swhst_bytes(history_dir);
+        if physical_total > txn.max_vault_bytes {
+            return Err(format!(
+                "Verified physical history bytes ({physical_total}) exceed vault limit ({}) after compaction recovery",
+                txn.max_vault_bytes
+            ));
+        }
+        if read_index(history_dir).ok().as_ref() != Some(index) {
+            let mut refresh_idx_guard = stage_index_temp(history_dir, index)?;
+            txn.staged_index_file_name = owned_guard_file_name(Some(&refresh_idx_guard))?;
+            persist_txn_file(&txn_path, &txn)?;
+            refresh_idx_guard.armed = false;
+            publish_staged_index(history_dir, &mut refresh_idx_guard)?;
+        }
+        fs::remove_file(&txn_path).map_err(|e| {
+            format!(
+                "Failed to clear recovered prune transaction {}: {e}",
+                txn_path.display()
+            )
+        })?;
+    } else {
+        *index = execute_prune_rollback_locked(canon_root, history_dir, &txn_path, &mut txn)?;
+    }
+
+    if let Ok(mut map) = history_mem_map().lock() {
+        map.remove(canon_root);
+    }
+    Ok(true)
+}
+
 fn reconcile_and_commit_journal_locked(
     canon_root: &Path,
     history_dir: &Path,
     index: &mut HistoryIndex,
     case_sensitive: bool,
 ) -> Result<bool, String> {
+    let recovered_prune = recover_pending_prune_txn_locked(canon_root, history_dir, index)?;
     let had_journal = reconcile_journal_into_index(canon_root, history_dir, index, case_sensitive)?;
     if had_journal {
         write_index(history_dir, index)?;
         let _ = fs::remove_file(history_dir.join(JOURNAL_FILE_NAME));
     }
-    Ok(had_journal)
+    Ok(recovered_prune || had_journal)
 }
 
 fn reconcile_missing_active_entries(
@@ -1801,7 +2562,9 @@ fn reconcile_missing_active_entries(
 
 pub fn history_index_exists(canon_root: &Path) -> bool {
     let hdir = history_dir_for_root(canon_root);
-    hdir.join(INDEX_FILE_NAME).is_file() || hdir.join(JOURNAL_FILE_NAME).is_file()
+    hdir.join(INDEX_FILE_NAME).is_file()
+        || hdir.join(JOURNAL_FILE_NAME).is_file()
+        || hdir.join(PRUNE_TXN_FILE_NAME).is_file()
 }
 
 pub fn begin_journal_op_locked(canon_root: &Path, op: &PendingJournalOp) -> Result<(), String> {
@@ -1838,6 +2601,7 @@ pub fn commit_rename_locked(canon_root: &Path, pairs: &[(String, String)]) -> Re
     let case_sensitive = detect_case_sensitive(canon_root, &history_dir);
     let mut index = read_index(&history_dir)?;
     let now_ms = now_unix_ms();
+    let _ = recover_pending_prune_txn_locked(canon_root, &history_dir, &mut index)?;
     let mut updated =
         reconcile_journal_into_index(canon_root, &history_dir, &mut index, case_sensitive)?;
 
@@ -1879,6 +2643,7 @@ pub fn commit_delete_locked(canon_root: &Path, rel_paths: &[String]) -> Result<(
     let case_sensitive = detect_case_sensitive(canon_root, &history_dir);
     let mut index = read_index(&history_dir)?;
     let now_ms = now_unix_ms();
+    let _ = recover_pending_prune_txn_locked(canon_root, &history_dir, &mut index)?;
     let mut updated =
         reconcile_journal_into_index(canon_root, &history_dir, &mut index, case_sensitive)?;
 
@@ -2020,9 +2785,12 @@ fn try_fast_coalesced_hit(
         return None;
     }
     let history_dir = history_dir_for_root(canon_root);
+    if file_stamp(&history_dir.join(PRUNE_TXN_FILE_NAME)).unwrap_or((0, 0)) != (0, 0) {
+        return None;
+    }
     let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME))?;
     let idx_stamp = file_stamp(&history_dir.join(INDEX_FILE_NAME))?;
-    let (note_pack, key_for_update) = {
+    let (note_pack, expected_pack_stamp, key_for_update) = {
         let map = history_mem_map().lock().ok()?;
         let mem = map.get(canon_root)?;
         if mem.config_stamp != Some(cfg_stamp) || mem.index_stamp != Some(idx_stamp) {
@@ -2042,13 +2810,13 @@ fn try_fast_coalesced_hit(
             && entry.last_saved_hash == previous_hash
             && now_ms.saturating_sub(entry.window_start_ms) < limits.coalesce_window_ms
         {
-            (entry.pack_path.clone(), key)
+            (entry.pack_path.clone(), entry.pack_stamp, key)
         } else {
             return None;
         }
     };
-    let (_, pack_len) = file_stamp(&note_pack)?;
-    if pack_len <= SWHST_HEADER_LEN as u64 {
+    let cur_pack_stamp = file_stamp(&note_pack)?;
+    if cur_pack_stamp != expected_pack_stamp || cur_pack_stamp.1 <= SWHST_HEADER_LEN as u64 {
         return None;
     }
     if let Some(next_hash) = next_disk_hash {
@@ -2161,6 +2929,7 @@ pub fn capture_pre_write_locked(
     let mut index = read_index(&history_dir)?;
     let _ =
         reconcile_and_commit_journal_locked(canon_root, &history_dir, &mut index, case_sensitive)?;
+    let pre_commit_index = index.clone();
 
     let (entry_idx, entry_created) = match index.entries.iter().position(|e| {
         matches!(e.status, NoteHistoryStatus::Active)
@@ -2178,6 +2947,7 @@ pub fn capture_pre_write_locked(
                 last_trigger: None,
                 auto_window_start_ms: None,
                 auto_window_last_ms: None,
+                auto_window_record_id: None,
                 snapshot_count: 0,
                 pack_bytes: 0,
             });
@@ -2188,20 +2958,26 @@ pub fn capture_pre_write_locked(
     // Check on-disk coalescing window when fast cache was cold (e.g. after app restart or MCP write).
     if trigger == HistoryTrigger::AutoSave {
         let mut baseline_usable = false;
-        let win_start_opt = {
+        let win_info_opt = {
             let e = &index.entries[entry_idx];
             if e.last_trigger == Some(HistoryTrigger::AutoSave)
                 && e.last_content_hash.as_deref() == Some(prev_hash_hex.as_str())
                 && e.snapshot_count > 0
                 && e.pack_bytes > SWHST_HEADER_LEN as u64
             {
-                e.auto_window_start_ms
-                    .filter(|&ws| now_ms.saturating_sub(ws) < limits.coalesce_window_ms)
+                match (e.auto_window_start_ms, e.auto_window_record_id) {
+                    (Some(ws), Some(rec_id))
+                        if now_ms.saturating_sub(ws) < limits.coalesce_window_ms =>
+                    {
+                        Some((ws, rec_id))
+                    }
+                    _ => None,
+                }
             } else {
                 None
             }
         };
-        if let Some(win_start) = win_start_opt {
+        if let Some((win_start, expected_baseline_id)) = win_info_opt {
             let id_str = index.entries[entry_idx].note_id.clone();
             let mut validated_pack = None;
             if let (Ok(id_u64), Ok(p_path)) =
@@ -2209,7 +2985,7 @@ pub fn capture_pre_write_locked(
             {
                 if p_path.is_file() {
                     if let Ok(res) = read_pack_file(&p_path, id_u64) {
-                        if !res.records.is_empty() {
+                        if resolve_record_text(&res.records, expected_baseline_id).is_some() {
                             baseline_usable = true;
                             validated_pack = Some(p_path);
                         }
@@ -2224,6 +3000,7 @@ pub fn capture_pre_write_locked(
                     entry_mut.last_updated_ms = now_ms;
                     write_index(&history_dir, &index)?;
                     let idx_stamp = file_stamp(&history_dir.join(INDEX_FILE_NAME));
+                    let pack_stamp = file_stamp(&validated_pack_path).unwrap_or((0, 0));
                     update_mem_coalesce_after_write(
                         canon_root,
                         &norm,
@@ -2233,6 +3010,7 @@ pub fn capture_pre_write_locked(
                         idx_stamp,
                         CoalesceEntry {
                             pack_path: validated_pack_path,
+                            pack_stamp,
                             window_start_ms: win_start,
                             last_trigger: trigger,
                             last_saved_hash: new_disk_hash.to_string(),
@@ -2313,26 +3091,26 @@ pub fn capture_pre_write_locked(
         .map(|e| e.pack_bytes)
         .sum::<u64>()
         .saturating_add(orphan_bytes);
-    let mut pruned_any = false;
+    let mut prune_plan: Option<VaultPrunePlan> = None;
     if quick_other_sum.saturating_add(projected_pack_bytes) > limits.max_vault_bytes {
-        match plan_and_apply_vault_prune_locked(
+        match plan_vault_prune_locked(
             &history_dir,
-            &mut index,
+            &index,
             &note_id_str,
             projected_pack_bytes,
             limits,
             now_ms,
         ) {
-            Ok(changed) => pruned_any = changed,
+            Ok(plan_out) => {
+                index = plan_out.next_index.clone();
+                prune_plan = Some(plan_out);
+            }
             Err(cap_err) => {
-                if entry_created {
-                    index.entries.retain(|e| e.note_id != note_id_str);
-                }
-                let _ = write_index(&history_dir, &index);
                 return Ok(CaptureOutcome::SkippedOverCap(cap_err));
             }
         }
     }
+    let pruned_any = prune_plan.as_ref().map(|p| p.changed).unwrap_or(false);
 
     let current_entry_idx = index
         .entries
@@ -2346,50 +3124,29 @@ pub fn capture_pre_write_locked(
         RestoreFullPack(Option<Vec<u8>>),
     }
 
-    // Publish only after per-note retention, incoming-record survival, and vault budget succeed.
-    let rollback_action = match plan {
-        PreparedNotePackPlan::AppendInPlace {
-            seek_offset, frame, ..
-        } => {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&pack_file)
-                .map_err(|e| format!("Failed to open history pack for append: {e}"))?;
-            use std::io::Seek;
-            file.seek(std::io::SeekFrom::Start(seek_offset))
-                .map_err(|e| format!("Failed to seek history pack: {e}"))?;
-            file.write_all(&frame)
-                .and_then(|()| file.flush())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("Failed to append history snapshot: {e}"))?;
-            PackRollback::TruncateAppend(seek_offset)
-        }
-        PreparedNotePackPlan::WriteFullPack { encoded, .. } => {
-            let prev_bytes = if pack_existed_before {
-                fs::read(&pack_file).ok()
-            } else {
-                None
-            };
-            write_validated_pack_atomic(&history_dir, &pack_file, note_id_u64, &encoded, limits)?;
-            if pack_existed_before {
-                PackRollback::RestoreFullPack(prev_bytes)
-            } else {
-                PackRollback::RemoveNewPack
-            }
-        }
-        PreparedNotePackPlan::Skipped(reason) => return Ok(CaptureOutcome::SkippedOverCap(reason)),
-    };
-
-    let actual_pack_bytes = fs::metadata(&pack_file)
-        .map(|m| m.len())
-        .unwrap_or(projected_pack_bytes);
-
-    let window_start = if trigger == HistoryTrigger::AutoSave {
-        Some(now_ms)
+    let (window_start, window_rec_id) = if trigger == HistoryTrigger::AutoSave {
+        (Some(now_ms), Some(record_id))
     } else {
-        None
+        (None, None)
     };
+
+    let txn_path = history_dir.join(PRUNE_TXN_FILE_NAME);
+    let mut target_backup_guard: Option<OwnedTempGuard> = None;
+    let mut target_prev_bytes: Option<Vec<u8>> = None;
+    if let PreparedNotePackPlan::WriteFullPack { .. } = &plan {
+        if pack_existed_before {
+            let prev = fs::read(&pack_file).ok();
+            if prune_plan.is_some() {
+                if let Some(ref bytes) = prev {
+                    target_backup_guard = Some(
+                        create_exclusive_sibling_temp(&history_dir, bytes, true)
+                            .map_err(|e| format!("Failed to stage target backup: {e}"))?,
+                    );
+                }
+            }
+            target_prev_bytes = prev;
+        }
+    }
 
     {
         let entry_mut = &mut index.entries[current_entry_idx];
@@ -2399,33 +3156,306 @@ pub fn capture_pre_write_locked(
         entry_mut.last_trigger = Some(trigger);
         entry_mut.auto_window_start_ms = window_start;
         entry_mut.auto_window_last_ms = window_start;
+        entry_mut.auto_window_record_id = window_rec_id;
         entry_mut.snapshot_count = planned_snap_count;
-        entry_mut.pack_bytes = actual_pack_bytes;
+        entry_mut.pack_bytes = projected_pack_bytes;
     }
 
-    if let Err(err) = write_index(&history_dir, &index) {
-        match rollback_action {
-            PackRollback::RemoveNewPack => {
-                let _ = fs::remove_file(&pack_file);
-            }
-            PackRollback::TruncateAppend(seek_offset) => {
-                if let Ok(file) = OpenOptions::new().write(true).open(&pack_file) {
-                    let _ = file.set_len(seek_offset);
-                    let _ = file.sync_all();
+    let mut staged_index_guard: Option<OwnedTempGuard> = None;
+    let mut persisted_txn = if let Some(ref plan_out) = prune_plan {
+        let target_backup_file_name = owned_guard_file_name(target_backup_guard.as_ref())?;
+        let target_prev_len = match &plan {
+            PreparedNotePackPlan::AppendInPlace { seek_offset, .. } => Some(*seek_offset),
+            _ => None,
+        };
+        let idx_guard = stage_index_temp(&history_dir, &index)?;
+        let staged_index_file_name = owned_guard_file_name(Some(&idx_guard))?;
+        staged_index_guard = Some(idx_guard);
+        let txn = PersistedPruneTxn {
+            version: 1,
+            phase: PersistedPrunePhase::Committing,
+            max_vault_bytes: limits.max_vault_bytes,
+            target_note_id: note_id_str.clone(),
+            target_pack_created: !pack_existed_before,
+            target_prev_len,
+            target_backup_file_name,
+            staged_index_file_name,
+            rollback_index_file_name: None,
+            rollback_temp_file_name: None,
+            ops: plan_out.to_persisted_ops()?,
+            pre_commit_index: pre_commit_index.clone(),
+            committed_index: index.clone(),
+        };
+        persist_txn_file(&txn_path, &txn)?;
+        Some(txn)
+    } else {
+        None
+    };
+
+    // Publish only after per-note retention, incoming-record survival, vault budget, and txn record succeed.
+    let rollback_action = match plan {
+        PreparedNotePackPlan::AppendInPlace {
+            seek_offset, frame, ..
+        } => {
+            let write_res = (|| -> Result<(), String> {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pack_file)
+                    .map_err(|e| format!("Failed to open history pack for append: {e}"))?;
+                use std::io::Seek;
+                file.seek(std::io::SeekFrom::Start(seek_offset))
+                    .map_err(|e| format!("Failed to seek history pack: {e}"))?;
+                file.write_all(&frame)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("Failed to append history snapshot: {e}"))?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                if persisted_txn.is_some() {
+                    let _ = fs::remove_file(&txn_path);
                 }
+                drop(staged_index_guard);
+                drop(target_backup_guard);
+                drop(prune_plan);
+                return Err(err);
+            }
+            PackRollback::TruncateAppend(seek_offset)
+        }
+        PreparedNotePackPlan::WriteFullPack { encoded, .. } => {
+            if let Err(err) =
+                write_validated_pack_atomic(&history_dir, &pack_file, note_id_u64, &encoded, limits)
+            {
+                if persisted_txn.is_some() {
+                    let _ = fs::remove_file(&txn_path);
+                }
+                drop(staged_index_guard);
+                drop(target_backup_guard);
+                drop(prune_plan);
+                return Err(err);
+            }
+            if pack_existed_before {
+                PackRollback::RestoreFullPack(target_prev_bytes)
+            } else {
+                PackRollback::RemoveNewPack
+            }
+        }
+        PreparedNotePackPlan::Skipped(reason) => {
+            if persisted_txn.is_some() {
+                let _ = fs::remove_file(&txn_path);
+            }
+            drop(staged_index_guard);
+            drop(target_backup_guard);
+            drop(prune_plan);
+            return Ok(CaptureOutcome::SkippedOverCap(reason));
+        }
+    };
+
+    let abort_prune_txn = |err: String,
+                           txn: &mut PersistedPruneTxn,
+                           idx_guard: Option<OwnedTempGuard>,
+                           bak_guard: Option<OwnedTempGuard>,
+                           plan_opt: Option<VaultPrunePlan>|
+     -> String {
+        let disarm_all_guards = |idx_g: Option<OwnedTempGuard>,
+                                 bak_g: Option<OwnedTempGuard>,
+                                 mut p: Option<VaultPrunePlan>| {
+            if let Some(mut g) = idx_g {
+                g.armed = false;
+            }
+            if let Some(mut g) = bak_g {
+                g.armed = false;
+            }
+            if let Some(ref mut plan_ref) = p {
+                plan_ref.disarm_all();
+            }
+        };
+
+        let mut rb_idx_guard = match stage_index_temp(&history_dir, &txn.pre_commit_index) {
+            Ok(g) => g,
+            Err(stage_err) => {
+                disarm_all_guards(idx_guard, bak_guard, plan_opt);
+                if let Ok(mut map) = history_mem_map().lock() {
+                    map.remove(canon_root);
+                }
+                return format!("{err} (failed to stage rollback index: {stage_err})");
+            }
+        };
+        let rb_idx_name = match owned_guard_file_name(Some(&rb_idx_guard)) {
+            Ok(name) => name,
+            Err(name_err) => {
+                disarm_all_guards(idx_guard, bak_guard, plan_opt);
+                if let Ok(mut map) = history_mem_map().lock() {
+                    map.remove(canon_root);
+                }
+                return format!("{err} (invalid rollback index temp: {name_err})");
+            }
+        };
+        txn.phase = PersistedPrunePhase::RollingBack;
+        txn.rollback_index_file_name = rb_idx_name;
+        if let Err(persist_err) = persist_txn_file(&txn_path, txn) {
+            txn.phase = PersistedPrunePhase::Committing;
+            txn.rollback_index_file_name = None;
+            drop(rb_idx_guard);
+            disarm_all_guards(idx_guard, bak_guard, plan_opt);
+            if let Ok(mut map) = history_mem_map().lock() {
+                map.remove(canon_root);
+            }
+            return format!("{err} (failed to persist rollback state: {persist_err})");
+        }
+        rb_idx_guard.armed = false;
+        disarm_all_guards(idx_guard, bak_guard, plan_opt);
+        remove_owned_temp_file(&history_dir, txn.staged_index_file_name.as_deref());
+        for op in &txn.ops {
+            if let PersistedPruneOp::ReplacePack {
+                staged_file_name, ..
+            } = op
+            {
+                remove_owned_temp_file(&history_dir, Some(staged_file_name.as_str()));
+            }
+        }
+        if let Err(rb_err) = execute_prune_rollback_locked(canon_root, &history_dir, &txn_path, txn)
+        {
+            if let Ok(mut map) = history_mem_map().lock() {
+                map.remove(canon_root);
+            }
+            return format!("{err} (rollback deferred to recovery: {rb_err})");
+        }
+        err
+    };
+
+    let actual_pack_bytes = fs::metadata(&pack_file)
+        .map(|m| m.len())
+        .unwrap_or(projected_pack_bytes);
+    if actual_pack_bytes != projected_pack_bytes {
+        index.entries[current_entry_idx].pack_bytes = actual_pack_bytes;
+        if let Some(ref mut txn) = persisted_txn {
+            let restage_res = (|| -> Result<(), String> {
+                let new_idx_guard = stage_index_temp(&history_dir, &index)?;
+                let new_idx_name = owned_guard_file_name(Some(&new_idx_guard))?;
+                staged_index_guard = Some(new_idx_guard);
+                txn.committed_index = index.clone();
+                txn.staged_index_file_name = new_idx_name;
+                persist_txn_file(&txn_path, txn)
+            })();
+            if let Err(restage_err) = restage_res {
+                let idx_g = staged_index_guard.take();
+                return Err(abort_prune_txn(
+                    restage_err,
+                    txn,
+                    idx_g,
+                    target_backup_guard,
+                    prune_plan,
+                ));
+            }
+        }
+    }
+
+    let rollback_target_pack = |pack_path_ref: &Path, action: PackRollback| -> Result<(), String> {
+        match action {
+            PackRollback::RemoveNewPack => match fs::remove_file(pack_path_ref) {
+                Ok(()) => {
+                    let _ = sync_parent_dir(pack_path_ref);
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!(
+                    "Failed to remove new pack {}: {err}",
+                    pack_path_ref.display()
+                )),
+            },
+            PackRollback::TruncateAppend(seek_offset) => {
+                if !pack_path_ref.is_file() {
+                    return Ok(());
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(pack_path_ref)
+                    .map_err(|e| format!("Failed to open pack for rollback truncation: {e}"))?;
+                file.set_len(seek_offset)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("Failed to truncate pack during rollback: {e}"))
             }
             PackRollback::RestoreFullPack(Some(prev_bytes)) => {
-                let _ = write_atomic_durable(&pack_file, &prev_bytes);
+                write_atomic_durable(pack_path_ref, &prev_bytes)
+                    .map_err(|e| format!("Failed to restore pack during rollback: {e}"))
             }
-            PackRollback::RestoreFullPack(None) => {}
+            PackRollback::RestoreFullPack(None) => Ok(()),
         }
-        if let Ok(mut map) = history_mem_map().lock() {
-            map.remove(canon_root);
+    };
+
+    if let Some(mut txn) = persisted_txn {
+        let mut idx_guard = staged_index_guard
+            .take()
+            .ok_or_else(|| "Missing staged index guard for prune transaction".to_string())?;
+        if let Err(err) = publish_staged_index(&history_dir, &mut idx_guard) {
+            return Err(abort_prune_txn(
+                err,
+                &mut txn,
+                Some(idx_guard),
+                target_backup_guard,
+                prune_plan,
+            ));
         }
-        return Err(err);
+
+        let mut plan_out = prune_plan
+            .take()
+            .ok_or_else(|| "Missing prune plan for persisted transaction".to_string())?;
+        if let Err(commit_err) = plan_out.apply_ops_checked(&history_dir, limits.max_vault_bytes) {
+            return Err(abort_prune_txn(
+                commit_err,
+                &mut txn,
+                None,
+                target_backup_guard,
+                Some(plan_out),
+            ));
+        }
+        fs::remove_file(&txn_path).map_err(|e| {
+            format!(
+                "Failed to clear committed prune transaction {}: {e}",
+                txn_path.display()
+            )
+        })?;
+        drop(target_backup_guard);
+        drop(plan_out);
+    } else {
+        if let Err(err) = write_index(&history_dir, &index) {
+            let rb_res = rollback_target_pack(&pack_file, rollback_action);
+            if let Ok(mut map) = history_mem_map().lock() {
+                map.remove(canon_root);
+            }
+            if let Err(rb_err) = rb_res {
+                return Err(format!("{err} (target rollback failed: {rb_err})"));
+            }
+            return Err(err);
+        }
+        let physical_total = sum_physical_swhst_bytes(&history_dir);
+        if physical_total > limits.max_vault_bytes {
+            let rb_res = rollback_target_pack(&pack_file, rollback_action);
+            if rb_res.is_ok() {
+                let mut restored_index = pre_commit_index;
+                reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut restored_index);
+                let _ = write_index(&history_dir, &restored_index);
+            }
+            if let Ok(mut map) = history_mem_map().lock() {
+                map.remove(canon_root);
+            }
+            if let Err(rb_err) = rb_res {
+                return Err(format!(
+                    "Verified physical history bytes ({physical_total}) exceed vault limit ({}) (target rollback failed: {rb_err})",
+                    limits.max_vault_bytes
+                ));
+            }
+            return Err(format!(
+                "Verified physical history bytes ({physical_total}) exceed vault limit ({})",
+                limits.max_vault_bytes
+            ));
+        }
     }
 
     let idx_stamp = file_stamp(&history_dir.join(INDEX_FILE_NAME));
+    let pack_stamp = file_stamp(&pack_file).unwrap_or((0, 0));
     if pruned_any {
         if let Ok(mut map) = history_mem_map().lock() {
             if let Some(mem) = map.get_mut(canon_root) {
@@ -2442,6 +3472,7 @@ pub fn capture_pre_write_locked(
         idx_stamp,
         CoalesceEntry {
             pack_path: pack_file,
+            pack_stamp,
             window_start_ms: now_ms,
             last_trigger: trigger,
             last_saved_hash: new_disk_hash.to_string(),
@@ -2710,6 +3741,17 @@ pub fn list_versions_by_note_id(
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let note_id_u64 = parse_note_id_hex(note_id)?;
     let history_dir = history_dir_for_root(&canon_root);
+    if history_dir.join(PRUNE_TXN_FILE_NAME).is_file() {
+        let _lock = acquire_vault_write_lock(&canon_root)?;
+        let case_sensitive = detect_case_sensitive(&canon_root, &history_dir);
+        let mut index = read_index(&history_dir)?;
+        let _ = reconcile_and_commit_journal_locked(
+            &canon_root,
+            &history_dir,
+            &mut index,
+            case_sensitive,
+        )?;
+    }
     let p_path = pack_path(&history_dir, note_id)?;
     if !p_path.exists() {
         return Ok(Vec::new());
@@ -2741,6 +3783,17 @@ pub fn read_version_content(
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let note_id_u64 = parse_note_id_hex(note_id)?;
     let history_dir = history_dir_for_root(&canon_root);
+    if history_dir.join(PRUNE_TXN_FILE_NAME).is_file() {
+        let _lock = acquire_vault_write_lock(&canon_root)?;
+        let case_sensitive = detect_case_sensitive(&canon_root, &history_dir);
+        let mut index = read_index(&history_dir)?;
+        let _ = reconcile_and_commit_journal_locked(
+            &canon_root,
+            &history_dir,
+            &mut index,
+            case_sensitive,
+        )?;
+    }
     let p_path = pack_path(&history_dir, note_id)?;
     if !p_path.exists() {
         return Err(format!("History pack not found for note id {note_id}"));
@@ -3476,6 +4529,135 @@ mod tests {
         assert_eq!(
             file_stamp(&missing_path),
             file_stamp_metadata(&missing_path)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa07_injected_write_index_failure_preserves_cross_note_pruned_and_compacted_snapshots() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_cross_prune_fail_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        update_history_settings(&root, true, false).unwrap();
+        fs::write(root.join("a.md"), "seed-a").unwrap();
+        fs::write(root.join("b.md"), "seed-b").unwrap();
+
+        // Part 1: Full-removal prune plan of A must NOT delete A's pack when B's write_index fails.
+        let cap_100 = HistoryRetentionLimits {
+            max_snapshots_per_note: 60,
+            max_bytes_per_note: 4096,
+            max_vault_bytes: 100,
+            tombstone_retention_ms: 30_000,
+            coalesce_window_ms: 0,
+        };
+        let a_rec_1 = {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            match capture_pre_write_locked(
+                &root,
+                &lock,
+                "a.md",
+                "a-auto-1",
+                &super::super::notes::content_hash("h-a1"),
+                HistoryTrigger::AutoSave,
+                cap_100,
+            )
+            .unwrap()
+            {
+                CaptureOutcome::Captured { record_id, .. } => record_id,
+                other => panic!("expected Captured, got {other:?}"),
+            }
+        };
+        {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            let err = with_injected_index_write_failure(|| {
+                capture_pre_write_locked(
+                    &root,
+                    &lock,
+                    "b.md",
+                    "b-manual",
+                    &super::super::notes::content_hash("h-b1"),
+                    HistoryTrigger::ManualSave,
+                    cap_100,
+                )
+                .unwrap_err()
+            });
+            assert!(err.contains("injected write failure"));
+        }
+        clear_history_mem_cache_for_tests(&root);
+        let list_a = list_note_versions(&root, "a.md").unwrap();
+        assert_eq!(list_a.versions.len(), 1);
+        assert_eq!(
+            read_version_content(&root, list_a.note_id.as_deref().unwrap(), a_rec_1)
+                .unwrap()
+                .content,
+            "a-auto-1"
+        );
+        assert!(list_note_versions(&root, "b.md")
+            .unwrap()
+            .versions
+            .is_empty());
+
+        // Part 2: Compaction prune plan (A has 2 snapshots: 1 auto + 1 manual) preserves BOTH when B fails.
+        let cap_comp = HistoryRetentionLimits {
+            max_snapshots_per_note: 60,
+            max_bytes_per_note: 4096,
+            max_vault_bytes: 165,
+            tombstone_retention_ms: 30_000,
+            coalesce_window_ms: 0,
+        };
+        let a_rec_2 = {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            match capture_pre_write_locked(
+                &root,
+                &lock,
+                "a.md",
+                "a-manual",
+                &super::super::notes::content_hash("h-a2"),
+                HistoryTrigger::ManualSave,
+                cap_comp,
+            )
+            .unwrap()
+            {
+                CaptureOutcome::Captured { record_id, .. } => record_id,
+                other => panic!("expected Captured, got {other:?}"),
+            }
+        };
+        {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            let err2 = with_injected_index_write_failure(|| {
+                capture_pre_write_locked(
+                    &root,
+                    &lock,
+                    "b.md",
+                    "b-manual",
+                    &super::super::notes::content_hash("h-b2"),
+                    HistoryTrigger::ManualSave,
+                    cap_comp,
+                )
+                .unwrap_err()
+            });
+            assert!(err2.contains("injected write failure"));
+        }
+        clear_history_mem_cache_for_tests(&root);
+        let list_a2 = list_note_versions(&root, "a.md").unwrap();
+        assert_eq!(list_a2.versions.len(), 2);
+        let a_id2 = list_a2.note_id.as_deref().unwrap();
+        assert_eq!(
+            read_version_content(&root, a_id2, a_rec_1).unwrap().content,
+            "a-auto-1"
+        );
+        assert_eq!(
+            read_version_content(&root, a_id2, a_rec_2).unwrap().content,
+            "a-manual"
         );
 
         let _ = fs::remove_dir_all(&dir);

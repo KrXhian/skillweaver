@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.6.2 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.6.3 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.6.2: opt-in AI web search with SSRF-safe fetch_url, Smart Vault Grounding, right-edge outline minimap, wide page width toggle, offline lazy-loaded Mermaid SVG diagrams, and compact WebGL2 graph rendering."
+    content="Every shipped Skillweaver capability through v1.6.3: opt-in local version history, mandatory AI rollback checkpoints, left-edge outline minimap, targeted equation card rendering, opt-in AI web search with SSRF-safe fetch_url, and compact WebGL2 graph rendering."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.2.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.3.
       </p>
-      <div class="hero-meta">Latest: v1.6.2 (2026-12-13) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.2">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.6.3 (2026-12-14) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.3">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -210,7 +210,7 @@
           <h3>Virtualized explorer, outline &amp; integrated shell</h3>
           <ul>
             <li>Virtualized sidebar file tree (<code>27 px</code> fixed row windowing) and 150-row paginated Folder Hubs with parallel 2 KB title extraction, <code>.skillweaver/frontmatter.yml</code> metadata, and <code>.skillweaver/templates/*.md</code> templates.</li>
-            <li>Right-edge Outline minimap tick rail (<code>H1</code>-<code>H5</code>) with hover popover and expandable docked panel (<code>Ctrl+Shift+O</code>), heading folding, and live word, token, and read-time telemetry.</li>
+            <li>Left-edge Outline minimap tick rail (<code>H1</code>-<code>H5</code>) with hover popover and expandable docked panel (<code>Ctrl+Shift+O</code>), opt-in local Version History (<code>Alt+H</code>) with diff/restore and deleted-note recovery, heading folding, and live word, token, and read-time telemetry.</li>
             <li>Integrated PowerShell terminal (<code>Ctrl+~</code>) with UTF-8 / CP1252 support, Unicode <code>tree</code> output, and path Tab completion.</li>
             <li>Direct Git branch status badge without spawning external <code>git.exe</code> processes.</li>
           </ul>
@@ -236,6 +236,23 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-6-3">
+          <div class="release-meta">
+            <span class="release-ver">v1.6.3</span>
+            <span class="release-date">2026-12-14</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.3">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Opt-in local version history, mandatory AI rollback checkpoints, left-edge outline minimap, targeted equation card updates, and Windows durability hardening</h3>
+            <ul>
+              <li><strong>Opt-In Local Version History &amp; Rollback Recovery (<code>core-engine/src/vault/history.rs</code>, <code>commands/history.rs</code>, <code>ui/history.js</code>, <code>ui/app/save-queue.js</code>):</strong> Added per-vault opt-in version history (<code>enabled: false</code> and <code>git_share: false</code> independently by default, with managed <code>.gitignore</code> rules for <code>.skillweaver/history/</code>), delta-compressed <code>.swhst</code> snapshot packs with autosave coalescing, an <code>Alt+H</code> History modal (preview, diff, copy, restore, deleted note recovery, and purge controls), mandatory rollback checkpoints for bulk/multi-block/whole-note AI edits and restores, fail-closed config/recovery guards, and a durable <code>prune-txn.json</code> rollback state machine with explicit owned temp tracking.</li>
+              <li><strong>Left-Edge Outline &amp; Targeted Equation Card Rendering (<code>ui/outline.js</code>, <code>ui/styles/workspace.css</code>, <code>ui/editor.js</code>, <code>ui/editor/cards.js</code>):</strong> Moved the outline minimap rail and drawer to the left edge of the editor stage, optimized single-equation toggles to patch only the affected block instead of rebuilding all rows, and kept bottom-of-viewport math inputs scrolled cleanly into view.</li>
+              <li><strong>Durability, Rename Safety &amp; Linux CI (<code>core-engine/src/fs_util.rs</code>, <code>vault/notes.rs</code>, <code>.github/workflows/ci.yml</code>):</strong> Guarded Windows tracked renames against hard-link overwrites and competing external saves while preserving case-only leaf updates, added <code>check-and-test-linux</code> CI checks, and cleared the <code>6.71 MiB</code> Windows x64 executable across <code>239</code> Rust tests, <code>94</code> frontend tests, and <code>90/90</code> Windows stability runs.</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.3/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.3/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.3/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.3">v1.6.3 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-6-2">
           <div class="release-meta">
             <span class="release-ver">v1.6.2</span>

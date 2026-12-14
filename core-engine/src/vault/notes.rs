@@ -695,11 +695,42 @@ pub fn rename_entry_tracked(
     let dest_exists = new_full.symlink_metadata().is_ok();
     let mut same_file_case_rename = false;
     if dest_exists {
-        same_file_case_rename = crate::fs_util::is_same_file(&old_full, &new_full).unwrap_or(false);
+        let old_parent_rel = old_norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let new_parent_rel = new_norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let old_name = old_norm
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(&old_norm);
+        let new_name = new_norm
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(&new_norm);
+        let case_only_path_match = old_parent_rel == new_parent_rel
+            && old_name != new_name
+            && old_name.to_lowercase() == new_name.to_lowercase();
+        same_file_case_rename = case_only_path_match
+            && crate::fs_util::is_same_file(&old_full, &new_full).unwrap_or(false);
         if !same_file_case_rename {
             return Err(format!("Destination already exists: {new_norm}"));
         }
     }
+
+    let rename_target = if same_file_case_rename {
+        let new_name = new_norm
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(&new_norm);
+        let parent = old_full
+            .parent()
+            .ok_or_else(|| format!("Invalid parent directory for {old_norm}"))?;
+        let target = parent.join(new_name);
+        if !target.starts_with(&canon_root) {
+            return Err("Access denied: path escapes vault root".to_string());
+        }
+        target
+    } else {
+        new_full.clone()
+    };
 
     if is_dir && !same_file_case_rename {
         let exact_prefix = new_norm.starts_with(&format!("{old_norm}/"));
@@ -734,8 +765,20 @@ pub fn rename_entry_tracked(
     let mut warnings = Vec::new();
     if !is_dir && !is_md {
         if same_file_case_rename {
-            crate::fs_util::rename_with_transient_retry(&old_full, &new_full)
-                .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
+            match crate::fs_util::rename_case_only_safe(&old_full, &rename_target) {
+                Ok(()) => {}
+                Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
+                    return Err(format!("Destination already exists: {new_norm}"));
+                }
+                Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(io_err)) => {
+                    return Err(format!(
+                        "Safe atomic no-replace rename is not supported on this filesystem for {old_norm} to {new_norm}: {io_err}"
+                    ));
+                }
+                Err(crate::fs_util::ExclusiveCreateError::Io(e)) => {
+                    return Err(format!("Failed to rename {old_norm} to {new_norm}: {e}"));
+                }
+            }
         } else {
             match crate::fs_util::rename_no_replace(&old_full, &new_full) {
                 Ok(out) => {
@@ -746,11 +789,10 @@ pub fn rename_entry_tracked(
                 Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
                     return Err(format!("Destination already exists: {new_norm}"));
                 }
-                Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(_))
-                    if new_full.symlink_metadata().is_err() =>
-                {
-                    crate::fs_util::rename_with_transient_retry(&old_full, &new_full)
-                        .map_err(|e| format!("Failed to rename {old_norm} to {new_norm}: {e}"))?;
+                Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(io_err)) => {
+                    return Err(format!(
+                        "Safe atomic no-replace rename is not supported on this filesystem for {old_norm} to {new_norm}: {io_err}"
+                    ));
                 }
                 Err(err) => {
                     return Err(format!("Failed to rename {old_norm} to {new_norm}: {err}"))
@@ -813,15 +855,25 @@ pub fn rename_entry_tracked(
             }
         }
     } else {
-        crate::fs_util::rename_with_transient_retry(&old_full, &new_full)
-            .map(|()| None)
-            .map_err(|e| {
+        match crate::fs_util::rename_case_only_safe(&old_full, &rename_target) {
+            Ok(()) => Ok(None),
+            Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
+                Err((format!("Destination already exists: {new_norm}"), true))
+            }
+            Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(io_err)) => Err((
+                format!(
+                    "Safe atomic no-replace rename is not supported on this filesystem for {old_norm} to {new_norm}: {io_err}"
+                ),
+                true,
+            )),
+            Err(crate::fs_util::ExclusiveCreateError::Io(e)) => {
                 let guaranteed_noop = old_full.symlink_metadata().is_ok();
-                (
+                Err((
                     format!("Failed to rename {old_norm} to {new_norm}: {e}"),
                     guaranteed_noop,
-                )
-            })
+                ))
+            }
+        }
     };
 
     match move_outcome {
@@ -849,7 +901,7 @@ pub fn rename_entry_tracked(
     }
 
     let mut specs = Vec::new();
-    if !is_dir && is_markdown_file(&new_full) {
+    if !is_dir && is_markdown_file(&rename_target) {
         super::blocks::migrate_sidecar_on_rename(&canon_root, &old_norm, &new_norm);
         let old_target = strip_md_ext(&old_norm);
         let new_target = strip_md_ext(&new_norm);
@@ -1148,6 +1200,30 @@ mod tests {
         assert!(err.contains("Safe atomic no-replace rename is not supported"));
         assert_eq!(read_note(&root, "src.md").unwrap(), "original src\n");
         assert!(!root.join("dst.md").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_entry_tracked_refuses_unsupported_asset_rename_without_overwrite_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_asset_unsup_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        fs::write(root.join("assets/pic.png"), b"png-bytes").unwrap();
+
+        let err = crate::fs_util::with_injected_unsupported_hardlink(|| {
+            rename_entry_tracked(&root, "assets/pic.png", "assets/pic2.png").unwrap_err()
+        });
+        assert!(err.contains("Safe atomic no-replace rename is not supported"));
+        assert_eq!(fs::read(root.join("assets/pic.png")).unwrap(), b"png-bytes");
+        assert!(!root.join("assets/pic2.png").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

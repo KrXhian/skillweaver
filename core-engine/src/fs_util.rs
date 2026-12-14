@@ -638,6 +638,55 @@ pub fn rename_no_replace(
     }
 }
 
+/// Safely performs a case-only rename where `from` and `to` resolve to the same physical
+/// filesystem object, refusing to overwrite if `to` becomes a different object across retries.
+pub fn rename_case_only_safe(from: &Path, to: &Path) -> Result<(), ExclusiveCreateError> {
+    let started = Instant::now();
+    for (idx, delay_ms) in TRANSIENT_RETRY_BACKOFFS_MS
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .enumerate()
+    {
+        match is_same_file(from, to) {
+            Ok(true) => {}
+            Ok(false) => return Err(ExclusiveCreateError::AlreadyExists),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if from.symlink_metadata().is_ok() && to.symlink_metadata().is_err() {
+                    return rename_no_replace(from, to).map(|_| ());
+                }
+                return Err(ExclusiveCreateError::Io(err));
+            }
+            Err(err) => return Err(ExclusiveCreateError::Io(err)),
+        }
+
+        match fs::rename(from, to) {
+            Ok(()) => {
+                let _ = sync_parent_dir(to);
+                return Ok(());
+            }
+            Err(err)
+                if is_transient_windows_fs_error(&err)
+                    && idx < TRANSIENT_RETRY_BACKOFFS_MS.len()
+                    && !is_permanent_readonly(from)
+                    && !is_permanent_readonly(to) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => {
+                return Err(ExclusiveCreateError::Io(format_stage_io_error(
+                    "rename",
+                    to,
+                    idx + 1,
+                    started,
+                    &err,
+                )));
+            }
+        }
+    }
+    unreachable!()
+}
+
 fn is_unsupported_hard_link_error(err: &std::io::Error) -> bool {
     if matches!(
         err.kind(),

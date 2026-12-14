@@ -1784,6 +1784,113 @@ export class BlockEditor {
     this.scheduleFormatBarSync();
   }
 
+  ensureElementVisible(scrollEl, targetEl, padding = 16) {
+    if (
+      !scrollEl ||
+      !targetEl ||
+      typeof scrollEl.getBoundingClientRect !== "function" ||
+      typeof targetEl.getBoundingClientRect !== "function"
+    ) {
+      return;
+    }
+    const viewRect = scrollEl.getBoundingClientRect();
+    const elRect = targetEl.getBoundingClientRect();
+    if (!viewRect || !elRect || viewRect.height <= 0 || elRect.height <= 0) {
+      return;
+    }
+    const topLimit = viewRect.top + padding;
+    const bottomLimit = viewRect.bottom - padding;
+    if (elRect.top >= topLimit && elRect.bottom <= bottomLimit) {
+      return;
+    }
+    if (elRect.top < topLimit) {
+      scrollEl.scrollTop += elRect.top - topLimit;
+    } else if (elRect.bottom > bottomLimit) {
+      const neededDown = elRect.bottom - bottomLimit;
+      const maxDown = Math.max(0, elRect.top - topLimit);
+      scrollEl.scrollTop += Math.min(neededDown, maxDown);
+    }
+  }
+
+  /**
+   * Swaps a single `.block-math-card` in place for non-structural mode toggles,
+   * preserving unrelated rows and keeping the focused editor visible without jumping centered cards.
+   */
+  updateMathCard(blockId, { focusBlockId = null, caretMode = "end", charOffset = null } = {}) {
+    const idx = this.blocks.findIndex((b) => b.id === blockId);
+    if (idx === -1 || this.blocks[idx]?.type !== "math") {
+      return false;
+    }
+    this.flushPendingRender?.();
+    const row = this.containerEl?.querySelector?.(`.block-row[data-id="${CSS.escape(blockId)}"]`);
+    const oldCard = row?.querySelector?.(".block-math-card");
+    if (!row || !oldCard) {
+      this.render(focusBlockId, caretMode, charOffset);
+      return true;
+    }
+
+    const scrollEl = this.containerEl?.closest?.(".editor-scroll") || null;
+    const prevScrollTop = scrollEl ? scrollEl.scrollTop : null;
+    const prevScrollLeft = scrollEl ? scrollEl.scrollLeft : null;
+    const genSnapshot = this.docGen;
+
+    let newCard = null;
+    this.isRendering = true;
+    try {
+      newCard = this.createMathCard(this.blocks[idx], idx);
+      oldCard.replaceWith(newCard);
+      if (
+        !this.editingMathIds.has(blockId) &&
+        newCard.querySelector?.('.math-card-display[data-latex]:not([data-math-rendered])')
+      ) {
+        hydrateMathElements(newCard, {
+          scrollRoot: scrollEl,
+          owner: newCard,
+        });
+      }
+    } finally {
+      this.isRendering = false;
+    }
+
+    if (this.docGen !== genSnapshot) {
+      return false;
+    }
+    if (focusBlockId) {
+      this.focusBlock(focusBlockId, caretMode, charOffset);
+    }
+    if (!focusBlockId) {
+      if (scrollEl && prevScrollTop !== null) {
+        scrollEl.scrollTop = prevScrollTop;
+        if (prevScrollLeft !== null) {
+          scrollEl.scrollLeft = prevScrollLeft;
+        }
+      }
+    } else if (focusBlockId === blockId) {
+      if (scrollEl && prevScrollTop !== null) {
+        scrollEl.scrollTop = prevScrollTop;
+        if (prevScrollLeft !== null) {
+          scrollEl.scrollLeft = prevScrollLeft;
+        }
+      }
+      const activeTarget = newCard.querySelector?.(".math-textarea") || newCard;
+      this.ensureElementVisible(scrollEl, activeTarget, 16);
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (this.docGen !== genSnapshot || !activeTarget?.isConnected) return;
+          if (typeof document !== "undefined" && document.activeElement !== activeTarget) return;
+          this.ensureElementVisible(scrollEl, activeTarget, 16);
+        });
+      }
+    } else if (scrollEl && typeof document !== "undefined" && scrollEl.contains?.(document.activeElement)) {
+      this.ensureElementVisible(scrollEl, document.activeElement, 16);
+    }
+    if (this.selectedBlockIds?.size > 0 || this.menuTargetBlockId) {
+      this.syncSelectedClasses?.();
+    }
+    this.scheduleFormatBarSync?.();
+    return true;
+  }
+
   focusTableCell(blockId, rowIdx, colIdx, atEnd = false) {
     this.flushPendingRender();
     const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);

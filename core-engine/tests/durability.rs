@@ -17,9 +17,10 @@ use skillweaver_lib::folder::create_note_from_template_detailed;
 use skillweaver_lib::fs_util::create_file_atomic_durable_with_stage_hook;
 use skillweaver_lib::mcp::{handle_jsonrpc_line_with_options, McpOptions};
 use skillweaver_lib::vault::{
-    acquire_vault_write_lock, content_hash, create_note_with_content,
-    create_note_with_content_locked, list_note_versions, read_note, rename_entry_tracked,
-    update_history_settings, write_note_with_history, HistoryRequirement, HistoryTrigger,
+    acquire_vault_write_lock, clear_history_mem_cache_for_tests, content_hash,
+    create_note_with_content, create_note_with_content_locked, list_note_versions, read_note,
+    rename_entry_tracked, update_history_settings, write_note_with_history, HistoryRequirement,
+    HistoryTrigger,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -466,4 +467,157 @@ fn rename_entry_tracked_preserves_competing_external_saves_on_windows_and_reopen
     assert_eq!(reopened.note_id.as_deref(), Some(orig_id.as_str()));
     assert_eq!(reopened.versions.len(), 1);
     let _ = fs::remove_dir_all(&root3);
+}
+
+#[test]
+fn rename_entry_tracked_rejects_hard_link_alias_preserves_case_only_and_assets() {
+    // 1. Hard-link alias a.md <-> b.md MUST be rejected cleanly, never taking case-only overwrite.
+    let root = temp_vault("qa01_hard_link_alias");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "a.md", "seed").unwrap();
+    write_note_with_history(
+        &root,
+        "a.md",
+        "old",
+        Some(&content_hash("seed")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let orig_id = list_note_versions(&root, "a.md").unwrap().note_id.unwrap();
+    let a_path = root.join("a.md");
+    let b_path = root.join("b.md");
+    if fs::hard_link(&a_path, &b_path).is_ok() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let tmp = root.join("ext.tmp");
+            fs::write(&tmp, b"other save").unwrap();
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&a_path)
+                .unwrap();
+            let r_bg = root.clone();
+            let worker = std::thread::spawn(move || rename_entry_tracked(&r_bg, "a.md", "b.md"));
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(handle);
+            skillweaver_lib::fs_util::rename_with_transient_retry(&tmp, &b_path).unwrap();
+            let err = worker.join().unwrap().unwrap_err();
+            assert!(
+                err.contains("already exists"),
+                "expected existing-destination refusal for hard-link alias, got {err}"
+            );
+            assert_eq!(read_note(&root, "a.md").unwrap(), "old");
+            assert_eq!(read_note(&root, "b.md").unwrap(), "other save");
+        }
+
+        #[cfg(not(windows))]
+        {
+            let err = rename_entry_tracked(&root, "a.md", "b.md").unwrap_err();
+            assert!(err.contains("already exists"), "got {err}");
+            assert_eq!(read_note(&root, "a.md").unwrap(), "old");
+            assert_eq!(read_note(&root, "b.md").unwrap(), "old");
+        }
+
+        clear_history_mem_cache_for_tests(&root);
+        let reopened_a = list_note_versions(&root, "a.md").unwrap();
+        assert_eq!(reopened_a.note_id.as_deref(), Some(orig_id.as_str()));
+        assert_eq!(reopened_a.versions.len(), 1);
+    }
+
+    fn exact_dir_entries(dir: &std::path::Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    // 2. Genuine case-only note rename succeeds on case-insensitive FS, updates disk casing, and keeps history ID.
+    create_note_with_content(&root, "CaseNote.md", "case seed").unwrap();
+    write_note_with_history(
+        &root,
+        "CaseNote.md",
+        "case body",
+        Some(&content_hash("case seed")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let case_id = list_note_versions(&root, "CaseNote.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    rename_entry_tracked(&root, "CaseNote.md", "casenote.md").unwrap();
+    assert_eq!(read_note(&root, "casenote.md").unwrap(), "case body");
+    let entries_after_note = exact_dir_entries(&root);
+    assert!(entries_after_note.iter().any(|n| n == "casenote.md"));
+    assert!(!entries_after_note.iter().any(|n| n == "CaseNote.md"));
+    clear_history_mem_cache_for_tests(&root);
+    let reopened_case = list_note_versions(&root, "casenote.md").unwrap();
+    assert_eq!(reopened_case.note_id.as_deref(), Some(case_id.as_str()));
+    assert_eq!(reopened_case.versions.len(), 1);
+
+    // 3. Independent markdown files refuse overwrite.
+    create_note_with_content(&root, "x.md", "x body").unwrap();
+    create_note_with_content(&root, "y.md", "y body").unwrap();
+    assert!(rename_entry_tracked(&root, "x.md", "y.md").is_err());
+    assert_eq!(read_note(&root, "x.md").unwrap(), "x body");
+    assert_eq!(read_note(&root, "y.md").unwrap(), "y body");
+
+    // 4. Non-markdown assets: hard-link alias refused, genuine rename succeeds, case-only updates exact disk casing.
+    fs::create_dir_all(root.join("assets")).unwrap();
+    let pic1 = root.join("assets/pic.bin");
+    let pic2 = root.join("assets/pic2.bin");
+    fs::write(&pic1, b"asset-one").unwrap();
+    if fs::hard_link(&pic1, &pic2).is_ok() {
+        assert!(rename_entry_tracked(&root, "assets/pic.bin", "assets/pic2.bin").is_err());
+        assert_eq!(fs::read(&pic1).unwrap(), b"asset-one");
+        assert_eq!(fs::read(&pic2).unwrap(), b"asset-one");
+    }
+    rename_entry_tracked(&root, "assets/pic.bin", "assets/PicOne.bin").unwrap();
+    rename_entry_tracked(&root, "assets/PicOne.bin", "assets/picone.bin").unwrap();
+    rename_entry_tracked(&root, "assets/picone.bin", "assets/Pic.BIN").unwrap();
+    let asset_entries = exact_dir_entries(&root.join("assets"));
+    assert!(asset_entries.iter().any(|n| n == "Pic.BIN"));
+    assert!(!asset_entries
+        .iter()
+        .any(|n| n == "picone.bin" || n == "PicOne.bin"));
+    assert_eq!(fs::read(root.join("assets/Pic.BIN")).unwrap(), b"asset-one");
+
+    // 5. Case-only folder rename updates exact disk spelling, child history, and wikilinks.
+    create_note_with_content(&root, "Folder/child.md", "child v0").unwrap();
+    write_note_with_history(
+        &root,
+        "Folder/child.md",
+        "child v1",
+        Some(&content_hash("child v0")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let child_id = list_note_versions(&root, "Folder/child.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    create_note_with_content(&root, "linker.md", "See [[Folder/child]]\n").unwrap();
+    rename_entry_tracked(&root, "Folder", "folder").unwrap();
+    let root_entries = exact_dir_entries(&root);
+    assert!(root_entries.iter().any(|n| n == "folder"));
+    assert!(!root_entries.iter().any(|n| n == "Folder"));
+    assert_eq!(read_note(&root, "folder/child.md").unwrap(), "child v1");
+    assert!(read_note(&root, "linker.md")
+        .unwrap()
+        .contains("[[folder/child]]"));
+    clear_history_mem_cache_for_tests(&root);
+    let reopened_child = list_note_versions(&root, "folder/child.md").unwrap();
+    assert_eq!(reopened_child.note_id.as_deref(), Some(child_id.as_str()));
+    assert_eq!(reopened_child.versions.len(), 1);
+
+    let _ = fs::remove_dir_all(&root);
 }

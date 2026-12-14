@@ -47,7 +47,17 @@ Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio 
 
 ---
 
-## 4. Release Build Verification
+## 4. Opt-In Local Version History & Fail-Closed Recovery
+
+Skillweaver's per-vault local version history ([`core-engine/src/vault/history.rs`](core-engine/src/vault/history.rs)) is designed around explicit privacy and crash safety:
+
+- **Opt-in by default & Git isolation**: Both capture (`enabled: false`) and Git sharing (`git_share: false`) default to disabled on new and existing vaults so deleted or sensitive note contents are never retained or committed implicitly. When `git_share` is disabled, Skillweaver maintains a managed `.gitignore` block excluding `.skillweaver/history/` while leaving unrelated custom ignore rules untouched.
+- **Fail-closed configuration & preserved snapshots**: Corrupt history configurations or pending transaction records surface explicit warnings and halt capture instead of silently disabling safeguards or overwriting history. Turning capture off preserves existing snapshots until the user explicitly purges a note or vault history.
+- **Mandatory rollback checkpoints**: Multi-operation, multi-block, whole-note AI edits and version restores over existing note contents require durable rollback checkpoints preserved across save queues and conflict retries. Compaction and rollback track only owned `.swtmp-*` temporary files in `prune-txn.json`, propagating file lock errors cleanly without modifying unrelated temp files.
+
+---
+
+## 5. Release Build Verification
 
 Portable Windows x64 and ARM64 executables (`skillweaver-windows-x64.exe` and `skillweaver-windows-arm64.exe`) attached to [GitHub Releases](https://github.com/KrXhian/skillweaver/releases) are compiled directly on GitHub Actions runners with `cargo build --release --locked` ([`.github/workflows/release.yml`](.github/workflows/release.yml)), continuously audited with `cargo audit` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), never manually uploaded, and include:
 
@@ -62,6 +72,6 @@ You can also inspect and compile the full source yourself via `cargo build --rel
 
 ---
 
-## 5. Reporting a Vulnerability
+## 6. Reporting a Vulnerability
 
 If you discover a security issue in Skillweaver, please avoid disclosing exploit details in a public issue before a fix is available. Report it privately via **GitHub Security Advisories** (`Security` -> `Report a vulnerability` on [`KrXhian/skillweaver`](https://github.com/KrXhian/skillweaver/security/advisories)) or contact `@KrXhian` through GitHub.

@@ -40,7 +40,7 @@
 
 ### 1. Structured Block Editor & Lossless Markdown Round-Tripping
 - **Structured Blocks, Smart Markdown Paste, Inline Editor AI, Sticky Format Bar, Wide Page Toggle & Tight List Spacing**: Edit headings (`#` through `#####`, with `26px` flush toggle child alignment and `Alt+Click` `+` insert-above), paragraphs, compact Notion-style nested bullet/numbered lists (per-indent counters keep `1.`/`2.`/`3.` intact around indented sub-bullets and list-nested images), interactive checklists (`- [ ]`), quotes/callouts (`> [!NOTE]`), dividers, embedded media (`_assets/` with menu-toggled captions), Prism-highlighted fenced code blocks, offline lazy-loaded Mermaid SVG diagrams (`/mermaid` and `mermaid`/`mmd` blocks with preview/edit cards and live debounced preview), offline lazy-loaded KaTeX `$$` display math & currency-safe `$...$` inline math (with `\` autocomplete, smart pairs, and 1-click `Copy LaTeX`), lossless `~~strikethrough~~`, resizable GFM tables (`/table` or `| A | B |` + Enter), collapsible lossless YAML frontmatter Properties (`/properties` + `YAML` toggle), and `RawMarkdown` blocks (`<details>` HTML, footnotes, reference links). Switch between focused `860px` Default and full-width `Wide` editing surfaces from the topbar, press `Space` on an empty line, `/ai`, or `✦ AI` on selections for Notion-style Inline Editor AI, paste multi-block Markdown straight into structured blocks (`Ctrl+Shift+V` for plain text), click `::` on any parent heading or list item to highlight and act on its full subtree, use the toggleable sticky formatting top-bar (`Ctrl+Shift+T`), or flip instantaneously to Raw Markdown (`Ctrl+Shift+M`).
-- **Durable Block IDs (`.skillweaver/blocks/`) & Crash-Safe `fsync` Saves**: Inline `^block-id` anchors sync to content-hashed `.skillweaver/blocks/` sidecars using `write_atomic_durable` (`sync_all` before rename) so `[[page#^id]]` links survive block reordering and external formatting.
+- **Durable Block IDs (`.skillweaver/blocks/`), Opt-In Version History (`Alt+H`) & Crash-Safe `fsync` Saves**: Inline `^block-id` anchors sync to content-hashed `.skillweaver/blocks/` sidecars using `write_atomic_durable` (`sync_all` before rename) so `[[page#^id]]` links survive block reordering and external formatting. Optional per-vault local version history (`enabled: false` and `git_share: false` by default under `.skillweaver/history/`) saves compact `.swhst` packs with autosave coalescing, fail-closed config/recovery guards, `Alt+H` diff/restore and deleted-note recovery, and mandatory rollback checkpoints for bulk AI edits and restores.
 - **Collapsible Sections & Block Outdenting (`Shift+Tab`)**: Fold any `#` through `#####` section (`ui.prefs` persists collapsed headings per note), indent/unindent nested list items with `Tab`/`Shift+Tab`, and outdent callouts cleanly without breaking heading nesting (`<!-- outdent:N -->`).
 - **9 Semantic Text & Block Colors (`Ctrl+Shift+H`)**: Style inline spans or whole blocks using `<!-- style:color=...;bg=... -->` tokens tuned for Dark and Light themes.
 - **Classified, Indexed Assets (`_assets/`)**: Paste screenshots (`Ctrl+V`) or drop files to organize automatically into `<vault>/_assets/images/`, `audio/`, `video/`, and `files/` (customizable via `.skillweaver/config.yml` `assets_dir`, backward-compatible with legacy `assets/`), indexed in memory by `AssetIndex` for instant bare-filename resolution and undo-safe session trash.
@@ -49,8 +49,8 @@
 - **20k-Scale Explorer & Quick Search**: Vaults above `1,500` notes prune the initial tree cleanly and load folder branches on demand (`list_dir_children`), while fixed-row windowing, `search_pages_quick`, and `150`-row paginated Folder Hubs keep navigation fast alongside `.skillweaver/frontmatter.yml` metadata and reusable `.skillweaver/templates/*.md` templates (`{{title}}`, `{{date}}`, `{{folder}}`).
 - **`hero.md` Landing & Single-Page Focus**: Opening a vault automatically opens `hero.md` when present, keeping writing focused and fast via Quick Open (`Ctrl+P` / `Ctrl+K`) and `[[wikilinks]]`.
 
-### 3. Right-Edge Outline Minimap & Expandable Drawer (`Ctrl+Shift+O`)
-- Navigate headings via the subtle right-edge Outline minimap tick rail (hover to open the floating outline popover with click-to-jump and two-way heading folding) or pin/expand it into the full docked outline panel (`Ctrl+Shift+O` or the popover pin icon) with live word/token/read-time stats. Drag the docked outline's right edge to resize (180-480 px). The width is remembered.
+### 3. Left-Edge Outline Minimap & Expandable Drawer (`Ctrl+Shift+O`)
+- Navigate headings via the subtle left-edge Outline minimap tick rail (hover to open the floating outline popover with click-to-jump and two-way heading folding) or pin/expand it into the docked left outline panel (`Ctrl+Shift+O` or the popover pin icon) with live word/token/read-time stats, keeping the right side clear for AI and Graph panels. Drag the docked outline's right edge to resize (180-480 px). The width is remembered.
 
 ### 4. Crisp WebGL2 (`Ctrl+G`) & Fullscreen (`Ctrl+Shift+G`) Citation-Weighted Knowledge Graph
 - **Side Drawer by Default (`Ctrl+G`), Rust Parallel Layout, `SWG1` IPC & Compact WebGL2 `RG32F`**: Computes deterministic graph layouts on multiple threads in Rust (`layout.rs`), streams nodes, `u32` edge triples, and `f32` positions in one zero-clone `SWG1` binary IPC buffer (`11.73 MiB` at 20k notes), stores `.swidx` v2 strings inside a flat `VaultStringPool` arena (`9.69 MiB` on 20k articles), evicts inactive vaults from Rust RAM on folder switch (`evict_other_vault_caches`), and renders crisp MSAA nodes/edges in WebGL2 (`ui/graph-webgl.js`) using `RG32F` `texelFetch` position textures, compact `8`-byte edge vertices (`Uint8` RGBA), shader-uniform hover dimming, batched 2D mega-hub overlays, and zoom-adaptive LOD. On v1.6.2 `--release --locked` across 10,000 synthetic notes (`49,975` links): `0.73 ms` PageRank, `10.29 ms` Leiden communities, `575.13 ms` cold graph, and `3.23 ms` `.swftx` v2 warm load (`6.37 MiB` single binary with `opt-level = "s"` + `lto = "fat"`). Across 20,001 Wikipedia articles (`simplewiki-vault`, v1.6.1): `59.88 ms` cold snapshot open, `53.84 ms` warm restart open, and `1,963.27 ms` full cold parse + layout + `.swidx` build.
@@ -82,6 +82,7 @@
 | `Ctrl+O` | Open any local folder as a Markdown vault |
 | `Ctrl+N` | Create a new `.md` note |
 | `Ctrl+P` / `Ctrl+K` | Quick Switcher (fuzzy search notes) |
+| `Alt+H` | Open Note Version History & Deleted Notes |
 | `Ctrl+Shift+O` | Toggle Expandable Document Outline |
 | `Ctrl+G` | Toggle Side-Docked Knowledge Graph |
 | `Ctrl+Shift+G` | Toggle Fullscreen Knowledge Graph |
@@ -104,18 +105,18 @@
 
 ## Architecture
 
-Skillweaver ships as a single **Tauri v2 desktop binary (`core-engine/`)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
+Skillweaver v1.6.3 ships as a single **Tauri v2 desktop binary (`core-engine/`, `6.71 MiB` on Windows x64)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
 
 - `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and Tauri command wiring.
-- `core-engine/src/commands/`: Tauri command handlers split by domain (`vault.rs`, `notes.rs`, `assets.rs`, `ai.rs`, `terminal.rs`, `folders.rs`, `tests.rs`).
-- `core-engine/src/vault/`: Traversal-guarded `.md` CRUD, `.swidx` binary disk index cache (`disk_cache.rs`), persistent parallel `DerivedVaultIndex` (`OnceLock`-cached `CachedFullGraph` with compact `edge_triples` & top-4k ghost cap) + `AssetIndex` inside `VaultIndexCache`, citation-weighted PageRank and pure-Rust Leiden community detection, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds (`types.rs`, `paths.rs`, `cache.rs`, `disk_cache.rs`, `tree.rs`, `notes.rs`, `links.rs`, `assets.rs`, `search.rs`, `graph.rs`, `community.rs`, `neighborhood.rs`, `tests/`).
+- `core-engine/src/commands/`: Tauri command handlers split by domain (`vault.rs`, `notes.rs`, `history.rs`, `assets.rs`, `ai.rs`, `terminal.rs`, `folders.rs`, `tests.rs`).
+- `core-engine/src/vault/`: Traversal-guarded `.md` CRUD, opt-in `.swhst` version history with durable `prune-txn.json` compaction recovery (`history.rs`), `.swidx` binary disk index cache (`disk_cache.rs`), persistent parallel `DerivedVaultIndex` (`OnceLock`-cached `CachedFullGraph` with compact `edge_triples` & top-4k ghost cap) + `AssetIndex` inside `VaultIndexCache`, citation-weighted PageRank and pure-Rust Leiden community detection, backlinks, authority search, neighborhood traversal, and classified `_assets/` embeds (`types.rs`, `paths.rs`, `cache.rs`, `disk_cache.rs`, `history.rs`, `tree.rs`, `notes.rs`, `links.rs`, `assets.rs`, `search.rs`, `graph.rs`, `community.rs`, `neighborhood.rs`, `tests/`).
 - `core-engine/src/folder/`: Fast Folder Explorer overviews (with parallel 2 KB title extraction), `.skillweaver/frontmatter.yml` metadata, and template substitution (`properties.rs`, `templates.rs`, `overview.rs`, `tests.rs`).
 - `core-engine/src/markdown/`: Structured block parser/serializer, GFM table normalization, zero-allocation `[[wikilink]]` target extraction, wikilink rewriter, lazy `^block-id` anchors, outdent, and style metadata (`types.rs`, `table.rs`, `parser.rs`, `serializer.rs`, `links.rs`, `tests.rs`).
 - `core-engine/src/watcher.rs`: Debounced recursive `notify` watcher with FNV-1a content-hash self-write suppression and persistent index sync.
 - `core-engine/src/mcp/`: Zero-dependency JSON-RPC 2.0 MCP server and shared read-only tool registry/dispatcher (`protocol.rs`, `schema.rs`, `tools.rs`, `tests.rs`).
 - `core-engine/src/ai/`: In-process streaming BYOK client (native Rust `reqwest` + OS TLS/Schannel), multi-provider Vault Tools & opt-in Web Search agent loop (`tools.rs`, `web_search.rs`), live model cache, multi-profile Windows DPAPI prefs, `SKILL.md` skills, and chat history store.
 - `core-engine/src/terminal.rs`: Integrated PowerShell host with UTF-8/CP1252 handling and path completion.
-- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `app/save-queue.js`, `app/vault-ops.js`, `app/conflict.js`, `editor.js`, `paste.js`, `frontmatter.js`, `highlight.js`, `math.js`, `mermaid.js`, `inline.js`, `outline.js`, `graph.js`, `graph-webgl.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
+- `ui/`: Vanilla HTML/CSS/ES modules (`app.js`, `app/save-queue.js`, `app/vault-ops.js`, `app/conflict.js`, `editor.js`, `history.js`, `paste.js`, `frontmatter.js`, `highlight.js`, `math.js`, `mermaid.js`, `inline.js`, `outline.js`, `graph.js`, `graph-webgl.js`, `folder.js`, `diff.js`, `sidebar.js`, `links.js`, `metrics.js`, `terminal.js`, `ai/`).
 - `ui-tests/`: Separated Node.js frontend unit test suites (mirrored outside `ui/` and enforced by CI so test code never embeds into release binaries).
 
 ---
@@ -147,7 +148,7 @@ cargo test --manifest-path core-engine/Cargo.toml
 cargo clippy --manifest-path core-engine/Cargo.toml --all-targets -- -D warnings
 ```
 
-GitHub Actions in [`.github/workflows/`](.github/workflows) enforces `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo check --all-targets`, and `cargo test` on pushes/PRs (`ci.yml`), and builds portable Windows x64 and ARM64 binaries with `SHA256SUMS.txt` and GitHub build provenance attestations on releases (`release.yml`).
+GitHub Actions in [`.github/workflows/`](.github/workflows) enforces `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo check --all-targets`, and `cargo test` on both Windows (`check-and-test`, plus Node frontend tests in `ui-tests/`) and Linux (`check-and-test-linux`) on pushes/PRs (`ci.yml`), and builds portable Windows x64 and ARM64 binaries with `SHA256SUMS.txt` and GitHub build provenance attestations on releases (`release.yml`).
 
 ---
 
