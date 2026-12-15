@@ -165,6 +165,7 @@ fn spawn_session(app: &AppHandle, start_dir: &Path) -> Result<TerminalSession, S
         .map_err(|e| format!("Failed to start terminal shell: {e}"))?;
     let pid = child.id();
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut stdin = child
         .stdin
         .take()

@@ -27,14 +27,15 @@ const TRANSIENT_RETRY_BACKOFFS_MS: &[u64] = &[
 ];
 
 fn is_transient_windows_fs_error(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
-        return true;
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+    }
 }
 
 fn is_permanent_readonly(path: &Path) -> bool {

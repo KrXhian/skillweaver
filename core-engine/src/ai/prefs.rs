@@ -18,6 +18,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 const DPAPI_PREFIX: &str = "dpapi:";
 
 fn norm_provider(raw: &str) -> String {
