@@ -19,7 +19,7 @@ use super::{
 };
 use crate::ai::{format_skill_markdown, parse_skill_markdown, sanitize_skill_slug};
 use crate::fs_util::write_atomic;
-use crate::vault::{create_note, display_path_string, write_note};
+use crate::vault::{create_note_with_content, display_path_string, CreatedNoteOutcome};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -198,13 +198,14 @@ fn today_iso_date() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Creates a new note inside `folder_rel`, applying folder properties and an optional template.
-pub fn create_note_from_template(
+/// Creates a new note inside `folder_rel`, applying folder properties and an optional template,
+/// using crash-atomic no-overwrite publication and returning the full creation outcome.
+pub fn create_note_from_template_detailed(
     root: &Path,
     folder_rel: &str,
     note_name: &str,
     template_file_name: Option<&str>,
-) -> Result<String, String> {
+) -> Result<CreatedNoteOutcome, String> {
     let (norm_folder, folder_dir, _) = resolve_folder_dir(root, folder_rel)?;
     let trimmed_name = note_name.trim();
     if trimmed_name.is_empty()
@@ -259,10 +260,20 @@ pub fn create_note_from_template(
     }
 
     let rel_input = join_rel(&norm_folder, title_clean);
-    let created_rel = create_note(root, &rel_input)?;
-    if !content.is_empty() {
-        write_note(root, &created_rel, &content)?;
-    }
+    create_note_with_content(root, &rel_input, &content)
+}
 
-    Ok(created_rel)
+/// Creates a new note inside `folder_rel`, applying folder properties and an optional template.
+pub fn create_note_from_template(
+    root: &Path,
+    folder_rel: &str,
+    note_name: &str,
+    template_file_name: Option<&str>,
+) -> Result<String, String> {
+    let outcome =
+        create_note_from_template_detailed(root, folder_rel, note_name, template_file_name)?;
+    if let Some(err) = outcome.sidecar_error {
+        return Err(err);
+    }
+    Ok(outcome.rel_path)
 }

@@ -392,3 +392,12 @@ pub fn search_pages_quick(
     let root = active_root(&state)?;
     vault::search_pages_quick(&root, &query, limit.unwrap_or(25))
 }
+
+#[tauri::command(async)]
+pub fn notify_graph_closed(state: State<'_, AppState>) -> Result<(), String> {
+    let root = state.vault_root.lock().ok().and_then(|g| g.clone());
+    if let Some(root) = root {
+        vault::notify_graph_closed(&root);
+    }
+    Ok(())
+}

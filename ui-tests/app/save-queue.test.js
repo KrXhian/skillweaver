@@ -20,6 +20,7 @@ import {
   createSaveCoordinator,
   runGuardedNavigation,
 } from "../../ui/app/save-queue.js";
+import { classifyAiEditOps } from "../../ui/editor/slash.js";
 
 function createFixture({ rawMode = true } = {}) {
   const state = {
@@ -654,4 +655,115 @@ test("createCloseGuard keeps window open when saving fails on close", async () =
   assert.equal(blockedCalls, 1);
   assert.equal(closeGuard.isClosingAllowed(), false);
   assert.equal(state.isDirty, true);
+});
+
+test("QA-05: pending requireRollback survives manual/auto edits, save failure, and conflict retries", async () => {
+  const { state, coord, pendingSaves } = createFixture({ rawMode: true });
+
+  // Bulk AI edit marks rollback required; subsequent manual and auto edits must never downgrade it.
+  state.rawText = "Bulk AI output";
+  coord.markDirty("ai", { requireRollback: true });
+  state.rawText = "Manual tweak on top";
+  coord.markDirty("manual");
+  state.rawText = "Autosave follow-up";
+  coord.markDirty("auto");
+
+  const firstAttempt = coord.flushSave();
+  assert.equal(pendingSaves.length, 1);
+  assert.equal(pendingSaves[0].req.saveTrigger, "ai_rollback");
+  assert.equal(pendingSaves[0].req.requireRollback, true);
+
+  // Rejected write keeps rollback requirement intact for the next flush.
+  pendingSaves[0].reject(new Error("transient io failure"));
+  assert.equal(await firstAttempt, false);
+
+  const retryAfterErr = coord.flushSave({ trigger: "manual" });
+  assert.equal(pendingSaves.length, 2);
+  assert.equal(pendingSaves[1].req.saveTrigger, "ai_rollback");
+  assert.equal(pendingSaves[1].req.requireRollback, true);
+
+  // Conflict response also restores rollback requirement for force retry.
+  pendingSaves[1].resolve({ conflict: true, disk_hash: "disk-newer", raw_md: "Remote" });
+  assert.equal(await retryAfterErr, false);
+  assert.ok(state.externalConflict);
+
+  state.externalConflict = null;
+  const forceRetry = coord.flushSave({ force: true, trigger: "manual" });
+  assert.equal(pendingSaves.length, 3);
+  assert.equal(pendingSaves[2].req.force, true);
+  assert.equal(pendingSaves[2].req.saveTrigger, "ai_rollback");
+  assert.equal(pendingSaves[2].req.requireRollback, true);
+
+  pendingSaves[2].resolve({ conflict: false, disk_hash: "h-final" });
+  assert.equal(await forceRetry, true);
+
+  // Once committed, a normal manual edit no longer requires AI rollback.
+  state.rawText = "Clean manual edit";
+  coord.markDirty("manual");
+  const cleanSave = coord.flushSave();
+  assert.equal(pendingSaves.length, 4);
+  assert.equal(pendingSaves[3].req.saveTrigger, "manual");
+  assert.equal(pendingSaves[3].req.requireRollback, false);
+  pendingSaves[3].resolve({ conflict: false, disk_hash: "h-clean" });
+  assert.equal(await cleanSave, true);
+});
+
+test("QA-05: classifyAiEditOps enforces bulk rollback for destructive, multi-block, and whole-note edits", () => {
+  const twoBlocks = [
+    { id: "b1", type: "paragraph", content: "First" },
+    { id: "b2", type: "paragraph", content: "Second" },
+  ];
+  const singleBlockNote = [{ id: "only", type: "paragraph", content: "Whole doc" }];
+
+  assert.deepEqual(
+    classifyAiEditOps([{ op: "replace", block_id: "b1", block: { type: "paragraph", content: "Edited" } }], twoBlocks),
+    { validOpCount: 1, isBulk: false }
+  );
+  assert.deepEqual(
+    classifyAiEditOps([{ op: "replace", block_id: "only", block: { type: "paragraph", content: "Whole rewrite" } }], singleBlockNote),
+    { validOpCount: 1, isBulk: true }
+  );
+  assert.deepEqual(
+    classifyAiEditOps([{ op: "delete", block_id: "b1" }], twoBlocks),
+    { validOpCount: 1, isBulk: true }
+  );
+  assert.deepEqual(
+    classifyAiEditOps(
+      [{ op: "replace", block_id: "b1", blocks: [{ type: "paragraph", content: "A" }, { type: "paragraph", content: "B" }] }],
+      twoBlocks
+    ),
+    { validOpCount: 1, isBulk: true }
+  );
+  assert.deepEqual(
+    classifyAiEditOps(
+      [
+        { op: "replace", block_id: "b1", block: { type: "paragraph", content: "A" } },
+        { op: "insert_after", block_id: "b2", block: { type: "paragraph", content: "New" } },
+      ],
+      twoBlocks
+    ),
+    { validOpCount: 2, isBulk: true }
+  );
+  assert.deepEqual(
+    classifyAiEditOps(
+      [
+        {
+          op: "append",
+          blocks: [
+            { type: "paragraph", content: "P1" },
+            { type: "paragraph", content: "P2" },
+          ],
+        },
+      ],
+      twoBlocks
+    ),
+    { validOpCount: 1, isBulk: true }
+  );
+  assert.deepEqual(
+    classifyAiEditOps(
+      [{ op: "append", blocks: [{ type: "paragraph", content: "Single append" }] }],
+      twoBlocks
+    ),
+    { validOpCount: 1, isBulk: false }
+  );
 });

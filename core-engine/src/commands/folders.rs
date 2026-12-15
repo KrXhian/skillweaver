@@ -81,20 +81,23 @@ pub fn create_note_from_template(
 ) -> Result<CreateResult, String> {
     let root = active_root(&state)?;
     super::notes::verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
-    let created = folder::create_note_from_template(
+    let outcome = folder::create_note_from_template_detailed(
         &root,
         &folder_rel,
         &note_name,
         template_file_name.as_deref(),
     )?;
-    let disk_content = vault::read_note(&root, &created).unwrap_or_default();
-    let hash = vault::content_hash(&disk_content);
-    watcher.record_self_write(&root, &created, SelfWriteKind::ContentHash(hash));
-    let scan = vault::snapshot_vault_with_known(&root, Some(&created))?;
+    watcher.record_self_write(
+        &root,
+        &outcome.rel_path,
+        SelfWriteKind::ContentHash(outcome.content_hash),
+    );
+    let scan = vault::snapshot_vault_with_known(&root, Some(&outcome.rel_path))?;
     watcher.sync_known_vault_from_scan(&root, scan.known_pages, scan.known_dirs);
     Ok(CreateResult {
-        rel_path: created,
+        rel_path: outcome.rel_path,
         vault: scan.snapshot,
-        sidecar_error: None,
+        sidecar_error: outcome.sidecar_error,
+        publish_warning: outcome.publish_warning,
     })
 }

@@ -27,8 +27,8 @@ export function computeRelativeAssetRef(assetRelPath, fromNoteRel) {
  * Asset image LRU cache, sequential trash/restore queue, and preview modal handlers.
  */
 export function createAssetHandlers(ctx) {
-  const IMAGE_CACHE_MAX_ENTRIES = 24;
-  const IMAGE_CACHE_MAX_CHARS = 32 * 1024 * 1024;
+  const IMAGE_CACHE_MAX_ENTRIES = 16;
+  const IMAGE_CACHE_MAX_CHARS = 16 * 1024 * 1024;
   const imageCache = new Map();
   let imageCacheChars = 0;
 

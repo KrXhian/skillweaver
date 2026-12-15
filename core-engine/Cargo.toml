@@ -1,8 +1,8 @@
 [package]
 name = "skillweaver"
-version = "1.6.2"
+version = "1.6.3"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 description = "Lightweight local-first block-based Markdown editor and knowledge base"
 authors = ["Frobbly Foundation"]
@@ -26,7 +26,6 @@ serde_json = "1"
 rfd = "0.15"
 walkdir = "2.5"
 dirs = "7"
-notify = "8"
 notify-debouncer-mini = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
 
@@ -48,3 +47,6 @@ panic = "abort"
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
 format_push_string = "warn"
+
+[lints.cargo]
+unused_dependencies = "deny"

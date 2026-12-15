@@ -31,6 +31,54 @@ import {
 /**
  * Slash command menu, block normalization, AI edit application, and block conversion methods.
  */
+/**
+ * Classifies AI edit operations so bulk, destructive, multi-block, or whole-note
+ * changes require a verified pre-overwrite rollback checkpoint before disk write.
+ */
+export function classifyAiEditOps(ops, existingBlocks = []) {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return { validOpCount: 0, isBulk: false };
+  }
+  let validOpCount = 0;
+  let hasDelete = false;
+  let replaceCount = 0;
+  let totalInsertedBlocks = 0;
+  const touchedTargets = new Set();
+
+  for (const op of ops) {
+    if (!op || typeof op.op !== "string") continue;
+    if (op.op === "replace" && (op.block || Array.isArray(op.blocks))) {
+      const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
+      if (list.length === 0) continue;
+      validOpCount += 1;
+      replaceCount += 1;
+      totalInsertedBlocks += list.length;
+      if (op.block_id) touchedTargets.add(String(op.block_id));
+    } else if (op.op === "delete") {
+      validOpCount += 1;
+      hasDelete = true;
+      if (op.block_id) touchedTargets.add(String(op.block_id));
+    } else if (op.op === "insert_after" || op.op === "append") {
+      const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
+      if (list.length > 0) {
+        validOpCount += 1;
+        totalInsertedBlocks += list.length;
+      }
+    }
+  }
+
+  const totalExisting = Array.isArray(existingBlocks) ? existingBlocks.length : 0;
+  const wholeNoteRewrite =
+    replaceCount > 0 && (totalExisting <= 1 || touchedTargets.size >= totalExisting);
+  const isBulk =
+    validOpCount > 1 ||
+    hasDelete ||
+    touchedTargets.size > 1 ||
+    totalInsertedBlocks > 1 ||
+    wholeNoteRewrite;
+  return { validOpCount, isBulk };
+}
+
 export const editorSlashMethods = {
   openSlashMenu(blockId, editableEl, query) {
     const q = query.trim().toLowerCase();
@@ -472,6 +520,7 @@ export const editorSlashMethods = {
       return { ok: false, appliedCount: 0, missingIds: [], error: "No edit operations provided." };
     }
     this.syncAllEditableFromDom();
+    const blocksBefore = this.blocks.slice();
 
     const sim = this.blocks.map((b) => ({ id: b.id, block_id: b.block_id || null }));
     const findSimIdx = (idOrAnchorId) => {
@@ -605,8 +654,9 @@ export const editorSlashMethods = {
       this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
     }
 
+    const editClass = classifyAiEditOps(ops, blocksBefore);
     this.render();
-    this.onDirty();
+    this.onDirty(editClass.isBulk ? "ai_rollback" : "ai");
 
     for (const tid of touchedIds) {
       const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(tid)}"]`);
@@ -618,7 +668,7 @@ export const editorSlashMethods = {
     return { ok: true, appliedCount: validOpCount, missingIds: [] };
   },
 
-  appendBlocks(newBlocks) {
+  appendBlocks(newBlocks, { trigger = null } = {}) {
     if (!Array.isArray(newBlocks) || !newBlocks.length) return;
     this.syncAllEditableFromDom();
     this.pushUndoSnapshot();
@@ -633,7 +683,7 @@ export const editorSlashMethods = {
       this.blocks.push(...mapped);
     }
     this.render(mapped[mapped.length - 1].id, "end");
-    this.onDirty();
+    this.onDirty(trigger);
   },
 
   turnBlockInto(idx, type, level = 1) {

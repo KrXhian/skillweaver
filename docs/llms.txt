@@ -9,7 +9,18 @@
 - Security Policy: https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md
 - Changelog: https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md
 
-## Latest Release: v1.6.2 (2026-12-13)
+## Latest Release: v1.6.3 (2026-12-14)
+
+Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.3
+Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.3/skillweaver-windows-x64.exe
+Windows ARM64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.3/skillweaver-windows-arm64.exe
+SHA256SUMS: https://github.com/KrXhian/skillweaver/releases/download/v1.6.3/SHA256SUMS.txt
+
+- **Opt-In Local Version History & Mandatory AI Rollback Checkpoints (`core-engine/src/vault/history.rs`, `commands/history.rs`, `ui/history.js`, `ui/app/save-queue.js`)**: Per-vault opt-in version history (`enabled: false`, `git_share: false` by default with managed `.gitignore` rules for `.skillweaver/history/`), delta-compressed `.swhst` packs with autosave coalescing (`0.166 ms` median combined overhead), `Alt+H` History modal (preview, diff, restore, deleted note recovery, explicit purge), fail-closed config/recovery guards, mandatory rollback checkpoints for bulk AI edits and restores, and durable `prune-txn.json` rollback recovery with explicit owned temp tracking.
+- **Left-Edge Outline Minimap & Targeted Equation Card Updates (`ui/outline.js`, `ui/styles/workspace.css`, `ui/editor.js`, `ui/editor/cards.js`)**: Moved the outline minimap rail and drawer to the left edge of the editor stage, updated single-equation toggles to patch only the affected math card, and ensured bottom-of-viewport math inputs scroll cleanly into view.
+- **Windows Durability, Rename Safety & Linux CI (`core-engine/src/fs_util.rs`, `vault/notes.rs`, `.github/workflows/ci.yml`)**: Protected Windows tracked renames against hard-link overwrites and concurrent saves while preserving case-only leaf updates, added `check-and-test-linux` CI verification, and shipped at `6.71 MiB` (`7,038,976` bytes) Windows x64 (`239` Rust tests + `94` frontend tests + `90/90` Windows stability runs).
+
+## Previous Release: v1.6.2 (2026-12-13)
 
 Published: https://github.com/KrXhian/skillweaver/releases/tag/v1.6.2
 Windows x64: https://github.com/KrXhian/skillweaver/releases/download/v1.6.2/skillweaver-windows-x64.exe

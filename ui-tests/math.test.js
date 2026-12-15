@@ -16,12 +16,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyLatexCompletion,
+  cancelMathHydration,
   extractLatexCommandPrefix,
   filterLatexCommands,
   findInlineMathEnd,
   findNextLatexPlaceholder,
   handleMathSmartBackspace,
   handleMathSmartPairInput,
+  hydrateMathElements,
 } from "../ui/math.js";
 
 test("LaTeX command prefix extraction and filtering prioritize prefix matches", () => {
@@ -96,4 +98,97 @@ test("findInlineMathEnd enforces currency-safety boundaries", () => {
   assert.equal(findInlineMathEnd("$ x$", 0), -1);
   assert.equal(findInlineMathEnd("$x $", 0), -1);
   assert.equal(findInlineMathEnd("$$x$$", 0), -1);
+});
+
+function createMockMathContainer(expressions) {
+  const nodes = expressions.map((latex) => {
+    const classes = new Set();
+    return {
+      isConnected: true,
+      dataset: { latex, display: "0", mathRendered: "0" },
+      innerHTML: "",
+      classList: {
+        add(c) {
+          classes.add(c);
+        },
+        contains(c) {
+          return classes.has(c);
+        },
+      },
+      querySelector() {
+        return null;
+      },
+    };
+  });
+  return {
+    nodes,
+    querySelectorAll() {
+      return nodes;
+    },
+  };
+}
+
+test("QA-14: hydrateMathElements isolates concurrent owners and cancellation per owner", async () => {
+  const prevWindow = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  globalThis.window = {
+    katex: {
+      renderToString(latex) {
+        return `<span class="katex">${latex}</span>`;
+      },
+    },
+  };
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = nextRafId++;
+    rafQueue.set(id, fn);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+
+  function flushAllRafs() {
+    while (rafQueue.size > 0) {
+      const entries = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (const [, fn] of entries) fn();
+    }
+  }
+
+  try {
+    // 1. Two concurrent owners hydrate together without cancelling one another.
+    const c1 = createMockMathContainer(["x^2", "y^2"]);
+    const c2 = createMockMathContainer(["z^3"]);
+    await hydrateMathElements(c1, { owner: "editor-main" });
+    await hydrateMathElements(c2, { owner: "ai-bubble-1" });
+    flushAllRafs();
+
+    assert.equal(c1.nodes[0].dataset.mathRendered, "1");
+    assert.equal(c1.nodes[1].dataset.mathRendered, "1");
+    assert.equal(c2.nodes[0].dataset.mathRendered, "1");
+    assert.equal(c2.nodes[0].innerHTML, '<span class="katex">z^3</span>');
+    assert.equal(c2.nodes[0].classList.contains("is-katex-ready"), true);
+
+    // 2. Cancelling one owner leaves the concurrent owner's pending hydration intact.
+    const c3 = createMockMathContainer(["a+b"]);
+    const c4 = createMockMathContainer(["c+d"]);
+    await hydrateMathElements(c3, { owner: "editor-main" });
+    await hydrateMathElements(c4, { owner: "ai-bubble-2" });
+    cancelMathHydration("editor-main");
+    flushAllRafs();
+
+    assert.equal(c3.nodes[0].dataset.mathRendered, "0");
+    assert.equal(c3.nodes[0].innerHTML, "");
+    assert.equal(c4.nodes[0].dataset.mathRendered, "1");
+    assert.equal(c4.nodes[0].innerHTML, '<span class="katex">c+d</span>');
+  } finally {
+    cancelMathHydration();
+    globalThis.window = prevWindow;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
 });

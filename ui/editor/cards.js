@@ -20,10 +20,11 @@ import {
   patchFrontmatterProperty,
   removeFrontmatterProperty,
 } from "../frontmatter.js";
-import { highlightCode } from "../highlight.js";
+import { highlightCode, ensurePrismLoaded, isPrismReady } from "../highlight.js";
 import {
   attachMathInputEnhancements,
   ensureKatexLoaded,
+  isKatexReady,
   renderMathToHtml,
 } from "../math.js";
 import {
@@ -252,6 +253,18 @@ export const editorCardMethods = {
       const raw = ta.value;
       const html = highlightCode(raw, lang);
       codeEl.innerHTML = raw.endsWith("\n") ? `${html} ` : (html || " ");
+      if (raw && lang && lang !== "text" && lang !== "mermaid" && !isPrismReady()) {
+        ensurePrismLoaded()
+          .then(() => {
+            if (codeEl.isConnected) {
+              const updatedLang = select.value === "text" ? "" : select.value;
+              const updatedRaw = ta.value;
+              const updatedHtml = highlightCode(updatedRaw, updatedLang);
+              codeEl.innerHTML = updatedRaw.endsWith("\n") ? `${updatedHtml} ` : (updatedHtml || " ");
+            }
+          })
+          .catch(() => {});
+      }
     };
     syncHighlight();
 
@@ -441,6 +454,7 @@ export const editorCardMethods = {
   },
 
   createMathCard(block, idx) {
+    const cardDocGen = this.docGen;
     const isEditing = this.editingMathIds.has(block.id);
     const card = document.createElement("div");
     card.className = isEditing ? "block-math-card is-editing" : "block-math-card";
@@ -486,7 +500,7 @@ export const editorCardMethods = {
       editBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         this.editingMathIds.add(block.id);
-        this.render(block.id, "end");
+        this.updateMathCard(block.id, { focusBlockId: block.id, caretMode: "end" });
       });
 
       actions.appendChild(copyBtn);
@@ -501,7 +515,13 @@ export const editorCardMethods = {
         display.dataset.display = "1";
         const slot = document.createElement("div");
         slot.className = "sw-math-render";
-        slot.textContent = block.content || "";
+        if (isKatexReady()) {
+          slot.innerHTML = renderMathToHtml(block.content || "", true);
+          display.dataset.mathRendered = "1";
+          display.classList.add("is-katex-ready");
+        } else {
+          slot.textContent = block.content || "";
+        }
         display.appendChild(slot);
       } else {
         const ph = document.createElement("div");
@@ -511,7 +531,7 @@ export const editorCardMethods = {
       }
       display.addEventListener("click", () => {
         this.editingMathIds.add(block.id);
-        this.render(block.id, "end");
+        this.updateMathCard(block.id, { focusBlockId: block.id, caretMode: "end" });
       });
       card.appendChild(display);
 
@@ -521,7 +541,7 @@ export const editorCardMethods = {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           this.editingMathIds.add(block.id);
-          this.render(block.id, "end");
+          this.updateMathCard(block.id, { focusBlockId: block.id, caretMode: "end" });
         } else if (e.key === "Backspace" || e.key === "Delete") {
           e.preventDefault();
           this.deleteBlock(curIdx);
@@ -563,7 +583,7 @@ export const editorCardMethods = {
     doneBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.editingMathIds.delete(block.id);
-      this.render(block.id);
+      this.updateMathCard(block.id, { focusBlockId: block.id });
     });
     headerActions.appendChild(copyBtn);
     headerActions.appendChild(doneBtn);
@@ -630,11 +650,18 @@ export const editorCardMethods = {
     ta.addEventListener("blur", () => {
       typedSinceSnap = false;
       setTimeout(() => {
-        if (!ta.isConnected || this.isRendering) return;
+        if (
+          !ta.isConnected ||
+          this.isRendering ||
+          this.docGen !== cardDocGen ||
+          !this.editingMathIds.has(block.id)
+        ) {
+          return;
+        }
         const active = document.activeElement;
         if (card.contains(active) || active?.closest?.(".math-ac-popover")) return;
         this.editingMathIds.delete(block.id);
-        this.render();
+        this.updateMathCard(block.id);
       }, 60);
     });
 
@@ -650,7 +677,7 @@ export const editorCardMethods = {
             return;
           }
         }
-        this.render(block.id);
+        this.updateMathCard(block.id, { focusBlockId: block.id });
         return;
       }
       if (e.key === "ArrowUp" && ta.selectionStart === 0 && ta.selectionEnd === 0) {
@@ -659,7 +686,7 @@ export const editorCardMethods = {
         if (prev) {
           e.preventDefault();
           this.editingMathIds.delete(block.id);
-          this.render(prev.id, "end");
+          this.updateMathCard(block.id, { focusBlockId: prev.id, caretMode: "end" });
         }
         return;
       }
@@ -673,7 +700,7 @@ export const editorCardMethods = {
         if (next) {
           e.preventDefault();
           this.editingMathIds.delete(block.id);
-          this.render(next.id, "start");
+          this.updateMathCard(block.id, { focusBlockId: next.id, caretMode: "start" });
         }
       }
     });

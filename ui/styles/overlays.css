@@ -367,6 +367,10 @@
   padding-top: 14vh;
 }
 
+.input-modal-backdrop {
+  z-index: 120;
+}
+
 .modal-panel {
   width: 100%;
   background: var(--bg-popover);

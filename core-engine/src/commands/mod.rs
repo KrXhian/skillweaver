@@ -20,6 +20,8 @@ pub(crate) mod ai;
 pub(crate) mod assets;
 #[cfg(not(test))]
 pub(crate) mod folders;
+#[cfg(not(test))]
+pub(crate) mod history;
 pub(crate) mod notes;
 #[cfg(not(test))]
 pub(crate) mod terminal;
@@ -83,6 +85,10 @@ pub struct SavePayload {
     pub disk_md: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidecar_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +103,10 @@ pub struct SaveRawPayload {
     pub disk_md: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidecar_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,12 +127,24 @@ pub struct CreateResult {
     pub vault: VaultSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidecar_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct RenameResult {
     pub new_rel: String,
     pub vault: VaultSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteResult {
+    #[serde(flatten)]
+    pub vault: VaultSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

@@ -369,10 +369,16 @@ pub struct RewrittenNote {
 }
 
 /// Result of renaming or moving a vault entry with tracked wikilink rewrites.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenameOutcome {
     pub new_rel_path: String,
     pub rewritten_notes: Vec<RewrittenNote>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    pub warnings: Vec<String>,
 }
 
 /// Result of saving a pasted image into the vault's configured assets directory.
