@@ -31,6 +31,7 @@ import { InlineAiController } from "./editor/inline-ai.js";
 import {
   cloneBlock,
   cloneBlocks,
+  classifyImageSrc,
   collectLocalImageSrcs,
   computeMaxListIndentAt,
   detectCodeLanguage,
@@ -53,6 +54,12 @@ import {
 import { editorSelectionMethods } from "./editor/selection.js";
 import { editorSlashMethods } from "./editor/slash.js";
 import { editorTableMethods } from "./editor/table.js";
+import {
+  HeightFenwick,
+  OVERSCAN_PX,
+  VIRTUALIZE_THRESHOLD,
+  estimateBlockHeight,
+} from "./editor/virtualizer.js";
 import {
   normalizeTableData,
   parseDelimiterRow,
@@ -262,6 +269,7 @@ export class BlockEditor {
       onCollapseChange,
       onSavePastedImage,
       onResolveImageUrl,
+      onLoadRemoteImage = null,
       getCachedImageUrl,
       onAskAiBlock,
       onAskAiBlocks,
@@ -333,6 +341,7 @@ export class BlockEditor {
     this.onCollapseChange = onCollapseChange;
     this.onSavePastedImage = onSavePastedImage;
     this.onResolveImageUrl = onResolveImageUrl;
+    this.onLoadRemoteImage = onLoadRemoteImage;
     this.getCachedImageUrl = getCachedImageUrl;
     this.onAskAiBlock = onAskAiBlock;
     this.onAskAiBlocks = onAskAiBlocks;
@@ -353,6 +362,10 @@ export class BlockEditor {
     this._spaceInlineAiDismissedId = null;
 
     this.blocks = [];
+    this._indexById = new Map();
+    this._dirtyDomIds = new Set();
+    this._isComposing = false;
+    this._composingBlockId = null;
     this.docGen = 0;
     this._docRevision = 0;
     this.isRendering = false;
@@ -374,6 +387,8 @@ export class BlockEditor {
     this.undoStack = [];
     this.redoStack = [];
     this._undoOverflowNotified = false;
+    this._typingGroupSeq = 0;
+    this._remoteImageGrants = new Map();
     this.pointerDrag = null;
     this.tableResizeDrag = null;
     this.tableColResize = null;
@@ -384,8 +399,19 @@ export class BlockEditor {
     this._colorFlyoutTimer = null;
     this._cachedPagesRef = null;
     this._cachedPageLookup = null;
-    this._renderChunkRaf = null;
-    this._pendingRenderFlush = null;
+    this._virt = null;
+    this._mountedRows = new Map();
+    this._measuredHeights = new Map();
+    this._visCache = null;
+    this._virtScrollEl = null;
+    this._virtScrollRaf = null;
+    this._virtResizeObserver = null;
+    this._virtTopSpacer = null;
+    this._virtBottomSpacer = null;
+    this._virtOnScroll = null;
+    this._virtGapSpacers = [];
+    this._virtFirstWindowIdx = 0;
+    this._virtDocGen = 0;
 
     this.formatPopoverEl = document.createElement("div");
     this.formatPopoverEl.className = "popover format-dropdown-popover";
@@ -595,8 +621,9 @@ export class BlockEditor {
       onInserted: (editableEl) => {
         const idx = this.findBlockIndexByEl(editableEl);
         if (idx !== -1) {
-          this.pushUndoSnapshot();
-          this.syncEditableElToBlock(editableEl, idx);
+          this.withBlockUndo(this.blocks[idx].id, () => {
+            this.syncEditableElToBlock(editableEl, idx);
+          });
           this.onDirty();
         }
       },
@@ -959,24 +986,115 @@ export class BlockEditor {
   }
 
   cancelPendingRender() {
-    if (this._renderChunkRaf) {
-      cancelAnimationFrame(this._renderChunkRaf);
-      this._renderChunkRaf = null;
+    if (this._virtScrollRaf) {
+      cancelAnimationFrame(this._virtScrollRaf);
+      this._virtScrollRaf = null;
     }
-    this._pendingRenderFlush = null;
     cancelMathHydration(this.containerEl);
   }
 
-  flushPendingRender() {
-    if (this._renderChunkRaf) {
-      cancelAnimationFrame(this._renderChunkRaf);
-      this._renderChunkRaf = null;
+  flushPendingRender() {}
+
+  _getVirtScrollEl() {
+    return this.containerEl.closest?.(".editor-scroll") || this.containerEl.parentElement || this.containerEl.parentNode || null;
+  }
+
+  _getMountedRow(blockId) {
+    if (!blockId) return null;
+    const mapped = this._mountedRows?.get(blockId);
+    if (mapped && mapped.isConnected !== false) return mapped;
+    const esc = typeof CSS !== "undefined" ? CSS.escape(blockId) : blockId;
+    return this.containerEl?.querySelector?.(`.block-row[data-id="${esc}"]`) || null;
+  }
+
+  disposeVirtualizer() {
+    if (this._virtScrollRaf) {
+      cancelAnimationFrame(this._virtScrollRaf);
+      this._virtScrollRaf = null;
     }
-    const fn = this._pendingRenderFlush;
-    this._pendingRenderFlush = null;
-    if (fn) {
-      fn();
+    if (this._virtResizeObserver) {
+      this._virtResizeObserver.disconnect();
+      this._virtResizeObserver = null;
     }
+    if (this._virtScrollEl && this._virtOnScroll) {
+      this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
+    }
+    this._virtScrollEl = null;
+    this._virtOnScroll = null;
+    this._mountedRows?.clear();
+    this._virtTopSpacer = null;
+    this._virtBottomSpacer = null;
+    this._virtGapSpacers = [];
+    this._virt = null;
+  }
+
+  _ensureVirtInfra(genSnapshot) {
+    this._virtDocGen = genSnapshot;
+    const scrollEl = this._getVirtScrollEl();
+    if (scrollEl && this._virtScrollEl !== scrollEl) {
+      if (this._virtScrollEl && this._virtOnScroll) {
+        this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
+      }
+      this._virtScrollEl = scrollEl;
+      this._virtOnScroll = () => {
+        if (this.docGen !== this._virtDocGen || !this._virt || this._virtScrollRaf) return;
+        this._virtScrollRaf = requestAnimationFrame(() => {
+          this._virtScrollRaf = null;
+          if (this.docGen === this._virtDocGen && this._virt) this._applyVirtWindow();
+        });
+      };
+      scrollEl.addEventListener?.("scroll", this._virtOnScroll, { passive: true });
+    }
+    if (typeof ResizeObserver !== "undefined" && !this._virtResizeObserver) {
+      this._virtResizeObserver = new ResizeObserver((entries) => {
+        if (this.docGen !== this._virtDocGen || !this._virt || this.isRendering) return;
+        let topDelta = 0;
+        let spacerDirty = false;
+        const sEl = this._virtScrollEl;
+        for (const entry of entries) {
+          const row = entry.target;
+          const id = row?.dataset?.id;
+          if (!id) continue;
+          const idx = this.indexOfBlockId(id);
+          if (idx === -1) continue;
+          const h = entry.contentRect?.height || row.offsetHeight || 0;
+          if (h <= 0) continue;
+          const prevH = this._virt.getHeight(idx);
+          if (this._virt.setHeight(idx, h, true)) {
+            this._measuredHeights.set(id, h);
+            spacerDirty = true;
+            if (idx < this._virtFirstWindowIdx && prevH > 0) topDelta += h - prevH;
+          }
+        }
+        if (topDelta && sEl && sEl.scrollTop > 0) sEl.scrollTop = Math.max(0, sEl.scrollTop + topDelta);
+        if (spacerDirty && this._virtTopSpacer && this._virtBottomSpacer && this._lastVirtWin) {
+          this._syncVirtSpacers(this._lastVirtWin.mountedIndices);
+        }
+      });
+    }
+  }
+
+  _retireVirtRow(id, row) {
+    this._virtResizeObserver?.unobserve?.(row);
+    row.remove?.();
+    this._mountedRows.delete(id);
+  }
+
+  _syncVirtSpacers(mountedIndices) {
+    if (!this._virt || !mountedIndices.length) return;
+    const totalPx = this._virt.totalHeight();
+    const topPx = this._virt.prefixSum(mountedIndices[0]);
+    const botPx = Math.max(0, totalPx - this._virt.prefixSum(mountedIndices[mountedIndices.length - 1] + 1));
+    if (this._virtTopSpacer) this._virtTopSpacer.style.height = `${topPx}px`;
+    if (this._virtBottomSpacer) this._virtBottomSpacer.style.height = `${botPx}px`;
+  }
+
+  _makeSpacer(h = 0, cls = "editor-virt-spacer") {
+    const d = document.createElement("div");
+    d.className = cls;
+    d.setAttribute("aria-hidden", "true");
+    d.style.height = `${h}px`;
+    return d;
   }
 
   getPageLookup() {
@@ -992,13 +1110,43 @@ export class BlockEditor {
     return this._docRevision;
   }
 
+  makeRemoteImageGrantKey(docGen, block) {
+    return `${docGen}::${block?.id || ""}::${String(block?.src || "").trim()}`;
+  }
+
+  revokeRemoteImageUrl(key) {
+    const entry = this._remoteImageGrants?.get(key);
+    if (entry?.blobUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(entry.blobUrl);
+      } catch {
+        // Ignore already-revoked URL
+      }
+    }
+    this._remoteImageGrants?.delete(key);
+  }
+
+  revokeAllRemoteImageUrls() {
+    if (!this._remoteImageGrants) return;
+    for (const key of Array.from(this._remoteImageGrants.keys())) {
+      this.revokeRemoteImageUrl(key);
+    }
+  }
+
   loadDocument(blocks, collapsedIndices = []) {
     this.cancelPendingRender();
+    this.disposeVirtualizer();
+    this._measuredHeights?.clear();
+    this.revokeAllRemoteImageUrls();
     this.docGen += 1;
     this._docRevision += 1;
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
+    this.rebuildIndexMap();
+    this._dirtyDomIds.clear();
+    this._isComposing = false;
+    this._composingBlockId = null;
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
     this.editingMermaidIds = new Set();
@@ -1024,6 +1172,7 @@ export class BlockEditor {
     this.undoStack = [];
     this.redoStack = [];
     this._undoOverflowNotified = false;
+    this._typingGroupSeq = 0;
     this.cleanupPointerDrag();
     this.cleanupTableResizeDrag();
     this.cleanupTableColResize(false);
@@ -1073,7 +1222,7 @@ export class BlockEditor {
     const active = document.activeElement;
     const row = active?.closest?.(".block-row");
     if (row && this.containerEl.contains(row)) {
-      const blockIdx = this.blocks.findIndex((b) => b.id === row.dataset.id);
+      const blockIdx = this.indexOfBlockId(row.dataset.id);
       if (blockIdx !== -1) {
         const block = this.blocks[blockIdx];
         const base = {
@@ -1124,17 +1273,22 @@ export class BlockEditor {
 
   hotReloadDocument(blocks, viewState = null) {
     this.syncAllEditableFromDom();
-    this.pushUndoSnapshot();
+    const removed = cloneBlocks(this.blocks);
+    const sel0 = this.captureSelState();
+    this.disposeVirtualizer();
+    this._measuredHeights?.clear();
 
     const prevFm = this.blocks.find((b) => b.type === "frontmatter");
     const fmWasCollapsed = Boolean(prevFm && this.collapsedFrontmatterIds.has(prevFm.id));
     const fmWasRaw = Boolean(prevFm && this.rawFrontmatterIds.has(prevFm.id));
 
     this.docGen += 1;
-    this._docRevision += 1;
     this.blocks = blocks?.length
       ? cloneBlocks(blocks)
       : [{ id: genBlockId(), type: "paragraph", content: "" }];
+    this.rebuildIndexMap();
+    const ops = [{ kind: "splice", index: 0, removed, inserted: cloneBlocks(this.blocks) }];
+    this.recordUndoTransaction(ops, sel0, { blockId: this.blocks[0]?.id || null, offset: null });
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
     this.editingMermaidIds = new Set();
@@ -1359,64 +1513,299 @@ export class BlockEditor {
 
   _totalHistoryBytes() {
     let total = 0;
-    for (let i = 0; i < this.undoStack.length; i++) {
-      total += this.undoStack[i].bytes || 0;
-    }
-    for (let i = 0; i < this.redoStack.length; i++) {
-      total += this.redoStack[i].bytes || 0;
-    }
+    for (let i = 0; i < this.undoStack.length; i++) total += this.undoStack[i].bytes || 0;
+    for (let i = 0; i < this.redoStack.length; i++) total += this.redoStack[i].bytes || 0;
     return total;
   }
 
   _trimHistoryBudget(preferDropRedo = false) {
-    while (this.undoStack.length > MAX_HISTORY_ENTRIES) {
-      this.undoStack.shift();
-    }
-    while (this.redoStack.length > MAX_HISTORY_ENTRIES) {
-      this.redoStack.shift();
-    }
+    while (this.undoStack.length > MAX_HISTORY_ENTRIES) this.undoStack.shift();
+    while (this.redoStack.length > MAX_HISTORY_ENTRIES) this.redoStack.shift();
     while (this._totalHistoryBytes() > MAX_HISTORY_BYTES) {
-      if (preferDropRedo) {
-        if (this.redoStack.length > 0) {
-          this.redoStack.shift();
-        } else if (this.undoStack.length > 0) {
-          this.undoStack.shift();
-        } else {
-          break;
-        }
-      } else if (this.undoStack.length > 0) {
-        this.undoStack.shift();
-      } else if (this.redoStack.length > 0) {
-        this.redoStack.shift();
-      } else {
-        break;
-      }
+      if (preferDropRedo && this.redoStack.length > 0) this.redoStack.shift();
+      else if (this.undoStack.length > 0) this.undoStack.shift();
+      else if (this.redoStack.length > 0) this.redoStack.shift();
+      else break;
     }
   }
 
-  pushUndoSnapshot() {
-    const last = this.undoStack[this.undoStack.length - 1];
-    if (last && blocksStructurallyEqual(last.blocks, this.blocks)) {
-      return;
+  resetTypingUndoGroup() {
+    this._typingGroupSeq += 1;
+  }
+
+  diffTextRange(before, after) {
+    const a = String(before ?? "");
+    const b = String(after ?? "");
+    if (a === b) return null;
+    const aLen = a.length;
+    const bLen = b.length;
+    const minLen = Math.min(aLen, bLen);
+    let start = 0;
+    if (minLen <= 4096 || a.slice(0, 4096) !== b.slice(0, 4096)) {
+      const cap = Math.min(minLen, 4096);
+      while (start < cap && a.charCodeAt(start) === b.charCodeAt(start)) start += 1;
+    } else {
+      let lo = 4096;
+      let hi = minLen;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (a.slice(lo, mid) === b.slice(lo, mid)) lo = mid;
+        else hi = mid - 1;
+      }
+      start = lo;
     }
-    const bytes = estimateBlocksBytes(this.blocks);
+    let aEnd = aLen;
+    let bEnd = bLen;
+    const maxSuf = Math.min(aLen - start, bLen - start);
+    if (maxSuf > 0) {
+      if (maxSuf <= 4096 || a.slice(aLen - 4096) !== b.slice(bLen - 4096)) {
+        while (aEnd > start && bEnd > start && a.charCodeAt(aEnd - 1) === b.charCodeAt(bEnd - 1)) {
+          aEnd -= 1;
+          bEnd -= 1;
+        }
+      } else {
+        let lo = 4096;
+        let hi = maxSuf;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (a.slice(aLen - mid, aLen - lo) === b.slice(bLen - mid, bLen - lo)) lo = mid;
+          else hi = mid - 1;
+        }
+        aEnd -= lo;
+        bEnd -= lo;
+      }
+    }
+    return {
+      start,
+      removed: a.slice(start, aEnd),
+      inserted: b.slice(start, bEnd),
+    };
+  }
+
+  applyTextDiff(str, op, reverse) {
+    const s = String(str ?? "");
+    return reverse
+      ? s.slice(0, op.start) + op.removed + s.slice(op.start + op.inserted.length)
+      : s.slice(0, op.start) + op.inserted + s.slice(op.start + op.removed.length);
+  }
+
+  estimateUndoOpBytes(op) {
+    if (!op) return 0;
+    if (op.kind === "text" || op.kind === "table_cell") {
+      return 96 + ((op.removed?.length || 0) + (op.inserted?.length || 0)) * 2;
+    }
+    if (op.kind === "block") {
+      return 64 + estimateBlockBytes(op.before) + estimateBlockBytes(op.after);
+    }
+    if (op.kind === "splice") {
+      let bytes = 64;
+      for (const b of op.removed || []) bytes += estimateBlockBytes(b);
+      for (const b of op.inserted || []) bytes += estimateBlockBytes(b);
+      return bytes;
+    }
+    if (op.kind === "collapse") {
+      return 64 + ((op.added?.length || 0) + (op.removed?.length || 0)) * 32;
+    }
+    return 64;
+  }
+
+  estimateTxBytes(ops) {
+    let total = 64;
+    for (let i = 0; i < ops.length; i++) total += this.estimateUndoOpBytes(ops[i]);
+    return total;
+  }
+
+  captureSelState() {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const row = active && this.containerEl?.contains?.(active) ? active.closest?.(".block-row") : null;
+    const blockId = row?.dataset?.id || this._lastFocusedBlockId || null;
+    let offset = null;
+    if (row && active?.classList?.contains("block-editable")) {
+      offset = getCaretOffsetInText(active);
+    }
+    return {
+      blockId,
+      offset,
+      selectedIds: this.selectedBlockIds?.size ? Array.from(this.selectedBlockIds) : null,
+    };
+  }
+
+  _canCoalesceText(top, op, coalesceKey, now) {
+    if (!top || !coalesceKey || top.coalesceKey !== coalesceKey || now - top.ts > 1000) {
+      return false;
+    }
+    if (top.ops.length !== 1) return false;
+    const prev = top.ops[0];
+    if (prev.kind !== op.kind || prev.id !== op.id) return false;
+    if (op.kind === "text" && prev.field !== op.field) return false;
+    if (op.kind === "table_cell" && (prev.row !== op.row || prev.col !== op.col)) return false;
+    return op.start >= prev.start && op.start + op.removed.length <= prev.start + prev.inserted.length;
+  }
+
+  recordUndoTransaction(ops, beforeSel = null, afterSel = null, { coalesceKey = null } = {}) {
+    if (!Array.isArray(ops) || !ops.length) return false;
+    if (!this.undoStack) this.undoStack = [];
+    if (!coalesceKey) this.resetTypingUndoGroup();
+    const now = Date.now();
     this.redoStack = [];
+    this._docRevision = (this._docRevision || 0) + 1;
+
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (
+      ops.length === 1 &&
+      (ops[0].kind === "text" || ops[0].kind === "table_cell") &&
+      this._canCoalesceText(top, ops[0], coalesceKey, now)
+    ) {
+      const prev = top.ops[0];
+      const cur = ops[0];
+      const rel = cur.start - prev.start;
+      const mergedInserted =
+        prev.inserted.slice(0, rel) + cur.inserted + prev.inserted.slice(rel + cur.removed.length);
+      const nextBytes =
+        96 + ((prev.removed?.length || 0) + mergedInserted.length) * 2 + 64;
+      if (nextBytes <= MAX_HISTORY_BYTES) {
+        prev.inserted = mergedInserted;
+        top.afterSel = afterSel;
+        top.ts = now;
+        top.bytes = nextBytes;
+        if (prev.removed === "" && prev.inserted === "") this.undoStack.pop();
+        else this._trimHistoryBudget(true);
+        this.scheduleFormatBarSync();
+        return true;
+      }
+    }
+
+    const bytes = this.estimateTxBytes(ops);
     if (bytes > MAX_HISTORY_BYTES) {
+      this.undoStack = [];
+      this.redoStack = [];
       if (!this._undoOverflowNotified) {
         this._undoOverflowNotified = true;
-        this.onToast?.("Undo snapshot skipped: note exceeds 8 MiB history limit", false);
+        this.onToast?.("Undo history cleared: edit exceeds 8 MiB history limit", false);
       }
       this.scheduleFormatBarSync();
-      return;
+      return false;
     }
-    this._docRevision += 1;
-    this.undoStack.push({
-      blocks: cloneBlocks(this.blocks),
-      collapsed: Array.from(this.collapsedIds),
-      bytes,
-    });
+
+    this.undoStack.push({ ops, beforeSel, afterSel, bytes, coalesceKey, ts: now });
     this._trimHistoryBudget(true);
     this.scheduleFormatBarSync();
+    return true;
+  }
+
+  recordTableCellUndo(blockId, row, col, beforeVal, afterVal, { coalesce = false, beforeSel = null } = {}) {
+    const diff = this.diffTextRange(beforeVal, afterVal);
+    if (!diff) return false;
+    return this.recordUndoTransaction(
+      [{ kind: "table_cell", id: blockId, row, col, ...diff }],
+      beforeSel,
+      this.captureSelState(),
+      { coalesceKey: coalesce ? `${blockId}:cell:${row}:${col}:${this._typingGroupSeq}` : null }
+    );
+  }
+
+  cloneBlockById(blockId) {
+    const idx = this.indexOfBlockId(blockId);
+    return idx !== -1 ? cloneBlock(this.blocks[idx]) : null;
+  }
+
+  recordBlockSnapshotDiff(beforeSnap, blockId, beforeSel = null) {
+    if (!beforeSnap) return false;
+    const idx = this.indexOfBlockId(blockId);
+    if (idx === -1) return false;
+    const op = this._diffSingleBlockOp(beforeSnap, cloneBlock(this.blocks[idx]));
+    return op ? this.recordUndoTransaction([op], beforeSel || this.captureSelState(), this.captureSelState()) : false;
+  }
+
+  recordTextUndo(blockId, field, beforeVal, afterVal, { coalesce = false, coalesceKey = null, beforeSel = null } = {}) {
+    const diff = this.diffTextRange(beforeVal, afterVal);
+    if (!diff) return false;
+    const key = coalesce ? coalesceKey || `${blockId}:${field}:${this._typingGroupSeq}` : null;
+    return this.recordUndoTransaction(
+      [{ kind: "text", id: blockId, field, ...diff }],
+      beforeSel,
+      this.captureSelState(),
+      { coalesceKey: key }
+    );
+  }
+
+  _diffSingleBlockOp(before, after) {
+    if (!before || !after || before.id !== after.id) return { kind: "block", id: after?.id || before?.id, before, after };
+    const keysA = Object.keys(before);
+    const keysB = Object.keys(after);
+    if (keysA.length === keysB.length) {
+      let diffField = null;
+      let validTextDiff = true;
+      for (const k of keysA) {
+        if (!Object.prototype.hasOwnProperty.call(after, k) || !valuesEqual(before[k], after[k])) {
+          if (diffField === null && (k === "content" || k === "raw")) diffField = k;
+          else {
+            validTextDiff = false;
+            break;
+          }
+        }
+      }
+      if (validTextDiff && diffField) {
+        const diff = this.diffTextRange(before[diffField], after[diffField]);
+        return diff ? { kind: "text", id: before.id, field: diffField, ...diff } : null;
+      }
+      if (validTextDiff && diffField === null) return null;
+    }
+    return { kind: "block", id: before.id, before, after };
+  }
+
+  withBlockUndo(blockId, fn, { beforeSel = null } = {}) {
+    const idx = this.indexOfBlockId(blockId);
+    if (idx === -1) return fn();
+    const before = cloneBlock(this.blocks[idx]);
+    const wasCollapsed = Boolean(this.collapsedIds?.has(blockId));
+    const sel0 = beforeSel || this.captureSelState();
+    const res = fn();
+    const ops = [];
+    const afterIdx = this.indexOfBlockId(blockId);
+    if (afterIdx !== -1) {
+      const op = this._diffSingleBlockOp(before, cloneBlock(this.blocks[afterIdx]));
+      if (op) ops.push(op);
+    }
+    const nowCollapsed = Boolean(this.collapsedIds?.has(blockId));
+    if (wasCollapsed !== nowCollapsed) {
+      ops.push({
+        kind: "collapse",
+        added: nowCollapsed ? [blockId] : [],
+        removed: nowCollapsed ? [] : [blockId],
+      });
+    }
+    if (ops.length) this.recordUndoTransaction(ops, sel0, this.captureSelState());
+    return res;
+  }
+
+  withSpliceUndo(index, deleteCount, fn, { beforeSel = null, trackCollapseIds = null } = {}) {
+    const start = Math.max(0, Math.min(index, this.blocks.length));
+    const delCount = Math.max(0, Math.min(deleteCount, this.blocks.length - start));
+    const len0 = this.blocks.length;
+    const removed = cloneBlocks(this.blocks.slice(start, start + delCount));
+    const sel0 = beforeSel || this.captureSelState();
+    const prevCollapsed = trackCollapseIds
+      ? trackCollapseIds.filter((id) => this.collapsedIds.has(id))
+      : [];
+    const res = fn();
+    const insCount = Math.max(0, this.blocks.length - (len0 - delCount));
+    const inserted = cloneBlocks(this.blocks.slice(start, start + insCount));
+    this.rebuildIndexMap();
+    const ops = [{ kind: "splice", index: start, removed, inserted }];
+    if (trackCollapseIds) {
+      const added = [];
+      const remCol = [];
+      const prevSet = new Set(prevCollapsed);
+      for (const id of trackCollapseIds) {
+        const has = this.collapsedIds.has(id);
+        if (has && !prevSet.has(id)) added.push(id);
+        else if (!has && prevSet.has(id)) remCol.push(id);
+      }
+      if (added.length || remCol.length) ops.push({ kind: "collapse", added, removed: remCol });
+    }
+    this.recordUndoTransaction(ops, sel0, this.captureSelState());
+    return res;
   }
 
   notifyImageSrcDiff(beforeSrcs, afterSrcs) {
@@ -1432,71 +1821,293 @@ export class BlockEditor {
     if (restored.length) this.onImagesRestored?.(restored);
   }
 
+  _collectImageSrcsFromList(list) {
+    const out = new Set();
+    for (const b of list || []) {
+      if (b?.type === "image" && isLocalAssetImageSrc(b.src)) out.add(b.src);
+    }
+    return out;
+  }
+
+  withMultiBlockUndo(blockIds, fn, { trackCollapse = false, beforeSel = null } = {}) {
+    const sel0 = beforeSel || this.captureSelState();
+    const seen = new Set();
+    const beforePairs = [];
+    const prevCollapsed = trackCollapse ? new Set() : null;
+    for (const id of blockIds || []) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const idx = this.indexOfBlockId(id);
+      if (idx !== -1) beforePairs.push([id, cloneBlock(this.blocks[idx])]);
+      if (trackCollapse && this.collapsedIds.has(id)) prevCollapsed.add(id);
+    }
+    const res = fn();
+    const extraOps = [];
+    if (trackCollapse) {
+      const added = [];
+      const removed = [];
+      for (const id of seen) {
+        const has = this.collapsedIds.has(id);
+        if (has && !prevCollapsed.has(id)) added.push(id);
+        else if (!has && prevCollapsed.has(id)) removed.push(id);
+      }
+      if (added.length || removed.length) extraOps.push({ kind: "collapse", added, removed });
+    }
+    this._recordBlockPatchList(beforePairs, extraOps, sel0);
+    return res;
+  }
+
+  recordMovedReorderUndo(remOps, insertAt, movedBlocks, beforeSel = null) {
+    this.rebuildIndexMap();
+    const ops = [
+      ...remOps,
+      { kind: "splice", index: insertAt, removed: [], inserted: cloneBlocks(movedBlocks) },
+    ];
+    this.recordUndoTransaction(ops, beforeSel || this.captureSelState(), this.captureSelState());
+  }
+
+  _recordBlockPatchList(beforePairs, extraOps = [], beforeSel = null) {
+    const ops = [];
+    for (const [id, before] of beforePairs) {
+      const idx = this.indexOfBlockId(id);
+      if (idx === -1) continue;
+      const op = this._diffSingleBlockOp(before, cloneBlock(this.blocks[idx]));
+      if (op) ops.push(op);
+    }
+    if (extraOps.length) ops.push(...extraOps);
+    if (ops.length) {
+      this.recordUndoTransaction(ops, beforeSel || this.captureSelState(), this.captureSelState());
+    }
+    return ops.length > 0;
+  }
+
+  _buildDeleteIndicesOps(sortedAscIndices) {
+    const ops = [];
+    for (let k = sortedAscIndices.length - 1; k >= 0; k--) {
+      const end = sortedAscIndices[k];
+      let start = end;
+      while (k > 0 && sortedAscIndices[k - 1] === start - 1) {
+        k -= 1;
+        start = sortedAscIndices[k];
+      }
+      const count = end - start + 1;
+      ops.push({
+        kind: "splice",
+        index: start,
+        removed: cloneBlocks(this.blocks.slice(start, start + count)),
+        inserted: [],
+      });
+    }
+    return ops;
+  }
+
+  _applyTransaction(tx, isUndo) {
+    this.resetTypingUndoGroup();
+    const ops = tx.ops;
+    const singleText = ops.length === 1 && (ops[0].kind === "text" || ops[0].kind === "table_cell");
+    if (singleText) {
+      const op = ops[0];
+      const idx = this.indexOfBlockId(op.id);
+      if (idx !== -1) {
+        const block = this.blocks[idx];
+        const row = this._getMountedRow(op.id);
+        if (op.kind === "table_cell") {
+          if (block.type === "table" && Array.isArray(block.rows?.[op.row]) && op.col < block.rows[op.row].length) {
+            const nextVal = this.applyTextDiff(block.rows[op.row][op.col] ?? "", op, isUndo);
+            block.rows[op.row][op.col] = nextVal;
+            const cellEl = row?.querySelector?.(`.table-cell-editable[data-row="${op.row}"][data-col="${op.col}"]`);
+            if (cellEl) {
+              cellEl.innerHTML = inlineMarkdownToHtml(nextVal, this.getPageLookup());
+              hydrateMathElements(cellEl);
+            }
+          }
+        } else {
+          const nextVal = this.applyTextDiff(block[op.field] ?? "", op, isUndo);
+          block[op.field] = nextVal;
+          if (row) {
+            if (op.field === "content") {
+              const ed = row.querySelector?.(".block-editable");
+              if (ed) {
+                ed.innerHTML = inlineMarkdownToHtml(nextVal, this.getPageLookup());
+                hydrateMathElements(ed);
+                const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
+                if (targetSel?.blockId === op.id && typeof targetSel.offset === "number") {
+                  setCaretAtCharOffset(ed, targetSel.offset);
+                }
+              } else {
+                const ta = row.querySelector?.(".code-textarea, .math-textarea");
+                if (ta && ta.value !== nextVal) ta.value = nextVal;
+              }
+            } else if (op.field === "alt") {
+              const cap = row.querySelector?.(".image-caption-input");
+              const img = row.querySelector?.(".block-image");
+              if (cap) cap.value = nextVal;
+              if (img) img.alt = nextVal;
+            } else {
+              const ta = row.querySelector?.(".raw-markdown-textarea, .fm-raw-textarea");
+              if (ta && ta.value !== nextVal) ta.value = nextVal;
+            }
+          }
+        }
+        this.onDirty("auto", {
+          blockId: op.id,
+          structural: false,
+          headingChanged: block.type === "heading",
+        });
+        this.scheduleFormatBarSync();
+        return;
+      }
+    }
+
+    const beforeImgs = [];
+    const afterImgs = [];
+    let collapseTouched = false;
+    let focusId = null;
+
+    const stepStart = isUndo ? ops.length - 1 : 0;
+    const stepEnd = isUndo ? -1 : ops.length;
+    const stepDir = isUndo ? -1 : 1;
+
+    for (let i = stepStart; i !== stepEnd; i += stepDir) {
+      const op = ops[i];
+      if (op.kind === "text") {
+        const idx = this.indexOfBlockId(op.id);
+        if (idx !== -1) {
+          this.blocks[idx][op.field] = this.applyTextDiff(this.blocks[idx][op.field] ?? "", op, isUndo);
+          focusId = op.id;
+        }
+      } else if (op.kind === "block") {
+        const src = isUndo ? op.before : op.after;
+        const dst = isUndo ? op.after : op.before;
+        if (dst?.type === "image") beforeImgs.push(dst);
+        if (src?.type === "image") afterImgs.push(src);
+        const idx = this.indexOfBlockId(op.id);
+        if (idx !== -1 && src) {
+          this.blocks[idx] = cloneBlock(src);
+          focusId = src.id;
+        }
+      } else if (op.kind === "splice") {
+        const toRemove = isUndo ? op.inserted : op.removed;
+        const toInsert = isUndo ? op.removed : op.inserted;
+        for (const b of toRemove) if (b?.type === "image") beforeImgs.push(b);
+        for (const b of toInsert) if (b?.type === "image") afterImgs.push(b);
+        this.blocks.splice(op.index, toRemove.length, ...cloneBlocks(toInsert));
+        this.rebuildIndexMap();
+        focusId = toInsert[0]?.id || this.blocks[Math.max(0, op.index - 1)]?.id || null;
+      } else if (op.kind === "collapse") {
+        collapseTouched = true;
+        const addList = isUndo ? op.removed : op.added;
+        const remList = isUndo ? op.added : op.removed;
+        for (const id of remList || []) this.collapsedIds.delete(id);
+        for (const id of addList || []) this.collapsedIds.add(id);
+      }
+    }
+
+    if (beforeImgs.length || afterImgs.length) {
+      const bSet = this._collectImageSrcsFromList(beforeImgs);
+      const aSet = this._collectImageSrcsFromList(afterImgs);
+      if (bSet.size || aSet.size) {
+        const live = collectLocalImageSrcs(this.blocks);
+        const rem = [];
+        for (const s of bSet) if (!live.has(s)) rem.push(s);
+        const res = [];
+        for (const s of aSet) if (!bSet.has(s)) res.push(s);
+        if (rem.length) this.onImagesRemoved?.(rem);
+        if (res.length) this.onImagesRestored?.(res);
+      }
+    }
+
+    const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
+    if (targetSel?.selectedIds) {
+      this.selectedBlockIds = new Set(targetSel.selectedIds.filter((id) => this.indexOfBlockId(id) !== -1));
+    }
+    const resolvedFocusId =
+      targetSel?.blockId && this.indexOfBlockId(targetSel.blockId) !== -1 ? targetSel.blockId : focusId;
+    const caretMode = typeof targetSel?.offset === "number" ? "offset" : "end";
+    this.render(resolvedFocusId, caretMode, typeof targetSel?.offset === "number" ? targetSel.offset : null);
+    if (targetSel?.selectedIds) this.syncSelectedClasses();
+    this.onDirty();
+    if (collapseTouched) this.onCollapseChange(this.getCollapsedIndices());
+    this.scheduleFormatBarSync();
+  }
+
   undo() {
     if (!this.undoStack.length) return false;
     this.syncAllEditableFromDom();
-    const prev = this.undoStack.pop();
-    const curBytes = estimateBlocksBytes(this.blocks);
-    if (curBytes > MAX_HISTORY_BYTES) {
-      this.redoStack = [];
-      this.onToast?.("Redo unavailable: current note state exceeds 8 MiB history limit", false);
-    } else {
-      this.redoStack.push({
-        blocks: cloneBlocks(this.blocks),
-        collapsed: Array.from(this.collapsedIds),
-        bytes: curBytes,
-      });
-      this._trimHistoryBudget(false);
-    }
-    const hasImg =
-      this.blocks.some((b) => b.type === "image") ||
-      (prev.blocks || []).some((b) => b.type === "image");
-    const beforeSrcs = hasImg ? collectLocalImageSrcs(this.blocks) : null;
+    const tx = this.undoStack.pop();
     this._docRevision += 1;
-    this.blocks = cloneBlocks(prev.blocks);
-    this.collapsedIds = new Set(prev.collapsed);
-    if (hasImg) {
-      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
-    }
-    this.render();
-    this.onDirty();
-    this.onCollapseChange(this.getCollapsedIndices());
-    this.scheduleFormatBarSync();
+    this.redoStack.push(tx);
+    this._trimHistoryBudget(false);
+    this._applyTransaction(tx, true);
     return true;
   }
 
   redo() {
     if (!this.redoStack.length) return false;
     this.syncAllEditableFromDom();
-    const next = this.redoStack.pop();
-    const curBytes = estimateBlocksBytes(this.blocks);
-    if (curBytes > MAX_HISTORY_BYTES) {
-      this.undoStack = [];
-      this.onToast?.("Undo unavailable: current note state exceeds 8 MiB history limit", false);
-    } else {
-      this._docRevision += 1;
-    this.undoStack.push({
-        blocks: cloneBlocks(this.blocks),
-        collapsed: Array.from(this.collapsedIds),
-        bytes: curBytes,
-      });
-      this._trimHistoryBudget(true);
-    }
-    const hasImg =
-      this.blocks.some((b) => b.type === "image") ||
-      (next.blocks || []).some((b) => b.type === "image");
-    const beforeSrcs = hasImg ? collectLocalImageSrcs(this.blocks) : null;
+    const tx = this.redoStack.pop();
     this._docRevision += 1;
-    this.blocks = cloneBlocks(next.blocks);
-    this.collapsedIds = new Set(next.collapsed);
-    if (hasImg) {
-      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
-    }
-    this.render();
-    this.onDirty();
-    this.onCollapseChange(this.getCollapsedIndices());
-    this.scheduleFormatBarSync();
+    this.undoStack.push(tx);
+    this._trimHistoryBudget(true);
+    this._applyTransaction(tx, false);
     return true;
+  }
+
+  rebuildIndexMap() {
+    if (!this._indexById) this._indexById = new Map();
+    this._indexById.clear();
+    for (let i = 0; i < this.blocks.length; i++) {
+      const b = this.blocks[i];
+      if (b?.id) this._indexById.set(b.id, i);
+    }
+  }
+
+  indexOfBlockId(blockId) {
+    if (!blockId) return -1;
+    const idx = this._indexById?.get(blockId);
+    if (idx !== undefined && this.blocks[idx]?.id === blockId) return idx;
+    this.rebuildIndexMap();
+    return this._indexById.get(blockId) ?? -1;
+  }
+
+  markDomDirty(blockId) {
+    if (blockId) this._dirtyDomIds.add(blockId);
+  }
+
+  syncMountedRowFromDom(row) {
+    const id = row?.dataset?.id;
+    const idx = this.indexOfBlockId(id);
+    if (idx === -1) return;
+    const b = this.blocks[idx];
+    const ed = row.querySelector(".block-editable");
+    if (ed) {
+      b.content = domToInlineMarkdown(ed);
+      return;
+    }
+    if (b.type === "raw_markdown") {
+      const ta = row.querySelector(".raw-markdown-textarea");
+      if (ta) b.raw = ta.value;
+      return;
+    }
+    if (b.type === "frontmatter") {
+      const ta = row.querySelector(".fm-raw-textarea");
+      if (ta) b.raw = ta.value;
+      return;
+    }
+    if (b.type === "math") {
+      const ta = row.querySelector(".math-textarea");
+      if (ta) b.content = ta.value;
+      return;
+    }
+    if (b.type === "table") {
+      row.querySelectorAll(".table-cell-editable").forEach((cell) => {
+        const r = Number(cell.dataset.row);
+        const c = Number(cell.dataset.col);
+        if (Array.isArray(b.rows?.[r]) && c >= 0 && c < b.rows[r].length) {
+          b.rows[r][c] = domToInlineMarkdown(cell);
+        }
+      });
+    }
   }
 
   syncEditableElToBlock(editableEl, idx) {
@@ -1515,62 +2126,24 @@ export class BlockEditor {
 
   syncAllEditableFromDom() {
     if (this.containerEl.dataset.docGen !== String(this.docGen)) return;
-    if (this._pendingRenderFlush) {
-      this.flushPendingRender();
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (active && this.containerEl.contains?.(active)) {
+      const activeRow = active.closest?.(".block-row");
+      if (activeRow) this.syncMountedRowFromDom(activeRow);
     }
-    const blockById = new Map();
-    for (let i = 0; i < this.blocks.length; i++) {
-      blockById.set(this.blocks[i].id, this.blocks[i]);
+    if (this._dirtyDomIds.size > 0) {
+      for (const id of this._dirtyDomIds) {
+        const row = this._getMountedRow(id);
+        if (row) this.syncMountedRowFromDom(row);
+      }
+      this._dirtyDomIds.clear();
     }
-    this.containerEl.querySelectorAll(".block-editable").forEach((el) => {
-      const row = el.closest(".block-row");
-      const id = row?.dataset.id;
-      const b = blockById.get(id);
-      if (b) {
-        b.content = domToInlineMarkdown(el);
-      }
-    });
-    this.containerEl.querySelectorAll(".raw-markdown-textarea").forEach((el) => {
-      const row = el.closest(".block-row");
-      const id = row?.dataset.id;
-      const b = blockById.get(id);
-      if (b && b.type === "raw_markdown") {
-        b.raw = el.value;
-      }
-    });
-    this.containerEl.querySelectorAll(".fm-raw-textarea").forEach((el) => {
-      const row = el.closest(".block-row");
-      const id = row?.dataset.id;
-      const b = blockById.get(id);
-      if (b && b.type === "frontmatter") {
-        b.raw = el.value;
-      }
-    });
-    this.containerEl.querySelectorAll(".math-textarea").forEach((el) => {
-      const row = el.closest(".block-row");
-      const id = row?.dataset.id;
-      const b = blockById.get(id);
-      if (b && b.type === "math") {
-        b.content = el.value;
-      }
-    });
-    this.containerEl.querySelectorAll(".table-cell-editable").forEach((el) => {
-      const row = el.closest(".block-row");
-      const id = row?.dataset.id;
-      const b = blockById.get(id);
-      const r = Number(el.dataset.row);
-      const c = Number(el.dataset.col);
-      if (b && b.type === "table" && Array.isArray(b.rows?.[r]) && c >= 0 && c < b.rows[r].length) {
-        b.rows[r][c] = domToInlineMarkdown(el);
-      }
-    });
   }
 
   findBlockIndexByEl(el) {
     const row = el?.closest(".block-row");
     if (!row) return -1;
-    const id = row.dataset.id;
-    return this.blocks.findIndex((b) => b.id === id);
+    return this.indexOfBlockId(row.dataset.id);
   }
 
   computeVisibility() {
@@ -1627,19 +2200,14 @@ export class BlockEditor {
     return { visible, hiddenCounts, depths };
   }
 
-  render(focusBlockId = null, caretMode = "end", charOffset = null) {
-    this.cancelPendingRender();
-    this.closeTableMenu();
-    const lookup = this.getPageLookup();
+  _computeFullVisibilityCache() {
     const { visible, hiddenCounts, depths } = this.computeVisibility();
-
-    const visibleItems = [];
+    const numberedSeq = new Int32Array(this.blocks.length);
     const numberedStack = [];
-    let focusVisibleIdx = -1;
     for (let i = 0; i < this.blocks.length; i++) {
       const block = this.blocks[i];
       const blkIndent = Math.max(0, Number(block.indent) || 0);
-      let numberedSeq = 0;
+      let seq = 0;
       if (block.type === "numbered_list") {
         while (numberedStack.length && numberedStack[numberedStack.length - 1].indent > blkIndent) {
           numberedStack.pop();
@@ -1650,11 +2218,11 @@ export class BlockEditor {
             ? Number(block.start)
             : null;
         if (top && top.indent === blkIndent) {
-          numberedSeq = explicitStart ?? top.count + 1;
-          top.count = numberedSeq;
+          seq = explicitStart ?? top.count + 1;
+          top.count = seq;
         } else {
-          numberedSeq = explicitStart ?? 1;
-          numberedStack.push({ indent: blkIndent, count: numberedSeq });
+          seq = explicitStart ?? 1;
+          numberedStack.push({ indent: blkIndent, count: seq });
         }
       } else if (
         (block.type === "bullet_list" || block.type === "todo" || blkIndent > 0) &&
@@ -1664,9 +2232,8 @@ export class BlockEditor {
         block.type !== "divider" &&
         block.type !== "table"
       ) {
-        if (blkIndent === 0) {
-          numberedStack.length = 0;
-        } else {
+        if (blkIndent === 0) numberedStack.length = 0;
+        else {
           while (numberedStack.length && numberedStack[numberedStack.length - 1].indent >= blkIndent) {
             numberedStack.pop();
           }
@@ -1674,52 +2241,114 @@ export class BlockEditor {
       } else {
         numberedStack.length = 0;
       }
-      if (!visible[i]) continue;
-      if (focusBlockId && block.id === focusBlockId) {
-        focusVisibleIdx = visibleItems.length;
-      }
-      visibleItems.push({
-        block,
-        idx: i,
-        hiddenCount: hiddenCounts[i],
-        depth: depths[i],
-        numberedSeq,
-      });
+      numberedSeq[i] = seq;
+    }
+    return { visible, hiddenCounts, depths, numberedSeq };
+  }
+
+  _applyVirtWindow(forceFull = false) {
+    if (!this._virt || !this._visCache) return;
+    const genSnapshot = this.docGen;
+    const scrollEl = this._getVirtScrollEl();
+    const scrollTop = scrollEl?.scrollTop || 0;
+    const vh = scrollEl?.clientHeight || 720;
+    const pinned = [];
+    if (this._lastFocusedBlockId) {
+      const pi = this.indexOfBlockId(this._lastFocusedBlockId);
+      if (pi !== -1) pinned.push(pi);
+    }
+    if (this._composingBlockId) {
+      const ci = this.indexOfBlockId(this._composingBlockId);
+      if (ci !== -1) pinned.push(ci);
+    }
+    const win = this._virt.computeWindow(scrollTop, vh, OVERSCAN_PX, pinned);
+    this._lastVirtWin = win;
+    this._virtFirstWindowIdx = win.startIdx;
+
+    const wantedIds = new Set();
+    for (const idx of win.mountedIndices) {
+      const id = this.blocks[idx]?.id;
+      if (id) wantedIds.add(id);
     }
 
-    const genSnapshot = this.docGen;
-    const initialCount =
-      visibleItems.length > 400
-        ? Math.min(
-            visibleItems.length,
-            Math.max(160, focusVisibleIdx !== -1 ? focusVisibleIdx + 24 : 160)
-          )
-        : visibleItems.length;
+    for (const [id, row] of Array.from(this._mountedRows.entries())) {
+      if (forceFull || !wantedIds.has(id)) {
+        this._retireVirtRow(id, row);
+      }
+    }
+    for (const sp of this._virtGapSpacers) sp.remove?.();
+    this._virtGapSpacers = [];
 
+    if (!this._virtTopSpacer) this._virtTopSpacer = this._makeSpacer(win.topSpacerPx, "editor-virt-spacer-top");
+    else this._virtTopSpacer.style.height = `${win.topSpacerPx}px`;
+    if (!this._virtBottomSpacer) this._virtBottomSpacer = this._makeSpacer(win.bottomSpacerPx, "editor-virt-spacer-bottom");
+    else this._virtBottomSpacer.style.height = `${win.bottomSpacerPx}px`;
+
+    const lookup = this.getPageLookup();
+    const { hiddenCounts, depths, numberedSeq } = this._visCache;
+    const gapMap = new Map();
+    for (const g of win.gaps) gapMap.set(g.beforeMountedPos, g.heightPx);
+
+    const desiredChildren = [this._virtTopSpacer];
+    const newlyMounted = [];
     this.isRendering = true;
     try {
-      this.containerEl.innerHTML = "";
-      this.containerEl.dataset.docGen = String(genSnapshot);
-      const frag = document.createDocumentFragment();
-      for (let k = 0; k < initialCount; k++) {
-        const item = visibleItems[k];
-        frag.appendChild(
-          this.createBlockRow(
-            item.block,
-            item.idx,
-            item.hiddenCount,
-            item.depth,
-            lookup,
-            item.numberedSeq
-          )
-        );
+      for (let k = 0; k < win.mountedIndices.length; k++) {
+        const gapH = gapMap.get(k);
+        if (gapH) {
+          const sp = this._makeSpacer(gapH, "editor-virt-spacer-gap");
+          this._virtGapSpacers.push(sp);
+          desiredChildren.push(sp);
+        }
+        const i = win.mountedIndices[k];
+        const block = this.blocks[i];
+        let row = this._mountedRows.get(block.id);
+        if (!row) {
+          row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq[i]);
+          this._mountedRows.set(block.id, row);
+          this._virtResizeObserver?.observe?.(row);
+          newlyMounted.push(row);
+        } else {
+          row.dataset.idx = String(i);
+        }
+        desiredChildren.push(row);
       }
-      this.containerEl.appendChild(frag);
-      hydrateMathElements(this.containerEl, {
-        scrollRoot: this.containerEl.closest?.(".editor-scroll") || null,
-        owner: this.containerEl,
-      });
-      hydrateMermaidElements(this.containerEl);
+      desiredChildren.push(this._virtBottomSpacer);
+
+      if (forceFull) {
+        this.containerEl.innerHTML = "";
+        this.containerEl.dataset.docGen = String(genSnapshot);
+        const frag = document.createDocumentFragment();
+        for (const ch of desiredChildren) frag.appendChild(ch);
+        this.containerEl.appendChild(frag);
+      } else {
+        const cur = this.containerEl.children || [];
+        let needsOrderSync = cur.length !== desiredChildren.length;
+        if (!needsOrderSync) {
+          for (let j = 0; j < desiredChildren.length; j++) {
+            if (cur[j] !== desiredChildren[j]) {
+              needsOrderSync = true;
+              break;
+            }
+          }
+        }
+        if (needsOrderSync) {
+          for (let j = 0; j < desiredChildren.length; j++) {
+            const wantEl = desiredChildren[j];
+            const atPos = this.containerEl.children?.[j] || null;
+            if (atPos !== wantEl) {
+              this.containerEl.insertBefore(wantEl, atPos);
+            }
+          }
+        }
+      }
+
+      if (newlyMounted.length) {
+        for (const row of newlyMounted) {
+          hydrateMathElements(row, { scrollRoot: scrollEl, owner: this.containerEl });
+          hydrateMermaidElements(row);
+        }
+      }
     } finally {
       this.isRendering = false;
     }
@@ -1727,60 +2356,75 @@ export class BlockEditor {
     if (this.selectedBlockIds.size > 0 || this.menuTargetBlockId) {
       this.syncSelectedClasses();
     }
+  }
 
-    if (initialCount < visibleItems.length) {
-      let cursor = initialCount;
-      const mountBatch = (limit) => {
-        if (this.docGen !== genSnapshot) return;
-        this.isRendering = true;
-        try {
-          const frag = document.createDocumentFragment();
-          const stop = limit === Infinity ? visibleItems.length : Math.min(visibleItems.length, cursor + limit);
-          for (; cursor < stop; cursor++) {
-            const item = visibleItems[cursor];
-            frag.appendChild(
-              this.createBlockRow(
-                item.block,
-                item.idx,
-                item.hiddenCount,
-                item.depth,
-                lookup,
-                item.numberedSeq
-              )
-            );
-          }
-          this.containerEl.appendChild(frag);
-          hydrateMathElements(this.containerEl, {
-            scrollRoot: this.containerEl.closest?.(".editor-scroll") || null,
-            owner: this.containerEl,
-          });
-          hydrateMermaidElements(this.containerEl);
-        } finally {
-          this.isRendering = false;
-        }
-      };
+  render(focusBlockId = null, caretMode = "end", charOffset = null) {
+    this.cancelPendingRender();
+    this.rebuildIndexMap();
+    this.closeTableMenu();
+    const lookup = this.getPageLookup();
+    const visCache = this._computeFullVisibilityCache();
+    this._visCache = visCache;
+    const { visible, hiddenCounts, depths, numberedSeq } = visCache;
+    const genSnapshot = this.docGen;
 
-      this._pendingRenderFlush = () => mountBatch(Infinity);
+    if (this.blocks.length <= VIRTUALIZE_THRESHOLD) {
+      if (this._virt) this.disposeVirtualizer();
+      else this._mountedRows.clear();
 
-      const pumpChunks = () => {
-        this._renderChunkRaf = null;
-        if (this.docGen !== genSnapshot) {
-          this._pendingRenderFlush = null;
-          return;
+      this.isRendering = true;
+      try {
+        this.containerEl.innerHTML = "";
+        this.containerEl.dataset.docGen = String(genSnapshot);
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < this.blocks.length; i++) {
+          if (!visible[i]) continue;
+          const block = this.blocks[i];
+          const row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq[i]);
+          this._mountedRows.set(block.id, row);
+          frag.appendChild(row);
         }
-        mountBatch(200);
-        if (cursor < visibleItems.length) {
-          this._renderChunkRaf = requestAnimationFrame(pumpChunks);
-        } else {
-          this._pendingRenderFlush = null;
-        }
-      };
-      this._renderChunkRaf = requestAnimationFrame(pumpChunks);
+        this.containerEl.appendChild(frag);
+        hydrateMathElements(this.containerEl, {
+          scrollRoot: this._getVirtScrollEl(),
+          owner: this.containerEl,
+        });
+        hydrateMermaidElements(this.containerEl);
+      } finally {
+        this.isRendering = false;
+      }
+
+      if (this.selectedBlockIds.size > 0 || this.menuTargetBlockId) {
+        this.syncSelectedClasses();
+      }
+      if (focusBlockId) this.focusBlock(focusBlockId, caretMode, charOffset);
+      this.scheduleFormatBarSync();
+      return;
     }
 
+    const heightsPx = new Array(this.blocks.length);
+    for (let i = 0; i < this.blocks.length; i++) {
+      const b = this.blocks[i];
+      heightsPx[i] = this._measuredHeights?.get(b.id) ?? estimateBlockHeight(b);
+    }
+    this._virt = new HeightFenwick(this.blocks.length);
+    this._virt.build(heightsPx, visible);
+    this._ensureVirtInfra(genSnapshot);
     if (focusBlockId) {
-      this.focusBlock(focusBlockId, caretMode, charOffset);
+      this._lastFocusedBlockId = focusBlockId;
+      const fi = this.indexOfBlockId(focusBlockId);
+      const scrollEl = this._getVirtScrollEl();
+      if (fi !== -1 && scrollEl) {
+        const rowTop = this._virt.prefixSum(fi);
+        const rowBot = rowTop + this._virt.getHeight(fi);
+        const vh = scrollEl.clientHeight || 720;
+        if (rowTop < scrollEl.scrollTop || rowBot > scrollEl.scrollTop + vh) {
+          scrollEl.scrollTop = Math.max(0, rowTop - Math.floor(vh * 0.25));
+        }
+      }
     }
+    this._applyVirtWindow(true);
+    if (focusBlockId) this.focusBlock(focusBlockId, caretMode, charOffset);
     this.scheduleFormatBarSync();
   }
 
@@ -1817,12 +2461,11 @@ export class BlockEditor {
    * preserving unrelated rows and keeping the focused editor visible without jumping centered cards.
    */
   updateMathCard(blockId, { focusBlockId = null, caretMode = "end", charOffset = null } = {}) {
-    const idx = this.blocks.findIndex((b) => b.id === blockId);
+    const idx = this.indexOfBlockId(blockId);
     if (idx === -1 || this.blocks[idx]?.type !== "math") {
       return false;
     }
-    this.flushPendingRender?.();
-    const row = this.containerEl?.querySelector?.(`.block-row[data-id="${CSS.escape(blockId)}"]`);
+    const row = this._getMountedRow(blockId);
     const oldCard = row?.querySelector?.(".block-math-card");
     if (!row || !oldCard) {
       this.render(focusBlockId, caretMode, charOffset);
@@ -1892,8 +2535,16 @@ export class BlockEditor {
   }
 
   focusTableCell(blockId, rowIdx, colIdx, atEnd = false) {
-    this.flushPendingRender();
-    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
+    let row = this._getMountedRow(blockId);
+    if (!row && this._virt) {
+      const idx = this.indexOfBlockId(blockId);
+      const scrollEl = this._getVirtScrollEl();
+      if (idx !== -1 && scrollEl) {
+        scrollEl.scrollTop = Math.max(0, this._virt.prefixSum(idx) - Math.floor((scrollEl.clientHeight || 720) * 0.25));
+      }
+      this._applyVirtWindow();
+      row = this._getMountedRow(blockId);
+    }
     if (!row) return;
     const cellEl = row.querySelector(
       `.table-cell-editable[data-row="${rowIdx}"][data-col="${colIdx}"]`
@@ -1904,11 +2555,20 @@ export class BlockEditor {
   }
 
   focusBlock(blockId, caretMode = "end", charOffset = null) {
-    this.flushPendingRender();
-    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
+    const idx = this.indexOfBlockId(blockId);
+    if (idx === -1) return;
+    const block = this.blocks[idx];
+    this._lastFocusedBlockId = blockId;
+    let row = this._getMountedRow(blockId);
+    if (!row && this._virt) {
+      const scrollEl = this._getVirtScrollEl();
+      if (scrollEl) {
+        scrollEl.scrollTop = Math.max(0, this._virt.prefixSum(idx) - Math.floor((scrollEl.clientHeight || 720) * 0.25));
+      }
+      this._applyVirtWindow();
+      row = this._getMountedRow(blockId);
+    }
     if (!row) return;
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block) return;
 
     if (block.type === "code") {
       const ta = row.querySelector(".code-textarea");
@@ -1995,8 +2655,9 @@ export class BlockEditor {
     const last = this.blocks[this.blocks.length - 1];
     if (last.type !== "paragraph" || (last.content || "").trim() !== "") {
       const nb = { id: genBlockId(), type: "paragraph", content: "" };
-      this.pushUndoSnapshot();
-      this.blocks.push(nb);
+      this.withSpliceUndo(this.blocks.length, 0, () => {
+        this.blocks.push(nb);
+      });
       this.render(nb.id, "start");
       this.onDirty();
     } else {
@@ -2220,10 +2881,11 @@ export class BlockEditor {
         checkbox.checked = Boolean(block.checked);
         checkbox.setAttribute("aria-label", "Toggle to-do");
         checkbox.addEventListener("change", () => {
-          const curIdx = this.blocks.findIndex((b) => b.id === block.id);
+          const curIdx = this.indexOfBlockId(block.id);
           if (curIdx === -1) return;
-          this.pushUndoSnapshot();
-          this.blocks[curIdx].checked = checkbox.checked;
+          this.withBlockUndo(block.id, () => {
+            this.blocks[curIdx].checked = checkbox.checked;
+          });
           row.classList.toggle("block-todo-checked", checkbox.checked);
           this.onDirty();
         });
@@ -2279,12 +2941,7 @@ export class BlockEditor {
     if (!src) return;
 
     this.syncAllEditableFromDom();
-    this.pushUndoSnapshot();
-
-    const anchorIdx = anchorBlockId
-      ? this.blocks.findIndex((b) => b.id === anchorBlockId)
-      : this.blocks.length - 1;
-
+    const anchorIdx = anchorBlockId ? this.indexOfBlockId(anchorBlockId) : this.blocks.length - 1;
     const anchor = anchorIdx !== -1 ? this.blocks[anchorIdx] : null;
     const isListAnchor =
       anchor &&
@@ -2321,41 +2978,53 @@ export class BlockEditor {
       content: "",
     });
 
-    let imageIdx;
-    if (anchorIdx !== -1 && anchor) {
-      if (anchor.type === "heading" && this.collapsedIds.has(anchor.id)) {
-        this.collapsedIds.delete(anchor.id);
-        this.onCollapseChange(this.getCollapsedIndices());
-      }
-      if (
-        (anchor.type === "paragraph" && anchor.content.trim() === "") ||
-        (isEmptyListAnchor && prevListIndent > 0)
-      ) {
-        this.blocks[anchorIdx] = makeImageBlock(anchor.id);
-        imageIdx = anchorIdx;
-      } else {
-        this.blocks.splice(anchorIdx + 1, 0, makeImageBlock(genBlockId()));
-        imageIdx = anchorIdx + 1;
-      }
-    } else {
-      this.blocks.push(makeImageBlock(genBlockId()));
-      imageIdx = this.blocks.length - 1;
-    }
+    const replaceSelf = Boolean(
+      anchor &&
+        ((anchor.type === "paragraph" && anchor.content.trim() === "") ||
+          (isEmptyListAnchor && prevListIndent > 0))
+    );
+    const spliceStart = anchorIdx !== -1 && anchor ? (replaceSelf ? anchorIdx : anchorIdx + 1) : this.blocks.length;
+    const spliceDel = replaceSelf ? 1 : 0;
 
-    const afterBlock = this.blocks[imageIdx + 1];
     let nextFocusId;
-    if (
-      afterBlock &&
-      afterBlock.type === "paragraph" &&
-      (afterBlock.content || "").trim() === "" &&
-      (Number(afterBlock.indent) || 0) === imageIndent
-    ) {
-      nextFocusId = afterBlock.id;
-    } else {
-      const nextPara = makeFollowParagraph();
-      this.blocks.splice(imageIdx + 1, 0, nextPara);
-      nextFocusId = nextPara.id;
-    }
+    this.withSpliceUndo(
+      spliceStart,
+      spliceDel,
+      () => {
+        let imageIdx;
+        if (anchorIdx !== -1 && anchor) {
+          if (anchor.type === "heading" && this.collapsedIds.has(anchor.id)) {
+            this.collapsedIds.delete(anchor.id);
+            this.onCollapseChange(this.getCollapsedIndices());
+          }
+          if (replaceSelf) {
+            this.blocks[anchorIdx] = makeImageBlock(anchor.id);
+            imageIdx = anchorIdx;
+          } else {
+            this.blocks.splice(anchorIdx + 1, 0, makeImageBlock(genBlockId()));
+            imageIdx = anchorIdx + 1;
+          }
+        } else {
+          this.blocks.push(makeImageBlock(genBlockId()));
+          imageIdx = this.blocks.length - 1;
+        }
+
+        const afterBlock = this.blocks[imageIdx + 1];
+        if (
+          afterBlock &&
+          afterBlock.type === "paragraph" &&
+          (afterBlock.content || "").trim() === "" &&
+          (Number(afterBlock.indent) || 0) === imageIndent
+        ) {
+          nextFocusId = afterBlock.id;
+        } else {
+          const nextPara = makeFollowParagraph();
+          this.blocks.splice(imageIdx + 1, 0, nextPara);
+          nextFocusId = nextPara.id;
+        }
+      },
+      { trackCollapseIds: anchor?.type === "heading" ? [anchor.id] : null }
+    );
 
     this.render(nextFocusId, "start");
     this.onDirty();
@@ -2368,18 +3037,21 @@ export class BlockEditor {
     const maxAllowed = delta > 0 ? computeMaxListIndentAt(this.blocks, idx) : 12;
     const next = Math.max(0, Math.min(maxAllowed, current + delta));
     if (next === current) return;
-    this.pushUndoSnapshot();
-    if (next > 0) {
-      block.indent = next;
-    } else {
-      delete block.indent;
-    }
+    this.withBlockUndo(block.id, () => {
+      if (next > 0) {
+        block.indent = next;
+      } else {
+        delete block.indent;
+      }
+    });
     this.render(block.id, "end");
     this.onDirty();
   }
 
   attachEditableHandlers(editable, blockId) {
-    let undoArmed = true;
+    let forceNonCoalesceNextInput = false;
+    let composeBeforeContent = null;
+    let composeBeforeSel = null;
 
     editable.addEventListener("click", (e) => {
       const mathSpan = e.target.closest(".sw-inline-math");
@@ -2419,25 +3091,26 @@ export class BlockEditor {
         const parsedTable = tryParseMarkdownTable(plain.trim());
         if (parsedTable) {
           this.syncAllEditableFromDom();
-          const curIdx = this.blocks.findIndex((b) => b.id === blockId);
+          const curIdx = this.indexOfBlockId(blockId);
           if (curIdx !== -1) {
-            this.pushUndoSnapshot();
             const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
             const curBlock = this.blocks[curIdx];
-            if (curBlock.type === "paragraph" && domToInlineMarkdown(editable).trim() === "") {
-              this.blocks[curIdx] = { id: curBlock.id, type: "table", ...norm };
-              this.render(curBlock.id, { row: 0, col: 0, atEnd: false });
-            } else {
-              const nb = { id: genBlockId(), type: "table", ...norm };
-              this.blocks.splice(curIdx + 1, 0, nb);
-              this.render(nb.id, { row: 0, col: 0, atEnd: false });
-            }
+            const replaceCur = curBlock.type === "paragraph" && domToInlineMarkdown(editable).trim() === "";
+            const nextId = replaceCur ? curBlock.id : genBlockId();
+            this.withSpliceUndo(replaceCur ? curIdx : curIdx + 1, replaceCur ? 1 : 0, () => {
+              if (replaceCur) {
+                this.blocks[curIdx] = { id: nextId, type: "table", ...norm };
+              } else {
+                this.blocks.splice(curIdx + 1, 0, { id: nextId, type: "table", ...norm });
+              }
+            });
+            this.render(nextId, { row: 0, col: 0, atEnd: false });
             this.onDirty();
             return;
           }
         }
 
-        const initialIdx = this.blocks.findIndex((b) => b.id === blockId);
+        const initialIdx = this.indexOfBlockId(blockId);
         const initialBlock = initialIdx !== -1 ? this.blocks[initialIdx] : null;
         const curMd = domToInlineMarkdown(editable);
         const coversAll = editableSelectionCoversAll(editable);
@@ -2461,73 +3134,73 @@ export class BlockEditor {
           if (Array.isArray(parsed) && parsed.length > 0) {
             const mapped = parsed.map((b) => this.normalizeBlock(b));
             this.syncAllEditableFromDom();
-            const curIdx = this.blocks.findIndex((b) => b.id === blockId);
+            const curIdx = this.indexOfBlockId(blockId);
             if (curIdx === -1) return;
 
-            this.pushUndoSnapshot();
-            const cur = this.blocks[curIdx];
-            for (const mb of mapped) {
-              if (mb.type === "code" && mb.language) {
-                this.autoDetectedCodeIds.add(mb.id);
-              }
-            }
-
             let focusId = mapped[mapped.length - 1].id;
-            if (!before && !after) {
-              if (cur.type !== "paragraph" && mapped.length === 1 && mapped[0].type === "paragraph") {
-                cur.content = mapped[0].content;
-                focusId = cur.id;
-              } else {
-                this.blocks.splice(curIdx, 1, ...mapped);
+            this.withSpliceUndo(curIdx, 1, () => {
+              const cur = this.blocks[curIdx];
+              for (const mb of mapped) {
+                if (mb.type === "code" && mb.language) {
+                  this.autoDetectedCodeIds.add(mb.id);
+                }
               }
-            } else if (before && !after) {
-              if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
-                cur.content = before + mapped[0].content;
-                const rest = mapped.slice(1);
-                if (rest.length > 0) {
-                  this.blocks.splice(curIdx + 1, 0, ...rest);
-                  focusId = rest[rest.length - 1].id;
+              if (!before && !after) {
+                if (cur.type !== "paragraph" && mapped.length === 1 && mapped[0].type === "paragraph") {
+                  cur.content = mapped[0].content;
+                  focusId = cur.id;
                 } else {
-                  focusId = cur.id;
+                  this.blocks.splice(curIdx, 1, ...mapped);
                 }
-              } else {
-                cur.content = before;
-                this.blocks.splice(curIdx + 1, 0, ...mapped);
-              }
-            } else if (!before && after) {
-              const lastPasted = mapped[mapped.length - 1];
-              if (cur.type === "paragraph" && lastPasted.type === "paragraph") {
-                lastPasted.content = (lastPasted.content || "") + after;
-                this.blocks.splice(curIdx, 1, ...mapped);
-              } else {
-                cur.content = after;
-                this.blocks.splice(curIdx, 0, ...mapped);
-              }
-            } else {
-              let rest = mapped;
-              if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
-                cur.content = before + mapped[0].content;
-                rest = mapped.slice(1);
-                if (rest.length === 0) {
-                  cur.content += after;
-                  focusId = cur.id;
+              } else if (before && !after) {
+                if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
+                  cur.content = before + mapped[0].content;
+                  const rest = mapped.slice(1);
+                  if (rest.length > 0) {
+                    this.blocks.splice(curIdx + 1, 0, ...rest);
+                    focusId = rest[rest.length - 1].id;
+                  } else {
+                    focusId = cur.id;
+                  }
+                } else {
+                  cur.content = before;
+                  this.blocks.splice(curIdx + 1, 0, ...mapped);
                 }
-              } else {
-                cur.content = before;
-              }
-              if (rest.length > 0) {
-                const lastPasted = rest[rest.length - 1];
-                if (lastPasted.type === "paragraph") {
+              } else if (!before && after) {
+                const lastPasted = mapped[mapped.length - 1];
+                if (cur.type === "paragraph" && lastPasted.type === "paragraph") {
                   lastPasted.content = (lastPasted.content || "") + after;
-                  this.blocks.splice(curIdx + 1, 0, ...rest);
-                  focusId = lastPasted.id;
+                  this.blocks.splice(curIdx, 1, ...mapped);
                 } else {
-                  const trailing = { id: genBlockId(), type: "paragraph", content: after };
-                  this.blocks.splice(curIdx + 1, 0, ...rest, trailing);
-                  focusId = lastPasted.id;
+                  cur.content = after;
+                  this.blocks.splice(curIdx, 0, ...mapped);
+                }
+              } else {
+                let rest = mapped;
+                if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
+                  cur.content = before + mapped[0].content;
+                  rest = mapped.slice(1);
+                  if (rest.length === 0) {
+                    cur.content += after;
+                    focusId = cur.id;
+                  }
+                } else {
+                  cur.content = before;
+                }
+                if (rest.length > 0) {
+                  const lastPasted = rest[rest.length - 1];
+                  if (lastPasted.type === "paragraph") {
+                    lastPasted.content = (lastPasted.content || "") + after;
+                    this.blocks.splice(curIdx + 1, 0, ...rest);
+                    focusId = lastPasted.id;
+                  } else {
+                    const trailing = { id: genBlockId(), type: "paragraph", content: after };
+                    this.blocks.splice(curIdx + 1, 0, ...rest, trailing);
+                    focusId = lastPasted.id;
+                  }
                 }
               }
-            }
+            });
 
             this.render(focusId, "end");
             this.onDirty();
@@ -2537,31 +3210,66 @@ export class BlockEditor {
         }
       }
 
-      this.pushUndoSnapshot();
+      forceNonCoalesceNextInput = true;
       insertPastedInlineMarkdown(editable, plain, this.getPageLookup());
       editable.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    editable.addEventListener("input", () => {
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+    let localComposing = false;
+    editable.addEventListener("compositionstart", () => {
+      localComposing = true;
+      this._isComposing = true;
+      this._composingBlockId = blockId;
+      this.resetTypingUndoGroup();
+      const idx = this.indexOfBlockId(blockId);
+      composeBeforeContent = idx !== -1 ? this.blocks[idx]?.content ?? "" : "";
+      composeBeforeSel = this.captureSelState();
+    });
+    editable.addEventListener("compositionend", () => {
+      localComposing = false;
+      this._isComposing = false;
+      this._composingBlockId = null;
+      const idx = this.indexOfBlockId(blockId);
+      if (idx === -1) return;
+      const block = this.blocks[idx];
+      const prevVal = composeBeforeContent !== null ? composeBeforeContent : block.content ?? "";
+      composeBeforeContent = null;
+      const nextVal = domToInlineMarkdown(editable);
+      block.content = nextVal;
+      this.recordTextUndo(blockId, "content", prevVal, nextVal, {
+        coalesce: false,
+        beforeSel: composeBeforeSel,
+      });
+      composeBeforeSel = null;
+      this.onDirty("auto", {
+        blockId,
+        structural: false,
+        headingChanged: block.type === "heading",
+      });
+    });
+
+    editable.addEventListener("input", (e) => {
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
 
-      if (undoArmed) {
-        this.pushUndoSnapshot();
-        undoArmed = false;
-      }
-
-      // Check block-start markdown shortcuts on paragraph
       const block = this.blocks[idx];
+      if (e?.isComposing || localComposing) {
+        block.content = domToInlineMarkdown(editable);
+        return;
+      }
+      const prevContent = block.content ?? "";
+      const sel0 = this.captureSelState();
+      const nonCoalesce = forceNonCoalesceNextInput;
+      forceNonCoalesceNextInput = false;
       const rawMd = domToInlineMarkdown(editable);
 
       if (block.type === "paragraph") {
         // Heading trigger: # .. ##### (with trailing space or nbsp)
         const hMatch = rawMd.match(/^(#{1,5})[\u00A0 ]([\s\S]*)$/);
         if (hMatch) {
-          const level = hMatch[1].length;
-          const rest = hMatch[2];
-          this.blocks[idx] = { id: block.id, type: "heading", level, content: rest };
+          this.withBlockUndo(block.id, () => {
+            this.blocks[idx] = { id: block.id, type: "heading", level: hMatch[1].length, content: hMatch[2] };
+          }, { beforeSel: sel0 });
           this.render(block.id, "start");
           this.onDirty();
           return;
@@ -2573,24 +3281,18 @@ export class BlockEditor {
           const langSpaceMatch = afterFence.match(/^([a-zA-Z0-9_+-]+)[\u00A0 ]$/);
           const explicitLang = langSpaceMatch ? normalizeCodeLangAlias(langSpaceMatch[1]) : "";
           if (afterFence === "") {
-            this.blocks[idx] = {
-              id: block.id,
-              type: "code",
-              language: "",
-              content: "",
-            };
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "code", language: "", content: "" };
+            }, { beforeSel: sel0 });
             this.render(block.id, "start");
             this.onDirty();
             return;
           }
           if (explicitLang) {
             this.autoDetectedCodeIds.add(block.id);
-            this.blocks[idx] = {
-              id: block.id,
-              type: "code",
-              language: explicitLang,
-              content: "",
-            };
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "code", language: explicitLang, content: "" };
+            }, { beforeSel: sel0 });
             this.render(block.id, "start");
             this.onDirty();
             return;
@@ -2600,12 +3302,9 @@ export class BlockEditor {
           if (detected) {
             this.autoDetectedCodeIds.add(block.id);
           }
-          this.blocks[idx] = {
-            id: block.id,
-            type: "code",
-            language: detected,
-            content: engulfed,
-          };
+          this.withBlockUndo(block.id, () => {
+            this.blocks[idx] = { id: block.id, type: "code", language: detected, content: engulfed };
+          }, { beforeSel: sel0 });
           this.render(block.id, engulfed ? "end" : "start");
           this.onDirty();
           return;
@@ -2613,15 +3312,17 @@ export class BlockEditor {
 
         // Divider trigger: --- / *** / ___ + space
         if (/^(?:---|[*]{3}|___)[\u00A0 ]$/.test(rawMd)) {
-          this.blocks[idx] = { id: block.id, type: "divider" };
           let focusId = block.id;
-          if (idx === this.blocks.length - 1) {
-            const np = { id: genBlockId(), type: "paragraph", content: "" };
-            this.blocks.push(np);
-            focusId = np.id;
-          } else {
-            focusId = this.blocks[idx + 1].id;
-          }
+          this.withSpliceUndo(idx, 1, () => {
+            this.blocks[idx] = { id: block.id, type: "divider" };
+            if (idx === this.blocks.length - 1) {
+              const np = { id: genBlockId(), type: "paragraph", content: "" };
+              this.blocks.push(np);
+              focusId = np.id;
+            } else {
+              focusId = this.blocks[idx + 1].id;
+            }
+          }, { beforeSel: sel0 });
           this.render(focusId, "start");
           this.onDirty();
           return;
@@ -2630,12 +3331,14 @@ export class BlockEditor {
         // To-do checklist trigger: - [ ] , - [x] , [] + space
         const todoMatch = rawMd.match(/^(?:[-*+][\u00A0 ]*\[([ xX])\]|\[\])[\u00A0 ]([\s\S]*)$/);
         if (todoMatch) {
-          this.blocks[idx] = {
-            id: block.id,
-            type: "todo",
-            checked: /[xX]/.test(todoMatch[1] || ""),
-            content: todoMatch[2] || "",
-          };
+          this.withBlockUndo(block.id, () => {
+            this.blocks[idx] = {
+              id: block.id,
+              type: "todo",
+              checked: /[xX]/.test(todoMatch[1] || ""),
+              content: todoMatch[2] || "",
+            };
+          }, { beforeSel: sel0 });
           this.render(block.id, "start");
           this.onDirty();
           return;
@@ -2644,11 +3347,9 @@ export class BlockEditor {
         // Bullet list trigger: - , * , + + space
         const bulletMatch = rawMd.match(/^([-*+])[\u00A0 ]([\s\S]*)$/);
         if (bulletMatch) {
-          this.blocks[idx] = {
-            id: block.id,
-            type: "bullet_list",
-            content: bulletMatch[2] || "",
-          };
+          this.withBlockUndo(block.id, () => {
+            this.blocks[idx] = { id: block.id, type: "bullet_list", content: bulletMatch[2] || "" };
+          }, { beforeSel: sel0 });
           this.render(block.id, "start");
           this.onDirty();
           return;
@@ -2657,11 +3358,9 @@ export class BlockEditor {
         // Numbered list trigger: 1. + space
         const numMatch = rawMd.match(/^(\d+)\.[\u00A0 ]([\s\S]*)$/);
         if (numMatch) {
-          this.blocks[idx] = {
-            id: block.id,
-            type: "numbered_list",
-            content: numMatch[2] || "",
-          };
+          this.withBlockUndo(block.id, () => {
+            this.blocks[idx] = { id: block.id, type: "numbered_list", content: numMatch[2] || "" };
+          }, { beforeSel: sel0 });
           this.render(block.id, "start");
           this.onDirty();
           return;
@@ -2670,11 +3369,9 @@ export class BlockEditor {
         // Quote trigger: > + space
         const quoteMatch = rawMd.match(/^>[\u00A0 ]([\s\S]*)$/);
         if (quoteMatch) {
-          this.blocks[idx] = {
-            id: block.id,
-            type: "quote",
-            content: quoteMatch[1] || "",
-          };
+          this.withBlockUndo(block.id, () => {
+            this.blocks[idx] = { id: block.id, type: "quote", content: quoteMatch[1] || "" };
+          }, { beforeSel: sel0 });
           this.render(block.id, "start");
           this.onDirty();
           return;
@@ -2690,9 +3387,18 @@ export class BlockEditor {
       }
 
       tryAutoFormatInline(editable);
-      this.blocks[idx].content = domToInlineMarkdown(editable);
+      const nextContent = domToInlineMarkdown(editable);
+      this.blocks[idx].content = nextContent;
+      this.recordTextUndo(blockId, "content", prevContent, nextContent, {
+        coalesce: !nonCoalesce,
+        beforeSel: sel0,
+      });
       this.linkAutocomplete.inspectCaret(editable);
-      this.onDirty();
+      this.onDirty("auto", {
+        blockId,
+        structural: false,
+        headingChanged: block.type === "heading",
+      });
     });
 
     editable.addEventListener("focus", () => {
@@ -2701,11 +3407,18 @@ export class BlockEditor {
     });
 
     editable.addEventListener("blur", () => {
-      undoArmed = true;
+      this.resetTypingUndoGroup();
+      localComposing = false;
+      composeBeforeContent = null;
+      composeBeforeSel = null;
+      if (this._composingBlockId === blockId) {
+        this._isComposing = false;
+        this._composingBlockId = null;
+      }
       editable.spellcheck = false;
       editable.setAttribute("spellcheck", "false");
       if (this.isRendering || !editable.isConnected) return;
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const cur = this.blocks[idx];
       if (!cur || cur.type === "code" || cur.type === "math" || cur.type === "divider" || cur.type === "table" || cur.type === "image") {
@@ -2718,6 +3431,7 @@ export class BlockEditor {
     });
 
     editable.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || localComposing) return;
       if (this.linkAutocomplete.handleKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
 
@@ -2740,7 +3454,7 @@ export class BlockEditor {
         return;
       }
 
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
 
@@ -2819,13 +3533,11 @@ export class BlockEditor {
             if (isListBlock && (Number(block.indent) || 0) > 0) {
               e.preventDefault();
               const caretOffset = getCaretOffsetInText(editable);
-              this.pushUndoSnapshot();
-              const nextIndent = Math.max(0, (Number(block.indent) || 0) - 2);
-              if (nextIndent > 0) {
-                block.indent = nextIndent;
-              } else {
-                delete block.indent;
-              }
+              this.withBlockUndo(block.id, () => {
+                const nextIndent = Math.max(0, (Number(block.indent) || 0) - 2);
+                if (nextIndent > 0) block.indent = nextIndent;
+                else delete block.indent;
+              });
               this.render(block.id, "offset", caretOffset);
               this.onDirty();
               return;
@@ -2834,8 +3546,9 @@ export class BlockEditor {
             if (depths[idx] > 0) {
               e.preventDefault();
               const caretOffset = getCaretOffsetInText(editable);
-              this.pushUndoSnapshot();
-              block.outdent = (block.outdent || 0) + 1;
+              this.withBlockUndo(block.id, () => {
+                block.outdent = (block.outdent || 0) + 1;
+              });
               this.render(block.id, "offset", caretOffset);
               this.onDirty();
               this.onCollapseChange(this.getCollapsedIndices());
@@ -2844,12 +3557,10 @@ export class BlockEditor {
           } else if ((block.outdent || 0) > 0) {
             e.preventDefault();
             const caretOffset = getCaretOffsetInText(editable);
-            this.pushUndoSnapshot();
-            if (block.outdent > 1) {
-              block.outdent -= 1;
-            } else {
-              delete block.outdent;
-            }
+            this.withBlockUndo(block.id, () => {
+              if (block.outdent > 1) block.outdent -= 1;
+              else delete block.outdent;
+            });
             this.render(block.id, "offset", caretOffset);
             this.onDirty();
             this.onCollapseChange(this.getCollapsedIndices());
@@ -2857,8 +3568,9 @@ export class BlockEditor {
           } else if (isListBlock && idx > 0) {
             e.preventDefault();
             const caretOffset = getCaretOffsetInText(editable);
-            this.pushUndoSnapshot();
-            block.indent = Math.min(12, (Number(block.indent) || 0) + 2);
+            this.withBlockUndo(block.id, () => {
+              block.indent = Math.min(12, (Number(block.indent) || 0) + 2);
+            });
             this.render(block.id, "offset", caretOffset);
             this.onDirty();
             return;
@@ -2878,12 +3590,9 @@ export class BlockEditor {
         // ``` or ```lang + Enter -> Code block, $$ -> Math block, --- -> Divider, or Markdown table autogeneration
         if (block.type === "paragraph") {
           if (currentMd.trim() === "$$") {
-            this.pushUndoSnapshot();
-            this.blocks[idx] = {
-              id: block.id,
-              type: "math",
-              content: "",
-            };
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "math", content: "" };
+            });
             this.editingMathIds.add(block.id);
             this.render(block.id, "start");
             this.onDirty();
@@ -2892,23 +3601,25 @@ export class BlockEditor {
 
           const codeEnter = currentMd.trim().match(/^```([a-zA-Z0-9_+-]*)$/);
           if (codeEnter) {
-            this.pushUndoSnapshot();
-            this.blocks[idx] = {
-              id: block.id,
-              type: "code",
-              language: codeEnter[1] || "",
-              content: "",
-            };
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = {
+                id: block.id,
+                type: "code",
+                language: codeEnter[1] || "",
+                content: "",
+              };
+            });
             this.render(block.id, "start");
             this.onDirty();
             return;
           }
 
           if (/^(?:---|[*]{3}|___)$/.test(currentMd.trim())) {
-            this.pushUndoSnapshot();
-            this.blocks[idx] = { id: block.id, type: "divider" };
             const np = { id: genBlockId(), type: "paragraph", content: "" };
-            this.blocks.splice(idx + 1, 0, np);
+            this.withSpliceUndo(idx, 1, () => {
+              this.blocks[idx] = { id: block.id, type: "divider" };
+              this.blocks.splice(idx + 1, 0, np);
+            });
             this.render(np.id, "start");
             this.onDirty();
             return;
@@ -2916,12 +3627,11 @@ export class BlockEditor {
 
           const fullTable = tryParseMarkdownTable(currentMd);
           if (fullTable) {
-            this.pushUndoSnapshot();
-            const norm = normalizeTableData(fullTable.rows, fullTable.alignments);
-            if (norm.rows.length === 1) {
-              norm.rows.push(Array(norm.alignments.length).fill(""));
-            }
-            this.blocks[idx] = { id: block.id, type: "table", ...norm };
+            this.withBlockUndo(block.id, () => {
+              const norm = normalizeTableData(fullTable.rows, fullTable.alignments);
+              if (norm.rows.length === 1) norm.rows.push(Array(norm.alignments.length).fill(""));
+              this.blocks[idx] = { id: block.id, type: "table", ...norm };
+            });
             this.render(block.id, { row: 1, col: 0, atEnd: false });
             this.onDirty();
             return;
@@ -2931,14 +3641,15 @@ export class BlockEditor {
             const prevHeaders = splitPipeRow(this.blocks[idx - 1].content || "");
             const delimAligns = parseDelimiterRow(currentMd);
             if (prevHeaders && delimAligns && prevHeaders.length === delimAligns.length) {
-              this.pushUndoSnapshot();
-              const norm = normalizeTableData(
-                [prevHeaders, Array(prevHeaders.length).fill("")],
-                delimAligns
-              );
               const prevBlock = this.blocks[idx - 1];
-              this.blocks[idx - 1] = { id: prevBlock.id, type: "table", ...norm };
-              this.blocks.splice(idx, 1);
+              this.withSpliceUndo(idx - 1, 2, () => {
+                const norm = normalizeTableData(
+                  [prevHeaders, Array(prevHeaders.length).fill("")],
+                  delimAligns
+                );
+                this.blocks[idx - 1] = { id: prevBlock.id, type: "table", ...norm };
+                this.blocks.splice(idx, 1);
+              });
               this.render(prevBlock.id, { row: 1, col: 0, atEnd: false });
               this.onDirty();
               return;
@@ -2946,26 +3657,20 @@ export class BlockEditor {
           }
         }
 
-        // Expand collapsed heading before inserting paragraph beneath it
-        if (block.type === "heading" && this.collapsedIds.has(block.id)) {
-          this.collapsedIds.delete(block.id);
-          this.onCollapseChange(this.getCollapsedIndices());
-        }
-
         const { before, after } = extractInlineMdBeforeAndAfterCaret(editable);
         if (block.type === "paragraph" && after.trim() === "") {
           const pipeHeaders = tryParseSinglePipeHeaderTrigger(currentMd);
           if (pipeHeaders) {
-            this.pushUndoSnapshot();
-            const norm = normalizeTableData([pipeHeaders, pipeHeaders.map(() => "")], []);
-            this.blocks[idx] = { id: block.id, type: "table", ...norm };
+            this.withBlockUndo(block.id, () => {
+              const norm = normalizeTableData([pipeHeaders, pipeHeaders.map(() => "")], []);
+              this.blocks[idx] = { id: block.id, type: "table", ...norm };
+            });
             const allEmpty = pipeHeaders.every((h) => !h.trim());
             this.render(block.id, { row: allEmpty ? 0 : 1, col: 0, atEnd: false });
             this.onDirty();
             return;
           }
         }
-        this.pushUndoSnapshot();
         if (
           (block.type === "bullet_list" ||
             block.type === "numbered_list" ||
@@ -2974,35 +3679,46 @@ export class BlockEditor {
           before.trim() === "" &&
           after.trim() === ""
         ) {
-          const styleBase = {};
-          if (isValidColorName(block.color)) styleBase.color = block.color;
-          if (isValidColorName(block.bg)) styleBase.bg = block.bg;
-          if (block.outdent > 0) styleBase.outdent = block.outdent;
-          this.blocks[idx] = { id: block.id, ...styleBase, type: "paragraph", content: "" };
+          this.withBlockUndo(block.id, () => {
+            const styleBase = {};
+            if (isValidColorName(block.color)) styleBase.color = block.color;
+            if (isValidColorName(block.bg)) styleBase.bg = block.bg;
+            if (block.outdent > 0) styleBase.outdent = block.outdent;
+            this.blocks[idx] = { id: block.id, ...styleBase, type: "paragraph", content: "" };
+          });
           this.render(block.id, "start");
           this.onDirty();
           return;
         }
-        this.blocks[idx].content = before;
-        let nextBlock;
-        if (block.type === "bullet_list" || block.type === "numbered_list" || block.type === "todo") {
-          nextBlock = {
-            id: genBlockId(),
-            type: block.type,
-            ...(block.type === "todo" ? { checked: false } : {}),
-            ...(block.indent > 0 ? { indent: block.indent } : {}),
-            ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
-            content: after,
-          };
-        } else {
-          nextBlock = {
-            id: genBlockId(),
-            type: "paragraph",
-            ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
-            content: after,
-          };
-        }
-        this.blocks.splice(idx + 1, 0, nextBlock);
+        const nextBlock =
+          block.type === "bullet_list" || block.type === "numbered_list" || block.type === "todo"
+            ? {
+                id: genBlockId(),
+                type: block.type,
+                ...(block.type === "todo" ? { checked: false } : {}),
+                ...(block.indent > 0 ? { indent: block.indent } : {}),
+                ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
+                content: after,
+              }
+            : {
+                id: genBlockId(),
+                type: "paragraph",
+                ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
+                content: after,
+              };
+        this.withSpliceUndo(
+          idx,
+          1,
+          () => {
+            if (block.type === "heading" && this.collapsedIds.has(block.id)) {
+              this.collapsedIds.delete(block.id);
+              this.onCollapseChange(this.getCollapsedIndices());
+            }
+            this.blocks[idx].content = before;
+            this.blocks.splice(idx + 1, 0, nextBlock);
+          },
+          { trackCollapseIds: block.type === "heading" ? [block.id] : null }
+        );
         this.render(nextBlock.id, "start");
         this.onDirty();
         return;
@@ -3020,9 +3736,10 @@ export class BlockEditor {
             range.startContainer.previousSibling?.classList?.contains("page-link")
           ) {
             e.preventDefault();
-            this.pushUndoSnapshot();
-            range.startContainer.previousSibling.remove();
-            this.blocks[idx].content = domToInlineMarkdown(editable);
+            this.withBlockUndo(block.id, () => {
+              range.startContainer.previousSibling.remove();
+              this.blocks[idx].content = domToInlineMarkdown(editable);
+            });
             this.onDirty();
             return;
           }
@@ -3030,9 +3747,10 @@ export class BlockEditor {
             const prevChild = editable.childNodes[range.startOffset - 1];
             if (prevChild?.classList?.contains("page-link")) {
               e.preventDefault();
-              this.pushUndoSnapshot();
-              prevChild.remove();
-              this.blocks[idx].content = domToInlineMarkdown(editable);
+              this.withBlockUndo(block.id, () => {
+                prevChild.remove();
+                this.blocks[idx].content = domToInlineMarkdown(editable);
+              });
               this.onDirty();
               return;
             }
@@ -3049,17 +3767,18 @@ export class BlockEditor {
             block.type === "quote"
           ) {
             e.preventDefault();
-            this.pushUndoSnapshot();
-            this.collapsedIds.delete(block.id);
-            const nextPara = {
-              id: block.id,
-              type: "paragraph",
-              content: domToInlineMarkdown(editable),
-            };
-            if (isValidColorName(block.color)) nextPara.color = block.color;
-            if (isValidColorName(block.bg)) nextPara.bg = block.bg;
-            if (block.type !== "heading" && block.outdent > 0) nextPara.outdent = block.outdent;
-            this.blocks[idx] = nextPara;
+            this.withBlockUndo(block.id, () => {
+              this.collapsedIds.delete(block.id);
+              const nextPara = {
+                id: block.id,
+                type: "paragraph",
+                content: domToInlineMarkdown(editable),
+              };
+              if (isValidColorName(block.color)) nextPara.color = block.color;
+              if (isValidColorName(block.bg)) nextPara.bg = block.bg;
+              if (block.type !== "heading" && block.outdent > 0) nextPara.outdent = block.outdent;
+              this.blocks[idx] = nextPara;
+            });
             this.render(block.id, "start");
             this.onDirty();
             this.onCollapseChange(this.getCollapsedIndices());
@@ -3070,8 +3789,9 @@ export class BlockEditor {
             const { depths } = this.computeVisibility();
             if (depths[idx] > 0) {
               e.preventDefault();
-              this.pushUndoSnapshot();
-              block.outdent = (block.outdent || 0) + 1;
+              this.withBlockUndo(block.id, () => {
+                block.outdent = (block.outdent || 0) + 1;
+              });
               this.render(block.id, "start");
               this.onDirty();
               this.onCollapseChange(this.getCollapsedIndices());
@@ -3089,8 +3809,9 @@ export class BlockEditor {
               prev.type === "divider"
             ) {
               if (domToInlineMarkdown(editable) === "" && this.blocks.length > 1) {
-                this.pushUndoSnapshot();
-                this.blocks.splice(idx, 1);
+                this.withSpliceUndo(idx, 1, () => {
+                  this.blocks.splice(idx, 1);
+                });
                 this.render(prev.id, "end");
                 this.onDirty();
               } else {
@@ -3102,11 +3823,26 @@ export class BlockEditor {
             const prevRow = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(prev.id)}"]`);
             const prevEditable = prevRow?.querySelector(".block-editable");
             const joinCharOffset = prevEditable ? getTotalTextLength(prevEditable) : prev.content.length;
-
-            this.pushUndoSnapshot();
+            const prevIdx = this.indexOfBlockId(prev.id);
             const currentMd = domToInlineMarkdown(editable);
-            prev.content = prev.content + currentMd;
-            this.blocks.splice(idx, 1);
+            const sel0 = this.captureSelState();
+            if (prevIdx === idx - 1) {
+              this.withSpliceUndo(prevIdx, 2, () => {
+                prev.content = prev.content + currentMd;
+                this.blocks.splice(idx, 1);
+              }, { beforeSel: sel0 });
+            } else {
+              const beforePrev = prev.content;
+              const removedCur = cloneBlock(this.blocks[idx]);
+              prev.content = prev.content + currentMd;
+              this.blocks.splice(idx, 1);
+              this.rebuildIndexMap();
+              const tDiff = this.diffTextRange(beforePrev, prev.content);
+              const ops = [];
+              if (tDiff) ops.push({ kind: "text", id: prev.id, field: "content", ...tDiff });
+              ops.push({ kind: "splice", index: idx, removed: [removedCur], inserted: [] });
+              this.recordUndoTransaction(ops, sel0, { blockId: prev.id, offset: joinCharOffset });
+            }
             this.render(prev.id, "offset", joinCharOffset);
             this.onDirty();
             return;
@@ -3174,9 +3910,9 @@ export class BlockEditor {
 
     let anchorIdx = -1;
     if (opts.blockId) {
-      anchorIdx = this.blocks.findIndex((b) => b.id === opts.blockId);
+      anchorIdx = this.indexOfBlockId(opts.blockId);
     } else if (Array.isArray(opts.blockIds) && opts.blockIds.length) {
-      anchorIdx = this.blocks.findIndex((b) => b.id === opts.blockIds[0]);
+      anchorIdx = this.indexOfBlockId(opts.blockIds[0]);
     }
 
     let anchorRect = opts.anchorRect || null;
@@ -3201,7 +3937,7 @@ export class BlockEditor {
       opts.mode === "blocks" && Array.isArray(opts.blockIds) && opts.blockIds.length
         ? Math.max(
             anchorIdx + 1,
-            ...opts.blockIds.map((id) => this.blocks.findIndex((b) => b.id === id) + 1)
+            ...opts.blockIds.map((id) => this.indexOfBlockId(id) + 1)
           )
         : anchorIdx + 1;
     const contextAfter =
@@ -3242,7 +3978,15 @@ export class BlockEditor {
     const startRev = this._docRevision;
     const startCtx = this.getDocContext?.() || null;
     this.syncAllEditableFromDom();
-    const startBlocks = cloneBlocks(this.blocks);
+    const touchedBefore = new Map();
+    const recordTargetSnap = (id) => {
+      if (!id || touchedBefore.has(id)) return;
+      const i = this.indexOfBlockId(id);
+      if (i !== -1) touchedBefore.set(id, cloneBlock(this.blocks[i]));
+    };
+    recordTargetSnap(blockId);
+    for (const id of blockIds || []) recordTargetSnap(id);
+    const startBlockCount = this.blocks.length;
 
     const hasContextDrifted = () => {
       if (this.docGen !== startDocGen || this._docRevision !== startRev) return true;
@@ -3258,7 +4002,12 @@ export class BlockEditor {
         }
       }
       this.syncAllEditableFromDom();
-      return !blocksStructurallyEqual(this.blocks, startBlocks);
+      if (this.blocks.length !== startBlockCount) return true;
+      for (const [id, snap] of touchedBefore) {
+        const i = this.indexOfBlockId(id);
+        if (i === -1 || !blocksStructurallyEqual([this.blocks[i]], [snap])) return true;
+      }
+      return false;
     };
 
     let parsed = null;
@@ -3296,16 +4045,16 @@ export class BlockEditor {
         return { ok: false, cancelled: true };
       }
     }
-    this.pushUndoSnapshot();
-    this._docRevision += 1;
-
+    const sel0 = this.captureSelState();
     const touchedIds = [];
     let focusId = null;
 
     if (mode === "selection" && action === "replace" && blockId) {
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1) {
-        this.blocks.push(...normalized);
+        this.withSpliceUndo(this.blocks.length, 0, () => {
+          this.blocks.push(...normalized);
+        }, { beforeSel: sel0 });
         normalized.forEach((b) => touchedIds.push(b.id));
         focusId = normalized[normalized.length - 1]?.id || null;
       } else {
@@ -3318,17 +4067,15 @@ export class BlockEditor {
           target.type !== "table" &&
           target.type !== "image";
         if (canMergeInline) {
-          target.content = `${beforeMd || ""}${normalized[0].content || ""}${afterMd || ""}`;
+          this.withBlockUndo(target.id, () => {
+            target.content = `${beforeMd || ""}${normalized[0].content || ""}${afterMd || ""}`;
+          }, { beforeSel: sel0 });
           touchedIds.push(target.id);
           focusId = target.id;
         } else {
           const replacements = [];
           if ((beforeMd || "").trim()) {
-            replacements.push({
-              ...cloneBlock(target),
-              id: genBlockId(),
-              content: beforeMd,
-            });
+            replacements.push({ ...cloneBlock(target), id: genBlockId(), content: beforeMd });
           }
           replacements.push(...normalized);
           if ((afterMd || "").trim()) {
@@ -3339,7 +4086,9 @@ export class BlockEditor {
               content: afterMd,
             });
           }
-          this.blocks.splice(idx, 1, ...replacements);
+          this.withSpliceUndo(idx, 1, () => {
+            this.blocks.splice(idx, 1, ...replacements);
+          }, { beforeSel: sel0 });
           normalized.forEach((b) => touchedIds.push(b.id));
           focusId = normalized[normalized.length - 1]?.id || replacements[0]?.id || null;
         }
@@ -3351,16 +4100,26 @@ export class BlockEditor {
         if (idSet.has(this.blocks[i].id)) indices.push(i);
       }
       const firstIdx = indices.length ? indices[0] : this.blocks.length;
+      const ops = this._buildDeleteIndicesOps(indices);
       if (indices.length) {
         this.blocks = this.blocks.filter((b) => !idSet.has(b.id));
       }
-      this.blocks.splice(Math.min(firstIdx, this.blocks.length), 0, ...normalized);
+      const insIdx = Math.min(firstIdx, this.blocks.length);
+      this.blocks.splice(insIdx, 0, ...normalized);
+      ops.push({ kind: "splice", index: insIdx, removed: [], inserted: cloneBlocks(normalized) });
       this.selectedBlockIds.clear();
       this.lastSelectedBlockId = null;
       normalized.forEach((b) => touchedIds.push(b.id));
       focusId = normalized[normalized.length - 1]?.id || null;
+      if (!this.blocks.length) {
+        const nb = { id: genBlockId(), type: "paragraph", content: "" };
+        this.blocks.push(nb);
+        ops.push({ kind: "splice", index: 0, removed: [], inserted: [cloneBlock(nb)] });
+      }
+      this.rebuildIndexMap();
+      this.recordUndoTransaction(ops, sel0, { blockId: focusId, offset: null });
     } else if (mode === "create" && action === "accept" && blockId) {
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      const idx = this.indexOfBlockId(blockId);
       if (idx !== -1) {
         const prev = this.blocks[idx];
         if (prev.indent > 0 && normalized[0] && normalized[0].type !== "heading" && !normalized[0].indent) {
@@ -3369,9 +4128,13 @@ export class BlockEditor {
         if (prev.outdent > 0 && normalized[0] && normalized[0].type !== "heading" && !normalized[0].outdent) {
           normalized[0].outdent = prev.outdent;
         }
-        this.blocks.splice(idx, 1, ...normalized);
+        this.withSpliceUndo(idx, 1, () => {
+          this.blocks.splice(idx, 1, ...normalized);
+        }, { beforeSel: sel0 });
       } else {
-        this.blocks.push(...normalized);
+        this.withSpliceUndo(this.blocks.length, 0, () => {
+          this.blocks.push(...normalized);
+        }, { beforeSel: sel0 });
       }
       normalized.forEach((b) => touchedIds.push(b.id));
       focusId = normalized[normalized.length - 1]?.id || null;
@@ -3386,10 +4149,12 @@ export class BlockEditor {
           }
         }
       } else if (blockId) {
-        anchorIdx = this.blocks.findIndex((b) => b.id === blockId);
+        anchorIdx = this.indexOfBlockId(blockId);
       }
       const insertAt = anchorIdx !== -1 ? anchorIdx + 1 : this.blocks.length;
-      this.blocks.splice(insertAt, 0, ...normalized);
+      this.withSpliceUndo(insertAt, 0, () => {
+        this.blocks.splice(insertAt, 0, ...normalized);
+      }, { beforeSel: sel0 });
       this.selectedBlockIds.clear();
       this.lastSelectedBlockId = null;
       normalized.forEach((b) => touchedIds.push(b.id));
@@ -3397,7 +4162,10 @@ export class BlockEditor {
     }
 
     if (!this.blocks.length) {
-      this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
+      const nb = { id: genBlockId(), type: "paragraph", content: "" };
+      this.withSpliceUndo(0, 0, () => {
+        this.blocks.push(nb);
+      });
     }
     this.render(focusId, "end");
     this.syncSelectedClasses();
@@ -3416,13 +4184,14 @@ export class BlockEditor {
 
   insertParagraphBefore(idx) {
     this.syncAllEditableFromDom();
-    this.pushUndoSnapshot();
     const target = this.blocks[idx];
     const nb = { id: genBlockId(), type: "paragraph", content: "" };
     if (target && target.type !== "heading" && (target.outdent || 0) > 0) {
       nb.outdent = target.outdent;
     }
-    this.blocks.splice(idx, 0, nb);
+    this.withSpliceUndo(idx, 0, () => {
+      this.blocks.splice(idx, 0, nb);
+    });
     this.render(nb.id, "start");
     this.onDirty();
     this.onCollapseChange(this.getCollapsedIndices());
@@ -3431,13 +4200,19 @@ export class BlockEditor {
   insertParagraphAfter(idx) {
     this.syncAllEditableFromDom();
     const block = this.blocks[idx];
-    if (block?.type === "heading" && this.collapsedIds.has(block.id)) {
-      this.collapsedIds.delete(block.id);
-      this.onCollapseChange(this.getCollapsedIndices());
-    }
-    this.pushUndoSnapshot();
     const np = { id: genBlockId(), type: "paragraph", content: "" };
-    this.blocks.splice(idx + 1, 0, np);
+    this.withSpliceUndo(
+      idx + 1,
+      0,
+      () => {
+        if (block?.type === "heading" && this.collapsedIds.has(block.id)) {
+          this.collapsedIds.delete(block.id);
+          this.onCollapseChange(this.getCollapsedIndices());
+        }
+        this.blocks.splice(idx + 1, 0, np);
+      },
+      { trackCollapseIds: block?.type === "heading" ? [block.id] : null }
+    );
     this.render(np.id, "start");
     this.onDirty();
   }
@@ -3456,10 +4231,11 @@ export class BlockEditor {
     this.syncAllEditableFromDom();
     const src = this.blocks[idx];
     if (!src) return;
-    this.pushUndoSnapshot();
     const copy = { ...cloneBlock(src), id: genBlockId() };
     delete copy.block_id;
-    this.blocks.splice(idx + 1, 0, copy);
+    this.withSpliceUndo(idx + 1, 0, () => {
+      this.blocks.splice(idx + 1, 0, copy);
+    });
     this.render(copy.id, "end");
     this.onDirty();
   }
@@ -3469,7 +4245,7 @@ export class BlockEditor {
     const row = active?.closest?.(".block-row");
     if (!row || !this.containerEl.contains(row)) return null;
     this.syncAllEditableFromDom();
-    const idx = this.blocks.findIndex((b) => b.id === row.dataset.id);
+    const idx = this.indexOfBlockId(row.dataset.id);
     if (idx === -1) return null;
     return { idx, block: cloneBlock(this.blocks[idx]) };
   }
@@ -3492,6 +4268,68 @@ export class BlockEditor {
     return { blockId: block?.id || "", block, text };
   }
 
+  revealBlock(targetIdx, { expandFolded = true, focus = false, highlightMatch = null, align = "center", flash = true } = {}) {
+    if (typeof targetIdx !== "number" || targetIdx < 0 || targetIdx >= this.blocks.length) {
+      return false;
+    }
+
+    if (expandFolded) {
+      let changedCollapse = false;
+      const stack = [];
+      for (let i = 0; i < targetIdx; i++) {
+        const b = this.blocks[i];
+        if (b.type === "heading") {
+          while (stack.length && stack[stack.length - 1].level >= b.level) {
+            stack.pop();
+          }
+          stack.push({ id: b.id, level: b.level });
+        }
+      }
+      for (const ancestor of stack) {
+        if (this.collapsedIds.has(ancestor.id)) {
+          this.collapsedIds.delete(ancestor.id);
+          changedCollapse = true;
+        }
+      }
+      if (changedCollapse) {
+        this.render();
+        this.onCollapseChange(this.getCollapsedIndices());
+      }
+    }
+
+    const targetId = this.blocks[targetIdx].id;
+    const scrollEl = this._getVirtScrollEl();
+    if (this._virt && scrollEl) {
+      const rowTop = this._virt.prefixSum(targetIdx);
+      const rowH = this._virt.getHeight(targetIdx);
+      const vh = scrollEl.clientHeight || 720;
+      scrollEl.scrollTop =
+        align === "start"
+          ? Math.max(0, rowTop - 12)
+          : Math.max(0, rowTop - Math.max(0, Math.floor((vh - rowH) / 2)));
+      this._applyVirtWindow();
+    }
+
+    const row = this._getMountedRow(targetId);
+    if (!row) return false;
+    if (!this._virt && typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ behavior: "smooth", block: align === "start" ? "start" : "center" });
+    }
+    if (highlightMatch) {
+      row.classList.add("block-find-hit");
+    }
+    if (flash) {
+      row.classList.remove("block-highlight-flash");
+      void row.offsetWidth;
+      row.classList.add("block-highlight-flash");
+      setTimeout(() => row.classList.remove("block-highlight-flash"), 2000);
+    }
+    if (focus && !this._isComposing) {
+      this.focusBlock(targetId, "end");
+    }
+    return true;
+  }
+
   scrollToAnchor(anchor) {
     if (!anchor) return false;
     const clean = String(anchor).trim();
@@ -3508,121 +4346,61 @@ export class BlockEditor {
     }
 
     if (targetIdx === -1) return false;
-
-    // Expand any collapsed ancestor headings containing targetIdx
-    let changedCollapse = false;
-    let stack = [];
-    for (let i = 0; i < targetIdx; i++) {
-      const b = this.blocks[i];
-      if (b.type === "heading") {
-        while (stack.length && stack[stack.length - 1].level >= b.level) {
-          stack.pop();
-        }
-        stack.push({ id: b.id, level: b.level });
-      }
-    }
-    for (const ancestor of stack) {
-      if (this.collapsedIds.has(ancestor.id)) {
-        this.collapsedIds.delete(ancestor.id);
-        changedCollapse = true;
-      }
-    }
-
-    if (changedCollapse) {
-      this.render();
-      this.onCollapseChange(this.getCollapsedIndices());
-    }
-    this.flushPendingRender();
-
-    const targetId = this.blocks[targetIdx].id;
-    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(targetId)}"]`);
-    if (row) {
-      row.scrollIntoView({ behavior: "smooth", block: "center" });
-      row.classList.remove("block-highlight-flash");
-      void row.offsetWidth;
-      row.classList.add("block-highlight-flash");
-      setTimeout(() => row.classList.remove("block-highlight-flash"), 2000);
-      return true;
-    }
-    return false;
+    return this.revealBlock(targetIdx, { expandFolded: true, align: "center", flash: true });
   }
 
   scrollToBlockIndex(targetIdx) {
-    if (typeof targetIdx !== "number" || targetIdx < 0 || targetIdx >= this.blocks.length) {
-      return false;
-    }
-
-    let changedCollapse = false;
-    const stack = [];
-    for (let i = 0; i < targetIdx; i++) {
-      const b = this.blocks[i];
-      if (b.type === "heading") {
-        while (stack.length && stack[stack.length - 1].level >= b.level) {
-          stack.pop();
-        }
-        stack.push({ id: b.id, level: b.level });
-      }
-    }
-    for (const ancestor of stack) {
-      if (this.collapsedIds.has(ancestor.id)) {
-        this.collapsedIds.delete(ancestor.id);
-        changedCollapse = true;
-      }
-    }
-
-    if (changedCollapse) {
-      this.render();
-      this.onCollapseChange(this.getCollapsedIndices());
-    }
-    this.flushPendingRender();
-
-    const targetId = this.blocks[targetIdx].id;
-    const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(targetId)}"]`);
-    if (row) {
-      row.scrollIntoView({ behavior: "smooth", block: "start" });
-      row.classList.remove("block-highlight-flash");
-      void row.offsetWidth;
-      row.classList.add("block-highlight-flash");
-      setTimeout(() => row.classList.remove("block-highlight-flash"), 2000);
-      return true;
-    }
-    return false;
+    return this.revealBlock(targetIdx, { expandFolded: true, align: "start", flash: true });
   }
 
   moveBlock(idx, delta) {
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= this.blocks.length) return;
-    this.pushUndoSnapshot();
+    const sel0 = this.captureSelState();
+    const snap = cloneBlock(this.blocks[idx]);
     const [item] = this.blocks.splice(idx, 1);
     this.blocks.splice(nextIdx, 0, item);
+    this.rebuildIndexMap();
+    this.recordUndoTransaction(
+      [
+        { kind: "splice", index: idx, removed: [snap], inserted: [] },
+        { kind: "splice", index: nextIdx, removed: [], inserted: [cloneBlock(snap)] },
+      ],
+      sel0,
+      { blockId: item.id, offset: null }
+    );
     this.render(item.id, "end");
     this.onDirty();
   }
 
   deleteBlock(idx) {
-    this.pushUndoSnapshot();
     const removed = this.blocks[idx];
     const trackImage = Boolean(removed?.type === "image" && isLocalAssetImageSrc(removed.src));
     const beforeSrcs = trackImage ? collectLocalImageSrcs(this.blocks) : null;
-    if (removed) {
-      this.collapsedIds.delete(removed.id);
-      this.collapsedFrontmatterIds.delete(removed.id);
-      this.rawFrontmatterIds.delete(removed.id);
+    let nextFocusId;
+    this.withSpliceUndo(
+      idx,
+      1,
+      () => {
+        if (removed) {
+          this.collapsedIds.delete(removed.id);
+          this.collapsedFrontmatterIds.delete(removed.id);
+          this.rawFrontmatterIds.delete(removed.id);
+        }
+        if (this.blocks.length === 1) {
+          this.blocks[0] = { id: genBlockId(), type: "paragraph", content: "" };
+          nextFocusId = this.blocks[0].id;
+        } else {
+          this.blocks.splice(idx, 1);
+          nextFocusId = this.blocks[Math.max(0, idx - 1)].id;
+        }
+      },
+      { trackCollapseIds: removed?.type === "heading" ? [removed.id] : null }
+    );
+    if (trackImage) {
+      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
     }
-    if (this.blocks.length === 1) {
-      this.blocks[0] = { id: genBlockId(), type: "paragraph", content: "" };
-      if (trackImage) {
-        this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
-      }
-      this.render(this.blocks[0].id, "start");
-    } else {
-      this.blocks.splice(idx, 1);
-      if (trackImage) {
-        this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
-      }
-      const focusIdx = Math.max(0, idx - 1);
-      this.render(this.blocks[focusIdx].id, "end");
-    }
+    this.render(nextFocusId, this.blocks.length === 1 ? "start" : "end");
     this.onDirty();
   }
 }

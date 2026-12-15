@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 pub const ZOOM_MIN_PERCENT: u32 = 50;
 pub const ZOOM_MAX_PERCENT: u32 = 200;
 pub const ZOOM_DEFAULT_PERCENT: u32 = 100;
+pub const ZOOM_BASE_SCALE: f64 = 0.90;
+pub const ZOOM_SCHEMA_VERSION: u32 = 1;
 
 /// Clamps a persisted or requested zoom percentage into the supported range.
 pub fn sanitize_zoom_percent(percent: u32) -> u32 {
@@ -27,6 +29,25 @@ pub fn sanitize_zoom_percent(percent: u32) -> u32 {
         ZOOM_DEFAULT_PERCENT
     } else {
         percent.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT)
+    }
+}
+
+/// Converts a logical user-facing zoom percentage (e.g. 100) into the WebView zoom factor
+/// where logical 100% renders at the rebased 0.90 baseline scale.
+pub fn effective_zoom_factor(logical_percent: u32) -> f64 {
+    ZOOM_BASE_SCALE * (sanitize_zoom_percent(logical_percent) as f64) / 100.0
+}
+
+/// Migrates a pre-v1.6.4 zoom percentage once so legacy 90% becomes logical 100%
+/// while other valid legacy values preserve apparent size as closely as possible.
+pub fn migrate_legacy_zoom_percent(raw_percent: Option<u32>) -> u32 {
+    match raw_percent {
+        None | Some(0) | Some(90) | Some(100) => ZOOM_DEFAULT_PERCENT,
+        Some(p) => {
+            let clamped = sanitize_zoom_percent(p);
+            let approx = ((clamped as f64) / ZOOM_BASE_SCALE / 10.0).round() as u32 * 10;
+            approx.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT)
+        }
     }
 }
 
@@ -43,6 +64,7 @@ pub struct UiPrefs {
     pub ai_panel_width: u32,
     pub ai_panel_open: bool,
     pub zoom_percent: u32,
+    pub zoom_schema_version: u32,
     pub collapsed_headings: HashMap<String, Vec<usize>>,
 }
 
@@ -58,6 +80,7 @@ impl Default for UiPrefs {
             ai_panel_width: 340,
             ai_panel_open: false,
             zoom_percent: ZOOM_DEFAULT_PERCENT,
+            zoom_schema_version: ZOOM_SCHEMA_VERSION,
             collapsed_headings: HashMap::new(),
         }
     }
@@ -80,25 +103,47 @@ pub fn prefs_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".skillweaver").join("ui.prefs"))
 }
 
-/// Loads preferences from a specific path, gracefully handling legacy plain-text or corrupt files.
-pub fn load_prefs_from(path: &Path) -> UiPrefs {
+/// Loads preferences from a specific path and reports whether a one-time legacy zoom
+/// schema migration was applied.
+pub fn load_prefs_from_with_migration(path: &Path) -> (UiPrefs, bool) {
     let Ok(raw) = fs::read_to_string(path) else {
-        return UiPrefs::default();
+        return (UiPrefs::default(), false);
     };
 
-    if let Ok(mut prefs) = serde_json::from_str::<UiPrefs>(&raw) {
-        if prefs.theme != "light" && prefs.theme != "dark" {
-            prefs.theme = "dark".to_string();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(obj) = val.as_object() {
+            let has_marker = obj
+                .get("zoom_schema_version")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|v| v >= u64::from(ZOOM_SCHEMA_VERSION));
+            let raw_zoom = obj
+                .get("zoom_percent")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+
+            if let Ok(mut prefs) = serde_json::from_value::<UiPrefs>(val) {
+                if prefs.theme != "light" && prefs.theme != "dark" {
+                    prefs.theme = "dark".to_string();
+                }
+                prefs.sidebar_width = prefs.sidebar_width.clamp(160, 480);
+                prefs.terminal_height = prefs.terminal_height.clamp(120, 600);
+                prefs.ai_panel_width = prefs.ai_panel_width.clamp(260, 560);
+                prefs.last_folder = prefs
+                    .last_folder
+                    .map(|f| clean_folder_path(&f))
+                    .filter(|f| !f.is_empty());
+
+                let migrated = !has_marker;
+                if migrated {
+                    prefs.zoom_percent = migrate_legacy_zoom_percent(raw_zoom);
+                    prefs.zoom_schema_version = ZOOM_SCHEMA_VERSION;
+                } else {
+                    prefs.zoom_percent = sanitize_zoom_percent(prefs.zoom_percent);
+                    prefs.zoom_schema_version = ZOOM_SCHEMA_VERSION;
+                }
+                return (prefs, migrated);
+            }
         }
-        prefs.sidebar_width = prefs.sidebar_width.clamp(160, 480);
-        prefs.terminal_height = prefs.terminal_height.clamp(120, 600);
-        prefs.ai_panel_width = prefs.ai_panel_width.clamp(260, 560);
-        prefs.zoom_percent = sanitize_zoom_percent(prefs.zoom_percent);
-        prefs.last_folder = prefs
-            .last_folder
-            .map(|f| clean_folder_path(&f))
-            .filter(|f| !f.is_empty());
-        return prefs;
     }
 
     // Legacy fallback: inspect non-empty lines for `folder=...` or an existing folder path.
@@ -119,6 +164,20 @@ pub fn load_prefs_from(path: &Path) -> UiPrefs {
             break;
         }
     }
+    (prefs, false)
+}
+
+/// Loads preferences from a specific path, gracefully handling legacy plain-text or corrupt files.
+pub fn load_prefs_from(path: &Path) -> UiPrefs {
+    load_prefs_from_with_migration(path).0
+}
+
+/// Loads preferences from a specific path and persists any one-time zoom schema migration.
+pub fn load_prefs_and_migrate_from(path: &Path) -> UiPrefs {
+    let (prefs, migrated) = load_prefs_from_with_migration(path);
+    if migrated {
+        let _ = save_prefs_to(path, &prefs);
+    }
     prefs
 }
 
@@ -126,6 +185,14 @@ pub fn load_prefs_from(path: &Path) -> UiPrefs {
 pub fn load_prefs() -> UiPrefs {
     match prefs_path() {
         Some(path) => load_prefs_from(&path),
+        None => UiPrefs::default(),
+    }
+}
+
+/// Loads preferences from the default user prefs path and persists one-time migrations.
+pub fn load_prefs_and_migrate() -> UiPrefs {
+    match prefs_path() {
+        Some(path) => load_prefs_and_migrate_from(&path),
         None => UiPrefs::default(),
     }
 }
@@ -176,6 +243,7 @@ mod tests {
             ai_panel_width: 360,
             ai_panel_open: true,
             zoom_percent: 120,
+            zoom_schema_version: ZOOM_SCHEMA_VERSION,
             collapsed_headings: collapsed,
         };
 
@@ -261,12 +329,85 @@ mod tests {
             ZOOM_DEFAULT_PERCENT
         );
 
-        // Low/high out-of-range values clamp to [50, 200].
-        fs::write(&prefs_file, r#"{"zoom_percent":25}"#).unwrap();
+        // Low/high out-of-range values clamp to [50, 200] under current schema.
+        fs::write(
+            &prefs_file,
+            r#"{"zoom_percent":25,"zoom_schema_version":1}"#,
+        )
+        .unwrap();
         assert_eq!(load_prefs_from(&prefs_file).zoom_percent, ZOOM_MIN_PERCENT);
 
-        fs::write(&prefs_file, r#"{"zoom_percent":400}"#).unwrap();
+        fs::write(
+            &prefs_file,
+            r#"{"zoom_percent":400,"zoom_schema_version":1}"#,
+        )
+        .unwrap();
         assert_eq!(load_prefs_from(&prefs_file).zoom_percent, ZOOM_MAX_PERCENT);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zoom_migration_rebases_legacy_values_once_and_preserves_settings() {
+        let dir = temp_dir("zoom_mig");
+
+        // Fresh missing file -> defaults without migration flag
+        let missing = dir.join("missing.prefs");
+        let (fresh, fresh_mig) = load_prefs_from_with_migration(&missing);
+        assert_eq!(fresh.zoom_percent, 100);
+        assert_eq!(fresh.zoom_schema_version, ZOOM_SCHEMA_VERSION);
+        assert!(!fresh_mig);
+
+        // Matrix of legacy prefs without zoom_schema_version
+        let cases = [
+            (r#"{"theme":"light","sidebar_width":300}"#, 100u32),
+            (r#"{"theme":"light","zoom_percent":0}"#, 100),
+            (r#"{"theme":"light","zoom_percent":90}"#, 100),
+            (r#"{"theme":"light","zoom_percent":100}"#, 100),
+            (r#"{"theme":"light","zoom_percent":120}"#, 130),
+            (r#"{"theme":"light","zoom_percent":200}"#, 200),
+        ];
+        for (idx, (json, expected)) in cases.iter().enumerate() {
+            let p = dir.join(format!("case_{idx}.prefs"));
+            fs::write(&p, json).unwrap();
+            let loaded = load_prefs_and_migrate_from(&p);
+            assert_eq!(loaded.zoom_percent, *expected, "case {idx}");
+            assert_eq!(loaded.theme, "light");
+            assert_eq!(loaded.zoom_schema_version, ZOOM_SCHEMA_VERSION);
+
+            // Second and third loads must NOT migrate again
+            let (again1, mig1) = load_prefs_from_with_migration(&p);
+            let (again2, mig2) = load_prefs_from_with_migration(&p);
+            assert!(!mig1);
+            assert!(!mig2);
+            assert_eq!(again1.zoom_percent, *expected);
+            assert_eq!(again2.zoom_percent, *expected);
+        }
+
+        // Unrelated settings preserved and newly saved 90 stays 90
+        let custom = dir.join("custom_90.prefs");
+        fs::write(
+            &custom,
+            r#"{"last_folder":"C:/v","last_file":"n.md","theme":"light","sidebar_width":310,"sidebar_collapsed":true,"terminal_height":260,"ai_panel_width":400,"ai_panel_open":true,"zoom_percent":90}"#,
+        )
+        .unwrap();
+        let migrated_custom = load_prefs_and_migrate_from(&custom);
+        assert_eq!(migrated_custom.zoom_percent, 100);
+        assert_eq!(migrated_custom.sidebar_width, 310);
+        assert!(migrated_custom.sidebar_collapsed);
+        assert!(migrated_custom.ai_panel_open);
+
+        let mut user_90 = migrated_custom;
+        user_90.zoom_percent = 90;
+        save_prefs_to(&custom, &user_90).unwrap();
+        let (reloaded_90, mig_90) = load_prefs_from_with_migration(&custom);
+        assert!(!mig_90);
+        assert_eq!(reloaded_90.zoom_percent, 90);
+
+        // Effective zoom conversion matches 0.90 base scale
+        assert!((effective_zoom_factor(100) - 0.90).abs() < 1e-9);
+        assert!((effective_zoom_factor(90) - 0.81).abs() < 1e-9);
+        assert!((effective_zoom_factor(200) - 1.80).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

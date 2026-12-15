@@ -19,7 +19,7 @@
 export function createConflictHandlers(ctx) {
   async function getCurrentMineMarkdown() {
     if (ctx.state.rawMode) {
-      return ctx.el.rawTextarea.value;
+      return ctx.rawEditor ? ctx.rawEditor.getValue() : ctx.el.rawTextarea.value;
     }
     return ctx.invoke("serialize_blocks_to_md", { blocks: ctx.editor.getBlocks() });
   }
@@ -128,18 +128,23 @@ export function createConflictHandlers(ctx) {
     if (ctx.state.rawMode) {
       const ta = ctx.el.rawTextarea;
       const wasFocused = document.activeElement === ta;
-      const scrollTop = ta.scrollTop;
-      const selStart = ta.selectionStart ?? 0;
-      const selEnd = ta.selectionEnd ?? 0;
-      ta.value = disk.raw_md ?? "";
-      if (wasFocused) {
-        const len = ta.value.length;
-        ta.setSelectionRange(Math.min(selStart, len), Math.min(selEnd, len));
+      const scrollTop = ta?.scrollTop ?? 0;
+      if (ctx.rawEditor) {
+        ctx.rawEditor.setValue(disk.raw_md ?? "", { preserveScroll: true, keepSelection: wasFocused });
+      } else {
+        const selStart = ta.selectionStart ?? 0;
+        const selEnd = ta.selectionEnd ?? 0;
+        ta.value = disk.raw_md ?? "";
+        if (wasFocused) {
+          const len = ta.value.length;
+          ta.setSelectionRange(Math.min(selStart, len), Math.min(selEnd, len));
+        }
+        ta.scrollTop = scrollTop;
       }
-      ta.scrollTop = scrollTop;
     } else {
       const viewState = ctx.editor.captureViewState();
-      if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+      if (ctx.rawEditor) ctx.rawEditor.setValue("");
+      else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       ctx.editor.hotReloadDocument(disk.blocks || [], viewState);
       if (ctx.state.currentFile) {
         const collapsed = ctx.editor.getCollapsedIndices();
@@ -170,7 +175,8 @@ export function createConflictHandlers(ctx) {
       ctx.state.lastKnownDiskHash = null;
       ctx.state.lastKnownMtimeMs = null;
       ctx.state.lastKnownDiskMd = null;
-      if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+      if (ctx.rawEditor) ctx.rawEditor.setValue("");
+      else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       await ctx.handleRefreshVault();
       ctx.updateViewVisibility();
       ctx.showToast("Closed deleted note");
@@ -268,7 +274,8 @@ export function createConflictHandlers(ctx) {
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
-        if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+        if (ctx.rawEditor) ctx.rawEditor.setValue("");
+        else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
         ctx.onHistoryInvalidate?.("Active note was deleted on disk");
         ctx.updateViewVisibility();
         ctx.showToast("Active note was deleted on disk");

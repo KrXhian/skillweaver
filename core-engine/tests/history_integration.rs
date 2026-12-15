@@ -26,6 +26,7 @@ use skillweaver_lib::vault::{
     restore_history_version_with_limits, search_vault, snapshot_vault, update_history_settings,
     write_note_with_history, CaptureOutcome, CheckedWriteOutcome, ExternalReloadOutcome,
     HistoryRequirement, HistoryRetentionLimits, HistoryTrigger, PendingJournalOp,
+    MAX_SNAPSHOTS_PER_NOTE,
 };
 use skillweaver_lib::watcher::should_ignore_rel_path;
 use std::fs::{self, OpenOptions};
@@ -573,7 +574,7 @@ fn history_lifecycle_rename_delete_restore_git_isolation_and_mcp_concurrency() {
     t_mcp.join().unwrap();
 
     let shared_hist = list_note_versions(&root, "shared.md").unwrap();
-    assert_eq!(shared_hist.versions.len(), 16);
+    assert_eq!(shared_hist.versions.len(), MAX_SNAPSHOTS_PER_NOTE);
     assert!(shared_hist
         .versions
         .iter()
@@ -761,7 +762,7 @@ fn history_bench_autosave_overhead() {
         isolated_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
-    // Vault 3: explicit new checkpoints (15 ManualSave writes -> 15 snapshots).
+    // Vault 3: explicit new checkpoints (15 ManualSave writes -> capped at MAX_SNAPSHOTS_PER_NOTE = 10).
     let root_cp = temp_vault("bench_checkpoint");
     update_history_settings(&root_cp, true, false).unwrap();
     create_note_with_content(&root_cp, "bench.md", "# Benchmark\n\nCP 0\n").unwrap();
@@ -791,7 +792,7 @@ fn history_bench_autosave_overhead() {
             .unwrap()
             .versions
             .len(),
-        15
+        MAX_SNAPSHOTS_PER_NOTE
     );
     assert!(total_pack_bytes(&root_cp) > bytes_before_coalesce);
 
@@ -1343,7 +1344,7 @@ fn qa08_note_cap_refusal_keeps_explicit_checkpoints_and_no_coalesce_window() {
     create_note_with_content(&root, "full.md", "init").unwrap();
 
     let limits = HistoryRetentionLimits {
-        max_snapshots_per_note: 60,
+        max_snapshots_per_note: MAX_SNAPSHOTS_PER_NOTE,
         max_bytes_per_note: 512 * 1024,
         max_vault_bytes: 1024 * 1024,
         tombstone_retention_ms: 30_000,
@@ -1352,7 +1353,7 @@ fn qa08_note_cap_refusal_keeps_explicit_checkpoints_and_no_coalesce_window() {
 
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
-        for i in 0..60 {
+        for i in 0..MAX_SNAPSHOTS_PER_NOTE {
             let txt = format!("explicit-checkpoint-{i:02}");
             let out = capture_pre_write_locked(
                 &root,
@@ -1396,7 +1397,7 @@ fn qa08_note_cap_refusal_keeps_explicit_checkpoints_and_no_coalesce_window() {
 
     assert_eq!(
         list_note_versions(&root, "full.md").unwrap().versions.len(),
-        60
+        MAX_SNAPSHOTS_PER_NOTE
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -4140,6 +4141,337 @@ fn qa07_compaction_unwritable_dir_returns_err_not_skipped_over_cap() {
     assert!(total_pack_bytes(&root) <= cap);
     assert_eq!(list_note_versions(&root, "a.md").unwrap().versions.len(), 1);
     assert_eq!(list_note_versions(&root, "b.md").unwrap().versions.len(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_capture() {
+    assert_eq!(MAX_SNAPSHOTS_PER_NOTE, 10);
+    let root = temp_vault("h2_migration");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "a.md", "now").unwrap();
+    create_note_with_content(&root, "b.md", "now").unwrap();
+    create_note_with_content(&root, "prot.md", "now").unwrap();
+
+    let legacy_limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 60,
+        coalesce_window_ms: 0,
+        ..HistoryRetentionLimits::default()
+    };
+
+    // Seed 12 mixed revisions for a.md and b.md (10 auto + 2 manual), plus 12 protected for prot.md.
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        for i in 0..12 {
+            let trig = if i >= 10 {
+                HistoryTrigger::ManualSave
+            } else {
+                HistoryTrigger::AutoSave
+            };
+            for note in ["a.md", "b.md"] {
+                let body = format!("{note}-rev-{i:02}");
+                let next = format!("{note}-next-{i:02}");
+                capture_pre_write_locked(
+                    &root,
+                    &lock,
+                    note,
+                    &body,
+                    &content_hash(&next),
+                    trig,
+                    legacy_limits,
+                )
+                .unwrap();
+            }
+            let prot_body = format!("prot-rev-{i:02}");
+            capture_pre_write_locked(
+                &root,
+                &lock,
+                "prot.md",
+                &prot_body,
+                &content_hash(&format!("prot-next-{i:02}")),
+                HistoryTrigger::ManualSave,
+                legacy_limits,
+            )
+            .unwrap();
+        }
+    }
+
+    let hist_dir = history_dir_for_root(&root);
+    let a_id = list_note_versions(&root, "a.md").unwrap().note_id.unwrap();
+    let b_id = list_note_versions(&root, "b.md").unwrap().note_id.unwrap();
+    let p_id = list_note_versions(&root, "prot.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    let pack_hash = |id: &str| {
+        content_hash(&String::from_utf8_lossy(
+            &fs::read(hist_dir.join(format!("{id}.swhst"))).unwrap(),
+        ))
+    };
+    let a_pack_before = pack_hash(&a_id);
+    let b_pack_before = pack_hash(&b_id);
+    let p_pack_before = pack_hash(&p_id);
+
+    // Listing and previewing under default v1.6.4 limits must NOT eagerly trim any pack.
+    clear_history_mem_cache_for_tests(&root);
+    let la = list_note_versions(&root, "a.md").unwrap();
+    let lb = list_note_versions(&root, "b.md").unwrap();
+    let lp = list_note_versions(&root, "prot.md").unwrap();
+    assert_eq!(la.versions.len(), 12);
+    assert_eq!(lb.versions.len(), 12);
+    assert_eq!(lp.versions.len(), 12);
+    assert_eq!(
+        read_version_content(&root, &a_id, la.versions.last().unwrap().record_id)
+            .unwrap()
+            .content,
+        "a.md-rev-00"
+    );
+    assert_eq!(pack_hash(&a_id), a_pack_before);
+    assert_eq!(pack_hash(&b_id), b_pack_before);
+    assert_eq!(pack_hash(&p_id), p_pack_before);
+
+    // Capturing 1 new version in a.md trims a.md to 10 (evicting oldest automatic revisions), leaving b.md untouched at 12.
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let out = capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "a.md-rev-12",
+            &content_hash("a.md-next-12"),
+            HistoryTrigger::AutoSave,
+            HistoryRetentionLimits {
+                coalesce_window_ms: 0,
+                ..HistoryRetentionLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(out, CaptureOutcome::Captured { .. }));
+    }
+    let la_after = list_note_versions(&root, "a.md").unwrap();
+    assert_eq!(la_after.versions.len(), 10);
+    assert_eq!(
+        list_note_versions(&root, "b.md").unwrap().versions.len(),
+        12
+    );
+    assert_eq!(pack_hash(&b_id), b_pack_before);
+    // Both protected checkpoints (rev-10, rev-11) survived in a.md; oldest automatic (rev-00..02) evicted.
+    let a_texts: Vec<String> = la_after
+        .versions
+        .iter()
+        .map(|v| {
+            read_version_content(&root, &a_id, v.record_id)
+                .unwrap()
+                .content
+        })
+        .collect();
+    assert!(a_texts.contains(&"a.md-rev-10".to_string()));
+    assert!(a_texts.contains(&"a.md-rev-11".to_string()));
+    assert!(!a_texts.contains(&"a.md-rev-00".to_string()));
+
+    // Over-limit protected pack (12 protected entries): automatic capture skips without mutating pack;
+    // protected capture trims to 10 by evicting oldest protected entries.
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let auto_skip = capture_pre_write_locked(
+            &root,
+            &lock,
+            "prot.md",
+            "prot-auto",
+            &content_hash("prot-auto-next"),
+            HistoryTrigger::AutoSave,
+            HistoryRetentionLimits {
+                coalesce_window_ms: 0,
+                ..HistoryRetentionLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(auto_skip, CaptureOutcome::SkippedOverCap(_)));
+        assert_eq!(pack_hash(&p_id), p_pack_before);
+
+        let prot_cap = capture_pre_write_locked(
+            &root,
+            &lock,
+            "prot.md",
+            "prot-rev-12",
+            &content_hash("prot-next-12"),
+            HistoryTrigger::PreAiEdit,
+            HistoryRetentionLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(prot_cap, CaptureOutcome::Captured { .. }));
+    }
+    let lp_after = list_note_versions(&root, "prot.md").unwrap();
+    assert_eq!(lp_after.versions.len(), 10);
+    let oldest_retained =
+        read_version_content(&root, &p_id, lp_after.versions.last().unwrap().record_id)
+            .unwrap()
+            .content;
+    assert_eq!(oldest_retained, "prot-rev-03");
+    assert_eq!(
+        read_version_content(&root, &p_id, lp_after.versions[0].record_id)
+            .unwrap()
+            .content,
+        "prot-rev-12"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn h3_ten_revision_eviction_order_coalescing_and_incompressible_byte_caps() {
+    let root = temp_vault("h3_retention");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "mix.md", "v0").unwrap();
+
+    // 1. Coalescing inside 3-minute window vs beyond 3 minutes, plus explicit checkpoint mix.
+    let mut h = content_hash("v0");
+    let mut saved_ids = Vec::new();
+    let capture_mix = |text: &str, trig: HistoryTrigger, next: &str| -> CaptureOutcome {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        capture_pre_write_locked(
+            &root,
+            &lock,
+            "mix.md",
+            text,
+            &content_hash(next),
+            trig,
+            HistoryRetentionLimits::default(),
+        )
+        .unwrap()
+    };
+
+    // First AutoSave captures baseline "v0" and opens 3-min window.
+    let first = capture_mix("v0", HistoryTrigger::AutoSave, "v1");
+    assert!(matches!(first, CaptureOutcome::Captured { .. }));
+    // Second AutoSave within 3 min coalesces with post-write hash matching "v1".
+    let coalesced = capture_mix("v1", HistoryTrigger::AutoSave, "v2");
+    assert!(matches!(coalesced, CaptureOutcome::Coalesced));
+
+    // With coalesce=0 (simulating elapsed > 3 min), capture mixed triggers up to 10:
+    // keep ManualSave, PreAiEdit, PreRestore, PreDelete + 6 AutoSave = 10 total.
+    let no_coalesce = HistoryRetentionLimits {
+        coalesce_window_ms: 0,
+        ..HistoryRetentionLimits::default()
+    };
+    let seq_triggers = [
+        ("v2", HistoryTrigger::ManualSave),
+        ("v3", HistoryTrigger::AutoSave),
+        ("v4", HistoryTrigger::PreAiEdit),
+        ("v5", HistoryTrigger::AutoSave),
+        ("v6", HistoryTrigger::PreRestore),
+        ("v7", HistoryTrigger::AutoSave),
+        ("v8", HistoryTrigger::PreDelete),
+        ("v9", HistoryTrigger::AutoSave),
+        ("v10", HistoryTrigger::AutoSave),
+    ];
+    for (idx, (txt, trig)) in seq_triggers.iter().enumerate() {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let out = capture_pre_write_locked(
+            &root,
+            &lock,
+            "mix.md",
+            txt,
+            &content_hash(&format!("next-{idx}")),
+            *trig,
+            no_coalesce,
+        )
+        .unwrap();
+        if let CaptureOutcome::Captured { record_id, .. } = out {
+            saved_ids.push((record_id, txt.to_string(), *trig));
+        } else {
+            panic!("expected capture for {txt}, got {out:?}");
+        }
+    }
+    assert_eq!(
+        list_note_versions(&root, "mix.md").unwrap().versions.len(),
+        10
+    );
+
+    // 11th AutoSave must evict oldest automatic ("v0"), keeping all 4 explicit checkpoints!
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let out = capture_pre_write_locked(
+            &root,
+            &lock,
+            "mix.md",
+            "v11",
+            &content_hash("next-11"),
+            HistoryTrigger::AutoSave,
+            no_coalesce,
+        )
+        .unwrap();
+        assert!(matches!(out, CaptureOutcome::Captured { .. }));
+    }
+    let mix_list = list_note_versions(&root, "mix.md").unwrap();
+    let mix_id = mix_list.note_id.unwrap();
+    assert_eq!(mix_list.versions.len(), 10);
+    let contents: Vec<String> = mix_list
+        .versions
+        .iter()
+        .map(|v| {
+            read_version_content(&root, &mix_id, v.record_id)
+                .unwrap()
+                .content
+        })
+        .collect();
+    assert!(!contents.contains(&"v0".to_string()));
+    for expected_protected in ["v2", "v4", "v6", "v8"] {
+        assert!(contents.contains(&expected_protected.to_string()));
+    }
+    let _ = h;
+    h = content_hash("v11");
+    let _ = h;
+
+    // 2. Byte cap with incompressible pseudo-random ASCII leaves fewer than 10 snapshots and stays bounded.
+    create_note_with_content(&root, "incomp.md", "seed").unwrap();
+    let tight_limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 10,
+        max_bytes_per_note: 1200,
+        max_vault_bytes: 250 * 1024 * 1024,
+        tombstone_retention_ms: 30_000,
+        coalesce_window_ms: 0,
+    };
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for step in 0..8 {
+        let mut s = String::with_capacity(260);
+        for _ in 0..260 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let ch = (b'A' + (state % 26) as u8) as char;
+            s.push(ch);
+        }
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let out = capture_pre_write_locked(
+            &root,
+            &lock,
+            "incomp.md",
+            &s,
+            &content_hash(&format!("inc-next-{step}")),
+            HistoryTrigger::ManualSave,
+            tight_limits,
+        )
+        .unwrap();
+        assert!(matches!(out, CaptureOutcome::Captured { .. }));
+    }
+    let incomp_id = list_note_versions(&root, "incomp.md")
+        .unwrap()
+        .note_id
+        .unwrap();
+    let incomp_pack_len =
+        fs::metadata(history_dir_for_root(&root).join(format!("{incomp_id}.swhst")))
+            .unwrap()
+            .len();
+    assert!(incomp_pack_len <= 1200);
+    assert!(
+        list_note_versions(&root, "incomp.md")
+            .unwrap()
+            .versions
+            .len()
+            < 10
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

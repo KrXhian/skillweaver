@@ -38,6 +38,10 @@ export function createAssetHandlers(ctx) {
 
   function imageCacheRemember(key, dataUrl) {
     if (!key || typeof dataUrl !== "string") return;
+    if (dataUrl.length > IMAGE_CACHE_MAX_CHARS) {
+      imageCacheForget(key);
+      return;
+    }
     if (imageCache.has(key)) {
       imageCacheChars -= imageCache.get(key).length;
       imageCache.delete(key);
@@ -45,7 +49,7 @@ export function createAssetHandlers(ctx) {
     imageCache.set(key, dataUrl);
     imageCacheChars += dataUrl.length;
     while (
-      imageCache.size > 1 &&
+      imageCache.size > 0 &&
       (imageCache.size > IMAGE_CACHE_MAX_ENTRIES || imageCacheChars > IMAGE_CACHE_MAX_CHARS)
     ) {
       const oldest = imageCache.keys().next().value;

@@ -242,6 +242,13 @@
             </div>
             <input id="fmt-image-input" type="file" accept="image/*" hidden />
           </div>
+          <div id="editor-find-bar" class="editor-find-bar" hidden>
+            <input id="editor-find-input" class="editor-find-input" type="search" placeholder="Find in note..." autocomplete="off" aria-label="Find in note" />
+            <span id="editor-find-count" class="editor-find-count"></span>
+            <button id="editor-find-prev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>
+            <button id="editor-find-next" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">&#8595;</button>
+            <button id="editor-find-close" class="icon-btn" type="button" title="Close (Escape)" aria-label="Close find">&times;</button>
+          </div>
           <div class="editor-stage-body">
             <aside id="doc-outline-panel" class="doc-outline-panel" aria-label="Document Outline" hidden></aside>
             <div id="outline-resizer" class="outline-resizer" role="separator" aria-orientation="vertical" aria-label="Resize outline" hidden></div>
@@ -277,6 +284,11 @@
 
         <!-- Raw Markdown View -->
         <div id="raw-editor-view" class="raw-editor-view" hidden>
+          <div id="raw-window-bar" class="raw-window-bar" hidden>
+            <span id="raw-window-info" class="raw-window-info"></span>
+            <button id="raw-window-prev" class="secondary-btn" type="button">Prev Window</button>
+            <button id="raw-window-next" class="secondary-btn" type="button">Next Window</button>
+          </div>
           <textarea id="raw-textarea" class="raw-textarea" spellcheck="false" placeholder="Write Markdown..."></textarea>
         </div>
 
@@ -742,11 +754,11 @@
         <div class="history-settings-row">
           <label class="history-toggle-label">
             <input id="history-toggle-enabled" type="checkbox" />
-            <span>Capture local note history in this folder (3-minute auto-save coalescing, bounded local storage)</span>
+            <span>Capture local note history in this folder (up to 10 revisions or 4 MiB per note, 250 MiB per vault, 3-minute auto-save coalescing, 30-day deleted-note retention)</span>
           </label>
           <label class="history-toggle-label">
             <input id="history-toggle-share-git" type="checkbox" />
-            <span>Share history in Git (updates .skillweaver/history/.gitignore only; previously tracked packs and commits stay in Git until removed manually; folder sync or backups may copy deleted or sensitive text)</span>
+            <span>Share history in Git (updates .skillweaver/history/.gitignore only; pruning local packs or toggling off cannot remove revisions already committed to Git; folder sync or backups may copy deleted or sensitive text)</span>
           </label>
         </div>
         <div class="history-purge-actions">

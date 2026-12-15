@@ -56,7 +56,7 @@ const RECORD_META_LEN: usize = 36;
 const RECORD_CHECKSUM_LEN: usize = 8;
 const MIN_RECORD_BODY_LEN: usize = RECORD_META_LEN + RECORD_CHECKSUM_LEN;
 
-pub const MAX_SNAPSHOTS_PER_NOTE: usize = 60;
+pub const MAX_SNAPSHOTS_PER_NOTE: usize = 10;
 pub const MAX_BYTES_PER_NOTE: u64 = 4 * 1024 * 1024;
 pub const MAX_VAULT_HISTORY_BYTES: u64 = 250 * 1024 * 1024;
 pub const MAX_RECORD_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -3216,11 +3216,41 @@ pub fn capture_pre_write_locked(
             seek_offset, frame, ..
         } => {
             let write_res = (|| -> Result<(), String> {
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&pack_file)
-                    .map_err(|e| format!("Failed to open history pack for append: {e}"))?;
+                let mut file = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+                        match OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                            .open(&pack_file)
+                        {
+                            Ok(f) => f,
+                            Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87)) => {
+                                OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&pack_file)
+                                    .map_err(|e| {
+                                        format!("Failed to open history pack for append: {e}")
+                                    })?
+                            }
+                            Err(e) => {
+                                return Err(format!("Failed to open history pack for append: {e}"));
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&pack_file)
+                            .map_err(|e| format!("Failed to open history pack for append: {e}"))?
+                    }
+                };
                 use std::io::Seek;
                 file.seek(std::io::SeekFrom::Start(seek_offset))
                     .map_err(|e| format!("Failed to seek history pack: {e}"))?;
@@ -4215,7 +4245,11 @@ pub fn purge_vault_history(root: &Path) -> Result<PurgeHistoryOutcome, String> {
         for item in entries.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().to_string();
-            if name.ends_with(".swhst") || name.contains(".swtmp-") || name == JOURNAL_FILE_NAME {
+            if name.ends_with(".swhst")
+                || name.contains(".swtmp-")
+                || name == JOURNAL_FILE_NAME
+                || name == PRUNE_TXN_FILE_NAME
+            {
                 let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 match fs::remove_file(&path) {
                     Ok(()) => {

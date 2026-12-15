@@ -72,40 +72,52 @@ export const editorFormatBarMethods = {
       return;
     }
 
-    this.pushUndoSnapshot();
+    const row = editable.closest?.(".block-row");
+    const idx = row?.dataset?.id ? this.indexOfBlockId(row.dataset.id) : -1;
+    const blockId = idx !== -1 ? this.blocks[idx]?.id : row?.dataset?.id;
 
-    if (startAncestor && startAncestor === endAncestor && editable.contains(startAncestor)) {
-      // Unwrap formatting tag
-      const parent = startAncestor.parentNode;
-      const text = document.createTextNode(startAncestor.textContent || "");
-      parent.replaceChild(text, startAncestor);
-      const nextRange = document.createRange();
-      nextRange.selectNodeContents(text);
-      sel.removeAllRanges();
-      sel.addRange(nextRange);
-    } else {
-      // Wrap selected plain text cleanly
-      const selectedText = range.toString();
-      if (!selectedText) return;
-      const wrapper = document.createElement(tagName.toLowerCase());
-      if (tagName === "CODE") {
-        wrapper.className = "inline-code";
-        wrapper.spellcheck = false;
-        wrapper.setAttribute("spellcheck", "false");
-      } else if (tagName === "MARK") {
-        wrapper.className = "inline-highlight";
+    const applyToggleDom = () => {
+      if (startAncestor && startAncestor === endAncestor && editable.contains(startAncestor)) {
+        const parent = startAncestor.parentNode;
+        const text = document.createTextNode(startAncestor.textContent || "");
+        parent.replaceChild(text, startAncestor);
+        const nextRange = document.createRange();
+        nextRange.selectNodeContents(text);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+      } else {
+        const selectedText = range.toString();
+        if (!selectedText) return false;
+        const wrapper = document.createElement(tagName.toLowerCase());
+        if (tagName === "CODE") {
+          wrapper.className = "inline-code";
+          wrapper.spellcheck = false;
+          wrapper.setAttribute("spellcheck", "false");
+        } else if (tagName === "MARK") {
+          wrapper.className = "inline-highlight";
+        }
+        wrapper.textContent = selectedText;
+        range.deleteContents();
+        range.insertNode(wrapper);
+        const nextRange = document.createRange();
+        nextRange.selectNodeContents(wrapper);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
       }
-      wrapper.textContent = selectedText;
-      range.deleteContents();
-      range.insertNode(wrapper);
-      const nextRange = document.createRange();
-      nextRange.selectNodeContents(wrapper);
-      sel.removeAllRanges();
-      sel.addRange(nextRange);
-    }
+      if (idx !== -1) this.syncEditableElToBlock(editable, idx);
+      return true;
+    };
 
-    this.syncEditableElToBlock(editable, idx);
-    this.onDirty();
+    if (idx !== -1) {
+      let ran = true;
+      this.withBlockUndo(blockId, () => {
+        ran = applyToggleDom() !== false;
+      });
+      if (!ran) return;
+    } else if (applyToggleDom() === false) {
+      return;
+    }
+    this.onDirty("auto", { blockId, structural: false, headingChanged: false });
     this.updateSelectionToolbar();
     this.scheduleFormatBarSync();
   },
@@ -302,15 +314,19 @@ export const editorFormatBarMethods = {
     const targets = this.blocks.filter((b) => idSet.has(b.id));
     if (!targets.length) return;
 
-    this.pushUndoSnapshot();
     const field = kind === "text" ? "color" : "bg";
-    for (const b of targets) {
-      if (value === "default" || !isValidColorName(value)) {
-        delete b[field];
-      } else {
-        b[field] = value;
+    this.withMultiBlockUndo(
+      targets.map((b) => b.id),
+      () => {
+        for (const b of targets) {
+          if (value === "default" || !isValidColorName(value)) {
+            delete b[field];
+          } else {
+            b[field] = value;
+          }
+        }
       }
-    }
+    );
     if (value !== "default") {
       this.recordLastUsedColor(kind, value);
     }
@@ -357,7 +373,8 @@ export const editorFormatBarMethods = {
     const cleanVal = value === "default" ? "" : isValidColorName(value) ? value : "";
     if (value !== "default" && !cleanVal) return false;
 
-    this.pushUndoSnapshot();
+    const blockId = this.blocks[idx]?.id;
+    this.withBlockUndo(blockId, () => {
 
     const startSpan = (
       range.startContainer.nodeType === Node.ELEMENT_NODE
@@ -464,7 +481,8 @@ export const editorFormatBarMethods = {
       this.recordLastUsedColor(kind, cleanVal);
     }
     this.syncEditableElToBlock(editable, idx);
-    this.onDirty();
+    });
+    this.onDirty("auto", { blockId, structural: false, headingChanged: false });
     this.updateSelectionToolbar();
     this.scheduleFormatBarSync();
     return true;
@@ -605,37 +623,39 @@ export const editorFormatBarMethods = {
     }
 
     if (ctx.mode === "edit" && ctx.mathSpan?.isConnected) {
-      this.pushUndoSnapshot();
-      if (!latex) {
-        ctx.mathSpan.remove();
-      } else {
-        ctx.mathSpan.dataset.latex = latex;
-        ctx.mathSpan.setAttribute("aria-label", latex);
-        delete ctx.mathSpan.dataset.mathRendered;
-        const slot = ctx.mathSpan.querySelector(".sw-inline-math-render");
-        if (slot) slot.textContent = latex;
-        hydrateMathElements(ctx.editable);
-      }
-      this.syncEditableElToBlock(ctx.editable, idx);
+      this.withBlockUndo(this.blocks[idx].id, () => {
+        if (!latex) {
+          ctx.mathSpan.remove();
+        } else {
+          ctx.mathSpan.dataset.latex = latex;
+          ctx.mathSpan.setAttribute("aria-label", latex);
+          delete ctx.mathSpan.dataset.mathRendered;
+          const slot = ctx.mathSpan.querySelector(".sw-inline-math-render");
+          if (slot) slot.textContent = latex;
+          hydrateMathElements(ctx.editable);
+        }
+        this.syncEditableElToBlock(ctx.editable, idx);
+      });
       this.onDirty();
     } else if (ctx.mode === "insert" && latex && ctx.savedRange) {
-      this.pushUndoSnapshot();
-      const chip = createInlineMathElement(latex);
-      const trailing = document.createTextNode("\u200B");
-      const range = ctx.savedRange;
-      range.deleteContents();
-      range.insertNode(trailing);
-      range.insertNode(chip);
+      this.withBlockUndo(this.blocks[idx].id, () => {
+        const chip = createInlineMathElement(latex);
+        const trailing = document.createTextNode("\u200B");
+        const range = ctx.savedRange;
+        range.deleteContents();
+        range.insertNode(trailing);
+        range.insertNode(chip);
 
-      const nextRange = document.createRange();
-      nextRange.setStart(trailing, 1);
-      nextRange.collapse(true);
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(nextRange);
+        const nextRange = document.createRange();
+        nextRange.setStart(trailing, 1);
+        nextRange.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(nextRange);
 
-      hydrateMathElements(ctx.editable);
-      this.syncEditableElToBlock(ctx.editable, idx);
+        hydrateMathElements(ctx.editable);
+        this.syncEditableElToBlock(ctx.editable, idx);
+      });
       this.onDirty();
     }
 
@@ -652,10 +672,11 @@ export const editorFormatBarMethods = {
     }
     const idx = this.findBlockIndexByEl(ctx.editable);
     if (idx !== -1) {
-      this.pushUndoSnapshot();
-      const plain = document.createTextNode(ctx.mathSpan.dataset.latex || "");
-      ctx.mathSpan.replaceWith(plain);
-      this.syncEditableElToBlock(ctx.editable, idx);
+      this.withBlockUndo(this.blocks[idx].id, () => {
+        const plain = document.createTextNode(ctx.mathSpan.dataset.latex || "");
+        ctx.mathSpan.replaceWith(plain);
+        this.syncEditableElToBlock(ctx.editable, idx);
+      });
       this.onDirty();
     }
     this._mathPopoverCtx = null;
@@ -682,21 +703,22 @@ export const editorFormatBarMethods = {
         if (!range.collapsed && selected) {
           const idx = this.findBlockIndexByEl(editable);
           if (idx === -1) return;
-          this.pushUndoSnapshot();
-          const chip = createInlineMathElement(selected);
-          const trailing = document.createTextNode("\u200B");
-          range.deleteContents();
-          range.insertNode(trailing);
-          range.insertNode(chip);
+          this.withBlockUndo(this.blocks[idx].id, () => {
+            const chip = createInlineMathElement(selected);
+            const trailing = document.createTextNode("\u200B");
+            range.deleteContents();
+            range.insertNode(trailing);
+            range.insertNode(chip);
 
-          const nextRange = document.createRange();
-          nextRange.setStart(trailing, 1);
-          nextRange.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(nextRange);
+            const nextRange = document.createRange();
+            nextRange.setStart(trailing, 1);
+            nextRange.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(nextRange);
 
           hydrateMathElements(editable);
           this.syncEditableElToBlock(editable, idx);
+          });
           this.onDirty();
           this.updateSelectionToolbar();
           this.scheduleFormatBarSync();
@@ -740,15 +762,16 @@ export const editorFormatBarMethods = {
       if (existingLink && editable && this.containerEl.contains(editable)) {
         const idx = this.findBlockIndexByEl(editable);
         if (idx !== -1) {
-          this.pushUndoSnapshot();
-          const label = existingLink.dataset.label || existingLink.dataset.target || existingLink.textContent || "";
-          const txt = document.createTextNode(label);
-          existingLink.replaceWith(txt);
-          const nextRange = document.createRange();
-          nextRange.selectNodeContents(txt);
-          sel.removeAllRanges();
-          sel.addRange(nextRange);
-          this.syncEditableElToBlock(editable, idx);
+          this.withBlockUndo(this.blocks[idx].id, () => {
+            const label = existingLink.dataset.label || existingLink.dataset.target || existingLink.textContent || "";
+            const txt = document.createTextNode(label);
+            existingLink.replaceWith(txt);
+            const nextRange = document.createRange();
+            nextRange.selectNodeContents(txt);
+            sel.removeAllRanges();
+            sel.addRange(nextRange);
+            this.syncEditableElToBlock(editable, idx);
+          });
           this.onDirty();
           this.scheduleFormatBarSync();
         }
@@ -759,19 +782,20 @@ export const editorFormatBarMethods = {
         if (!range.collapsed && selected) {
           const idx = this.findBlockIndexByEl(editable);
           if (idx === -1) return;
-          this.pushUndoSnapshot();
-          const lookup = this.getPageLookup();
-          const linkEl = createPageLinkElement(selected, "", lookup.has(selected));
-          const trailing = document.createTextNode("\u200B");
-          range.deleteContents();
-          range.insertNode(trailing);
-          range.insertNode(linkEl);
-          const nextRange = document.createRange();
-          nextRange.setStart(trailing, 1);
-          nextRange.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(nextRange);
-          this.syncEditableElToBlock(editable, idx);
+          this.withBlockUndo(this.blocks[idx].id, () => {
+            const lookup = this.getPageLookup();
+            const linkEl = createPageLinkElement(selected, "", lookup.has(selected));
+            const trailing = document.createTextNode("\u200B");
+            range.deleteContents();
+            range.insertNode(trailing);
+            range.insertNode(linkEl);
+            const nextRange = document.createRange();
+            nextRange.setStart(trailing, 1);
+            nextRange.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(nextRange);
+            this.syncEditableElToBlock(editable, idx);
+          });
           this.onDirty();
           this.updateSelectionToolbar();
           this.scheduleFormatBarSync();
@@ -780,16 +804,17 @@ export const editorFormatBarMethods = {
         // Collapsed caret: insert `@@` and open link autocomplete immediately
         const idx = this.findBlockIndexByEl(editable);
         if (idx === -1) return;
-        this.pushUndoSnapshot();
-        const tokenNode = document.createTextNode("@@");
-        range.deleteContents();
-        range.insertNode(tokenNode);
-        const nextRange = document.createRange();
-        nextRange.setStart(tokenNode, 2);
-        nextRange.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(nextRange);
-        this.syncEditableElToBlock(editable, idx);
+        this.withBlockUndo(this.blocks[idx].id, () => {
+          const tokenNode = document.createTextNode("@@");
+          range.deleteContents();
+          range.insertNode(tokenNode);
+          const nextRange = document.createRange();
+          nextRange.setStart(tokenNode, 2);
+          nextRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+          this.syncEditableElToBlock(editable, idx);
+        });
         this.onDirty();
         this.linkAutocomplete.inspectCaret(editable);
         this.scheduleFormatBarSync();
@@ -806,15 +831,16 @@ export const editorFormatBarMethods = {
     const selAfter = window.getSelection();
     if (selAfter && selAfter.rangeCount > 0) {
       const r = selAfter.getRangeAt(0);
-      this.pushUndoSnapshot();
-      const tokenNode = document.createTextNode("@@");
-      r.insertNode(tokenNode);
-      const nextRange = document.createRange();
-      nextRange.setStart(tokenNode, 2);
-      nextRange.collapse(true);
-      selAfter.removeAllRanges();
-      selAfter.addRange(nextRange);
-      this.syncEditableElToBlock(ed, target.idx);
+      this.withBlockUndo(target.block.id, () => {
+        const tokenNode = document.createTextNode("@@");
+        r.insertNode(tokenNode);
+        const nextRange = document.createRange();
+        nextRange.setStart(tokenNode, 2);
+        nextRange.collapse(true);
+        selAfter.removeAllRanges();
+        selAfter.addRange(nextRange);
+        this.syncEditableElToBlock(ed, target.idx);
+      });
       this.onDirty();
       this.linkAutocomplete.inspectCaret(ed);
       this.scheduleFormatBarSync();
@@ -1049,11 +1075,11 @@ export const editorFormatBarMethods = {
     const active = document.activeElement;
     const row = active?.closest?.(".block-row");
     if (row && this.containerEl.contains(row)) {
-      const idx = this.blocks.findIndex((b) => b.id === row.dataset.id);
+      const idx = this.indexOfBlockId(row.dataset.id);
       if (idx !== -1) return { idx, block: this.blocks[idx] };
     }
     if (this._lastFocusedBlockId) {
-      const idx = this.blocks.findIndex((b) => b.id === this._lastFocusedBlockId);
+      const idx = this.indexOfBlockId(this._lastFocusedBlockId);
       if (idx !== -1) return { idx, block: this.blocks[idx] };
     }
     if (this.blocks.length > 0) {
@@ -1070,21 +1096,27 @@ export const editorFormatBarMethods = {
       }
       if (!indices.length) return;
       this.syncAllEditableFromDom();
-      this.pushUndoSnapshot();
-      for (const idx of indices) {
-        const old = this.blocks[idx];
-        if (!old || old.type === "image") continue;
-        this.collapsedIds.delete(old.id);
-        const styleBase = {};
-        if (isValidColorName(old.color)) styleBase.color = old.color;
-        if (isValidColorName(old.bg)) styleBase.bg = old.bg;
-        if (old.block_id) styleBase.block_id = old.block_id;
-        const text = old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
-        this.blocks[idx] =
-          type === "heading"
-            ? { id: old.id, ...styleBase, type: "heading", level, content: text }
-            : { id: old.id, ...styleBase, type: "paragraph", content: text };
-      }
+      const targetIds = indices.map((i) => this.blocks[i].id);
+      this.withMultiBlockUndo(
+        targetIds,
+        () => {
+          for (const idx of indices) {
+            const old = this.blocks[idx];
+            if (!old || old.type === "image") continue;
+            this.collapsedIds.delete(old.id);
+            const styleBase = {};
+            if (isValidColorName(old.color)) styleBase.color = old.color;
+            if (isValidColorName(old.bg)) styleBase.bg = old.bg;
+            if (old.block_id) styleBase.block_id = old.block_id;
+            const text = old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
+            this.blocks[idx] =
+              type === "heading"
+                ? { id: old.id, ...styleBase, type: "heading", level, content: text }
+                : { id: old.id, ...styleBase, type: "paragraph", content: text };
+          }
+        },
+        { trackCollapse: true }
+      );
       this.render();
       this.syncSelectedClasses();
       this.onDirty();
@@ -1109,29 +1141,38 @@ export const editorFormatBarMethods = {
       if (slashSourceIdx >= 0 && slashSourceIdx < this.blocks.length) {
         const src = this.blocks[slashSourceIdx];
         if (src && src.id !== existing.id && src.type === "paragraph") {
+          const prevC = src.content ?? "";
           src.content = "";
+          this.recordTextUndo(src.id, "content", prevC, "", { coalesce: false });
         }
       }
       this.render(existing.id, "start");
       return;
     }
 
-    this.pushUndoSnapshot();
+    const sel0 = this.captureSelState();
     const fmBlock = {
       id: genBlockId(),
       type: "frontmatter",
       raw: "---\nproperty:\n---",
     };
+    const ops = [{ kind: "splice", index: 0, removed: [], inserted: [{ ...fmBlock }] }];
     this.blocks.unshift(fmBlock);
     if (slashSourceIdx >= 0) {
       const shiftedIdx = slashSourceIdx + 1;
       const src = this.blocks[shiftedIdx];
       if (src && src.type === "paragraph" && this.blocks.length > 2) {
-        this.blocks.splice(shiftedIdx, 1);
+        const [rem] = this.blocks.splice(shiftedIdx, 1);
+        ops.push({ kind: "splice", index: shiftedIdx, removed: [{ ...rem }], inserted: [] });
       } else if (src && src.type === "paragraph") {
+        const prevC = src.content ?? "";
         src.content = "";
+        const diff = this.diffTextRange(prevC, "");
+        if (diff) ops.push({ kind: "text", id: src.id, field: "content", ...diff });
       }
     }
+    this.rebuildIndexMap();
+    this.recordUndoTransaction(ops, sel0, { blockId: fmBlock.id, offset: null });
     this.collapsedFrontmatterIds.delete(fmBlock.id);
     this.rawFrontmatterIds.delete(fmBlock.id);
     this.render();

@@ -22,7 +22,7 @@ mod skills;
 mod sse_tools;
 mod stream;
 mod tools;
-mod web_search;
+pub(crate) mod web_search;
 
 pub use chats::{
     chats_dir, delete_chat, delete_chat_in, list_chats, list_chats_in, load_chat, load_chat_in,

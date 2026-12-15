@@ -766,7 +766,11 @@ pub fn rename_entry_tracked(
     if !is_dir && !is_md {
         if same_file_case_rename {
             match crate::fs_util::rename_case_only_safe(&old_full, &rename_target) {
-                Ok(()) => {}
+                Ok(out) => {
+                    if let Some(w) = out.combined_warning() {
+                        warnings.push(w);
+                    }
+                }
                 Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
                     return Err(format!("Destination already exists: {new_norm}"));
                 }
@@ -856,7 +860,7 @@ pub fn rename_entry_tracked(
         }
     } else {
         match crate::fs_util::rename_case_only_safe(&old_full, &rename_target) {
-            Ok(()) => Ok(None),
+            Ok(out) => Ok(out.combined_warning()),
             Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
                 Err((format!("Destination already exists: {new_norm}"), true))
             }
@@ -1224,6 +1228,87 @@ mod tests {
         assert!(err.contains("Safe atomic no-replace rename is not supported"));
         assert_eq!(fs::read(root.join("assets/pic.png")).unwrap(), b"png-bytes");
         assert!(!root.join("assets/pic2.png").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_publication_flush_warning_reconciles_hash_without_blind_retry() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_notes_flush_warn_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        create_note_with_content(&root, "n.md", "v0").unwrap();
+        let h0 = content_hash("v0");
+
+        let out = crate::fs_util::with_injected_post_publish_flush_error(|| {
+            write_note_with_history(
+                &root,
+                "n.md",
+                "v1",
+                Some(&h0),
+                false,
+                HistoryTrigger::ManualSave,
+                HistoryRequirement::BestEffort,
+            )
+            .unwrap()
+        });
+
+        let h1 = match out {
+            CheckedWriteOutcome::Saved {
+                content_hash: ch,
+                publish_warning,
+                ..
+            } => {
+                assert!(publish_warning.is_some());
+                assert_eq!(ch, content_hash("v1"));
+                ch
+            }
+            other => panic!("expected Saved with warning, got {other:?}"),
+        };
+        assert_eq!(read_note(&root, "n.md").unwrap(), "v1");
+
+        // Blind retry using stale pre-save hash h0 must detect ModifiedOnDisk instead of overwriting.
+        let blind_retry = write_note_with_history(
+            &root,
+            "n.md",
+            "v1-stale",
+            Some(&h0),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        assert!(matches!(
+            blind_retry,
+            CheckedWriteOutcome::ModifiedOnDisk { .. }
+        ));
+
+        // Reconciled retry with returned h1 succeeds cleanly.
+        let reconciled = write_note_with_history(
+            &root,
+            "n.md",
+            "v2",
+            Some(&h1),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        assert!(matches!(
+            reconciled,
+            CheckedWriteOutcome::Saved {
+                publish_warning: None,
+                ..
+            }
+        ));
+        assert_eq!(read_note(&root, "n.md").unwrap(), "v2");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -753,8 +753,33 @@ export function extractInlineMdBeforeAndAfterCaret(editableEl) {
 export function isLocalAssetImageSrc(src) {
   if (!src) return false;
   const s = String(src).trim();
-  if (!s || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+  if (!s || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith("//")) return false;
   return true;
+}
+
+export function classifyImageSrc(src) {
+  const s = String(src || "").trim();
+  if (!s) return { kind: "invalid", host: "", isHttps: false, isAllowedData: false };
+  const lower = s.toLowerCase();
+  if (lower.startsWith("https://") || lower.startsWith("http://") || s.startsWith("//")) {
+    const isHttps = lower.startsWith("https://");
+    let host = "";
+    try {
+      const normalized = s.startsWith("//") ? `https:${s}` : s;
+      host = new URL(normalized).host || "";
+    } catch {
+      host = "";
+    }
+    return { kind: "remote", host, isHttps, isAllowedData: false };
+  }
+  if (lower.startsWith("data:")) {
+    const isAllowedData = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,/i.test(s);
+    return { kind: "data", host: "", isHttps: false, isAllowedData };
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    return { kind: "invalid", host: "", isHttps: false, isAllowedData: false };
+  }
+  return { kind: "local", host: "", isHttps: false, isAllowedData: false };
 }
 
 export function collectLocalImageSrcs(blocks) {

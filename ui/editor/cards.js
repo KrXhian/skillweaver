@@ -32,7 +32,7 @@ import {
   isMermaidLanguage,
   renderMermaidToSvg,
 } from "../mermaid.js";
-import { CODE_LANGUAGES, detectCodeLanguage } from "./helpers.js";
+import { classifyImageSrc, CODE_LANGUAGES, detectCodeLanguage } from "./helpers.js";
 
 /**
  * Specialized block card builders (code, math, frontmatter, raw, image) for BlockEditor.
@@ -168,13 +168,14 @@ export const editorCardMethods = {
       select.appendChild(opt);
     }
     select.addEventListener("change", () => {
-      const b = this.blocks.find((x) => x.id === block.id);
+      const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const wasMermaid = isMermaidLanguage(b.language);
       const nextIsMermaid = isMermaidLanguage(select.value);
       this.autoDetectedCodeIds.add(block.id);
-      this.pushUndoSnapshot();
-      b.language = select.value === "text" ? "" : select.value;
+      this.withBlockUndo(block.id, () => {
+        b.language = select.value === "text" ? "" : select.value;
+      });
       this.onDirty();
       if (wasMermaid !== nextIsMermaid) {
         if (nextIsMermaid) {
@@ -337,12 +338,12 @@ export const editorCardMethods = {
     };
 
     ta.addEventListener("input", (e) => {
-      if (!typedSinceSnap) {
-        this.pushUndoSnapshot();
-        typedSinceSnap = true;
+      const b = this.blocks[this.indexOfBlockId(block.id)];
+      if (b) {
+        const prev = b.content ?? "";
+        b.content = ta.value;
+        this.recordTextUndo(block.id, "content", prev, ta.value, { coalesce: e?.inputType !== "insertFromPaste" });
       }
-      const b = this.blocks.find((x) => x.id === block.id);
-      if (b) b.content = ta.value;
       syncHighlight();
       if (isMermaid) {
         scheduleLiveMermaidPreview(ta.value);
@@ -360,7 +361,7 @@ export const editorCardMethods = {
     });
 
     ta.addEventListener("blur", () => {
-      typedSinceSnap = false;
+      this.resetTypingUndoGroup();
       tryDetectOnce();
       if (isMermaid) {
         setTimeout(() => {
@@ -406,11 +407,12 @@ export const editorCardMethods = {
 
       if (e.key === "Backspace" && ta.value === "" && ta.selectionStart === 0) {
         e.preventDefault();
-        const curIdx = this.blocks.findIndex((x) => x.id === block.id);
+        const curIdx = this.indexOfBlockId(block.id);
         if (curIdx !== -1) {
-          this.pushUndoSnapshot();
-          this.editingMermaidIds.delete(block.id);
-          this.blocks[curIdx] = { id: block.id, type: "paragraph", content: "" };
+          this.withBlockUndo(block.id, () => {
+            this.editingMermaidIds.delete(block.id);
+            this.blocks[curIdx] = { id: block.id, type: "paragraph", content: "" };
+          });
           this.render(block.id, "start");
           this.onDirty();
         }
@@ -627,17 +629,18 @@ export const editorCardMethods = {
     requestAnimationFrame(autoResize);
     updatePreview(ta.value);
 
-    let typedSinceSnap = false;
     const handleValChange = (val) => {
-      if (!typedSinceSnap) {
-        this.pushUndoSnapshot();
-        typedSinceSnap = true;
-      }
-      const b = this.blocks.find((x) => x.id === block.id);
+      const b = this.blocks[this.indexOfBlockId(block.id)];
       if (b) {
-        b.content = val;
-        if (val.includes("\n")) {
-          delete b.inline_delim;
+        if (b.inline_delim !== undefined && val.includes("\n")) {
+          this.withBlockUndo(block.id, () => {
+            b.content = val;
+            delete b.inline_delim;
+          });
+        } else {
+          const prev = b.content ?? "";
+          b.content = val;
+          this.recordTextUndo(block.id, "content", prev, val, { coalesce: true });
         }
       }
       autoResize();
@@ -648,7 +651,7 @@ export const editorCardMethods = {
     attachMathInputEnhancements(ta, { onValueChange: handleValChange });
 
     ta.addEventListener("blur", () => {
-      typedSinceSnap = false;
+      this.resetTypingUndoGroup();
       setTimeout(() => {
         if (
           !ta.isConnected ||
@@ -807,20 +810,19 @@ export const editorCardMethods = {
       };
       requestAnimationFrame(autoResize);
 
-      let typedSinceSnap = false;
       ta.addEventListener("input", () => {
-        if (!typedSinceSnap) {
-          this.pushUndoSnapshot();
-          typedSinceSnap = true;
+        const b = this.blocks[this.indexOfBlockId(block.id)];
+        if (b) {
+          const prev = b.raw ?? "";
+          b.raw = ta.value;
+          this.recordTextUndo(block.id, "raw", prev, ta.value, { coalesce: true });
         }
-        const b = this.blocks.find((x) => x.id === block.id);
-        if (b) b.raw = ta.value;
         autoResize();
         this.onDirty();
       });
 
       ta.addEventListener("blur", () => {
-        typedSinceSnap = false;
+        this.resetTypingUndoGroup();
       });
 
       ta.addEventListener("keydown", (e) => {
@@ -870,12 +872,13 @@ export const editorCardMethods = {
     rowsEl.className = "fm-rows";
 
     const commitPatch = (entryIdx, nextKey, nextVal, nextType, focusSelector = null) => {
-      const b = this.blocks.find((x) => x.id === block.id);
+      const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const patched = patchFrontmatterProperty(b.raw || "", entryIdx, nextKey, nextVal, nextType);
       if (patched === (b.raw || "")) return;
-      this.pushUndoSnapshot();
-      b.raw = patched;
+      this.withBlockUndo(block.id, () => {
+        b.raw = patched;
+      });
       this.onDirty();
       this.render();
       if (focusSelector) {
@@ -1115,12 +1118,13 @@ export const editorCardMethods = {
       delBtn.setAttribute("aria-label", `Remove ${entry.key}`);
       delBtn.textContent = "×";
       delBtn.addEventListener("click", () => {
-        const b = this.blocks.find((x) => x.id === block.id);
+        const b = this.blocks[this.indexOfBlockId(block.id)];
         if (!b) return;
         const nextRaw = removeFrontmatterProperty(b.raw || "", entryIdx);
         if (nextRaw === (b.raw || "")) return;
-        this.pushUndoSnapshot();
-        b.raw = nextRaw;
+        this.withBlockUndo(block.id, () => {
+          b.raw = nextRaw;
+        });
         this.onDirty();
         this.render();
       });
@@ -1138,7 +1142,7 @@ export const editorCardMethods = {
     addPropBtn.className = "fm-add-btn";
     addPropBtn.textContent = "+ Add property";
     addPropBtn.addEventListener("click", () => {
-      const b = this.blocks.find((x) => x.id === block.id);
+      const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const existingKeys = new Set(parseFrontmatterEntries(b.raw || "").map((e) => e.key));
       let newKey = "property";
@@ -1147,8 +1151,9 @@ export const editorCardMethods = {
         newKey = `property_${n}`;
         n += 1;
       }
-      this.pushUndoSnapshot();
-      b.raw = addFrontmatterProperty(b.raw || "", newKey, "");
+      this.withBlockUndo(block.id, () => {
+        b.raw = addFrontmatterProperty(b.raw || "", newKey, "");
+      });
       this.onDirty();
       this.render();
       const nextCardRow = this.containerEl.querySelector(
@@ -1188,20 +1193,19 @@ export const editorCardMethods = {
     };
     requestAnimationFrame(autoResize);
 
-    let typedSinceSnap = false;
     ta.addEventListener("input", () => {
-      if (!typedSinceSnap) {
-        this.pushUndoSnapshot();
-        typedSinceSnap = true;
+      const b = this.blocks[this.indexOfBlockId(block.id)];
+      if (b) {
+        const prev = b.raw ?? "";
+        b.raw = ta.value;
+        this.recordTextUndo(block.id, "raw", prev, ta.value, { coalesce: true });
       }
-      const b = this.blocks.find((x) => x.id === block.id);
-      if (b) b.raw = ta.value;
       autoResize();
       this.onDirty();
     });
 
     ta.addEventListener("blur", () => {
-      typedSinceSnap = false;
+      this.resetTypingUndoGroup();
     });
 
     ta.addEventListener("keydown", (e) => {
@@ -1251,12 +1255,13 @@ export const editorCardMethods = {
   },
 
   clearImageCaption(blockId) {
-    const curIdx = this.blocks.findIndex((b) => b.id === blockId);
+    const curIdx = this.indexOfBlockId(blockId);
     if (curIdx === -1) return;
     const block = this.blocks[curIdx];
     if (!block.alt) return;
-    this.pushUndoSnapshot();
-    block.alt = "";
+    this.withBlockUndo(block.id, () => {
+      block.alt = "";
+    });
     this.render(block.id, "start");
     this.onDirty();
   },
@@ -1313,25 +1318,124 @@ export const editorCardMethods = {
     errBox.hidden = true;
     errBox.textContent = `Image not found: ${block.src}`;
 
-    const cached = this.getCachedImageUrl?.(block.src);
-    if (cached) {
-      img.src = cached;
-    } else if (this.onResolveImageUrl) {
-      this.onResolveImageUrl(block.src)
-        .then((url) => {
-          if (url && img.isConnected) {
-            img.src = url;
-          } else if (!url && errBox.isConnected) {
-            img.hidden = true;
-            errBox.hidden = false;
-          }
-        })
-        .catch(() => {
-          if (errBox.isConnected) {
-            img.hidden = true;
-            errBox.hidden = false;
-          }
-        });
+    const srcInfo = classifyImageSrc(block.src);
+    if (srcInfo.kind === "remote") {
+      const grantKey = this.makeRemoteImageGrantKey(this.docGen, block);
+      const grant = this._remoteImageGrants?.get(grantKey);
+      if (grant?.blobUrl) {
+        img.src = grant.blobUrl;
+      } else {
+        img.hidden = true;
+        const gate = document.createElement("div");
+        gate.className = "block-image-remote-gate";
+        const hostLabel = srcInfo.host || "remote host";
+        const titleEl = document.createElement("div");
+        titleEl.className = "block-image-remote-title";
+        titleEl.textContent = srcInfo.isHttps
+          ? `Remote image blocked (${hostLabel})`
+          : `Blocked insecure remote image (${hostLabel || "non-HTTPS"})`;
+        const metaEl = document.createElement("div");
+        metaEl.className = "block-image-remote-meta";
+        metaEl.textContent = srcInfo.isHttps
+          ? "External image requests are blocked by default for privacy."
+          : "Only HTTPS remote images can be loaded after explicit approval.";
+        gate.appendChild(titleEl);
+        gate.appendChild(metaEl);
+
+        if (srcInfo.isHttps && typeof this.onLoadRemoteImage === "function") {
+          const loadBtn = document.createElement("button");
+          loadBtn.type = "button";
+          loadBtn.className = "secondary-btn block-image-remote-btn";
+          loadBtn.textContent = `Load once (${hostLabel})`;
+          loadBtn.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          });
+          loadBtn.addEventListener("click", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (loadBtn.disabled) return;
+            const startGen = this.docGen;
+            const startId = block.id;
+            const startSrc = block.src;
+            const startKey = this.makeRemoteImageGrantKey(startGen, block);
+            loadBtn.disabled = true;
+            loadBtn.textContent = `Loading from ${hostLabel}...`;
+            try {
+              const payload = await this.onLoadRemoteImage(startSrc);
+              const stillActive =
+                this.docGen === startGen &&
+                gate.isConnected &&
+                this.blocks.some((b) => b.id === startId && b.src === startSrc);
+              if (!stillActive) return;
+              const b64 = String(payload?.bytes_base64 || "");
+              const mime = String(payload?.mime || "");
+              if (!b64 || !mime.startsWith("image/")) {
+                throw new Error("Invalid remote image payload");
+              }
+              const binStr = atob(b64);
+              const bytes = new Uint8Array(binStr.length);
+              for (let i = 0; i < binStr.length; i++) {
+                bytes[i] = binStr.charCodeAt(i);
+              }
+              const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+              if (this.docGen !== startGen || !img.isConnected) {
+                URL.revokeObjectURL(blobUrl);
+                return;
+              }
+              this.revokeRemoteImageUrl(startKey);
+              this._remoteImageGrants.set(startKey, { blobUrl });
+              img.src = blobUrl;
+              img.hidden = false;
+              gate.hidden = true;
+              errBox.hidden = true;
+            } catch (err) {
+              if (this.docGen !== startGen || !gate.isConnected) return;
+              loadBtn.disabled = false;
+              loadBtn.textContent = `Retry load (${hostLabel})`;
+              metaEl.textContent = String(err || "Remote image download failed");
+            }
+          });
+          gate.appendChild(loadBtn);
+        }
+        frame.appendChild(gate);
+      }
+    } else if (srcInfo.kind === "data") {
+      if (srcInfo.isAllowedData) {
+        img.src = block.src;
+      } else {
+        img.hidden = true;
+        errBox.textContent = "Blocked unsupported data URL image";
+        errBox.hidden = false;
+      }
+    } else if (srcInfo.kind === "invalid") {
+      img.hidden = true;
+      errBox.textContent = `Blocked unsupported image URI: ${block.src}`;
+      errBox.hidden = false;
+    } else {
+      const cached = this.getCachedImageUrl?.(block.src);
+      if (cached) {
+        img.src = cached;
+      } else if (this.onResolveImageUrl) {
+        const startGen = this.docGen;
+        this.onResolveImageUrl(block.src)
+          .then((url) => {
+            if (this.docGen !== startGen) return;
+            if (url && img.isConnected) {
+              img.src = url;
+            } else if (!url && errBox.isConnected) {
+              img.hidden = true;
+              errBox.hidden = false;
+            }
+          })
+          .catch(() => {
+            if (this.docGen !== startGen) return;
+            if (errBox.isConnected) {
+              img.hidden = true;
+              errBox.hidden = false;
+            }
+          });
+      }
     }
 
     img.addEventListener("error", () => {
@@ -1352,22 +1456,19 @@ export const editorCardMethods = {
     caption.hidden = !block.alt;
     if (block.alt) caption.classList.add("has-caption");
 
-    let captionUndoArmed = true;
     caption.addEventListener("input", () => {
-      const b = this.blocks.find((x) => x.id === block.id);
+      const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
-      if (captionUndoArmed) {
-        this.pushUndoSnapshot();
-        captionUndoArmed = false;
-      }
+      const prevAlt = b.alt ?? "";
       b.alt = caption.value;
+      this.recordTextUndo(block.id, "alt", prevAlt, caption.value, { coalesce: true });
       img.alt = caption.value;
       captionBtn.title = caption.value ? "Edit caption" : "Add caption";
       caption.classList.toggle("has-caption", Boolean(caption.value));
       this.onDirty();
     });
     caption.addEventListener("blur", () => {
-      captionUndoArmed = true;
+      this.resetTypingUndoGroup();
       if (!caption.value.trim()) {
         caption.hidden = true;
         caption.classList.remove("has-caption");
@@ -1411,10 +1512,11 @@ export const editorCardMethods = {
         if (e.shiftKey) {
           if ((Number(cur.indent) || 0) > 0) {
             e.preventDefault();
-            this.pushUndoSnapshot();
-            const nextIndent = Math.max(0, (Number(cur.indent) || 0) - 2);
-            if (nextIndent > 0) cur.indent = nextIndent;
-            else delete cur.indent;
+            this.withBlockUndo(cur.id, () => {
+              const nextIndent = Math.max(0, (Number(cur.indent) || 0) - 2);
+              if (nextIndent > 0) cur.indent = nextIndent;
+              else delete cur.indent;
+            });
             this.render(cur.id, "start");
             this.onDirty();
             return;
@@ -1422,8 +1524,9 @@ export const editorCardMethods = {
           const { depths } = this.computeVisibility();
           if ((depths[curIdx] || 0) > 0) {
             e.preventDefault();
-            this.pushUndoSnapshot();
-            cur.outdent = (cur.outdent || 0) + 1;
+            this.withBlockUndo(cur.id, () => {
+              cur.outdent = (cur.outdent || 0) + 1;
+            });
             this.render(cur.id, "start");
             this.onDirty();
             this.onCollapseChange(this.getCollapsedIndices());
@@ -1431,17 +1534,19 @@ export const editorCardMethods = {
           }
         } else if ((cur.outdent || 0) > 0) {
           e.preventDefault();
-          this.pushUndoSnapshot();
-          if (cur.outdent > 1) cur.outdent -= 1;
-          else delete cur.outdent;
+          this.withBlockUndo(cur.id, () => {
+            if (cur.outdent > 1) cur.outdent -= 1;
+            else delete cur.outdent;
+          });
           this.render(cur.id, "start");
           this.onDirty();
           this.onCollapseChange(this.getCollapsedIndices());
           return;
         } else if (curIdx > 0) {
           e.preventDefault();
-          this.pushUndoSnapshot();
-          cur.indent = Math.min(12, (Number(cur.indent) || 0) + 2);
+          this.withBlockUndo(cur.id, () => {
+            cur.indent = Math.min(12, (Number(cur.indent) || 0) + 2);
+          });
           this.render(cur.id, "start");
           this.onDirty();
           return;

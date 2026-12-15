@@ -22,6 +22,7 @@ import {
   isMermaidLanguage,
   refreshMermaidTheme,
   renderMermaidToSvg,
+  sanitizeMermaidSvg,
 } from "../ui/mermaid.js";
 
 test("isMermaidLanguage matches mermaid and mmd case-insensitively", () => {
@@ -176,4 +177,17 @@ test("renderAssistantMarkdown emits sw-ai-mermaid-block for closed mermaid fence
   const streamingHtml = renderAssistantMarkdown(streamingMd);
   assert.doesNotMatch(streamingHtml, /sw-ai-mermaid-block/);
   assert.match(streamingHtml, /class="ai-md-codeblock"/);
+});
+
+test("sanitizeMermaidSvg strips external img/image/href/url()/@import references", () => {
+  const dirty = [
+    '<svg xmlns="http://www.w3.org/2000/svg">',
+    '<style>@import url("https://evil.example/a.css"); .node { background-image: url(https://evil.example/bg.png); }</style>',
+    '<foreignObject><img src="https://evil.example/pixel.png"><span>OK</span></foreignObject>',
+    '<image href="https://evil.example/x.png" xlink:href="//evil.example/y.png"/>',
+    "</svg>",
+  ].join("");
+  const clean = sanitizeMermaidSvg(dirty);
+  assert.equal(clean.includes("evil.example"), false);
+  assert.equal(clean.includes("<span>OK</span>"), true);
 });

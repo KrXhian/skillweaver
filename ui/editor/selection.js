@@ -87,8 +87,17 @@ export const editorSelectionMethods = {
   },
 
   syncSelectedClasses() {
+    if (
+      this.selectedBlockIds.size === 0 &&
+      !this.menuTargetBlockId &&
+      !this.containerEl.classList?.contains?.("has-block-selection")
+    ) {
+      return;
+    }
     this.containerEl.classList.toggle("has-block-selection", this.selectedBlockIds.size > 0);
-    const rows = Array.from(this.containerEl.querySelectorAll(".block-row"));
+    const rows = this._mountedRows?.size
+      ? Array.from(this._mountedRows.values())
+      : Array.from(this.containerEl.querySelectorAll(".block-row"));
     const selectedFlags = rows.map((row) => {
       const id = row.dataset.id;
       return Boolean(id && (this.selectedBlockIds.has(id) || this.menuTargetBlockId === id));
@@ -258,15 +267,32 @@ export const editorSelectionMethods = {
     const vy2 = Math.max(anchorViewportY, clientY);
 
     const nextIds = m.additive ? new Set(m.baseSelection) : new Set();
-    this.containerEl.querySelectorAll(".block-row").forEach((row) => {
-      const rect = row.getBoundingClientRect();
-      const overlaps = rect.right >= vx1 && rect.left <= vx2 && rect.bottom >= vy1 && rect.top <= vy2;
-      if (overlaps && row.dataset.id) nextIds.add(row.dataset.id);
-    });
+    if (this._virt && this._visCache) {
+      const contentY1 = scrollEl.scrollTop + (vy1 - scrollRect.top);
+      const contentY2 = scrollEl.scrollTop + (vy2 - scrollRect.top);
+      let sIdx = this._virt.findRowAtOffset(Math.max(0, contentY1));
+      let eIdx = this._virt.findRowAtOffset(Math.max(0, contentY2));
+      if (sIdx !== -1 || contentY1 < this._virt.totalHeight()) {
+        if (sIdx === -1) sIdx = 0;
+        if (eIdx === -1) eIdx = this.blocks.length - 1;
+        const lo = Math.min(sIdx, eIdx);
+        const hi = Math.max(sIdx, eIdx);
+        for (let i = lo; i <= hi; i++) {
+          if (this._visCache.visible[i] && this.blocks[i]?.id) nextIds.add(this.blocks[i].id);
+        }
+      }
+    } else {
+      this.containerEl.querySelectorAll(".block-row").forEach((row) => {
+        const rect = row.getBoundingClientRect();
+        const overlaps = rect.right >= vx1 && rect.left <= vx2 && rect.bottom >= vy1 && rect.top <= vy2;
+        if (overlaps && row.dataset.id) nextIds.add(row.dataset.id);
+      });
+    }
 
     this.selectedBlockIds = nextIds;
     if (nextIds.size > 0 && !this.lastSelectedBlockId) {
       this.lastSelectedBlockId = Array.from(nextIds)[0];
+      this.selectionAnchorId = this.lastSelectedBlockId;
     }
     this.syncSelectedClasses();
 
@@ -335,27 +361,33 @@ export const editorSelectionMethods = {
   },
 
   clearBlockSelection() {
-    if (this.selectedBlockIds.size === 0 && !this.lastSelectedBlockId) return;
+    if (this.selectedBlockIds.size === 0 && !this.lastSelectedBlockId && !this.selectionAnchorId) return;
     this.selectedBlockIds.clear();
     this.lastSelectedBlockId = null;
+    this.selectionAnchorId = null;
+    this.selectionFocusId = null;
     this.syncSelectedClasses();
   },
 
   toggleBlockSelection(blockId, extendRange = false) {
     if (!blockId) return;
-    const { visible } = this.computeVisibility();
+    const visible = this._visCache?.visible || this.computeVisibility().visible;
+    const anchorId = this.selectionAnchorId || this.lastSelectedBlockId;
 
-    if (extendRange && this.lastSelectedBlockId) {
-      const anchorIdx = this.blocks.findIndex((b) => b.id === this.lastSelectedBlockId);
-      const targetIdx = this.blocks.findIndex((b) => b.id === blockId);
+    if (extendRange && anchorId) {
+      const anchorIdx = this.indexOfBlockId(anchorId);
+      const targetIdx = this.indexOfBlockId(blockId);
       if (anchorIdx !== -1 && targetIdx !== -1) {
         const start = Math.min(anchorIdx, targetIdx);
         const end = Math.max(anchorIdx, targetIdx);
+        this.selectedBlockIds.clear();
         for (let i = start; i <= end; i++) {
           if (visible[i]) {
             this.selectedBlockIds.add(this.blocks[i].id);
           }
         }
+        this.selectionAnchorId = anchorId;
+        this.selectionFocusId = blockId;
         this.lastSelectedBlockId = blockId;
         this.syncSelectedClasses();
         return;
@@ -364,10 +396,20 @@ export const editorSelectionMethods = {
 
     if (this.selectedBlockIds.has(blockId)) {
       this.selectedBlockIds.delete(blockId);
+      if (this.lastSelectedBlockId === blockId) {
+        this.lastSelectedBlockId = this.selectedBlockIds.size
+          ? Array.from(this.selectedBlockIds)[this.selectedBlockIds.size - 1]
+          : null;
+      }
+      if (this.selectionAnchorId === blockId) {
+        this.selectionAnchorId = this.lastSelectedBlockId;
+      }
     } else {
       this.selectedBlockIds.add(blockId);
+      this.selectionAnchorId = blockId;
+      this.selectionFocusId = blockId;
+      this.lastSelectedBlockId = blockId;
     }
-    this.lastSelectedBlockId = blockId;
     this.syncSelectedClasses();
   },
 
@@ -390,20 +432,27 @@ export const editorSelectionMethods = {
     }
 
     if (removeIdxSet.size === 0) return;
-    this.pushUndoSnapshot();
 
+    const sel0 = this.captureSelState();
     const sortedRemove = Array.from(removeIdxSet).sort((a, b) => a - b);
     const firstRemoved = sortedRemove[0];
 
     let anyImage = false;
+    const collapsedRem = [];
     for (const idx of sortedRemove) {
-      if (this.blocks[idx]?.type === "image") anyImage = true;
-      this.collapsedIds.delete(this.blocks[idx].id);
-      this.collapsedFrontmatterIds.delete(this.blocks[idx].id);
-      this.rawFrontmatterIds.delete(this.blocks[idx].id);
+      const rb = this.blocks[idx];
+      if (rb?.type === "image") anyImage = true;
+      if (this.collapsedIds.has(rb.id)) {
+        this.collapsedIds.delete(rb.id);
+        collapsedRem.push(rb.id);
+      }
+      this.collapsedFrontmatterIds.delete(rb.id);
+      this.rawFrontmatterIds.delete(rb.id);
     }
 
     const beforeSrcs = anyImage ? collectLocalImageSrcs(this.blocks) : null;
+    const ops = this._buildDeleteIndicesOps(sortedRemove);
+    if (collapsedRem.length) ops.push({ kind: "collapse", added: [], removed: collapsedRem });
     this.blocks = this.blocks.filter((_, idx) => !removeIdxSet.has(idx));
     if (anyImage) {
       this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
@@ -411,13 +460,19 @@ export const editorSelectionMethods = {
     this.selectedBlockIds.clear();
     this.lastSelectedBlockId = null;
 
+    let focusId;
     if (this.blocks.length === 0) {
-      this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
-      this.render(this.blocks[0].id, "start");
+      const nb = { id: genBlockId(), type: "paragraph", content: "" };
+      this.blocks.push(nb);
+      ops.push({ kind: "splice", index: 0, removed: [], inserted: [cloneBlock(nb)] });
+      focusId = nb.id;
     } else {
       const focusIdx = Math.min(this.blocks.length - 1, Math.max(0, firstRemoved - 1));
-      this.render(this.blocks[focusIdx].id, "end");
+      focusId = this.blocks[focusIdx].id;
     }
+    this.rebuildIndexMap();
+    this.recordUndoTransaction(ops, sel0, { blockId: focusId, offset: null });
+    this.render(focusId, this.blocks.length === 1 && firstRemoved === 0 ? "start" : "end");
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
     this.onDirty();
@@ -427,7 +482,6 @@ export const editorSelectionMethods = {
   duplicateSelectedBlocks() {
     const selected = this.getSelectedBlocks();
     if (!selected.length) return;
-    this.pushUndoSnapshot();
 
     const copies = selected.map(({ block }) => {
       const copy = { ...cloneBlock(block), id: genBlockId() };
@@ -436,7 +490,9 @@ export const editorSelectionMethods = {
     });
 
     const insertAt = selected[selected.length - 1].idx + 1;
-    this.blocks.splice(insertAt, 0, ...copies);
+    this.withSpliceUndo(insertAt, 0, () => {
+      this.blocks.splice(insertAt, 0, ...copies);
+    });
 
     this.selectedBlockIds = new Set(copies.map((c) => c.id));
     this.lastSelectedBlockId = copies[copies.length - 1].id;
@@ -451,34 +507,24 @@ export const editorSelectionMethods = {
     if (!selected.length) return;
     const { depths } = this.computeVisibility();
 
-    let changed = false;
     const targets = selected.filter(({ block }) => block.type !== "heading");
     if (!targets.length) return;
 
-    this.pushUndoSnapshot();
-    for (const { idx } of targets) {
-      const blk = this.blocks[idx];
-      if (!blk) continue;
-      if (delta > 0) {
-        if ((depths[idx] || 0) > 0) {
-          blk.outdent = (blk.outdent || 0) + 1;
-          changed = true;
-        }
-      } else if (delta < 0) {
-        if ((blk.outdent || 0) > 1) {
-          blk.outdent -= 1;
-          changed = true;
-        } else if (blk.outdent === 1) {
-          delete blk.outdent;
-          changed = true;
+    this.withMultiBlockUndo(
+      targets.map(({ block }) => block.id),
+      () => {
+        for (const { idx } of targets) {
+          const blk = this.blocks[idx];
+          if (!blk) continue;
+          if (delta > 0) {
+            if ((depths[idx] || 0) > 0) blk.outdent = (blk.outdent || 0) + 1;
+          } else if (delta < 0) {
+            if ((blk.outdent || 0) > 1) blk.outdent -= 1;
+            else if (blk.outdent === 1) delete blk.outdent;
+          }
         }
       }
-    }
-
-    if (!changed) {
-      this.undoStack.pop();
-      return;
-    }
+    );
 
     this.render();
     this.syncSelectedClasses();
@@ -521,7 +567,7 @@ export const editorSelectionMethods = {
       this.deleteSelectedBlocks();
       return;
     }
-    const idx = this.blocks.findIndex((block) => block.id === blockId);
+    const idx = this.indexOfBlockId(blockId);
     if (idx !== -1) this.deleteBlock(idx);
   },
 
@@ -540,11 +586,12 @@ export const editorSelectionMethods = {
     }
     if (!incoming.length) return;
     this.syncAllEditableFromDom();
-    const idx = this.blocks.findIndex((block) => block.id === blockId);
+    const idx = this.indexOfBlockId(blockId);
     if (idx === -1) return;
-    this.pushUndoSnapshot();
     const inserted = freshClipboardBlocks(incoming);
-    this.blocks.splice(idx + 1, 0, ...inserted);
+    this.withSpliceUndo(idx + 1, 0, () => {
+      this.blocks.splice(idx + 1, 0, ...inserted);
+    });
     this.selectedBlockIds = new Set(inserted.map((block) => block.id));
     this.lastSelectedBlockId = inserted[0]?.id || null;
     this.render(inserted[0]?.id || null, "start");
@@ -554,7 +601,7 @@ export const editorSelectionMethods = {
 
   openBlockMenu(blockId, x, y) {
     this.syncAllEditableFromDom();
-    const idx = this.blocks.findIndex((b) => b.id === blockId);
+    const idx = this.indexOfBlockId(blockId);
     if (idx === -1) return;
 
     if (!(this.selectedBlockIds.size > 1 && this.selectedBlockIds.has(blockId))) {

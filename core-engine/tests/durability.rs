@@ -14,7 +14,9 @@
 
 use serde_json::{json, Value};
 use skillweaver_lib::folder::create_note_from_template_detailed;
-use skillweaver_lib::fs_util::create_file_atomic_durable_with_stage_hook;
+use skillweaver_lib::fs_util::{
+    create_file_atomic_durable_with_stage_hook, write_atomic_durable_with_stage_hook,
+};
 use skillweaver_lib::mcp::{handle_jsonrpc_line_with_options, McpOptions};
 use skillweaver_lib::vault::{
     acquire_vault_write_lock, clear_history_mem_cache_for_tests, content_hash,
@@ -618,6 +620,66 @@ fn rename_entry_tracked_rejects_hard_link_alias_preserves_case_only_and_assets()
     let reopened_child = list_note_versions(&root, "folder/child.md").unwrap();
     assert_eq!(reopened_child.note_id.as_deref(), Some(child_id.as_str()));
     assert_eq!(reopened_child.versions.len(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn d2_overwrite_crash_before_and_after_publication_via_subprocess_termination() {
+    if let Ok(stage) = std::env::var("SW_OVERWRITE_CHILD_STAGE") {
+        let target = PathBuf::from(std::env::var("SW_OVERWRITE_CHILD_TARGET").unwrap());
+        let body = std::env::var("SW_OVERWRITE_CHILD_BODY").unwrap();
+        let _ = write_atomic_durable_with_stage_hook(&target, body.as_bytes(), |s| {
+            if s == stage {
+                std::process::exit(98);
+            }
+        });
+        return;
+    }
+
+    let root = temp_vault("proc_term_overwrite");
+    let exe = std::env::current_exe().unwrap();
+
+    // 1. Crash before replace publication: original content remains intact, temp file may be orphan on crash
+    //    but destination is never torn.
+    let before_target = root.join("overwrite_before.md");
+    fs::write(&before_target, "original intact body\n").unwrap();
+    let before_out = Command::new(&exe)
+        .args([
+            "--exact",
+            "d2_overwrite_crash_before_and_after_publication_via_subprocess_termination",
+            "--nocapture",
+        ])
+        .env("SW_OVERWRITE_CHILD_STAGE", "before_publish")
+        .env("SW_OVERWRITE_CHILD_TARGET", &before_target)
+        .env("SW_OVERWRITE_CHILD_BODY", "new replacement body\n")
+        .output()
+        .unwrap();
+    assert_eq!(before_out.status.code(), Some(98));
+    assert_eq!(
+        fs::read_to_string(&before_target).unwrap(),
+        "original intact body\n"
+    );
+
+    // 2. Crash right after visibility: destination holds complete new body.
+    let after_target = root.join("overwrite_after.md");
+    fs::write(&after_target, "old body\n").unwrap();
+    let after_out = Command::new(&exe)
+        .args([
+            "--exact",
+            "d2_overwrite_crash_before_and_after_publication_via_subprocess_termination",
+            "--nocapture",
+        ])
+        .env("SW_OVERWRITE_CHILD_STAGE", "after_publish")
+        .env("SW_OVERWRITE_CHILD_TARGET", &after_target)
+        .env("SW_OVERWRITE_CHILD_BODY", "complete durable overwrite\n")
+        .output()
+        .unwrap();
+    assert_eq!(after_out.status.code(), Some(98));
+    assert_eq!(
+        fs::read_to_string(&after_target).unwrap(),
+        "complete durable overwrite\n"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

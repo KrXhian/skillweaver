@@ -91,6 +91,57 @@ function stripInlineSyntaxForProse(md) {
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1$2");
 }
 
+function extractBlockTextParts(b) {
+  if (!b || typeof b !== "object") return { prose: "", token: "" };
+  if (b.type === "divider") return { prose: "", token: "---" };
+  if (b.type === "image") {
+    const alt = String(b.alt || "").trim();
+    return { prose: alt, token: `![${alt}](${String(b.src || "")})` };
+  }
+  if (b.type === "code") {
+    const code = String(b.content || "");
+    return {
+      prose: code.trim() ? code : "",
+      token: `\`\`\`${String(b.language || "")}\n${code}\n\`\`\``,
+    };
+  }
+  if (b.type === "math") {
+    const latex = String(b.content || "");
+    return { prose: latex.trim() ? latex : "", token: `$$\n${latex}\n$$` };
+  }
+  if (b.type === "table") {
+    const rows = Array.isArray(b.rows) ? b.rows : [];
+    const rowTexts = [];
+    const mdRows = [];
+    for (const row of rows) {
+      const cells = Array.isArray(row) ? row : [];
+      rowTexts.push(cells.map((c) => stripInlineSyntaxForProse(c)).join(" "));
+      mdRows.push(`| ${cells.map((c) => String(c || "")).join(" | ")} |`);
+    }
+    const joinedProse = rowTexts.join("\n").trim();
+    return { prose: joinedProse, token: mdRows.length ? mdRows.join("\n") : "" };
+  }
+  const content = String(b.content || "");
+  const cleanProse = stripInlineSyntaxForProse(content);
+  const prose = cleanProse.trim() ? cleanProse : "";
+  let token = "";
+  if (b.type === "heading") {
+    const hashes = "#".repeat(Math.min(6, Math.max(1, Number(b.level) || 1)));
+    token = `${hashes} ${content}`;
+  } else if (b.type === "bullet_list") {
+    token = `- ${content}`;
+  } else if (b.type === "numbered_list") {
+    token = `1. ${content}`;
+  } else if (b.type === "todo") {
+    token = `- [${b.checked ? "x" : " "}] ${content}`;
+  } else if (b.type === "quote") {
+    token = `> ${content}`;
+  } else if (content) {
+    token = content;
+  }
+  return { prose, token };
+}
+
 /**
  * Computes metrics directly from in-memory editor blocks (zero Rust IPC overhead).
  */
@@ -101,68 +152,9 @@ export function extractBlocksMetrics(blocks = []) {
 
   for (const b of list) {
     if (!b || typeof b !== "object") continue;
-
-    if (b.type === "divider") {
-      tokenParts.push("---");
-      continue;
-    }
-
-    if (b.type === "image") {
-      const alt = String(b.alt || "").trim();
-      if (alt) proseParts.push(alt);
-      tokenParts.push(`![${alt}](${String(b.src || "")})`);
-      continue;
-    }
-
-    if (b.type === "code") {
-      const code = String(b.content || "");
-      if (code.trim()) proseParts.push(code);
-      tokenParts.push(`\`\`\`${String(b.language || "")}\n${code}\n\`\`\``);
-      continue;
-    }
-
-    if (b.type === "math") {
-      const latex = String(b.content || "");
-      if (latex.trim()) proseParts.push(latex);
-      tokenParts.push(`$$\n${latex}\n$$`);
-      continue;
-    }
-
-    if (b.type === "table") {
-      const rows = Array.isArray(b.rows) ? b.rows : [];
-      const rowTexts = [];
-      const mdRows = [];
-      for (const row of rows) {
-        const cells = Array.isArray(row) ? row : [];
-        rowTexts.push(cells.map((c) => stripInlineSyntaxForProse(c)).join(" "));
-        mdRows.push(`| ${cells.map((c) => String(c || "")).join(" | ")} |`);
-      }
-      const joinedProse = rowTexts.join("\n").trim();
-      if (joinedProse) proseParts.push(joinedProse);
-      if (mdRows.length) tokenParts.push(mdRows.join("\n"));
-      continue;
-    }
-
-    const content = String(b.content || "");
-    const cleanProse = stripInlineSyntaxForProse(content);
-    if (cleanProse.trim()) {
-      proseParts.push(cleanProse);
-    }
-
-    if (b.type === "heading") {
-      const hashes = "#".repeat(Math.min(6, Math.max(1, Number(b.level) || 1)));
-      tokenParts.push(`${hashes} ${content}`);
-    } else if (b.type === "bullet_list") {
-      tokenParts.push(`- ${content}`);
-    } else if (b.type === "numbered_list") {
-      tokenParts.push(`1. ${content}`);
-    } else if (b.type === "todo") {
-      tokenParts.push(`- [${b.checked ? "x" : " "}] ${content}`);
-    } else if (b.type === "quote") {
-      tokenParts.push(`> ${content}`);
-    } else if (content) {
-      tokenParts.push(content);
-    }
+    const { prose, token } = extractBlockTextParts(b);
+    if (prose) proseParts.push(prose);
+    if (token) tokenParts.push(token);
   }
 
   const proseText = proseParts.join("\n");
@@ -171,6 +163,81 @@ export function extractBlocksMetrics(blocks = []) {
     ...computeTextMetrics(proseText, tokenText),
     blockCount: list.length,
   };
+}
+
+/**
+ * Maintains per-block cached counts so single-block typing updates metrics in O(block_len).
+ */
+export class IncrementalBlockMetrics {
+  constructor() {
+    this.byId = new Map();
+    this.totalWords = 0;
+    this.totalProseChars = 0;
+    this.nonEmptyProse = 0;
+    this.totalTokens = 0;
+    this.blockCount = 0;
+  }
+
+  measureOne(b) {
+    const { prose, token } = extractBlockTextParts(b);
+    const cleanProse = prose.replace(/\r/g, "").replace(/\u200B/g, "");
+    const words = countWords(cleanProse);
+    const proseChars = cleanProse.length;
+    const tokens = estimateTokens(token);
+    return {
+      words,
+      proseChars,
+      hasProse: prose.length > 0 ? 1 : 0,
+      tokens,
+    };
+  }
+
+  reset(blocks = []) {
+    this.byId.clear();
+    this.totalWords = 0;
+    this.totalProseChars = 0;
+    this.nonEmptyProse = 0;
+    this.totalTokens = 0;
+    const list = Array.isArray(blocks) ? blocks : [];
+    this.blockCount = list.length;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (!b || !b.id) continue;
+      const m = this.measureOne(b);
+      this.byId.set(b.id, m);
+      this.totalWords += m.words;
+      this.totalProseChars += m.proseChars;
+      this.nonEmptyProse += m.hasProse;
+      this.totalTokens += m.tokens;
+    }
+    return this.snapshot();
+  }
+
+  updateBlock(block, totalBlocks) {
+    if (!block?.id || this.byId.size === 0 || totalBlocks !== this.blockCount) {
+      return null;
+    }
+    const prev = this.byId.get(block.id);
+    if (!prev) return null;
+    const next = this.measureOne(block);
+    this.totalWords += next.words - prev.words;
+    this.totalProseChars += next.proseChars - prev.proseChars;
+    this.nonEmptyProse += next.hasProse - prev.hasProse;
+    this.totalTokens += next.tokens - prev.tokens;
+    this.byId.set(block.id, next);
+    return this.snapshot();
+  }
+
+  snapshot() {
+    const words = Math.max(0, this.totalWords);
+    const chars = Math.max(
+      0,
+      this.totalProseChars + Math.max(0, this.nonEmptyProse - 1)
+    );
+    const tokens = Math.max(0, this.totalTokens);
+    const readMins = words === 0 ? 0 : Math.max(1, Math.round(words / 225));
+    return { words, chars, tokens, readMins, blockCount: this.blockCount };
+  }
 }
 
 /**

@@ -182,62 +182,59 @@ export const editorSlashMethods = {
     this.closeSlashMenu();
     if (!item || !blockId) return;
 
-    const blockIdx = this.blocks.findIndex((b) => b.id === blockId);
+    const blockIdx = this.indexOfBlockId(blockId);
     if (blockIdx === -1) return;
 
-    this.pushUndoSnapshot();
-    if (item.id === "ai") {
-      this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
-      this.render(blockId, "start");
-      this.onDirty();
-      this.openInlineAi?.({ mode: "create", blockId, trigger: "slash" });
-      return;
-    } else if (item.id === "paragraph") {
-      this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
-    } else if (/^h[1-5]$/.test(item.id)) {
-      this.blocks[blockIdx] = {
-        id: blockId,
-        type: "heading",
-        level: Number(item.id.slice(1)),
-        content: "",
-      };
-    } else if (item.id === "bullet_list" || item.id === "numbered_list" || item.id === "quote") {
-      this.blocks[blockIdx] = { id: blockId, type: item.id, content: "" };
-    } else if (item.id === "todo") {
-      this.blocks[blockIdx] = { id: blockId, type: "todo", checked: false, content: "" };
-    } else if (item.id === "divider") {
-      this.blocks[blockIdx] = { id: blockId, type: "divider" };
-      let focusId = blockId;
-      if (blockIdx === this.blocks.length - 1) {
-        const np = { id: genBlockId(), type: "paragraph", content: "" };
-        this.blocks.push(np);
-        focusId = np.id;
-      } else {
-        focusId = this.blocks[blockIdx + 1].id;
-      }
-      this.render(focusId, "start");
-      this.onDirty();
-      return;
-    } else if (item.id === "code") {
-      this.blocks[blockIdx] = { id: blockId, type: "code", language: "", content: "" };
-    } else if (item.id === "mermaid") {
-      this.blocks[blockIdx] = { id: blockId, type: "code", language: "mermaid", content: "" };
-      this.editingMermaidIds.add(blockId);
-    } else if (item.id === "math") {
-      this.blocks[blockIdx] = { id: blockId, type: "math", content: "" };
-      this.editingMathIds.add(blockId);
-    } else if (item.id === "table") {
-      this.blocks[blockIdx] = createEmptyTableBlock(blockId, item.cols || 3, item.rows || 2);
-      this.render(blockId, { row: 0, col: 0, atEnd: false });
-      this.onDirty();
-      return;
-    } else if (item.id === "frontmatter") {
-      this.undoStack.pop();
+    if (item.id === "frontmatter") {
       this.ensureOrFocusFrontmatter(blockIdx);
       return;
     }
-    this.render(blockId, "start");
+
+    let focusTargetId = blockId;
+    let caretArg = "start";
+    this.withSpliceUndo(blockIdx, 1, () => {
+      if (item.id === "ai") {
+        this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
+      } else if (item.id === "paragraph") {
+        this.blocks[blockIdx] = { id: blockId, type: "paragraph", content: "" };
+      } else if (/^h[1-5]$/.test(item.id)) {
+        this.blocks[blockIdx] = {
+          id: blockId,
+          type: "heading",
+          level: Number(item.id.slice(1)),
+          content: "",
+        };
+      } else if (item.id === "bullet_list" || item.id === "numbered_list" || item.id === "quote") {
+        this.blocks[blockIdx] = { id: blockId, type: item.id, content: "" };
+      } else if (item.id === "todo") {
+        this.blocks[blockIdx] = { id: blockId, type: "todo", checked: false, content: "" };
+      } else if (item.id === "divider") {
+        this.blocks[blockIdx] = { id: blockId, type: "divider" };
+        if (blockIdx === this.blocks.length - 1) {
+          const np = { id: genBlockId(), type: "paragraph", content: "" };
+          this.blocks.push(np);
+          focusTargetId = np.id;
+        } else {
+          focusTargetId = this.blocks[blockIdx + 1].id;
+        }
+      } else if (item.id === "code") {
+        this.blocks[blockIdx] = { id: blockId, type: "code", language: "", content: "" };
+      } else if (item.id === "mermaid") {
+        this.blocks[blockIdx] = { id: blockId, type: "code", language: "mermaid", content: "" };
+        this.editingMermaidIds.add(blockId);
+      } else if (item.id === "math") {
+        this.blocks[blockIdx] = { id: blockId, type: "math", content: "" };
+        this.editingMathIds.add(blockId);
+      } else if (item.id === "table") {
+        this.blocks[blockIdx] = createEmptyTableBlock(blockId, item.cols || 3, item.rows || 2);
+        caretArg = { row: 0, col: 0, atEnd: false };
+      }
+    });
+    this.render(focusTargetId, caretArg);
     this.onDirty();
+    if (item.id === "ai") {
+      this.openInlineAi?.({ mode: "create", blockId, trigger: "slash" });
+    }
   },
 
   closeSlashMenu() {
@@ -588,8 +585,8 @@ export const editorSlashMethods = {
       };
     }
 
-    this.pushUndoSnapshot();
-
+    const sel0 = this.captureSelState();
+    const patchOps = [];
     const touchedIds = [];
     for (const op of ops) {
       if (!op || typeof op.op !== "string") continue;
@@ -616,12 +613,19 @@ export const editorSlashMethods = {
                 : {}),
             };
           }
-          this.blocks[idx] = this.normalizeAiBlockPayload(effectiveBlock, prev.id, prev.block_id, {
+          const nextBlock = this.normalizeAiBlockPayload(effectiveBlock, prev.id, prev.block_id, {
             color: prev.color,
             bg: prev.bg,
             indent: prev.indent,
             outdent: prev.outdent,
           });
+          patchOps.push({
+            kind: "block",
+            id: prev.id,
+            before: cloneBlock(prev),
+            after: cloneBlock(nextBlock),
+          });
+          this.blocks[idx] = nextBlock;
           touchedIds.push(prev.id);
         }
       } else if (op.op === "insert_after") {
@@ -631,28 +635,50 @@ export const editorSlashMethods = {
         if (idx !== -1) {
           const created = list.map((b) => this.normalizeAiBlockPayload(b));
           this.blocks.splice(idx + 1, 0, ...created);
+          patchOps.push({
+            kind: "splice",
+            index: idx + 1,
+            removed: [],
+            inserted: created.map((b) => cloneBlock(b)),
+          });
           created.forEach((b) => touchedIds.push(b.id));
         }
       } else if (op.op === "append") {
         const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
         if (!list.length) continue;
         const created = list.map((b) => this.normalizeAiBlockPayload(b));
+        const appIdx = this.blocks.length;
         this.blocks.push(...created);
+        patchOps.push({
+          kind: "splice",
+          index: appIdx,
+          removed: [],
+          inserted: created.map((b) => cloneBlock(b)),
+        });
         created.forEach((b) => touchedIds.push(b.id));
       } else if (op.op === "delete") {
         const idx = this.findBlockIndexByAnyId(op.block_id);
         if (idx !== -1) {
-          this.collapsedIds.delete(this.blocks[idx].id);
-      this.collapsedFrontmatterIds.delete(this.blocks[idx].id);
-      this.rawFrontmatterIds.delete(this.blocks[idx].id);
+          const rem = this.blocks[idx];
+          if (this.collapsedIds.has(rem.id)) {
+            this.collapsedIds.delete(rem.id);
+            patchOps.push({ kind: "collapse", added: [], removed: [rem.id] });
+          }
+          this.collapsedFrontmatterIds.delete(rem.id);
+          this.rawFrontmatterIds.delete(rem.id);
           this.blocks.splice(idx, 1);
+          patchOps.push({ kind: "splice", index: idx, removed: [cloneBlock(rem)], inserted: [] });
         }
       }
     }
 
     if (!this.blocks.length) {
-      this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
+      const nb = { id: genBlockId(), type: "paragraph", content: "" };
+      this.blocks.push(nb);
+      patchOps.push({ kind: "splice", index: 0, removed: [], inserted: [cloneBlock(nb)] });
     }
+    this.rebuildIndexMap();
+    this.recordUndoTransaction(patchOps, sel0, this.captureSelState());
 
     const editClass = classifyAiEditOps(ops, blocksBefore);
     this.render();
@@ -671,17 +697,19 @@ export const editorSlashMethods = {
   appendBlocks(newBlocks, { trigger = null } = {}) {
     if (!Array.isArray(newBlocks) || !newBlocks.length) return;
     this.syncAllEditableFromDom();
-    this.pushUndoSnapshot();
     const mapped = newBlocks.map((b) => ({ ...cloneBlock(b), id: genBlockId() }));
-    if (
+    const replaceSingleEmpty =
       this.blocks.length === 1 &&
       this.blocks[0].type === "paragraph" &&
-      (this.blocks[0].content || "").trim() === ""
-    ) {
-      this.blocks = mapped;
-    } else {
-      this.blocks.push(...mapped);
-    }
+      (this.blocks[0].content || "").trim() === "";
+    this.withSpliceUndo(
+      replaceSingleEmpty ? 0 : this.blocks.length,
+      replaceSingleEmpty ? 1 : 0,
+      () => {
+        if (replaceSingleEmpty) this.blocks = mapped;
+        else this.blocks.push(...mapped);
+      }
+    );
     this.render(mapped[mapped.length - 1].id, "end");
     this.onDirty(trigger);
   },
@@ -690,107 +718,104 @@ export const editorSlashMethods = {
     this.syncAllEditableFromDom();
     const old = this.blocks[idx];
     if (!old) return;
-    this.pushUndoSnapshot();
-    this.collapsedIds.delete(old.id);
-    const styleBase = {};
-    if (isValidColorName(old.color)) styleBase.color = old.color;
-    if (isValidColorName(old.bg)) styleBase.bg = old.bg;
-    if (old.block_id) styleBase.block_id = old.block_id;
-    const rawFallback =
-      old.type === "table"
-        ? serializeTableFallbackText(old)
-        : old.type === "frontmatter" || old.type === "raw_markdown"
-          ? old.raw || ""
-          : old.content || "";
-    const fallbackText =
-      old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
-    if (type === "paragraph") {
-      this.blocks[idx] = { id: old.id, ...styleBase, type: "paragraph", content: fallbackText };
-    } else if (type === "heading") {
-      this.blocks[idx] = {
-        id: old.id,
-        ...styleBase,
-        type: "heading",
-        level: Math.min(5, Math.max(1, Number(level) || 1)),
-        content: fallbackText,
-      };
-    } else if (type === "bullet_list" || type === "numbered_list" || type === "quote") {
-      const keepIndent =
-        (type === "bullet_list" || type === "numbered_list") && (Number(old.indent) || 0) > 0
-          ? { indent: Number(old.indent) }
-          : {};
-      this.blocks[idx] = { id: old.id, ...styleBase, ...keepIndent, type, content: fallbackText };
-    } else if (type === "callout") {
-      const hasTag = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(fallbackText.trimStart());
-      const calloutContent = hasTag
-        ? fallbackText
-        : `[!NOTE]\n${fallbackText || ""}`.trimEnd();
-      this.blocks[idx] = { id: old.id, ...styleBase, type: "quote", content: calloutContent };
-    } else if (type === "todo") {
-      const keepIndent = (Number(old.indent) || 0) > 0 ? { indent: Number(old.indent) } : {};
-      this.blocks[idx] = {
-        id: old.id,
-        ...styleBase,
-        ...keepIndent,
-        type: "todo",
-        checked: Boolean(old.checked),
-        content: fallbackText,
-      };
-    } else if (type === "divider") {
-      this.blocks[idx] = { id: old.id, ...styleBase, type: "divider" };
-    } else if (type === "raw_markdown") {
-      this.blocks[idx] = {
-        id: old.id,
-        ...(old.block_id ? { block_id: old.block_id } : {}),
-        type: "raw_markdown",
-        raw: fallbackText,
-      };
-    } else if (type === "math") {
-      this.blocks[idx] = {
-        id: old.id,
-        ...styleBase,
-        type: "math",
-        content: fallbackText.replace(/^\$\$\s*|\s*\$\$$/g, ""),
-      };
-      this.editingMathIds.add(old.id);
-    } else if (type === "code") {
-      let codeLang = old.language || "";
-      let codeContent = fallbackText;
-      if (old.type === "paragraph") {
-        const fenceMatch = rawFallback.trim().match(/^```([a-zA-Z0-9_+-]*)\s*$/);
-        if (fenceMatch) {
-          if (!codeLang && fenceMatch[1]) codeLang = fenceMatch[1];
-          codeContent = "";
+    if (type === "table" && old.type === "table") return;
+    this.withBlockUndo(old.id, () => {
+      this.collapsedIds.delete(old.id);
+      const styleBase = {};
+      if (isValidColorName(old.color)) styleBase.color = old.color;
+      if (isValidColorName(old.bg)) styleBase.bg = old.bg;
+      if (old.block_id) styleBase.block_id = old.block_id;
+      const rawFallback =
+        old.type === "table"
+          ? serializeTableFallbackText(old)
+          : old.type === "frontmatter" || old.type === "raw_markdown"
+            ? old.raw || ""
+            : old.content || "";
+      const fallbackText =
+        old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
+      if (type === "paragraph") {
+        this.blocks[idx] = { id: old.id, ...styleBase, type: "paragraph", content: fallbackText };
+      } else if (type === "heading") {
+        this.blocks[idx] = {
+          id: old.id,
+          ...styleBase,
+          type: "heading",
+          level: Math.min(5, Math.max(1, Number(level) || 1)),
+          content: fallbackText,
+        };
+      } else if (
+        type === "bullet_list" ||
+        type === "numbered_list" ||
+        type === "quote"
+      ) {
+        const keepIndent =
+          (type === "bullet_list" || type === "numbered_list") && (Number(old.indent) || 0) > 0
+            ? { indent: Number(old.indent) }
+            : {};
+        this.blocks[idx] = { id: old.id, ...styleBase, ...keepIndent, type, content: fallbackText };
+      } else if (type === "callout") {
+        const hasTag = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(fallbackText.trimStart());
+        const calloutContent = hasTag
+          ? fallbackText
+          : `[!NOTE]\n${fallbackText || ""}`.trimEnd();
+        this.blocks[idx] = { id: old.id, ...styleBase, type: "quote", content: calloutContent };
+      } else if (type === "todo") {
+        const keepIndent = (Number(old.indent) || 0) > 0 ? { indent: Number(old.indent) } : {};
+        this.blocks[idx] = {
+          id: old.id,
+          ...styleBase,
+          ...keepIndent,
+          type: "todo",
+          checked: Boolean(old.checked),
+          content: fallbackText,
+        };
+      } else if (type === "divider") {
+        this.blocks[idx] = { id: old.id, ...styleBase, type: "divider" };
+      } else if (type === "raw_markdown") {
+        this.blocks[idx] = {
+          id: old.id,
+          ...(old.block_id ? { block_id: old.block_id } : {}),
+          type: "raw_markdown",
+          raw: fallbackText,
+        };
+      } else if (type === "math") {
+        this.blocks[idx] = {
+          id: old.id,
+          ...styleBase,
+          type: "math",
+          content: fallbackText.replace(/^\$\$\s*|\s*\$\$$/g, ""),
+        };
+        this.editingMathIds.add(old.id);
+      } else if (type === "code") {
+        let codeLang = old.language || "";
+        let codeContent = fallbackText;
+        if (old.type === "paragraph") {
+          const fenceMatch = rawFallback.trim().match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+          if (fenceMatch) {
+            if (!codeLang && fenceMatch[1]) codeLang = fenceMatch[1];
+            codeContent = "";
+          }
+        }
+        this.blocks[idx] = {
+          id: old.id,
+          ...styleBase,
+          type: "code",
+          language: codeLang,
+          content: codeContent,
+        };
+      } else if (type === "table") {
+        const parsed = tryParseMarkdownTable(fallbackText.trim());
+        if (parsed) {
+          const norm = normalizeTableData(parsed.rows, parsed.alignments);
+          this.blocks[idx] = { id: old.id, ...styleBase, type: "table", ...norm };
+        } else {
+          const tbl = createEmptyTableBlock(old.id, 3, 2);
+          if (fallbackText.trim()) tbl.rows[0][0] = fallbackText.trim();
+          this.blocks[idx] = { ...tbl, ...styleBase };
         }
       }
-      this.blocks[idx] = {
-        id: old.id,
-        ...styleBase,
-        type: "code",
-        language: codeLang,
-        content: codeContent,
-      };
-    } else if (type === "table") {
-      if (old.type === "table") {
-        this.undoStack.pop();
-        return;
-      }
-      const parsed = tryParseMarkdownTable(fallbackText.trim());
-      if (parsed) {
-        const norm = normalizeTableData(parsed.rows, parsed.alignments);
-        this.blocks[idx] = { id: old.id, ...styleBase, type: "table", ...norm };
-      } else {
-        const tbl = createEmptyTableBlock(old.id, 3, 2);
-        if (fallbackText.trim()) {
-          tbl.rows[0][0] = fallbackText.trim();
-        }
-        this.blocks[idx] = { ...tbl, ...styleBase };
-      }
-      this.render(old.id, { row: 0, col: 0, atEnd: false });
-      this.onDirty();
-      return;
-    }
-    this.render(old.id, "end");
+    });
+    this.render(old.id, type === "table" ? { row: 0, col: 0, atEnd: false } : "end");
     this.onDirty();
   },
 };

@@ -1581,6 +1581,21 @@ html[data-theme="light"] .ai-tool-pill.is-web-tool.is-done {
   border-right: 1px solid var(--border-subtle);
 }
 
+.ai-md-table th.ai-align-left,
+.ai-md-table td.ai-align-left {
+  text-align: left;
+}
+
+.ai-md-table th.ai-align-center,
+.ai-md-table td.ai-align-center {
+  text-align: center;
+}
+
+.ai-md-table th.ai-align-right,
+.ai-md-table td.ai-align-right {
+  text-align: right;
+}
+
 .ai-md-table th:last-child,
 .ai-md-table td:last-child {
   border-right: none;

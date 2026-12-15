@@ -18,12 +18,15 @@ import {
   computeTextMetrics,
   extractBlocksMetrics,
   extractRawMarkdownMetrics,
+  IncrementalBlockMetrics,
 } from "../metrics.js";
 
 /**
  * Status bar metrics, git branch badge, fold button, breadcrumbs, and backlinks handlers.
  */
 export function createStatusHandlers(ctx) {
+  const incMetrics = new IncrementalBlockMetrics();
+  let pendingDirtyMeta = null;
   function syncFoldButton() {
     if (!ctx.el.btnToggleFold) return;
     const allCollapsed = ctx.editor.areVisibleHeadingsCollapsed();
@@ -67,26 +70,31 @@ export function createStatusHandlers(ctx) {
     if (!ctx.state.currentFile || ctx.isGraphFullscreen()) return null;
 
     if (ctx.state.rawMode) {
-      const ta = ctx.el.rawTextarea;
-      if (!ta) return null;
-      const start = ta.selectionStart ?? 0;
-      const end = ta.selectionEnd ?? 0;
-      if (end <= start) return null;
-      const slice = ta.value.slice(start, end);
-      if (!slice.replace(/\u200B/g, "")) return null;
+      const slice = ctx.rawEditor
+        ? ctx.rawEditor.getSelectedText()
+        : (() => {
+            const ta = ctx.el.rawTextarea;
+            if (!ta) return "";
+            const start = ta.selectionStart ?? 0;
+            const end = ta.selectionEnd ?? 0;
+            return end > start ? ta.value.slice(start, end) : "";
+          })();
+      if (!slice || !slice.replace(/\u200B/g, "")) return null;
       return {
         label: "Selection",
         ...computeTextMetrics(slice),
       };
     }
 
-    const selectedBlocks = ctx.editor.getSelectedBlocks();
-    if (selectedBlocks.length > 0) {
-      const m = extractBlocksMetrics(selectedBlocks);
-      return {
-        label: `${selectedBlocks.length} block${selectedBlocks.length === 1 ? "" : "s"}`,
-        ...m,
-      };
+    if (ctx.editor.selectedBlockIds?.size > 0) {
+      const selectedBlocks = ctx.editor.getSelectedBlocks();
+      if (selectedBlocks.length > 0) {
+        const m = extractBlocksMetrics(selectedBlocks.map((s) => s.block || s));
+        return {
+          label: `${selectedBlocks.length} block${selectedBlocks.length === 1 ? "" : "s"}`,
+          ...m,
+        };
+      }
     }
 
     const sel = window.getSelection();
@@ -158,9 +166,22 @@ export function createStatusHandlers(ctx) {
     }
 
     if (ctx.state.docMetricsDirty || !ctx.state.cachedDocMetrics) {
-      ctx.state.cachedDocMetrics = ctx.state.rawMode
-        ? extractRawMarkdownMetrics(ctx.el.rawTextarea?.value || "")
-        : extractBlocksMetrics(ctx.editor.getBlocksReadOnly());
+      if (ctx.state.rawMode) {
+        const rawText = ctx.rawEditor ? ctx.rawEditor.getValue() : (ctx.el.rawTextarea?.value || "");
+        ctx.state.cachedDocMetrics = extractRawMarkdownMetrics(rawText);
+      } else {
+        const blocks = ctx.editor.getBlocksReadOnly();
+        const meta = pendingDirtyMeta;
+        pendingDirtyMeta = null;
+        let updated = null;
+        if (meta && !meta.structural && meta.blockId && ctx.state.cachedDocMetrics) {
+          const idx = ctx.editor.indexOfBlockId ? ctx.editor.indexOfBlockId(meta.blockId) : -1;
+          if (idx !== -1) {
+            updated = incMetrics.updateBlock(blocks[idx], blocks.length);
+          }
+        }
+        ctx.state.cachedDocMetrics = updated || incMetrics.reset(blocks);
+      }
       ctx.state.docMetricsDirty = false;
     }
     const tot = ctx.state.cachedDocMetrics;
@@ -198,7 +219,19 @@ export function createStatusHandlers(ctx) {
     }
   }
 
-  function scheduleStatusMetricsUpdate(delayMs = 120) {
+  function scheduleStatusMetricsUpdate(delayMs = 120, meta = null) {
+    if (meta && !meta.structural && meta.blockId) {
+      if (
+        !pendingDirtyMeta ||
+        (!pendingDirtyMeta.structural && pendingDirtyMeta.blockId === meta.blockId)
+      ) {
+        pendingDirtyMeta = meta;
+      } else {
+        pendingDirtyMeta = { structural: true };
+      }
+    } else {
+      pendingDirtyMeta = { structural: true };
+    }
     clearTimeout(ctx.state.statusMetricsTimer);
     ctx.state.statusMetricsTimer = setTimeout(() => {
       ctx.state.statusMetricsTimer = null;
