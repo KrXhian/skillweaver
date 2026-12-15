@@ -21,6 +21,7 @@ mod cache;
 mod community;
 mod disk_cache;
 mod graph;
+mod history;
 mod layout;
 mod links;
 mod neighborhood;
@@ -48,20 +49,37 @@ pub use blocks::{
 };
 pub use cache::{
     evict_other_vault_caches, get_cached_note_content, invalidate_vault_cache,
-    invalidate_vault_cache_entry, mark_vault_needs_rescan, notify_vault_fs_changes,
-    prewarm_vault_index, prewarm_vault_index_with_progress, set_vault_watcher_active,
+    invalidate_vault_cache_entry, mark_vault_needs_rescan, notify_graph_closed,
+    notify_vault_fs_changes, prewarm_vault_index, prewarm_vault_index_with_progress,
+    set_vault_watcher_active,
 };
 pub use graph::{
     build_capped_vault_graph, build_compact_vault_graph_if_changed, build_vault_graph,
     build_vault_graph_if_changed, cap_vault_graph, encode_compact_vault_graph_binary,
     encode_graph_layout_binary,
 };
+pub use history::{
+    acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
+    clear_history_mem_cache_for_tests, clear_journal_op_locked, commit_delete_locked,
+    commit_rename_locked, get_history_settings, history_dir_for_root, history_index_exists,
+    list_deleted_notes, list_note_versions, list_recoverable_notes_with_limits,
+    list_versions_by_note_id, mark_paths_deleted_on_disk, purge_note_history, purge_vault_history,
+    read_version_content, reconcile_deleted_entries_if_present, record_external_reload_baseline,
+    record_external_reload_baseline_detailed, restore_history_version,
+    restore_history_version_checked, restore_history_version_with_limits, update_history_settings,
+    vault_lock_path_for_root, CaptureOutcome, DeletedNoteHistoryItem, ExternalReloadOutcome,
+    HistoryRequirement, HistoryRetentionLimits, HistorySnapshotContent, HistoryTrigger,
+    HistoryVersionMeta, NoteHistoryList, NoteHistoryStatus, PendingJournalOp, PurgeHistoryOutcome,
+    RestoreHistoryOutcome, VaultHistoryConfig, HISTORY_SUBDIR,
+};
 pub use links::{find_backlinks, resolve_link};
 pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
 pub use notes::{
-    content_hash, create_folder, create_note, create_note_with_content, delete_entry, read_note,
-    read_note_mtime_ms, rename_entry, rename_entry_tracked, write_note, write_note_detailed,
-    CreatedNoteOutcome, WriteNoteOutcome,
+    append_to_note_with_history, content_hash, create_folder, create_note,
+    create_note_with_content, create_note_with_content_locked, delete_entry,
+    delete_entry_with_options, hash_note_streaming, read_note, read_note_mtime_ms, rename_entry,
+    rename_entry_tracked, write_note, write_note_detailed, write_note_with_history,
+    AppendNoteOutcome, CheckedWriteOutcome, CreatedNoteOutcome, WriteNoteOutcome,
 };
 pub(crate) use paths::is_ignored_name;
 pub use paths::{
@@ -78,8 +96,8 @@ pub use tree::{
     snapshot_vault, snapshot_vault_with_known,
 };
 pub use types::{
-    AssetKind, BacklinkEntry, CappedVaultGraph, CompactVersionedVaultGraph, FileTreeNode,
-    GraphCommunitySummary, GraphEdge, GraphNeighborhood, GraphNode, LinkAnchorRef,
+    AssetKind, BacklinkEntry, CappedVaultGraph, CompactVersionedVaultGraph, DeleteOutcome,
+    FileTreeNode, GraphCommunitySummary, GraphEdge, GraphNeighborhood, GraphNode, LinkAnchorRef,
     NeighborhoodCenter, NeighborhoodNode, NoteListPage, NoteOutline, NoteSummary, OutlineAnchor,
     OutlineHeading, PageEntry, RenameOutcome, ResolvedBlockRef, RewrittenNote, SavedPastedImage,
     SearchVaultOptions, VaultGraph, VaultIndexProgress, VaultScan, VaultSearchHit, VaultSnapshot,

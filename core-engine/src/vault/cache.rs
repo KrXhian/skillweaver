@@ -31,9 +31,9 @@ use crate::markdown;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub(super) struct CachedNoteEntry {
     pub mtime_nanos: u128,
@@ -174,6 +174,72 @@ impl VaultStringPool {
     }
 }
 
+pub(super) struct ReleasableSlot<T> {
+    value: RwLock<Option<Arc<T>>>,
+    touch_seq: AtomicU64,
+    build_lock: Mutex<()>,
+}
+
+impl<T> ReleasableSlot<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            value: RwLock::new(None),
+            touch_seq: AtomicU64::new(0),
+            build_lock: Mutex::new(()),
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<Arc<T>> {
+        self.value.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(super) fn current_seq(&self) -> u64 {
+        self.touch_seq.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn touch(&self) -> u64 {
+        self.touch_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) fn get_or_init<F>(&self, init: F) -> Arc<T>
+    where
+        F: FnOnce() -> Arc<T>,
+    {
+        if let Ok(guard) = self.value.read() {
+            if let Some(existing) = guard.as_ref() {
+                self.touch();
+                return Arc::clone(existing);
+            }
+        }
+        let _build_guard = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(guard) = self.value.read() {
+            if let Some(existing) = guard.as_ref() {
+                self.touch();
+                return Arc::clone(existing);
+            }
+        }
+        let built = init();
+        if let Ok(mut guard) = self.value.write() {
+            *guard = Some(Arc::clone(&built));
+            self.touch();
+        }
+        built
+    }
+
+    pub(super) fn clear_if_unmodified(&self, expected_seq: u64) -> bool {
+        let _build_guard = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut guard) = self.value.write() {
+            // Re-check touch_seq while holding the exclusive write guard so a concurrent
+            // cache-hit reader holding the read guard cannot be evicted mid-read.
+            if self.touch_seq.load(Ordering::SeqCst) != expected_seq {
+                return false;
+            }
+            return guard.take().is_some();
+        }
+        false
+    }
+}
+
 pub(super) struct DerivedVaultIndex {
     pub pages: Arc<[PageEntry]>,
     pub by_link_target: HashMap<String, usize>,
@@ -185,10 +251,10 @@ pub(super) struct DerivedVaultIndex {
     pub raw_wikilink_count: usize,
     pub global_pagerank: Vec<f64>,
     pub asset_ref_notes_by_name: HashMap<String, Vec<usize>>,
-    pub full_graph: OnceLock<Arc<CachedFullGraph>>,
+    pub full_graph: ReleasableSlot<CachedFullGraph>,
     pub generation: u64,
     pub csr: CsrGraph,
-    pub search_index: OnceLock<Arc<super::search_index::SearchPostingsIndex>>,
+    pub search_index: ReleasableSlot<super::search_index::SearchPostingsIndex>,
 }
 
 pub(super) struct CsrGraph {
@@ -364,9 +430,193 @@ impl Default for VaultIndexCache {
 fn stash_derived_search_index(cache: &mut VaultIndexCache) {
     if let Some(derived) = cache.derived.take() {
         if let Some(si) = derived.search_index.get() {
-            cache.last_search_index = Some(Arc::clone(si));
+            cache.last_search_index = Some(si);
         }
     }
+}
+
+const GRAPH_IDLE_RELEASE_DELAY: Duration = Duration::from_secs(60);
+const SEARCH_IDLE_RELEASE_DELAY: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ReleaseKind {
+    FullGraph,
+    SearchIndex,
+}
+
+#[derive(Clone, Copy)]
+struct PendingRelease {
+    generation: u64,
+    slot_seq: u64,
+    deadline: Instant,
+}
+
+struct IdleReleaseScheduler {
+    pending: Mutex<HashMap<(PathBuf, ReleaseKind), PendingRelease>>,
+    cvar: Condvar,
+}
+
+static IDLE_RELEASE_SCHEDULER: OnceLock<IdleReleaseScheduler> = OnceLock::new();
+
+fn idle_release_scheduler() -> &'static IdleReleaseScheduler {
+    IDLE_RELEASE_SCHEDULER.get_or_init(|| {
+        let sched = IdleReleaseScheduler {
+            pending: Mutex::new(HashMap::new()),
+            cvar: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("sw-idle-release".to_string())
+            .spawn(idle_release_worker);
+        sched
+    })
+}
+
+fn idle_release_worker() {
+    let sched = idle_release_scheduler();
+    loop {
+        let mut due: Vec<((PathBuf, ReleaseKind), PendingRelease)> = Vec::new();
+        {
+            let Ok(mut guard) = sched.pending.lock() else {
+                return;
+            };
+            loop {
+                if guard.is_empty() {
+                    let Ok(next) = sched.cvar.wait(guard) else {
+                        return;
+                    };
+                    guard = next;
+                    continue;
+                }
+                let now = Instant::now();
+                let next_deadline = guard.values().map(|p| p.deadline).min();
+                if let Some(earliest) = next_deadline {
+                    if earliest > now {
+                        let wait_for = earliest.saturating_duration_since(now);
+                        let Ok((next, _)) = sched.cvar.wait_timeout(guard, wait_for) else {
+                            return;
+                        };
+                        guard = next;
+                        continue;
+                    }
+                }
+                let ready_keys: Vec<(PathBuf, ReleaseKind)> = guard
+                    .iter()
+                    .filter(|(_, p)| p.deadline <= now)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in ready_keys {
+                    if let Some(entry) = guard.remove(&k) {
+                        due.push((k, entry));
+                    }
+                }
+                break;
+            }
+        }
+
+        for ((canon_root, kind), task) in due {
+            execute_idle_release(&canon_root, kind, task.generation, task.slot_seq);
+        }
+    }
+}
+
+fn execute_idle_release(canon_root: &Path, kind: ReleaseKind, generation: u64, slot_seq: u64) {
+    let derived = {
+        let Ok(map) = vault_cache_map().lock() else {
+            return;
+        };
+        let Some(cache) = map.get(canon_root) else {
+            return;
+        };
+        if cache.generation != generation {
+            return;
+        }
+        let Some(derived) = cache.derived.as_ref() else {
+            return;
+        };
+        Arc::clone(derived)
+    };
+
+    match kind {
+        ReleaseKind::FullGraph => {
+            let _ = derived.full_graph.clear_if_unmodified(slot_seq);
+        }
+        ReleaseKind::SearchIndex => {
+            if derived.search_index.clear_if_unmodified(slot_seq) {
+                if let Ok(mut map) = vault_cache_map().lock() {
+                    if let Some(cache) = map.get_mut(canon_root) {
+                        if cache.generation == generation
+                            && cache
+                                .derived
+                                .as_ref()
+                                .is_some_and(|d| Arc::ptr_eq(d, &derived))
+                            && derived.search_index.get().is_none()
+                        {
+                            cache.last_search_index = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn schedule_idle_release_with_delay(
+    canon_root: PathBuf,
+    kind: ReleaseKind,
+    generation: u64,
+    slot_seq: u64,
+    delay: Duration,
+) {
+    let sched = idle_release_scheduler();
+    if let Ok(mut guard) = sched.pending.lock() {
+        guard.insert(
+            (canon_root, kind),
+            PendingRelease {
+                generation,
+                slot_seq,
+                deadline: Instant::now() + delay,
+            },
+        );
+        sched.cvar.notify_all();
+    }
+}
+
+pub(super) fn schedule_search_index_idle_release(canon_root: &Path, derived: &DerivedVaultIndex) {
+    let slot_seq = derived.search_index.current_seq();
+    schedule_idle_release_with_delay(
+        canon_root.to_path_buf(),
+        ReleaseKind::SearchIndex,
+        derived.generation,
+        slot_seq,
+        SEARCH_IDLE_RELEASE_DELAY,
+    );
+}
+
+/// Schedules delayed release of cached full-graph structures after the Graph panel closes.
+pub fn notify_graph_closed(root: &Path) {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let info = {
+        let Ok(map) = vault_cache_map().lock() else {
+            return;
+        };
+        let Some(cache) = map.get(&canon_root) else {
+            return;
+        };
+        let Some(derived) = cache.derived.as_ref() else {
+            return;
+        };
+        if derived.full_graph.get().is_none() {
+            return;
+        }
+        (cache.generation, derived.full_graph.current_seq())
+    };
+    schedule_idle_release_with_delay(
+        canon_root,
+        ReleaseKind::FullGraph,
+        info.0,
+        info.1,
+        GRAPH_IDLE_RELEASE_DELAY,
+    );
 }
 
 pub(super) fn take_last_search_index(
@@ -497,6 +747,14 @@ pub fn notify_vault_fs_changes(root: &Path, tree_changed: bool, changed_rels: &[
     let Ok(canon_root) = fs::canonicalize(root) else {
         return;
     };
+    let mut missing_rels = Vec::new();
+    for raw in changed_rels {
+        let norm = normalize_rel_path(raw)
+            .unwrap_or_else(|_| raw.replace('\\', "/").trim_matches('/').to_string());
+        if !norm.is_empty() && !canon_root.join(&norm).is_file() {
+            missing_rels.push(norm);
+        }
+    }
     if let Ok(mut map) = vault_cache_map().lock() {
         if let Some(cache) = map.get_mut(&canon_root) {
             cache.generation = cache.generation.saturating_add(1);
@@ -524,6 +782,11 @@ pub fn notify_vault_fs_changes(root: &Path, tree_changed: bool, changed_rels: &[
                 remove_cached_entry(cache, &norm);
             }
         }
+    }
+    if !missing_rels.is_empty() {
+        let _ = super::history::mark_paths_deleted_on_disk(&canon_root, &missing_rels);
+    } else if tree_changed && changed_rels.is_empty() {
+        let _ = super::history::reconcile_deleted_entries_if_present(&canon_root);
     }
 }
 
@@ -1293,10 +1556,10 @@ fn build_derived_index(
         raw_wikilink_count,
         global_pagerank,
         asset_ref_notes_by_name,
-        full_graph: OnceLock::new(),
+        full_graph: ReleasableSlot::new(),
         generation,
         csr,
-        search_index: OnceLock::new(),
+        search_index: ReleasableSlot::new(),
     }
 }
 
@@ -1728,5 +1991,199 @@ mod tests {
 
         invalidate_vault_cache(&canon);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn releasable_slot_preserves_outstanding_arc_and_rejects_stale_seq() {
+        let slot: ReleasableSlot<String> = ReleasableSlot::new();
+        let first = slot.get_or_init(|| Arc::new("v1".to_string()));
+        let seq1 = slot.current_seq();
+
+        // Stale sequence cannot clear after a reader re-touches the slot.
+        let second = slot.get_or_init(|| Arc::new("should_not_rebuild".to_string()));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!slot.clear_if_unmodified(seq1));
+        assert!(slot.get().is_some());
+
+        // Matching sequence clears the slot while existing Arc readers remain valid.
+        let seq2 = slot.current_seq();
+        assert!(slot.clear_if_unmodified(seq2));
+        assert!(slot.get().is_none());
+        assert_eq!(&*first, "v1");
+    }
+
+    #[test]
+    fn idle_release_clears_graph_and_search_slots_and_reloads_from_swftx() {
+        let root = temp_vault("idle_release_swftx");
+        fs::write(
+            root.join("alpha.md"),
+            "# Alpha\nNeutrino lattice search term.\n",
+        )
+        .unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+
+        let _ = super::super::graph::build_vault_graph(&canon).unwrap();
+        let hits = super::super::search::search_vault(&canon, "neutrino", None, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let (generation, graph_arc, graph_seq, search_arc, search_seq) = {
+            let map = vault_cache_map().lock().unwrap();
+            let cache = map.get(&canon).unwrap();
+            let derived = cache.derived.as_ref().unwrap();
+            (
+                cache.generation,
+                derived.full_graph.get().expect("full_graph populated"),
+                derived.full_graph.current_seq(),
+                derived.search_index.get().expect("search_index populated"),
+                derived.search_index.current_seq(),
+            )
+        };
+
+        // Trigger background .swftx write completion, then schedule short idle releases.
+        for _ in 0..40 {
+            if super::super::search_index::swftx_path(&canon).is_some_and(|p| p.exists()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(super::super::search_index::swftx_path(&canon).is_some_and(|p| p.exists()));
+
+        schedule_idle_release_with_delay(
+            canon.clone(),
+            ReleaseKind::FullGraph,
+            generation,
+            graph_seq,
+            Duration::from_millis(25),
+        );
+        schedule_idle_release_with_delay(
+            canon.clone(),
+            ReleaseKind::SearchIndex,
+            generation,
+            search_seq,
+            Duration::from_millis(25),
+        );
+
+        let mut cleared = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(15));
+            let map = vault_cache_map().lock().unwrap();
+            let cache = map.get(&canon).unwrap();
+            let derived = cache.derived.as_ref().unwrap();
+            if derived.full_graph.get().is_none()
+                && derived.search_index.get().is_none()
+                && cache.last_search_index.is_none()
+            {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(
+            cleared,
+            "expected idle release to clear full_graph, search_index, and last_search_index"
+        );
+        assert!(!graph_arc.nodes.is_empty());
+        assert!(search_arc.doc_count >= 1);
+
+        // Next search succeeds and repopulates from .swftx or rebuild cleanly.
+        let hits2 = super::super::search::search_vault(&canon, "neutrino", None, 5).unwrap();
+        assert_eq!(hits2.len(), 1);
+        {
+            let map = vault_cache_map().lock().unwrap();
+            let derived = map.get(&canon).unwrap().derived.as_ref().unwrap();
+            assert!(derived.search_index.get().is_some());
+        }
+
+        invalidate_vault_cache(&canon);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_release_stale_timer_does_not_clear_refreshed_slot() {
+        let root = temp_vault("idle_release_stale");
+        fs::write(root.join("alpha.md"), "# Alpha\nStale timer token test.\n").unwrap();
+        let canon = fs::canonicalize(&root).unwrap();
+
+        let _ = super::super::graph::build_vault_graph(&canon).unwrap();
+        let (generation, stale_seq) = {
+            let map = vault_cache_map().lock().unwrap();
+            let cache = map.get(&canon).unwrap();
+            let derived = cache.derived.as_ref().unwrap();
+            (cache.generation, derived.full_graph.current_seq())
+        };
+
+        // Schedule stale sequence, then touch slot before timer expires.
+        schedule_idle_release_with_delay(
+            canon.clone(),
+            ReleaseKind::FullGraph,
+            generation,
+            stale_seq,
+            Duration::from_millis(35),
+        );
+        {
+            let map = vault_cache_map().lock().unwrap();
+            let derived = map.get(&canon).unwrap().derived.as_ref().unwrap();
+            let _ = derived.full_graph.touch();
+        }
+
+        std::thread::sleep(Duration::from_millis(90));
+        {
+            let map = vault_cache_map().lock().unwrap();
+            let derived = map.get(&canon).unwrap().derived.as_ref().unwrap();
+            assert!(derived.full_graph.get().is_some());
+        }
+
+        invalidate_vault_cache(&canon);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn releasable_slot_clear_barrier_race_blocks_eviction_when_reader_touches() {
+        use std::sync::{Arc, Barrier};
+
+        // Side A: reader acquires read guard, blocks cleaner on write lock, touches, and releases.
+        let slot: Arc<ReleasableSlot<String>> = Arc::new(ReleasableSlot::new());
+        let first = slot.get_or_init(|| Arc::new("first".to_string()));
+        let seq_before = slot.current_seq();
+        assert_eq!(seq_before, 1);
+
+        let reader_entered = Arc::new(Barrier::new(2));
+        let cleaner_spawned = Arc::new(Barrier::new(2));
+
+        let slot_r = Arc::clone(&slot);
+        let b_in = Arc::clone(&reader_entered);
+        let b_go = Arc::clone(&cleaner_spawned);
+        let reader_handle = std::thread::spawn(move || {
+            let guard = slot_r.value.read().unwrap();
+            b_in.wait();
+            b_go.wait();
+            // Sleep briefly so cleaner reaches value.write() and blocks on our read guard.
+            std::thread::sleep(Duration::from_millis(20));
+            let val = guard.as_ref().map(Arc::clone);
+            slot_r.touch();
+            drop(guard);
+            val
+        });
+
+        reader_entered.wait();
+        cleaner_spawned.wait();
+        let cleared = slot.clear_if_unmodified(seq_before);
+        let read_arc = reader_handle.join().unwrap().unwrap();
+        assert!(
+            !cleared,
+            "cleaner must see bumped touch_seq under write guard"
+        );
+        assert!(
+            slot.get().is_some(),
+            "slot must stay populated after concurrent touch"
+        );
+        assert_eq!(&*read_arc, "first");
+
+        // Side B: when seq matches under write guard, clear succeeds while outstanding Arc survives.
+        let seq_now = slot.current_seq();
+        assert_eq!(seq_now, 2);
+        assert!(slot.clear_if_unmodified(seq_now));
+        assert!(slot.get().is_none());
+        assert_eq!(&*first, "first");
+        assert_eq!(&*read_arc, "first");
     }
 }

@@ -728,7 +728,7 @@ pub(super) fn get_or_build_search_index(
     notes: &[Option<Arc<CachedNoteEntry>>],
 ) -> Arc<SearchPostingsIndex> {
     let root = canon_root.to_path_buf();
-    Arc::clone(derived.search_index.get_or_init(|| {
+    let index = derived.search_index.get_or_init(|| {
         let prev_mem = super::cache::take_last_search_index(&root);
         let prev_opt = prev_mem.or_else(|| load_swftx_v2(&root).map(Arc::new));
 
@@ -756,7 +756,9 @@ pub(super) fn get_or_build_search_index(
             });
         }
         Arc::new(built)
-    }))
+    });
+    super::cache::schedule_search_index_idle_release(&root, derived);
+    index
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

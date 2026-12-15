@@ -19,7 +19,7 @@
  * <span data-color/bg="..."> inline colors, [[wikilinks]], and [label](target.md).
  */
 
-import { findInlineMathEnd } from "./math.js";
+import { findInlineMathEnd, isKatexReady, renderMathToHtml } from "./math.js";
 
 export const BLOCK_COLORS = [
   "gray",
@@ -125,22 +125,34 @@ export function createPageLinkElement(target, label = "", exists = true) {
 }
 
 export function createInlineMathElement(latex) {
+  const raw = String(latex || "");
   const span = document.createElement("span");
   span.className = "sw-inline-math";
   span.setAttribute("contenteditable", "false");
   span.spellcheck = false;
   span.setAttribute("spellcheck", "false");
-  span.dataset.latex = String(latex || "");
-  span.setAttribute("aria-label", String(latex || ""));
+  span.dataset.latex = raw;
+  span.setAttribute("aria-label", raw);
   const renderSlot = document.createElement("span");
   renderSlot.className = "sw-inline-math-render";
-  renderSlot.textContent = String(latex || "");
+  if (isKatexReady()) {
+    renderSlot.innerHTML = renderMathToHtml(raw, false);
+    span.dataset.mathRendered = "1";
+    span.classList.add("is-katex-ready");
+  } else {
+    renderSlot.textContent = raw;
+  }
   span.appendChild(renderSlot);
   return span;
 }
 
 function renderInlineMathHtml(latex) {
-  const esc = escapeHtml(latex);
+  const raw = String(latex || "");
+  const esc = escapeHtml(raw);
+  if (isKatexReady()) {
+    const rendered = renderMathToHtml(raw, false);
+    return `<span class="sw-inline-math is-katex-ready" contenteditable="false" spellcheck="false" data-latex="${esc}" data-math-rendered="1" aria-label="${esc}"><span class="sw-inline-math-render">${rendered}</span></span>`;
+  }
   return `<span class="sw-inline-math" contenteditable="false" spellcheck="false" data-latex="${esc}" aria-label="${esc}"><span class="sw-inline-math-render">${esc}</span></span>`;
 }
 

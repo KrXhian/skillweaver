@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), foc
 
 ---
 
+## [1.6.3] - 2026-12-14
+
+### Opt-In Local Version History & Rollback Checkpoints
+- **Per-Vault Opt-In History & `.swhst` Pack Storage (`core-engine/src/vault/history.rs`, `core-engine/src/commands/history.rs`, `ui/history.js`, `ui/app.js`, `ui/app/save-queue.js`)**: Added opt-in local note version history defaulting to `enabled: false` and `git_share: false` independently per vault, with managed `.gitignore` isolation for `.skillweaver/history/`. Captures delta-compressed `.swhst` snapshot packs with autosave coalescing (`0.166 ms` median combined overhead in `history_bench_autosave_overhead_timing_gate`), fail-closed warnings on corrupt config/index state, deleted notes recovery, and an `Alt+H` History modal featuring preview, diff, copy, restore, and explicit per-note/vault purge controls.
+- **Mandatory AI Rollback Checkpoints & Durable Compaction Recovery (`core-engine/src/vault/history.rs`, `ui/app.js`, `ui/app/save-queue.js`, `core-engine/tests/history_integration.rs`)**: Enforced mandatory pre-write rollback checkpoints for bulk, multi-block, or whole-note AI edits and version restores over existing content (preserved across queue serialization, conflict resolution, and retries) while keeping ordinary inline edits best-effort. Added a persisted `prune-txn.json` rollback state machine with explicit owned `.swtmp-*` temp tracking and reverse backup restoration so locked-file failures and mid-compaction process interruptions recover cleanly inside vault storage caps without touching unrelated files.
+
+### Left-Edge Outline Minimap & Targeted Equation Card Updates
+- **Left-Edge Outline Rail & Focused Math Viewport Behavior (`ui/outline.js`, `ui/styles/workspace.css`, `ui/editor.js`, `ui/editor/cards.js`, `ui-tests/editor-undo.test.js`)**: Moved the outline minimap tick rail and floating popover/drawer to the left edge of the editor stage to keep the right side clear for AI and Graph drawers, updated single-equation open/close toggles to patch only the affected math card instead of rebuilding all editor rows, and ensured opened math inputs near the bottom edge scroll cleanly into view.
+
+### Durability, Rename Safety & Cross-Platform CI
+- **Windows Hard-Link Protection & Case-Only Renames (`core-engine/src/fs_util.rs`, `core-engine/src/vault/notes.rs`, `core-engine/tests/durability.rs`)**: Guarded Windows tracked renames against hard-link overwrites and competing concurrent external saves while preserving case-only leaf filename updates.
+- **Linux CI & Verification (`core-engine/Cargo.toml`, `.github/workflows/ci.yml`)**: Added Linux build/test verification (`check-and-test-linux`) to CI and shipped v1.6.3 as a `6.71 MiB` (`7,038,976` bytes) Windows x64 binary cleared across `239` Rust tests, `94` frontend tests, and a `90/90` Windows stability matrix.
+
 ## [1.6.2] - 2026-12-13
 
 ### Opt-In AI Web Search, SSRF-Safe `fetch_url` & Smart Vault Grounding

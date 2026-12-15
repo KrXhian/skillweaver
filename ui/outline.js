@@ -95,7 +95,7 @@ export function getTickWidthPx(depth) {
 }
 
 /**
- * Right-edge document outline minimap tick rail + hover popover, plus docked outline drawer.
+ * Left-edge document outline minimap tick rail + hover popover, plus docked outline drawer.
  */
 export class DocOutline {
   constructor(

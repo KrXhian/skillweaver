@@ -40,7 +40,6 @@ const WINDOWS_INIT_SCRIPT: &str = concat!(
     "\r\n",
 );
 
-#[cfg(windows)]
 const WIN1252_80_9F: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
@@ -166,6 +165,7 @@ fn spawn_session(app: &AppHandle, start_dir: &Path) -> Result<TerminalSession, S
         .map_err(|e| format!("Failed to start terminal shell: {e}"))?;
     let pid = child.id();
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut stdin = child
         .stdin
         .take()
