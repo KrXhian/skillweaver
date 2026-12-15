@@ -1156,6 +1156,28 @@ fn qa05_non_utf8_note_fails_closed_for_required_rollback_and_warns_best_effort()
     let _ = fs::remove_dir_all(&root);
 }
 
+fn set_index_write_blocked(
+    history_dir: &std::path::Path,
+    index_path: &std::path::Path,
+    blocked: bool,
+) {
+    #[cfg(windows)]
+    {
+        let _ = history_dir;
+        let mut perms = fs::metadata(index_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(blocked);
+        fs::set_permissions(index_path, perms).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = index_path;
+        let mode = if blocked { 0o555 } else { 0o755 };
+        fs::set_permissions(history_dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
 #[test]
 fn qa06_journal_recovery_preserves_pending_ops_on_write_error_and_corrupt_journal() {
     let root = temp_vault("qa06_journal");
@@ -1191,9 +1213,7 @@ fn qa06_journal_recovery_preserves_pending_ops_on_write_error_and_corrupt_journa
     assert!(journal_path.is_file());
     fs::rename(root.join("alpha.md"), root.join("beta.md")).unwrap();
 
-    let mut perms = fs::metadata(&index_path).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&index_path, perms).unwrap();
+    set_index_write_blocked(&dir, &index_path, true);
 
     // Recovery fails because index.json cannot be replaced, so journal.json MUST stay on disk.
     assert!(list_note_versions(&root, "beta.md").is_err());
@@ -1203,10 +1223,7 @@ fn qa06_journal_recovery_preserves_pending_ops_on_write_error_and_corrupt_journa
     );
 
     // Restore writability -> next read reconciles the pending journal cleanly and deletes journal.json.
-    let mut writable = fs::metadata(&index_path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    writable.set_readonly(false);
-    fs::set_permissions(&index_path, writable).unwrap();
+    set_index_write_blocked(&dir, &index_path, false);
 
     let beta_versions = list_note_versions(&root, "beta.md").unwrap();
     assert_eq!(beta_versions.versions.len(), 1);
@@ -1709,11 +1726,10 @@ fn qa07_failed_index_write_and_stale_index_reconciliation_enforce_vault_cap() {
     let bytes_after_a = total_pack_bytes(&root);
     assert!(bytes_after_a > 0 && bytes_after_a <= 170);
 
-    // 2. Make index.json read-only, attempt "second" for A -> must fail and roll back A pack bytes.
-    let index_path = history_dir_for_root(&root).join("index.json");
-    let mut ro = fs::metadata(&index_path).unwrap().permissions();
-    ro.set_readonly(true);
-    fs::set_permissions(&index_path, ro).unwrap();
+    // 2. Make index.json unreplaceable, attempt "second" for A -> must fail and roll back A pack bytes.
+    let hist_dir = history_dir_for_root(&root);
+    let index_path = hist_dir.join("index.json");
+    set_index_write_blocked(&hist_dir, &index_path, true);
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
         let err = capture_pre_write_locked(
@@ -1731,10 +1747,7 @@ fn qa07_failed_index_write_and_stale_index_reconciliation_enforce_vault_cap() {
     assert_eq!(total_pack_bytes(&root), bytes_after_a);
 
     // 3. Restore writability and capture "one" for B -> physical packs must stay <= 170.
-    let mut rw = fs::metadata(&index_path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    rw.set_readonly(false);
-    fs::set_permissions(&index_path, rw).unwrap();
+    set_index_write_blocked(&hist_dir, &index_path, false);
 
     clear_history_mem_cache_for_tests(&root);
     {
@@ -2384,11 +2397,10 @@ fn qa07_failed_capture_preserves_other_notes_pruned_snapshots() {
     };
     assert_eq!(list_note_versions(&root, "a.md").unwrap().versions.len(), 1);
 
-    // 2. Make index.json read-only and capture manual version for B -> fails (OS error 5).
-    let index_path = history_dir_for_root(&root).join("index.json");
-    let mut ro = fs::metadata(&index_path).unwrap().permissions();
-    ro.set_readonly(true);
-    fs::set_permissions(&index_path, ro).unwrap();
+    // 2. Make index.json unreplaceable and capture manual version for B -> fails (OS error 5 / EACCES).
+    let hist_dir = history_dir_for_root(&root);
+    let index_path = hist_dir.join("index.json");
+    set_index_write_blocked(&hist_dir, &index_path, true);
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
         let err = capture_pre_write_locked(
@@ -2405,10 +2417,7 @@ fn qa07_failed_capture_preserves_other_notes_pruned_snapshots() {
     }
 
     // 3. Restore permissions & clear cache (restart): A's snapshot MUST survive intact!
-    let mut rw = fs::metadata(&index_path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    rw.set_readonly(false);
-    fs::set_permissions(&index_path, rw).unwrap();
+    set_index_write_blocked(&hist_dir, &index_path, false);
     clear_history_mem_cache_for_tests(&root);
 
     let list_a = list_note_versions(&root, "a.md").unwrap();
@@ -4047,5 +4056,90 @@ fn qa07_recovers_already_stranded_missing_target_when_pre_commit_packs_verified(
     assert!(neg_hist.join("prune-txn.json").is_file());
 
     let _ = fs::remove_dir_all(&neg_root);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn qa07_compaction_unwritable_dir_returns_err_not_skipped_over_cap() {
+    let root = temp_vault("qa07_compaction_unwritable_dir");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "a.md", "now").unwrap();
+    create_note_with_content(&root, "b.md", "now").unwrap();
+
+    let cap: u64 = 175;
+    let limits = HistoryRetentionLimits {
+        max_vault_bytes: cap,
+        ..Default::default()
+    };
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "one",
+            &content_hash("now"),
+            HistoryTrigger::AutoSave,
+            limits,
+        )
+        .unwrap();
+        capture_pre_write_locked(
+            &root,
+            &lock,
+            "a.md",
+            "two",
+            &content_hash("now"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap();
+    }
+
+    let hist_dir = history_dir_for_root(&root);
+    let index_path = hist_dir.join("index.json");
+    set_index_write_blocked(&hist_dir, &index_path, true);
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let err = capture_pre_write_locked(
+            &root,
+            &lock,
+            "b.md",
+            "one",
+            &content_hash("now"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+    }
+    set_index_write_blocked(&hist_dir, &index_path, false);
+
+    clear_history_mem_cache_for_tests(&root);
+    let la1 = list_note_versions(&root, "a.md").unwrap();
+    assert_eq!(la1.versions.len(), 2);
+    assert!(list_note_versions(&root, "b.md")
+        .unwrap()
+        .versions
+        .is_empty());
+
+    let out = {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        capture_pre_write_locked(
+            &root,
+            &lock,
+            "b.md",
+            "one",
+            &content_hash("now"),
+            HistoryTrigger::ManualSave,
+            limits,
+        )
+        .unwrap()
+    };
+    assert!(matches!(out, CaptureOutcome::Captured { .. }));
+    assert!(total_pack_bytes(&root) <= cap);
+    assert_eq!(list_note_versions(&root, "a.md").unwrap().versions.len(), 1);
+    assert_eq!(list_note_versions(&root, "b.md").unwrap().versions.len(), 1);
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -859,6 +859,7 @@ fn read_index(history_dir: &Path) -> Result<HistoryIndex, String> {
 #[cfg(test)]
 thread_local! {
     static INJECT_INDEX_WRITE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_STAGE_PACK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -870,6 +871,19 @@ fn with_injected_index_write_failure<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     INJECT_INDEX_WRITE_FAILURE.with(|flag| flag.set(true));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+fn with_injected_stage_pack_failure<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECT_STAGE_PACK_FAILURE.with(|flag| flag.set(false));
+        }
+    }
+    INJECT_STAGE_PACK_FAILURE.with(|flag| flag.set(true));
     let _reset = Reset;
     f()
 }
@@ -1280,6 +1294,10 @@ fn stage_validated_pack(
     encoded_bytes: &[u8],
     limits: HistoryRetentionLimits,
 ) -> Result<OwnedTempGuard, String> {
+    #[cfg(test)]
+    if INJECT_STAGE_PACK_FAILURE.with(|flag| flag.get()) {
+        return Err("Failed to stage history pack: injected permission error".to_string());
+    }
     if (encoded_bytes.len() as u64) > limits.max_bytes_per_note.saturating_add(64 * 1024) {
         return Err("Compacted history pack exceeds staging byte bound".to_string());
     }
@@ -1979,7 +1997,7 @@ fn plan_vault_prune_locked(
     projected_target_bytes: u64,
     limits: HistoryRetentionLimits,
     now_ms: u64,
-) -> Result<VaultPrunePlan, String> {
+) -> Result<Option<VaultPrunePlan>, String> {
     let mut next_index = index.clone();
     let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(history_dir, &mut next_index);
 
@@ -1993,11 +2011,11 @@ fn plan_vault_prune_locked(
     };
 
     if other_total(&next_index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
-        return Ok(VaultPrunePlan {
+        return Ok(Some(VaultPrunePlan {
             next_index,
             changed: false,
             ops: Vec::new(),
-        });
+        }));
     }
 
     let mut any_index_change = false;
@@ -2034,11 +2052,11 @@ fn plan_vault_prune_locked(
     next_index.entries = kept_entries;
 
     if other_total(&next_index).saturating_add(projected_target_bytes) <= limits.max_vault_bytes {
-        return Ok(VaultPrunePlan {
+        return Ok(Some(VaultPrunePlan {
             next_index,
             changed: any_index_change,
             ops,
-        });
+        }));
     }
 
     // 2. Plan oldest automatic revisions across other notes (deleted first, then active),
@@ -2119,22 +2137,21 @@ fn plan_vault_prune_locked(
             clear_entry_coalesce_state(entry);
             any_index_change = true;
         } else if let Some(encoded) = candidate_encoded {
-            if let Ok(staged) = stage_validated_pack(history_dir, note_id_u64, &encoded, limits) {
-                let staged_len = fs::metadata(&staged.path)
-                    .map(|m| m.len())
-                    .unwrap_or(encoded.len() as u64);
-                let backup_guard = stage_pack_backup_guard(history_dir, original_bytes.as_deref())?;
-                ops.push(StagedPruneOp::ReplacePack {
-                    note_id: entry.note_id.clone(),
-                    pack_path: p_path,
-                    staged,
-                    backup_guard,
-                });
-                entry.snapshot_count = records.len();
-                entry.pack_bytes = staged_len;
-                clear_entry_coalesce_state(entry);
-                any_index_change = true;
-            }
+            let staged = stage_validated_pack(history_dir, note_id_u64, &encoded, limits)?;
+            let staged_len = fs::metadata(&staged.path)
+                .map(|m| m.len())
+                .unwrap_or(encoded.len() as u64);
+            let backup_guard = stage_pack_backup_guard(history_dir, original_bytes.as_deref())?;
+            ops.push(StagedPruneOp::ReplacePack {
+                note_id: entry.note_id.clone(),
+                pack_path: p_path,
+                staged,
+                backup_guard,
+            });
+            entry.snapshot_count = records.len();
+            entry.pack_bytes = staged_len;
+            clear_entry_coalesce_state(entry);
+            any_index_change = true;
         }
     }
 
@@ -2142,11 +2159,11 @@ fn plan_vault_prune_locked(
         next_index.entries.retain(|e| {
             !matches!(e.status, NoteHistoryStatus::Deleted { .. }) || e.snapshot_count > 0
         });
-        return Ok(VaultPrunePlan {
+        return Ok(Some(VaultPrunePlan {
             next_index,
             changed: any_index_change,
             ops,
-        });
+        }));
     }
 
     // 3. Plan removal of oldest non-protected tombstones without touching disk yet.
@@ -2208,16 +2225,14 @@ fn plan_vault_prune_locked(
     }
 
     if other_total(&next_index).saturating_add(projected_target_bytes) > limits.max_vault_bytes {
-        return Err(
-            "Vault history cap reached and no eligible revisions could be pruned".to_string(),
-        );
+        return Ok(None);
     }
 
-    Ok(VaultPrunePlan {
+    Ok(Some(VaultPrunePlan {
         next_index,
         changed: any_index_change,
         ops,
-    })
+    }))
 }
 
 fn reconcile_journal_into_index(
@@ -3100,13 +3115,16 @@ pub fn capture_pre_write_locked(
             projected_pack_bytes,
             limits,
             now_ms,
-        ) {
-            Ok(plan_out) => {
+        )? {
+            Some(plan_out) => {
                 index = plan_out.next_index.clone();
                 prune_plan = Some(plan_out);
             }
-            Err(cap_err) => {
-                return Ok(CaptureOutcome::SkippedOverCap(cap_err));
+            None => {
+                return Ok(CaptureOutcome::SkippedOverCap(
+                    "Vault history cap reached and no eligible revisions could be pruned"
+                        .to_string(),
+                ));
             }
         }
     }
@@ -4659,6 +4677,134 @@ mod tests {
             read_version_content(&root, a_id2, a_rec_2).unwrap().content,
             "a-manual"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa07_compaction_staging_error_returns_err_instead_of_skipped_over_cap() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_compaction_stage_err_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        update_history_settings(&root, true, false).unwrap();
+        fs::write(root.join("a.md"), "now").unwrap();
+        fs::write(root.join("b.md"), "now").unwrap();
+
+        let limits = HistoryRetentionLimits {
+            max_vault_bytes: 175,
+            ..Default::default()
+        };
+        let (rec_one, rec_two) = {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            let r1 = match capture_pre_write_locked(
+                &root,
+                &lock,
+                "a.md",
+                "one",
+                &super::super::notes::content_hash("now"),
+                HistoryTrigger::AutoSave,
+                limits,
+            )
+            .unwrap()
+            {
+                CaptureOutcome::Captured { record_id, .. } => record_id,
+                other => panic!("expected Captured, got {other:?}"),
+            };
+            let r2 = match capture_pre_write_locked(
+                &root,
+                &lock,
+                "a.md",
+                "two",
+                &super::super::notes::content_hash("now"),
+                HistoryTrigger::ManualSave,
+                limits,
+            )
+            .unwrap()
+            {
+                CaptureOutcome::Captured { record_id, .. } => record_id,
+                other => panic!("expected Captured, got {other:?}"),
+            };
+            (r1, r2)
+        };
+
+        // Fault during compaction staging must surface Err rather than SkippedOverCap.
+        {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            let err = with_injected_stage_pack_failure(|| {
+                capture_pre_write_locked(
+                    &root,
+                    &lock,
+                    "b.md",
+                    "one",
+                    &super::super::notes::content_hash("now"),
+                    HistoryTrigger::ManualSave,
+                    limits,
+                )
+                .unwrap_err()
+            });
+            assert!(err.contains("injected permission error"), "got {err}");
+        }
+
+        clear_history_mem_cache_for_tests(&root);
+        let list_a = list_note_versions(&root, "a.md").unwrap();
+        assert_eq!(list_a.versions.len(), 2);
+        let a_id = list_a.note_id.as_deref().unwrap();
+        assert_eq!(
+            read_version_content(&root, a_id, rec_two).unwrap().content,
+            "two"
+        );
+        assert_eq!(
+            read_version_content(&root, a_id, rec_one).unwrap().content,
+            "one"
+        );
+        assert!(list_note_versions(&root, "b.md")
+            .unwrap()
+            .versions
+            .is_empty());
+
+        // Without fault injection, compaction succeeds cleanly under the 175-byte cap.
+        let b_rec = {
+            let lock = acquire_vault_write_lock(&root).unwrap();
+            match capture_pre_write_locked(
+                &root,
+                &lock,
+                "b.md",
+                "one",
+                &super::super::notes::content_hash("now"),
+                HistoryTrigger::ManualSave,
+                limits,
+            )
+            .unwrap()
+            {
+                CaptureOutcome::Captured { record_id, .. } => record_id,
+                other => panic!("expected Captured, got {other:?}"),
+            }
+        };
+        let list_a2 = list_note_versions(&root, "a.md").unwrap();
+        assert_eq!(list_a2.versions.len(), 1);
+        assert_eq!(
+            read_version_content(&root, list_a2.note_id.as_deref().unwrap(), rec_two)
+                .unwrap()
+                .content,
+            "two"
+        );
+        let list_b2 = list_note_versions(&root, "b.md").unwrap();
+        assert_eq!(list_b2.versions.len(), 1);
+        assert_eq!(
+            read_version_content(&root, list_b2.note_id.as_deref().unwrap(), b_rec)
+                .unwrap()
+                .content,
+            "one"
+        );
+        assert!(sum_physical_swhst_bytes(&history_dir_for_root(&root)) <= 175);
 
         let _ = fs::remove_dir_all(&dir);
     }
