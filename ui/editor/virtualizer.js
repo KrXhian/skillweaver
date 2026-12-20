@@ -14,32 +14,40 @@
 
 export const VIRTUALIZE_THRESHOLD = 150;
 export const HEIGHT_SCALE = 16;
-export const DEFAULT_ROW_HEIGHT = 34;
+export const DEFAULT_ROW_HEIGHT = 40;
 export const OVERSCAN_PX = 600;
 const INT32_PROMOTE_LIMIT = 1500000000;
 
-export function estimateBlockHeight(block) {
+export function estimateBlockHeight(block, containerWidth = 760) {
   if (!block) return DEFAULT_ROW_HEIGHT;
+  const usableW = Math.max(180, (Number(containerWidth) || 760) - 64);
+  const charsPerLine = Math.max(18, Math.floor(usableW / 7.8));
   switch (block.type) {
-    case "heading":
-      return 44 - Math.min(4, Number(block.level) || 1) * 3;
+    case "heading": {
+      const len = block.content?.length || 0;
+      const lines = Math.max(1, Math.ceil(len / Math.max(14, Math.floor(charsPerLine * 0.72))));
+      const base = 52 - Math.min(4, Number(block.level) || 1) * 4;
+      return base + Math.max(0, lines - 1) * 28;
+    }
     case "divider":
-      return 24;
+      return 28;
     case "image":
-      return 240;
+      return 248;
     case "code":
     case "math": {
       const lines = (block.content || "").split("\n").length;
-      return Math.min(420, 64 + Math.min(16, lines) * 20);
+      return Math.min(440, 68 + Math.min(16, lines) * 21);
     }
     case "table":
-      return Math.min(640, 44 + (block.rows?.length || 2) * 34);
+      return Math.min(660, 48 + (block.rows?.length || 2) * 35);
     case "frontmatter":
     case "raw_markdown":
-      return 120;
+      return 128;
     default: {
       const len = block.content?.length || 0;
-      return len <= 88 ? DEFAULT_ROW_HEIGHT : DEFAULT_ROW_HEIGHT + Math.min(20, Math.floor(len / 88)) * 24;
+      if (len <= charsPerLine) return DEFAULT_ROW_HEIGHT;
+      const lines = Math.ceil(len / charsPerLine);
+      return DEFAULT_ROW_HEIGHT + Math.min(30, lines - 1) * 24;
     }
   }
 }

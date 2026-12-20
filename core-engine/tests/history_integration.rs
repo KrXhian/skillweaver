@@ -4475,3 +4475,247 @@ fn h3_ten_revision_eviction_order_coalescing_and_incompressible_byte_caps() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h6_mcp_append_burst_preserves_exact_pre_agent_revision_within_ten_slots() {
+    use skillweaver_lib::vault::{
+        append_to_note_with_history, restore_history_version, AppendNoteOutcome,
+        CheckedWriteOutcome,
+    };
+
+    let root = temp_vault("h6_mcp_burst");
+    update_history_settings(&root, true, false).unwrap();
+    create_note_with_content(&root, "human.md", "manual-before").unwrap();
+
+    // 1. Manual save produces an explicit checkpoint holding "manual-before" and disk holds "human-latest".
+    let save_res = write_note_with_history(
+        &root,
+        "human.md",
+        "human-latest",
+        Some(&content_hash("manual-before")),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let mut cur_hash = match save_res {
+        CheckedWriteOutcome::Saved { content_hash, .. } => content_hash,
+        other => panic!("expected Saved, got {other:?}"),
+    };
+
+    // Helper to read all retained snapshot texts for human.md.
+    let retained_texts = |r: &std::path::Path| -> Vec<String> {
+        let list = list_note_versions(r, "human.md").unwrap();
+        let note_id = list.note_id.unwrap();
+        list.versions
+            .iter()
+            .map(|v| {
+                read_version_content(r, &note_id, v.record_id)
+                    .unwrap()
+                    .content
+            })
+            .collect()
+    };
+
+    let texts0 = retained_texts(&root);
+    assert!(texts0.contains(&"manual-before".to_string()));
+
+    // 2. Issue 12 distinct MCP appends within 3 minutes (cold cache mid-burst simulates restart).
+    for i in 1..=12 {
+        if i == 6 {
+            clear_history_mem_cache_for_tests(&root);
+        }
+        match append_to_note_with_history(
+            &root,
+            "human.md",
+            &format!("agent-append-{i:02}"),
+            Some(&cur_hash),
+        )
+        .unwrap()
+        {
+            AppendNoteOutcome::Appended {
+                content_hash,
+                history_warning,
+                ..
+            } => {
+                assert!(
+                    history_warning.is_none(),
+                    "unexpected history warning on append {i}: {history_warning:?}"
+                );
+                cur_hash = content_hash;
+            }
+            other => panic!("append {i} failed: {other:?}"),
+        }
+        if matches!(i, 1 | 9 | 10 | 12) {
+            let list = list_note_versions(&root, "human.md").unwrap();
+            assert!(
+                list.versions.len() <= MAX_SNAPSHOTS_PER_NOTE,
+                "after append {i}: {} > {}",
+                list.versions.len(),
+                MAX_SNAPSHOTS_PER_NOTE
+            );
+            let texts = retained_texts(&root);
+            assert!(
+                texts.contains(&"manual-before".to_string()),
+                "after append {i}: missing explicit manual-before"
+            );
+            assert!(
+                texts.contains(&"human-latest".to_string()),
+                "after append {i}: missing exact human-latest (got {texts:?})"
+            );
+        }
+    }
+
+    // 3. Failed append (stale hash) must not corrupt the window; next valid append still keeps exact human-latest.
+    assert!(matches!(
+        append_to_note_with_history(&root, "human.md", "bad", Some("deadbeef")).unwrap(),
+        AppendNoteOutcome::Conflict
+    ));
+    let texts_after_fail = retained_texts(&root);
+    assert!(texts_after_fail.contains(&"human-latest".to_string()));
+
+    // 4. Intervening human save resets the MCP burst window so the next burst preserves the new human text.
+    let disk_now = read_note(&root, "human.md").unwrap();
+    let human2 = "human-after-burst";
+    let human2_res = write_note_with_history(
+        &root,
+        "human.md",
+        human2,
+        Some(&content_hash(&disk_now)),
+        false,
+        HistoryTrigger::ManualSave,
+        HistoryRequirement::BestEffort,
+    )
+    .unwrap();
+    let mut hash2 = match human2_res {
+        CheckedWriteOutcome::Saved { content_hash, .. } => content_hash,
+        other => panic!("expected Saved, got {other:?}"),
+    };
+    for i in 1..=3 {
+        match append_to_note_with_history(&root, "human.md", &format!("burst2-{i}"), Some(&hash2))
+            .unwrap()
+        {
+            AppendNoteOutcome::Appended { content_hash, .. } => hash2 = content_hash,
+            other => panic!("burst2 append {i} failed: {other:?}"),
+        }
+    }
+    let texts_after_burst2 = retained_texts(&root);
+    assert!(texts_after_burst2.contains(&human2.to_string()));
+
+    // 5. External edit breaks hash chain so the next MCP append starts a fresh baseline.
+    let ext_body = "external-before-burst3";
+    fs::write(root.join("human.md"), ext_body).unwrap();
+    let ext_hash = content_hash(ext_body);
+    assert!(matches!(
+        append_to_note_with_history(&root, "human.md", "burst3-1", Some(&ext_hash)).unwrap(),
+        AppendNoteOutcome::Appended { .. }
+    ));
+    assert!(retained_texts(&root).contains(&ext_body.to_string()));
+
+    // 6. Expired window (coalesce_window_ms = 0) captures a new McpWrite baseline cleanly.
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let disk_pre_exp = read_note(&root, "human.md").unwrap();
+        let exp_limits = HistoryRetentionLimits {
+            coalesce_window_ms: 0,
+            ..HistoryRetentionLimits::default()
+        };
+        let exp_out = capture_pre_write_locked(
+            &root,
+            &lock,
+            "human.md",
+            &disk_pre_exp,
+            &content_hash("after-expiry"),
+            HistoryTrigger::McpWrite,
+            exp_limits,
+        )
+        .unwrap();
+        assert!(matches!(exp_out, CaptureOutcome::Captured { .. }));
+    }
+
+    // 7. Reopen and restore exact "human-latest" byte-for-byte.
+    clear_history_mem_cache_for_tests(&root);
+    let list_final = list_note_versions(&root, "human.md").unwrap();
+    let note_id = list_final.note_id.unwrap();
+    let target_rec = list_final
+        .versions
+        .iter()
+        .find(|v| {
+            read_version_content(&root, &note_id, v.record_id)
+                .unwrap()
+                .content
+                == "human-latest"
+        })
+        .expect("human-latest revision must remain restorable")
+        .record_id;
+    let cur_disk_hash = content_hash(&read_note(&root, "human.md").unwrap());
+    restore_history_version(
+        &root,
+        &note_id,
+        target_rec,
+        "human.md",
+        Some(&cur_disk_hash),
+    )
+    .unwrap();
+    assert_eq!(read_note(&root, "human.md").unwrap(), "human-latest");
+
+    // 8. When all 10 slots hold explicit checkpoints, MCP append succeeds with warning and preserves all 10 checkpoints.
+    create_note_with_content(&root, "full.md", "init").unwrap();
+    let mut full_hash = content_hash("init");
+    for i in 1..=10 {
+        let next = format!("checkpoint-{i:02}");
+        match write_note_with_history(
+            &root,
+            "full.md",
+            &next,
+            Some(&full_hash),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap()
+        {
+            CheckedWriteOutcome::Saved { content_hash, .. } => full_hash = content_hash,
+            other => panic!("checkpoint {i} failed: {other:?}"),
+        }
+    }
+    let before_full: Vec<String> = {
+        let l = list_note_versions(&root, "full.md").unwrap();
+        let nid = l.note_id.unwrap();
+        assert_eq!(l.versions.len(), 10);
+        l.versions
+            .iter()
+            .map(|v| {
+                read_version_content(&root, &nid, v.record_id)
+                    .unwrap()
+                    .content
+            })
+            .collect()
+    };
+    match append_to_note_with_history(&root, "full.md", "mcp-overflow", Some(&full_hash)).unwrap() {
+        AppendNoteOutcome::Appended {
+            history_warning, ..
+        } => {
+            assert!(
+                history_warning.is_some(),
+                "expected unavailable-protection warning when all 10 slots are explicit checkpoints"
+            );
+        }
+        other => panic!("expected Appended with warning, got {other:?}"),
+    }
+    let after_full: Vec<String> = {
+        let l = list_note_versions(&root, "full.md").unwrap();
+        let nid = l.note_id.unwrap();
+        l.versions
+            .iter()
+            .map(|v| {
+                read_version_content(&root, &nid, v.record_id)
+                    .unwrap()
+                    .content
+            })
+            .collect()
+    };
+    assert_eq!(after_full, before_full);
+
+    let _ = fs::remove_dir_all(&root);
+}

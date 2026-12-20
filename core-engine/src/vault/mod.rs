@@ -76,11 +76,12 @@ pub use history::{
 pub use links::{find_backlinks, resolve_link};
 pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
 pub use notes::{
-    append_to_note_with_history, content_hash, create_folder, create_note,
-    create_note_with_content, create_note_with_content_locked, delete_entry,
-    delete_entry_with_options, hash_note_streaming, read_note, read_note_mtime_ms, rename_entry,
-    rename_entry_tracked, write_note, write_note_detailed, write_note_with_history,
-    AppendNoteOutcome, CheckedWriteOutcome, CreatedNoteOutcome, WriteNoteOutcome,
+    append_to_note_with_history, append_to_note_with_history_with_retry_hook, content_hash,
+    create_folder, create_note, create_note_with_content, create_note_with_content_locked,
+    delete_entry, delete_entry_with_options, hash_note_streaming, read_note, read_note_mtime_ms,
+    rename_entry, rename_entry_tracked, write_note, write_note_detailed, write_note_with_history,
+    write_note_with_history_with_retry_hook, AppendNoteOutcome, CheckedWriteOutcome,
+    CreatedNoteOutcome, WriteNoteOutcome,
 };
 pub(crate) use paths::is_ignored_name;
 pub use paths::{

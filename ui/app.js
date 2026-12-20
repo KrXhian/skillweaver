@@ -34,6 +34,7 @@ import {
 } from "./app/save-queue.js";
 import { createStatusHandlers } from "./app/status.js";
 import { RawEditorController } from "./app/raw-window.js";
+import { createOversizedDeleteGuard, utf8ByteLength } from "./app/oversized-delete.js";
 import { createVaultOpsHandlers } from "./app/vault-ops.js";
 import { DocOutline } from "./outline.js";
 import { ModalDialog, SidebarController } from "./sidebar.js";
@@ -331,7 +332,8 @@ const modal = new ModalDialog(
   document.getElementById("input-modal-desc"),
   document.getElementById("input-modal-field"),
   document.getElementById("input-modal-cancel"),
-  document.getElementById("input-modal-confirm")
+  document.getElementById("input-modal-confirm"),
+  document.getElementById("input-modal-alt")
 );
 
 const sidebar = new SidebarController(
@@ -585,11 +587,13 @@ const editor = new BlockEditor(
       aiPanel.toggleSettings(true);
     },
     ensureBulkAiRollbackReady: () => ensureBulkAiRollbackReady(),
+    onConfirmOversizedDelete: (info) => confirmOversizedDelete(info),
     getDocContext: () => ({
       vaultRoot: state.vault?.root_path || null,
       currentFile: state.currentFile || null,
       rawMode: Boolean(state.rawMode),
       activatingVault: Boolean(state.activatingVault),
+      hasConflict: Boolean(state.externalConflict),
     }),
     onContinueInlineAiInSidebar: (payload) => aiPanel.continueFromInlineAi(payload),
     isAiSidebarStreaming: () => aiPanel.isStreaming,
@@ -612,6 +616,8 @@ const editorFind = new EditorFindController(editor, {
   prevBtn: document.getElementById("editor-find-prev"),
   nextBtn: document.getElementById("editor-find-next"),
   closeBtn: document.getElementById("editor-find-close"),
+  isRawMode: () => Boolean(state.rawMode),
+  getRawEditor: () => rawEditor,
 });
 
 const rawEditor = new RawEditorController({
@@ -621,6 +627,21 @@ const rawEditor = new RawEditorController({
   prevBtn: document.getElementById("raw-window-prev"),
   nextBtn: document.getElementById("raw-window-next"),
   onGuardReject: () => !state.rawMode || state.activatingVault,
+  onConfirmOversizedDelete: (info) => confirmOversizedDelete(info),
+  onToast: (msg, isErr) => showToast(msg, isErr),
+  writeClipboardText: async (text) => {
+    if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+      throw new Error("Clipboard API unavailable");
+    }
+    await navigator.clipboard.writeText(String(text ?? ""));
+  },
+  getDocContext: () => ({
+    vaultRoot: state.vault?.root_path || null,
+    currentFile: state.currentFile || null,
+    rawMode: Boolean(state.rawMode),
+    activatingVault: Boolean(state.activatingVault),
+    hasConflict: Boolean(state.externalConflict),
+  }),
   onChange: () => {
     state.docMetricsDirty = true;
     historyModal?.invalidatePreview?.("Note edited in raw mode. Click Refresh before restoring.");
@@ -1115,6 +1136,7 @@ const conflict = createConflictHandlers({
   invalidateNav: () => navTracker.invalidate(),
   syncFoldButton: (...args) => status.syncFoldButton(...args),
   updateStatusBarMetrics: (...args) => status.updateStatusBarMetrics(...args),
+  scheduleStatusMetricsUpdate: (...args) => status.scheduleStatusMetricsUpdate(...args),
   updateViewVisibility: (...args) => updateViewVisibility(...args),
   renderBacklinks: (...args) => status.renderBacklinks(...args),
   refreshCurrentFolderView: (...args) => refreshCurrentFolderView(...args),
@@ -1265,6 +1287,48 @@ async function flushSave(opts = {}) {
   return saveCoordinator.flushSave(opts);
 }
 
+const confirmOversizedDelete = createOversizedDeleteGuard({
+  getSnapshot: () => ({
+    vaultRoot: state.vault?.root_path || null,
+    relPath: state.currentFile || null,
+    rawMode: Boolean(state.rawMode),
+    activatingVault: Boolean(state.activatingVault),
+    expectedHash: state.lastKnownDiskHash || null,
+    saveEditRev: saveCoordinator.getRevisions().editRev,
+    docGen: editor.docGen,
+    docRevision: state.rawMode ? rawEditor.getRevision() : (editor._docRevision || 0),
+    hasConflict: Boolean(state.externalConflict),
+  }),
+  checkNoteOnDisk: (relPath) => invoke("check_note_on_disk", { relPath }),
+  showConflictBanner: (c) => conflict.showConflictBanner(c),
+  isDirtyOrInFlight: () => saveCoordinator.isDirty() || saveCoordinator.hasInFlight(),
+  flushSaveChecked: () => saveCoordinator.flushSave({ force: false }),
+  getHistorySettings: () => invoke("history_get_settings"),
+  getCurrentNoteBytes: async () => {
+    if (!saveCoordinator.isDirty() && typeof state.lastKnownDiskMd === "string") {
+      return utf8ByteLength(state.lastKnownDiskMd);
+    }
+    if (state.rawMode) {
+      return utf8ByteLength(rawEditor.getValue());
+    }
+    const md = await invoke("serialize_blocks_to_md", { blocks: editor.getBlocksReadOnly() });
+    return utf8ByteLength(md);
+  },
+  serializeCurrentNote: () =>
+    state.rawMode
+      ? Promise.resolve(rawEditor.getValue())
+      : invoke("serialize_blocks_to_md", { blocks: editor.getBlocks() }),
+  createBackupNote: ({ relPath, vaultRoot, content }) =>
+    invoke("create_note", {
+      relPath,
+      initialMd: content,
+      expectedVaultRoot: vaultRoot,
+    }),
+  confirmModal: (args) => modal.confirm(args),
+  showToast: (msg, isErr) => showToast(msg, isErr),
+  refreshAfterBackup: () => handleRefreshVault(),
+});
+
 const closeGuard = createCloseGuard({
   saveCoordinator,
   hasConflict: () => Boolean(state.externalConflict),
@@ -1362,6 +1426,7 @@ function updateViewVisibility() {
   }
 
   if (showFullGraph) {
+    editorFind.close(false);
     if (el.graphResizer) el.graphResizer.hidden = true;
     if (el.graphSideHost) el.graphSideHost.hidden = true;
     if (el.appEl && el.graphView.parentElement !== el.appEl) {
@@ -1390,6 +1455,7 @@ function updateViewVisibility() {
   }
 
   if (showFolder) {
+    editorFind.close(false);
     el.conflictBanner.hidden = true;
     el.welcomeView.hidden = true;
     el.folderView.hidden = false;
@@ -1405,6 +1471,7 @@ function updateViewVisibility() {
   el.folderView.hidden = true;
 
   if (!hasFile) {
+    editorFind.close(false);
     el.conflictBanner.hidden = true;
     el.welcomeView.hidden = false;
     el.editorStage.hidden = true;
@@ -1925,6 +1992,30 @@ document.addEventListener(
   true
 );
 
+document.addEventListener("cut", (e) => {
+  if (state.activatingVault) return;
+  const activeEl = document.activeElement;
+  const isTypingField =
+    activeEl?.tagName === "INPUT" ||
+    activeEl?.tagName === "TEXTAREA" ||
+    activeEl?.isContentEditable;
+  const isEditorTypingField = Boolean(activeEl && el.blocksContainer?.contains?.(activeEl));
+  const isExternalTypingField = isTypingField && !isEditorTypingField;
+  const modalHidden = document.getElementById("input-modal")?.hidden !== false;
+  if (
+    !state.rawMode &&
+    !isGraphFullscreen() &&
+    state.currentFile &&
+    modalHidden &&
+    !quickSwitcher.isOpen() &&
+    !isExternalTypingField &&
+    editor.hasBlockSelection()
+  ) {
+    e.preventDefault();
+    editor.cutSelectedBlocks();
+  }
+});
+
 document.addEventListener("keydown", (e) => {
   if (state.activatingVault) {
     e.preventDefault();
@@ -1982,6 +2073,8 @@ document.addEventListener("keydown", (e) => {
     activeEl?.tagName === "INPUT" ||
     activeEl?.tagName === "TEXTAREA" ||
     activeEl?.isContentEditable;
+  const isEditorTypingField = Boolean(activeEl && el.blocksContainer?.contains?.(activeEl));
+  const isExternalTypingField = isTypingField && !isEditorTypingField;
   const modalHidden = document.getElementById("input-modal")?.hidden !== false;
 
   if (e.key === "Escape" && editorFind.isOpen) {
@@ -1996,7 +2089,7 @@ document.addEventListener("keydown", (e) => {
     state.currentFile &&
     modalHidden &&
     !quickSwitcher.isOpen() &&
-    !isTypingField &&
+    !isExternalTypingField &&
     editor.hasBlockSelection()
   ) {
     if (e.key === "Escape") {
@@ -2019,6 +2112,11 @@ document.addEventListener("keydown", (e) => {
       editor.selectAllBlocks();
       return;
     }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
+      e.preventDefault();
+      editor.cutSelectedBlocks();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "c") {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed) {
@@ -2039,7 +2137,7 @@ document.addEventListener("keydown", (e) => {
   const key = e.key.toLowerCase();
 
   if (key === "f" && !e.shiftKey) {
-    if (!state.rawMode && !isGraphFullscreen() && state.currentFile && state.currentFolderView === null && !quickSwitcher.isOpen()) {
+    if (!isGraphFullscreen() && state.currentFile && state.currentFolderView === null && !quickSwitcher.isOpen()) {
       const inOtherPanel = activeEl?.closest?.(".sidebar, .ai-panel, .modal-card, .graph-view");
       if (!inOtherPanel) {
         e.preventDefault();

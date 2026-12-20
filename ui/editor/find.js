@@ -16,7 +16,7 @@
  * Model-level in-editor Find controller (Ctrl+F) compatible with virtualized and folded blocks.
  */
 export class EditorFindController {
-  constructor(editor, { barEl = null, inputEl = null, countEl = null, prevBtn = null, nextBtn = null, closeBtn = null } = {}) {
+  constructor(editor, { barEl = null, inputEl = null, countEl = null, prevBtn = null, nextBtn = null, closeBtn = null, isRawMode = null, getRawEditor = null } = {}) {
     this.editor = editor;
     this.barEl = barEl;
     this.inputEl = inputEl;
@@ -24,6 +24,8 @@ export class EditorFindController {
     this.prevBtn = prevBtn;
     this.nextBtn = nextBtn;
     this.closeBtn = closeBtn;
+    this.isRawMode = typeof isRawMode === "function" ? isRawMode : () => false;
+    this.getRawEditor = typeof getRawEditor === "function" ? getRawEditor : () => null;
     this.query = "";
     this.matches = [];
     this.activeIndex = -1;
@@ -64,11 +66,30 @@ export class EditorFindController {
   }
 
   close(restoreFocus = false) {
+    const activeMatch = this.activeIndex >= 0 ? this.matches[this.activeIndex] : null;
     this.isOpen = false;
     if (this.barEl) this.barEl.hidden = true;
     this._clearDomHit();
-    if (restoreFocus && !this.editor?._isComposing && this.editor?._lastFocusedBlockId) {
-      this.editor.focusBlock?.(this.editor._lastFocusedBlockId, "end");
+    if (restoreFocus) {
+      if (this.isRawMode()) {
+        this.getRawEditor()?.textarea?.focus?.();
+      } else if (!this.editor?._isComposing) {
+        if (activeMatch?.blockId && this.editor?.indexOfBlockId?.(activeMatch.blockId) !== -1) {
+          if (activeMatch.field === "table_cell") {
+            this.editor.focusBlock?.(activeMatch.blockId, {
+              row: activeMatch.cellRow,
+              col: activeMatch.cellCol,
+              atEnd: false,
+            });
+          } else if (typeof activeMatch.offset === "number") {
+            this.editor.focusBlock?.(activeMatch.blockId, "offset", activeMatch.offset);
+          } else {
+            this.editor.focusBlock?.(activeMatch.blockId, "end");
+          }
+        } else if (this.editor?._lastFocusedBlockId) {
+          this.editor.focusBlock?.(this.editor._lastFocusedBlockId, "end");
+        }
+      }
     }
   }
 
@@ -105,6 +126,22 @@ export class EditorFindController {
 
     const needle = q.toLowerCase();
     if (!needle) {
+      this._updateCount();
+      return this.matches;
+    }
+
+    if (this.isRawMode()) {
+      const rawEd = this.getRawEditor();
+      const hay = String(rawEd?.getValue?.() ?? "").toLowerCase();
+      let pos = 0;
+      while ((pos = hay.indexOf(needle, pos)) !== -1) {
+        this.matches.push({ mode: "raw", offset: pos, length: q.length });
+        pos += Math.max(1, q.length);
+      }
+      if (this.matches.length > 0) {
+        this.activeIndex = 0;
+        if (jump) this.jumpToActive();
+      }
       this._updateCount();
       return this.matches;
     }
@@ -163,6 +200,10 @@ export class EditorFindController {
     if (this.activeIndex < 0 || this.activeIndex >= this.matches.length) return null;
     const match = this.matches[this.activeIndex];
     this._clearDomHit();
+    if (match.mode === "raw") {
+      this.getRawEditor()?.centerOnOffset?.(match.offset, match.length, { focus: false });
+      return match;
+    }
     this.editor?.revealBlock?.(match.blockIdx, {
       expandFolded: true,
       focus: false,

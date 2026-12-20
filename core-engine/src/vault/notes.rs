@@ -225,6 +225,54 @@ pub enum AppendNoteOutcome {
     Conflict,
 }
 
+fn verify_expected_destination_for_publish(
+    canon_root: &Path,
+    full: &Path,
+    norm_rel: &str,
+    expected: &str,
+) -> crate::fs_util::PreAttemptCheck<Result<CheckedWriteOutcome, String>> {
+    use crate::fs_util::PreAttemptCheck;
+
+    match hash_resolved_file(canon_root, full, norm_rel) {
+        Ok(stream_hash) => {
+            if stream_hash == expected {
+                PreAttemptCheck::Ok
+            } else {
+                let disk_md = match read_note(canon_root, norm_rel) {
+                    Ok(txt) => txt,
+                    Err(err) if err.is_not_found() => {
+                        return PreAttemptCheck::Abort(Ok(CheckedWriteOutcome::DeletedOnDisk));
+                    }
+                    Err(crate::error::Error::Io(io_err))
+                        if crate::fs_util::is_transient_fs_error(&io_err) =>
+                    {
+                        return PreAttemptCheck::RetryTransient(io_err);
+                    }
+                    Err(err) => return PreAttemptCheck::Abort(Err(err.to_string())),
+                };
+                let disk_hash = content_hash(&disk_md);
+                if disk_hash == expected {
+                    PreAttemptCheck::Ok
+                } else {
+                    let mtime_ms = read_note_mtime_ms(canon_root, norm_rel);
+                    PreAttemptCheck::Abort(Ok(CheckedWriteOutcome::ModifiedOnDisk {
+                        disk_md,
+                        disk_hash,
+                        mtime_ms,
+                    }))
+                }
+            }
+        }
+        Err(err) if err.is_not_found() => {
+            PreAttemptCheck::Abort(Ok(CheckedWriteOutcome::DeletedOnDisk))
+        }
+        Err(crate::error::Error::Io(io_err)) if crate::fs_util::is_transient_fs_error(&io_err) => {
+            PreAttemptCheck::RetryTransient(io_err)
+        }
+        Err(err) => PreAttemptCheck::Abort(Err(err.to_string())),
+    }
+}
+
 struct WriteWithHistoryOpts<'a> {
     expected_hash: Option<&'a str>,
     force: bool,
@@ -238,6 +286,17 @@ fn write_note_with_history_locked(
     norm_rel: &str,
     content: &str,
     opts: WriteWithHistoryOpts<'_>,
+) -> Result<CheckedWriteOutcome, String> {
+    write_note_with_history_locked_hooked(canon_root, lock, norm_rel, content, opts, None)
+}
+
+fn write_note_with_history_locked_hooked(
+    canon_root: &Path,
+    lock: &VaultWriteLock,
+    norm_rel: &str,
+    content: &str,
+    opts: WriteWithHistoryOpts<'_>,
+    on_transient_retry: Option<&mut dyn FnMut(usize)>,
 ) -> Result<CheckedWriteOutcome, String> {
     let WriteWithHistoryOpts {
         expected_hash,
@@ -282,6 +341,7 @@ fn write_note_with_history_locked(
 
     let new_hash = content_hash(content);
     let mut history_warning: Option<String> = None;
+    let mut fast_coalesced_pending_update = false;
 
     if full.is_file() {
         let fast_hit = verified_disk_hash
@@ -296,7 +356,7 @@ fn write_note_with_history_locked(
                             .to_string(),
                     );
                 }
-                super::history::update_coalesce_post_write_hash(canon_root, norm_rel, &new_hash);
+                fast_coalesced_pending_update = true;
             }
             Some(CaptureOutcome::Disabled) => {
                 if requirement == HistoryRequirement::RequiredRollback {
@@ -392,8 +452,34 @@ fn write_note_with_history_locked(
         }
     }
 
-    let publish_outcome = crate::fs_util::write_atomic_durable_detailed(&full, content.as_bytes())
-        .map_err(|e| format!("Failed to save {norm_rel}: {e}"))?;
+    let publish_outcome = if !force {
+        if let Some(expected) = expected_hash {
+            match crate::fs_util::write_atomic_durable_checked(
+                &full,
+                content.as_bytes(),
+                || verify_expected_destination_for_publish(canon_root, &full, norm_rel, expected),
+                on_transient_retry,
+            ) {
+                Ok(outcome) => outcome,
+                Err(crate::fs_util::CheckedPublishError::Check(early_outcome)) => {
+                    return early_outcome;
+                }
+                Err(crate::fs_util::CheckedPublishError::Io(e)) => {
+                    return Err(format!("Failed to save {norm_rel}: {e}"));
+                }
+            }
+        } else {
+            crate::fs_util::write_atomic_durable_detailed(&full, content.as_bytes())
+                .map_err(|e| format!("Failed to save {norm_rel}: {e}"))?
+        }
+    } else {
+        crate::fs_util::write_atomic_durable_detailed(&full, content.as_bytes())
+            .map_err(|e| format!("Failed to save {norm_rel}: {e}"))?
+    };
+
+    if fast_coalesced_pending_update {
+        super::history::update_coalesce_post_write_hash(canon_root, norm_rel, &new_hash);
+    }
     invalidate_vault_cache_entry(canon_root, norm_rel);
     let mtime_ms = read_note_mtime_ms(canon_root, norm_rel);
     let sidecar_error =
@@ -437,6 +523,41 @@ pub fn write_note_with_history(
     )
 }
 
+/// Deterministic retry-hook variant of `write_note_with_history` for integration testing.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn write_note_with_history_with_retry_hook<F>(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    force: bool,
+    trigger: HistoryTrigger,
+    requirement: HistoryRequirement,
+    mut on_transient_retry: F,
+) -> Result<CheckedWriteOutcome, String>
+where
+    F: FnMut(usize),
+{
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let norm_rel = normalize_rel_path(rel_path)?;
+    let lock = acquire_vault_write_lock(&canon_root)?;
+    write_note_with_history_locked_hooked(
+        &canon_root,
+        &lock,
+        &norm_rel,
+        content,
+        WriteWithHistoryOpts {
+            expected_hash,
+            force,
+            trigger,
+            requirement,
+        },
+        Some(&mut on_transient_retry),
+    )
+}
+
 /// Atomically reads, checks `expected_hash`, captures `McpWrite` history, and appends to a note
 /// under the cross-process vault lock.
 pub fn append_to_note_with_history(
@@ -444,6 +565,37 @@ pub fn append_to_note_with_history(
     rel_path: &str,
     addition: &str,
     expected_hash: Option<&str>,
+) -> Result<AppendNoteOutcome, String> {
+    append_to_note_with_history_impl(root, rel_path, addition, expected_hash, None)
+}
+
+/// Deterministic retry-hook variant of `append_to_note_with_history` for integration testing.
+#[doc(hidden)]
+pub fn append_to_note_with_history_with_retry_hook<F>(
+    root: &Path,
+    rel_path: &str,
+    addition: &str,
+    expected_hash: Option<&str>,
+    mut on_transient_retry: F,
+) -> Result<AppendNoteOutcome, String>
+where
+    F: FnMut(usize),
+{
+    append_to_note_with_history_impl(
+        root,
+        rel_path,
+        addition,
+        expected_hash,
+        Some(&mut on_transient_retry),
+    )
+}
+
+fn append_to_note_with_history_impl(
+    root: &Path,
+    rel_path: &str,
+    addition: &str,
+    expected_hash: Option<&str>,
+    on_transient_retry: Option<&mut dyn FnMut(usize)>,
 ) -> Result<AppendNoteOutcome, String> {
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
@@ -469,17 +621,18 @@ pub fn append_to_note_with_history(
     };
     let byte_len = next_content.len();
 
-    match write_note_with_history_locked(
+    match write_note_with_history_locked_hooked(
         &canon_root,
         &lock,
         &norm,
         &next_content,
         WriteWithHistoryOpts {
             expected_hash: Some(&actual_hash),
-            force: true,
+            force: false,
             trigger: HistoryTrigger::McpWrite,
             requirement: HistoryRequirement::BestEffort,
         },
+        on_transient_retry,
     )? {
         CheckedWriteOutcome::Saved {
             content_hash,

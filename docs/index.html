@@ -64,7 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
-        "softwareVersion": "1.6.3",
+        "softwareVersion": "1.6.4",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -108,7 +108,7 @@
             "name": "Can external AI agents connect to Skillweaver vaults via MCP?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server in read-only mode by default (exposing list_notes, read_note, get_note_outline, search_vault, resolve_block, graph_neighborhood, and hub-capped get_vault_graph with link-authority and edge citation weights). Pass --allow-writes to opt into create_note and append_to_note with optimistic expected_hash concurrency. Agent changes hot-reload live into open notes with safe conflict detection."
+              "text": "Yes. Running skillweaver.exe --mcp starts a zero-dependency stdio MCP server in read-only mode by default with eight tools: list_notes, read_note, get_note_outline, search_vault, resolve_block, graph_neighborhood, find_graph_paths, and hub-capped get_vault_graph (with link-authority and edge citation weights). Pass --allow-writes to add create_note and append_to_note with optimistic expected_hash concurrency; explicit --read-only wins in either flag order. Agent changes hot-reload live into open notes with safe conflict detection."
             }
           },
           {
@@ -182,14 +182,14 @@
     <section class="hero">
       <h1>Plain-folder Markdown editor with a Rust graph engine and MCP server.</h1>
       <p class="hero-lead">
-        A single <code>6.71 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
+        A single <code>6.79 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
       </p>
       <div class="hero-actions">
         <div class="cta-row">
           <a class="btn-primary" href="./download/">Download Windows .exe</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.6.3 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+        <div class="hero-meta">v1.6.4 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
       </div>
 
       <figure class="shot-frame shot-hero">
@@ -391,7 +391,7 @@ warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)
 
     <section class="cta-band">
       <div>
-        <h2>Download v1.6.3 or build from source</h2>
+        <h2>Download v1.6.4 or build from source</h2>
         <p>Portable Windows x64 and ARM64 binaries, Apache-2.0 licensed, over your own local Markdown folder.</p>
       </div>
       <div class="cta-row">
@@ -403,7 +403,7 @@ warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.6.3 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.6.4 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>

@@ -115,6 +115,10 @@ impl HistoryTrigger {
         )
     }
 
+    pub fn is_coalesce_trigger(self) -> bool {
+        matches!(self, Self::AutoSave | Self::McpWrite)
+    }
+
     pub fn from_wire(raw: Option<&str>) -> (Self, HistoryRequirement) {
         match raw.map(str::trim).unwrap_or("auto") {
             "manual" => (Self::ManualSave, HistoryRequirement::BestEffort),
@@ -2796,7 +2800,7 @@ fn try_fast_coalesced_hit(
     limits: HistoryRetentionLimits,
     next_disk_hash: Option<&str>,
 ) -> Option<CaptureOutcome> {
-    if trigger != HistoryTrigger::AutoSave {
+    if !trigger.is_coalesce_trigger() {
         return None;
     }
     let history_dir = history_dir_for_root(canon_root);
@@ -2821,7 +2825,7 @@ fn try_fast_coalesced_hit(
         let case_sensitive = mem.case_sensitive?;
         let key = path_lookup_key(rel_path, case_sensitive);
         let entry = mem.coalesce.get(&key)?;
-        if entry.last_trigger == HistoryTrigger::AutoSave
+        if entry.last_trigger == trigger
             && entry.last_saved_hash == previous_hash
             && now_ms.saturating_sub(entry.window_start_ms) < limits.coalesce_window_ms
         {
@@ -2971,11 +2975,11 @@ pub fn capture_pre_write_locked(
     };
 
     // Check on-disk coalescing window when fast cache was cold (e.g. after app restart or MCP write).
-    if trigger == HistoryTrigger::AutoSave {
+    if trigger.is_coalesce_trigger() {
         let mut baseline_usable = false;
         let win_info_opt = {
             let e = &index.entries[entry_idx];
-            if e.last_trigger == Some(HistoryTrigger::AutoSave)
+            if e.last_trigger == Some(trigger)
                 && e.last_content_hash.as_deref() == Some(prev_hash_hex.as_str())
                 && e.snapshot_count > 0
                 && e.pack_bytes > SWHST_HEADER_LEN as u64
@@ -3142,7 +3146,7 @@ pub fn capture_pre_write_locked(
         RestoreFullPack(Option<Vec<u8>>),
     }
 
-    let (window_start, window_rec_id) = if trigger == HistoryTrigger::AutoSave {
+    let (window_start, window_rec_id) = if trigger.is_coalesce_trigger() {
         (Some(now_ms), Some(record_id))
     } else {
         (None, None)

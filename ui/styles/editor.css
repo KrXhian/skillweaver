@@ -63,6 +63,24 @@
   gap: 5px;
 }
 
+.blocks-container.is-virtualized {
+  gap: 0;
+  overflow-anchor: none;
+}
+
+.blocks-container.is-virtualized > .block-row {
+  margin-bottom: 5px;
+}
+
+.editor-virt-spacer-top,
+.editor-virt-spacer-bottom,
+.editor-virt-spacer-gap {
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
 .bottom-click-zone {
   min-height: 140px;
   cursor: text;
@@ -350,6 +368,24 @@ body.is-dragging-block * {
   line-height: 1.68;
   padding: 3px 4px;
   border-radius: var(--radius-sm);
+}
+
+.block-editable.is-giant-block {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  text-rendering: optimizeSpeed;
+}
+
+.sw-giant-chunk {
+  display: inline-block;
+  width: 100%;
+  vertical-align: top;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
 }
 
 .block-editable:empty::before {
@@ -2038,6 +2074,9 @@ body.is-resizing-table-col * {
   box-shadow: var(--shadow-md);
 }
 .editor-find-bar[hidden] { display: none; }
+.workspace-body:has(#raw-editor-view:not([hidden]) #raw-window-bar:not([hidden])) .editor-find-bar {
+  top: 66px;
+}
 .editor-find-input {
   width: 190px;
   font-size: 13px;

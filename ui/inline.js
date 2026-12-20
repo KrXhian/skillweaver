@@ -164,22 +164,49 @@ function renderLinkHtml(target, label, pageLookup) {
   return `<span class="${cls}" contenteditable="false" spellcheck="false" data-target="${escapeHtml(target)}"${labelAttr}>${display}</span>`;
 }
 
+export const GIANT_CHUNK_CHARS = 4096;
+
+function chunkPlainRun(rawRun, escape = true) {
+  if (rawRun.length <= GIANT_CHUNK_CHARS) {
+    return escape ? escapeHtml(rawRun) : rawRun;
+  }
+  const chunks = [];
+  let pos = 0;
+  const len = rawRun.length;
+  while (pos < len) {
+    let end = Math.min(len, pos + GIANT_CHUNK_CHARS);
+    if (end < len) {
+      const prevCode = rawRun.charCodeAt(end - 1);
+      const nextCode = rawRun.charCodeAt(end);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end += 1;
+      }
+    }
+    const slice = rawRun.slice(pos, end);
+    chunks.push(`<span class="sw-giant-chunk">${escape ? escapeHtml(slice) : slice}</span>`);
+    pos = end;
+  }
+  return chunks.join("");
+}
+
 function tokenizeInline(
   text,
   pageLookup,
   insideBold = false,
   insideItalic = false,
-  insideStrike = false
+  insideStrike = false,
+  chunkGiantRuns = false
 ) {
-  let out = "";
+  const parts = [];
   let i = 0;
+  const len = text.length;
 
-  while (i < text.length) {
+  while (i < len) {
     const ch = text[i];
 
     // Newline -> <br>
     if (ch === "\n") {
-      out += "<br>";
+      parts.push("<br>");
       i += 1;
       continue;
     }
@@ -188,10 +215,10 @@ function tokenizeInline(
     if (ch === "`") {
       if (text[i + 1] === "`") {
         let tickEnd = i + 2;
-        while (tickEnd < text.length && text[tickEnd] === "`") {
+        while (tickEnd < len && text[tickEnd] === "`") {
           tickEnd += 1;
         }
-        out += escapeHtml(text.slice(i, tickEnd));
+        parts.push(escapeHtml(text.slice(i, tickEnd)));
         i = tickEnd;
         continue;
       }
@@ -199,7 +226,10 @@ function tokenizeInline(
       if (close !== -1) {
         const codeContent = text.slice(i + 1, close);
         if (codeContent.length > 0 && !codeContent.includes("\n")) {
-          out += `<code class="inline-code" spellcheck="false">${escapeHtml(codeContent)}</code>`;
+          const codeHtml = chunkGiantRuns && codeContent.length > GIANT_CHUNK_CHARS
+            ? chunkPlainRun(codeContent, true)
+            : escapeHtml(codeContent);
+          parts.push(`<code class="inline-code" spellcheck="false">${codeHtml}</code>`);
           i = close + 1;
           continue;
         }
@@ -216,7 +246,7 @@ function tokenizeInline(
           const target = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim();
           const label = pipeIdx === -1 ? "" : inner.slice(pipeIdx + 1).trim();
           if (target) {
-            out += renderLinkHtml(target, label, pageLookup);
+            parts.push(renderLinkHtml(target, label, pageLookup));
             i = close + 2;
             continue;
           }
@@ -244,7 +274,7 @@ function tokenizeInline(
             const cleanHref = href.replace(/\.md$/i, "");
             const defaultDisplay = displayNameForLink(cleanHref, "");
             const customLabel = label && label !== defaultDisplay ? label : "";
-            out += renderLinkHtml(cleanHref, customLabel, pageLookup);
+            parts.push(renderLinkHtml(cleanHref, customLabel, pageLookup));
             i = closeParen + 1;
             continue;
           }
@@ -254,7 +284,7 @@ function tokenizeInline(
 
     // Escaped dollar: \$ -> literal $ without triggering math mode
     if (ch === "\\" && text[i + 1] === "$") {
-      out += `<span class="sw-escaped-dollar">$</span>`;
+      parts.push(`<span class="sw-escaped-dollar">$</span>`);
       i += 2;
       continue;
     }
@@ -262,14 +292,14 @@ function tokenizeInline(
     // Inline math: $...$ (currency-safe; never consume double $$)
     if (ch === "$") {
       if (text[i + 1] === "$") {
-        out += "$$";
+        parts.push("$$");
         i += 2;
         continue;
       }
       const mathClose = findInlineMathEnd(text, i);
       if (mathClose !== -1) {
         const latex = text.slice(i + 1, mathClose);
-        out += renderInlineMathHtml(latex);
+        parts.push(renderInlineMathHtml(latex));
         i = mathClose + 1;
         continue;
       }
@@ -281,7 +311,7 @@ function tokenizeInline(
       if (close > i + 2) {
         const inner = text.slice(i + 2, close);
         if (!inner.includes("\n")) {
-          out += `<mark class="inline-highlight">${tokenizeInline(inner, pageLookup, insideBold, insideItalic, insideStrike)}</mark>`;
+          parts.push(`<mark class="inline-highlight">${tokenizeInline(inner, pageLookup, insideBold, insideItalic, insideStrike, chunkGiantRuns)}</mark>`);
           i = close + 2;
           continue;
         }
@@ -294,7 +324,7 @@ function tokenizeInline(
       if (close > i + 2 && text[close + 2] !== "~") {
         const inner = text.slice(i + 2, close);
         if (!inner.includes("\n") && inner.trim().length > 0) {
-          out += `<del>${tokenizeInline(inner, pageLookup, insideBold, insideItalic, true)}</del>`;
+          parts.push(`<del>${tokenizeInline(inner, pageLookup, insideBold, insideItalic, true, chunkGiantRuns)}</del>`);
           i = close + 2;
           continue;
         }
@@ -307,7 +337,7 @@ function tokenizeInline(
       if (close > i + 2) {
         const inner = text.slice(i + 2, close);
         if (!inner.includes("\n")) {
-          out += `<strong>${tokenizeInline(inner, pageLookup, true, insideItalic, insideStrike)}</strong>`;
+          parts.push(`<strong>${tokenizeInline(inner, pageLookup, true, insideItalic, insideStrike, chunkGiantRuns)}</strong>`);
           i = close + 2;
           continue;
         }
@@ -315,12 +345,12 @@ function tokenizeInline(
     }
 
     // Italic: *...*
-    if (!insideItalic && ch === "*" && text[i + 1] !== "*" && i + 1 < text.length) {
+    if (!insideItalic && ch === "*" && text[i + 1] !== "*" && i + 1 < len) {
       const nextCh = text[i + 1];
       if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n") {
         let j = i + 1;
         let closeIdx = -1;
-        while (j < text.length && text[j] !== "\n") {
+        while (j < len && text[j] !== "\n") {
           if (text[j] === "*") {
             const prevCh = text[j - 1];
             const afterCh = text[j + 1];
@@ -334,7 +364,7 @@ function tokenizeInline(
         }
         if (closeIdx > i + 1) {
           const inner = text.slice(i + 1, closeIdx);
-          out += `<em>${tokenizeInline(inner, pageLookup, insideBold, true, insideStrike)}</em>`;
+          parts.push(`<em>${tokenizeInline(inner, pageLookup, insideBold, true, insideStrike, chunkGiantRuns)}</em>`);
           i = closeIdx + 1;
           continue;
         }
@@ -362,7 +392,7 @@ function tokenizeInline(
             const cls = `sw-inline-color${c ? ` sw-color-${c}` : ""}${bg ? ` sw-bg-${bg}` : ""}`;
             const cAttr = c ? ` data-color="${c}"` : "";
             const bgAttr = bg ? ` data-bg="${bg}"` : "";
-            out += `<span class="${cls}"${cAttr}${bgAttr}>${tokenizeInline(inner, pageLookup, insideBold, insideItalic, insideStrike)}</span>`;
+            parts.push(`<span class="${cls}"${cAttr}${bgAttr}>${tokenizeInline(inner, pageLookup, insideBold, insideItalic, insideStrike, chunkGiantRuns)}</span>`);
             i = closeIdx + 7;
             continue;
           }
@@ -370,19 +400,47 @@ function tokenizeInline(
       }
     }
 
-    out += escapeHtml(ch);
-    i += 1;
+    // Batch consecutive non-trigger characters into a single escaped slice.
+    let runEnd = i + 1;
+    while (runEnd < len) {
+      const c = text.charCodeAt(runEnd);
+      if (
+        c === 10 || // \n
+        c === 96 || // `
+        c === 91 || // [
+        c === 92 || // \
+        c === 36 || // $
+        c === 61 || // =
+        c === 126 || // ~
+        c === 42 || // *
+        c === 60 // <
+      ) {
+        break;
+      }
+      runEnd += 1;
+    }
+    const runText = text.slice(i, runEnd);
+    parts.push(
+      chunkGiantRuns && runText.length > GIANT_CHUNK_CHARS
+        ? chunkPlainRun(runText, true)
+        : escapeHtml(runText)
+    );
+    i = runEnd;
   }
 
-  return out;
+  return parts.join("");
 }
 
 /**
  * Converts inline Markdown to safe HTML for a contenteditable block.
  */
-export function inlineMarkdownToHtml(md, pageLookup) {
+export function inlineMarkdownToHtml(md, pageLookup, { chunkGiantRuns = false } = {}) {
   if (!md) return "";
-  return tokenizeInline(md, pageLookup, false, false, false);
+  const str = String(md);
+  if (!/[\n[\]`\\$=~*<&>"]/.test(str)) {
+    return chunkGiantRuns && str.length > GIANT_CHUNK_CHARS ? chunkPlainRun(str, false) : str;
+  }
+  return tokenizeInline(str, pageLookup, false, false, false, chunkGiantRuns);
 }
 
 function serializeChildNodes(

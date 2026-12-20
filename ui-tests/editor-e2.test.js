@@ -185,3 +185,287 @@ test("E2: structural mutations (splice, block, move, table_cell) and >8 MiB over
   assert.equal(ed.undo(), false);
   assert.equal(ed.blocks[0].content, giant);
 });
+
+test("E2a P1: 2/5/10 MiB paragraph edit + split + merge keep compact undo and round-trip both edits", () => {
+  for (const size of [2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024]) {
+    const base = "x".repeat(size);
+    const ed = makeMockEd([{ id: "p0", type: "paragraph", content: base }]);
+
+    // Edit 1: insert 'q' at offset 5
+    const edited = base.slice(0, 5) + "q" + base.slice(5);
+    ed.blocks[0].content = edited;
+    assert.equal(ed.recordTextUndo("p0", "content", base, edited, { coalesce: false }), true);
+
+    // Edit 2: midpoint split via withSpliceUndo
+    const mid = Math.floor(edited.length / 2);
+    const left = edited.slice(0, mid);
+    const right = edited.slice(mid);
+    ed.withSpliceUndo(0, 1, () => {
+      ed.blocks[0].content = left;
+      ed.blocks.splice(1, 0, { id: "p1", type: "paragraph", content: right });
+    });
+
+    assert.equal(ed.undoStack.length, 2, `${size}: both edit and split must remain on undo stack`);
+    assert.ok(ed.undoStack[1].bytes < 1024, `${size}: split op bytes should be < 1024, got ${ed.undoStack[1].bytes}`);
+    assert.equal(ed._toasts.length, 0, `${size}: split must not warn or clear undo`);
+
+    // Undo split, then undo 'q' edit
+    assert.equal(ed.undo(), true);
+    assert.equal(ed.blocks.length, 1);
+    assert.equal(ed.blocks[0].content.length, edited.length);
+    assert.equal(ed.blocks[0].content[5], "q");
+
+    assert.equal(ed.undo(), true);
+    assert.equal(ed.blocks.length, 1);
+    assert.equal(ed.blocks[0].content.length, base.length);
+    assert.equal(ed.blocks[0].content[5], "x");
+
+    // Redo both
+    assert.equal(ed.redo(), true);
+    assert.equal(ed.blocks[0].content[5], "q");
+    assert.equal(ed.redo(), true);
+    assert.equal(ed.blocks.length, 2);
+    assert.equal(ed.blocks[0].content.length, left.length);
+    assert.equal(ed.blocks[1].content.length, right.length);
+
+    // Merge back via withSpliceUndo
+    ed.withSpliceUndo(0, 2, () => {
+      ed.blocks[0].content = ed.blocks[0].content + ed.blocks[1].content;
+      ed.blocks.splice(1, 1);
+    });
+    assert.equal(ed.undoStack.length, 3, `${size}: merge must be compact`);
+    assert.ok(ed.undoStack[2].bytes < 1024, `${size}: merge op bytes should be < 1024, got ${ed.undoStack[2].bytes}`);
+    assert.equal(ed.undo(), true);
+    assert.equal(ed.blocks.length, 2);
+    assert.equal(ed.blocks[0].content.length, left.length);
+    assert.equal(ed.blocks[1].content.length, right.length);
+    assert.equal(ed.redo(), true);
+    assert.equal(ed.blocks.length, 1);
+    assert.equal(ed.blocks[0].content.length, edited.length);
+  }
+});
+
+test("E2a P1: moveBlock and metadata-only withBlockUndo on 5 MiB block are compact", () => {
+  const big = "m".repeat(5 * 1024 * 1024);
+  const ed = makeMockEd([
+    { id: "b0", type: "paragraph", content: big },
+    { id: "b1", type: "paragraph", content: "small" },
+  ]);
+
+  ed.moveBlock(0, 1);
+  assert.equal(ed.undoStack.length, 1);
+  assert.ok(ed.undoStack[0].bytes < 1024, `moveBlock bytes should be < 1024, got ${ed.undoStack[0].bytes}`);
+  assert.equal(ed.blocks[1].id, "b0");
+  assert.equal(ed.undo(), true);
+  assert.equal(ed.blocks[0].id, "b0");
+
+  ed.withBlockUndo("b0", () => {
+    ed.blocks[0] = { ...ed.blocks[0], type: "heading", level: 2 };
+  });
+  assert.equal(ed.undoStack.length, 1);
+  assert.ok(ed.undoStack[0].bytes < 1024, `metadata-only bytes should be < 1024, got ${ed.undoStack[0].bytes}`);
+  assert.equal(ed.undo(), true);
+  assert.equal(ed.blocks[0].type, "paragraph");
+  assert.equal(ed.blocks[0].content.length, big.length);
+});
+
+test("E2a P1: oversized delete (>8 MiB) respects cancel/confirm guard and notifies cleanly", () => {
+  const fiveMiB = "d".repeat(5 * 1024 * 1024);
+  const ed = makeMockEd([{ id: "big0", type: "paragraph", content: fiveMiB }]);
+  ed.blocks[0].content = fiveMiB + "!";
+  assert.equal(ed.recordTextUndo("big0", "content", fiveMiB, fiveMiB + "!", { coalesce: false }), true);
+  assert.equal(ed.undoStack.length, 1);
+
+  // Cancel preserves block and prior undo history
+  let promptArgs = null;
+  ed.onConfirmOversizedDelete = (info) => {
+    promptArgs = info;
+    return false;
+  };
+  ed.deleteBlock(0);
+  assert.ok(promptArgs && promptArgs.estimatedBytes > 8 * 1024 * 1024);
+  assert.equal(ed.blocks.length, 1);
+  assert.equal(ed.blocks[0].content.length, fiveMiB.length + 1);
+  assert.equal(ed.undoStack.length, 1);
+
+  // Confirm deletes block and warns clearly with no partial inverse
+  ed.onConfirmOversizedDelete = () => true;
+  ed.deleteBlock(0);
+  assert.equal(ed.blocks.length, 1);
+  assert.equal(ed.blocks[0].content, "");
+  assert.equal(ed.undoStack.length, 0);
+  assert.equal(ed.redoStack.length, 0);
+  assert.ok(ed._toasts.length >= 1);
+
+  // Multi-block deleteSelectedBlocks with two 2.5 MiB blocks (~10 MiB UTF-16)
+  const half = "s".repeat(Math.floor(2.5 * 1024 * 1024));
+  const ed2 = makeMockEd([
+    { id: "m0", type: "paragraph", content: half },
+    { id: "m1", type: "paragraph", content: half },
+    { id: "m2", type: "paragraph", content: "keep" },
+  ]);
+  ed2.blocks[2].content = "kept";
+  ed2.recordTextUndo("m2", "content", "keep", "kept", { coalesce: false });
+  ed2.computeVisibility = () => ({ hiddenCounts: [0, 0, 0], depths: [0, 0, 0] });
+  ed2.notifyBlockSelectionChange = () => {};
+  ed2.updateBlockSelectionBar = () => {};
+  ed2.selectedBlockIds = new Set(["m0", "m1"]);
+
+  ed2.onConfirmOversizedDelete = () => false;
+  ed2.deleteSelectedBlocks();
+  assert.equal(ed2.blocks.length, 3);
+  assert.equal(ed2.undoStack.length, 1);
+
+  ed2.onConfirmOversizedDelete = () => true;
+  ed2.deleteSelectedBlocks();
+  assert.equal(ed2.blocks.length, 1);
+  assert.equal(ed2.blocks[0].id, "m2");
+  assert.equal(ed2.undoStack.length, 0);
+  assert.ok(ed2._toasts.length >= 1);
+});
+
+test("E2a P0: async oversized delete confirmation aborts when docRevision or docGen changes while modal is open", async () => {
+  const fiveMiB = "z".repeat(5 * 1024 * 1024);
+  const ed = makeMockEd([
+    { id: "big0", type: "paragraph", content: fiveMiB },
+    { id: "small1", type: "paragraph", content: "note" },
+  ]);
+  ed.blocks[1].content = "note!";
+  ed.recordTextUndo("small1", "content", "note", "note!", { coalesce: false });
+
+  let resolveModal;
+  ed.onConfirmOversizedDelete = () =>
+    new Promise((resolve) => {
+      resolveModal = resolve;
+    });
+
+  ed.deleteBlock(0);
+  assert.equal(typeof resolveModal, "function");
+  // Simulate an edit arriving while the confirmation modal is open
+  ed._docRevision += 1;
+  resolveModal(true);
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(ed.blocks.length, 2, "stale confirmation must abort deletion when docRevision changed");
+  assert.equal(ed.blocks[0].content.length, fiveMiB.length);
+  assert.equal(ed.undoStack.length, 1, "undo stack must remain intact after stale abort");
+
+  // Also test docGen change (note switch / watcher reload)
+  let resolveModal2;
+  ed.onConfirmOversizedDelete = () =>
+    new Promise((resolve) => {
+      resolveModal2 = resolve;
+    });
+  ed.deleteBlock(0);
+  ed.docGen += 1;
+  resolveModal2(true);
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(ed.blocks.length, 2, "stale confirmation must abort deletion when docGen changed");
+  assert.equal(ed.blocks[0].content.length, fiveMiB.length);
+});
+
+test("E2a P1: cutBlocksToClipboard preserves blocks when clipboard write fails, is unavailable, or note changes mid-copy", async () => {
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const setNav = (val) => Object.defineProperty(globalThis, "navigator", { value: val, configurable: true, writable: true });
+  const setWin = (val) => Object.defineProperty(globalThis, "window", { value: val, configurable: true, writable: true });
+  try {
+    setWin({ __TAURI__: { core: { invoke: async () => "serialized markdown" } } });
+
+    const makeCutEd = () => {
+      const ed = makeMockEd([
+        { id: "b0", type: "paragraph", content: "first" },
+        { id: "b1", type: "paragraph", content: "second" },
+      ]);
+      ed.computeVisibility = () => ({ hiddenCounts: [0, 0], depths: [0, 0] });
+      ed.notifyBlockSelectionChange = () => {};
+      ed.updateBlockSelectionBar = () => {};
+      ed.blocks[0].content = "first!";
+      ed.recordTextUndo("b0", "content", "first", "first!", { coalesce: false });
+      return ed;
+    };
+
+    // 1. Rejecting clipboard write must preserve blocks and undo stack
+    const ed1 = makeCutEd();
+    setNav({ clipboard: { writeText: async () => { throw new Error("clipboard denied"); } } });
+    await ed1.cutBlocksToClipboard("b0");
+    assert.equal(ed1.blocks.length, 2, "rejecting clipboard must not delete block");
+    assert.equal(ed1.undoStack.length, 1);
+    assert.ok(ed1._toasts.some((m) => /clipboard/i.test(m)), "expected clipboard failure toast");
+
+    // 2. Unavailable clipboard API must preserve blocks
+    const ed2 = makeCutEd();
+    setNav({});
+    await ed2.cutBlocksToClipboard("b0");
+    assert.equal(ed2.blocks.length, 2, "missing clipboard API must not delete block");
+    assert.equal(ed2.undoStack.length, 1);
+
+    // 3. Revision change while awaiting clipboard write must abort delete
+    const ed3 = makeCutEd();
+    setNav({
+      clipboard: {
+        writeText: async () => {
+          ed3._docRevision += 1;
+        },
+      },
+    });
+    await ed3.cutBlocksToClipboard("b0");
+    assert.equal(ed3.blocks.length, 2, "stale note revision after clipboard write must not delete block");
+
+    // 4. Successful clipboard write with unchanged revision deletes cleanly
+    const ed4 = makeCutEd();
+    let copiedText = "";
+    setNav({
+      clipboard: {
+        writeText: async (txt) => {
+          copiedText = txt;
+        },
+      },
+    });
+    await ed4.cutBlocksToClipboard("b0");
+    assert.equal(copiedText, "serialized markdown");
+    assert.equal(ed4.blocks.length, 1);
+    assert.equal(ed4.blocks[0].id, "b1");
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+    else delete globalThis.navigator;
+    if (prevWin) Object.defineProperty(globalThis, "window", prevWin);
+    else delete globalThis.window;
+  }
+});
+
+test("E2a P1: hotReloadDocument with giant 4.4M-char reload skips throwaway undo clone and clears undo cleanly", () => {
+  const fiveMiB = "a".repeat(5 * 1024 * 1024);
+  const ed = makeMockEd([{ id: "old0", type: "paragraph", content: fiveMiB }]);
+  ed.blocks[0].content = fiveMiB + "!";
+  ed.recordTextUndo("old0", "content", fiveMiB, fiveMiB + "!", { coalesce: false });
+  assert.equal(ed.undoStack.length, 1);
+  // Stub UI cleanup methods used by hotReloadDocument
+  ed.containerEl.classList = { remove: () => {} };
+  ed.containerEl.closest = () => null;
+  ed.disposeVirtualizer = () => {};
+  ed._measuredHeights = new Map();
+  ed.cleanupMarquee = () => {};
+  ed.cleanupPointerDrag = () => {};
+  ed.cleanupTableResizeDrag = () => {};
+  ed.cleanupTableColResize = () => {};
+  ed.closeSlashMenu = () => {};
+  ed.closeBlockMenu = () => {};
+  ed.closeTableMenu = () => {};
+  ed.closeColorPopover = () => {};
+  ed.closeFormatPopover = () => {};
+  ed.closeMathPopover = () => {};
+  ed.closeInlineAi = () => {};
+  ed.linkAutocomplete = { close: () => {} };
+  ed.hideSelectionToolbar = () => {};
+  ed.notifyBlockSelectionChange = () => {};
+  ed.updateBlockSelectionBar = () => {};
+
+  const giant = "C".repeat(4400000);
+  ed.hotReloadDocument([{ id: "n1", type: "paragraph", content: giant }]);
+  assert.equal(ed.blocks.length, 1);
+  assert.equal(ed.blocks[0].content.length, 4400000);
+  assert.equal(ed.undoStack.length, 0);
+  assert.equal(ed.redoStack.length, 0);
+});

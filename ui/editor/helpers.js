@@ -725,6 +725,345 @@ export function setCaretAtCharOffset(root, targetOffset, preventScroll = false) 
   sel.addRange(range);
 }
 
+export function createRangeAtCharOffsets(root, startOffset, endOffset = startOffset) {
+  if (!root || typeof document === "undefined") return null;
+  const targetStart = Math.max(0, startOffset);
+  const targetEnd = Math.max(targetStart, endOffset);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  let remainingStart = targetStart;
+  let remainingEnd = targetEnd;
+  let startNode = null;
+  let startNodeOff = 0;
+  let endNode = null;
+  let endNodeOff = 0;
+  let lastText = null;
+  let node = walker.nextNode();
+
+  const mapCleanOffsetToDom = (val, cleanTarget) => {
+    if (!val.includes("\u200B")) return Math.min(cleanTarget, val.length);
+    let seen = 0;
+    for (let i = 0; i < val.length; i++) {
+      if (seen === cleanTarget) return i;
+      if (val[i] !== "\u200B") seen += 1;
+    }
+    return val.length;
+  };
+
+  while (node) {
+    const val = node.nodeValue || "";
+    const cleanLen = val.includes("\u200B") ? val.replace(/\u200B/g, "").length : val.length;
+    lastText = node;
+    if (!startNode && remainingStart <= cleanLen) {
+      startNode = node;
+      startNodeOff = mapCleanOffsetToDom(val, remainingStart);
+    }
+    if (!endNode && remainingEnd <= cleanLen) {
+      endNode = node;
+      endNodeOff = mapCleanOffsetToDom(val, remainingEnd);
+      break;
+    }
+    remainingStart -= cleanLen;
+    remainingEnd -= cleanLen;
+    node = walker.nextNode();
+  }
+
+  const range = document.createRange();
+  if (startNode) {
+    range.setStart(startNode, startNodeOff);
+  } else if (lastText) {
+    range.setStart(lastText, (lastText.nodeValue || "").length);
+  } else {
+    return null;
+  }
+  if (endNode) {
+    range.setEnd(endNode, endNodeOff);
+  } else if (lastText) {
+    range.setEnd(lastText, (lastText.nodeValue || "").length);
+  } else {
+    range.collapse(true);
+  }
+  return range;
+}
+
+export function scrollRangeIntoContainer(scrollEl, range, align = "center") {
+  if (
+    !scrollEl ||
+    !range ||
+    typeof scrollEl.getBoundingClientRect !== "function" ||
+    typeof range.getBoundingClientRect !== "function"
+  ) {
+    return false;
+  }
+  const sr = scrollEl.getBoundingClientRect();
+  const rr = range.getBoundingClientRect();
+  if (sr.height <= 0 || rr.height <= 0) return false;
+  if (rr.top >= sr.top + 8 && rr.bottom <= sr.bottom - 8) return false;
+  const desiredTop =
+    align === "start"
+      ? sr.top + 24
+      : sr.top + Math.max(24, (sr.height - rr.height) / 2);
+  scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + (rr.top - desiredTop));
+  return true;
+}
+
+function nodePathFromRoot(root, node) {
+  const path = [];
+  let cur = node;
+  while (cur && cur !== root) {
+    const parent = cur.parentNode;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.childNodes, cur);
+    if (idx === -1) return null;
+    path.push(idx);
+    cur = parent;
+  }
+  return cur === root ? path.reverse() : null;
+}
+
+function resolveNodePath(root, path) {
+  let cur = root;
+  for (let i = 0; i < path.length; i++) {
+    cur = cur?.childNodes?.[path[i]];
+    if (!cur) return null;
+  }
+  return cur;
+}
+
+function getPlainOrChunkedSegments(editable) {
+  if (!editable) return null;
+  const segments = [];
+  let total = 0;
+  for (const child of editable.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      const val = child.nodeValue || "";
+      if (val.includes("\u200B")) return null;
+      segments.push({ node: child, text: val, start: total, end: total + val.length });
+      total += val.length;
+    } else if (
+      child.nodeType === Node.ELEMENT_NODE &&
+      child.tagName === "SPAN" &&
+      child.classList?.contains("sw-giant-chunk") &&
+      child.childNodes.length <= 1
+    ) {
+      if (child.childNodes.length === 1) {
+        const tn = child.childNodes[0];
+        if (tn.nodeType !== Node.TEXT_NODE) return null;
+        const val = tn.nodeValue || "";
+        if (val.includes("\u200B")) return null;
+        segments.push({ node: tn, el: child, text: val, start: total, end: total + val.length });
+        total += val.length;
+      } else {
+        segments.push({ node: null, el: child, text: "", start: total, end: total });
+      }
+    } else {
+      return null;
+    }
+  }
+  return { segments, total };
+}
+
+function resolveBoundaryInSegments(segments, total, container, offset) {
+  if (!container) return null;
+  if (container.nodeType === Node.TEXT_NODE) {
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].node === container) {
+        return Math.min(segments[i].end, segments[i].start + Math.max(0, offset));
+      }
+    }
+    return null;
+  }
+  if (container.nodeType === Node.ELEMENT_NODE && container.classList?.contains("sw-giant-chunk")) {
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].el === container) {
+        return offset <= 0 ? segments[i].start : segments[i].end;
+      }
+    }
+    return null;
+  }
+  if (container.nodeType === Node.ELEMENT_NODE) {
+    // Container is the editable root: offset is child index.
+    const kids = container.childNodes;
+    if (offset <= 0) return 0;
+    if (offset >= kids.length) return total;
+    const targetChild = kids[offset];
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].node === targetChild || segments[i].el === targetChild) {
+        return segments[i].start;
+      }
+    }
+  }
+  return null;
+}
+
+function isInlineFormattingWrapper(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+  const tag = el.tagName.toUpperCase();
+  if (tag === "STRONG" || tag === "B" || tag === "EM" || tag === "I" || tag === "DEL" || tag === "S" || tag === "STRIKE" || tag === "MARK" || tag === "CODE") {
+    return true;
+  }
+  return el.classList?.contains("sw-inline-color") || false;
+}
+
+function computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, insideCode = false) {
+  const raw = String(insertStr ?? "");
+  if (!raw) return { md: "", plainLen: 0, html: "" };
+  const normalized = isInlinePaste ? raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : raw;
+  if (!isInlinePaste || insideCode || !/[\n[\]`\\$=~*<&>"]/.test(normalized)) {
+    return { md: normalized, plainLen: normalized.length, html: null };
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = inlineMarkdownToHtml(normalized, pageLookup);
+  const wrap = document.createElement("div");
+  wrap.appendChild(tpl.content.cloneNode(true));
+  return {
+    md: domToInlineMarkdown(wrap),
+    plainLen: (wrap.textContent || "").replace(/\u200B/g, "").length,
+    html: tpl.innerHTML,
+  };
+}
+
+/**
+ * Captures an immutable snapshot of the current editable selection and the
+ * exact resulting Markdown before any modal steals focus or blurs the DOM.
+ */
+export function captureEditableSelectionSnapshot(
+  editable,
+  block,
+  { insertStr = "", isInlinePaste = false, pageLookup = null } = {}
+) {
+  if (!editable || typeof window === "undefined") return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const host = range.commonAncestorContainer;
+  if (host !== editable && !editable.contains(host)) return null;
+
+  const coversAll = !range.collapsed && editableSelectionCoversAll(editable);
+  const expectedBlockContent = String(block?.content ?? "");
+  const plainInfo = getPlainOrChunkedSegments(editable);
+
+  if (plainInfo) {
+    const startOffset = coversAll
+      ? 0
+      : resolveBoundaryInSegments(plainInfo.segments, plainInfo.total, range.startContainer, range.startOffset);
+    const endOffset = coversAll
+      ? plainInfo.total
+      : resolveBoundaryInSegments(plainInfo.segments, plainInfo.total, range.endContainer, range.endOffset);
+    if (typeof startOffset === "number" && typeof endOffset === "number") {
+      const safeStart = Math.max(0, Math.min(plainInfo.total, Math.min(startOffset, endOffset)));
+      const safeEnd = Math.max(safeStart, Math.min(plainInfo.total, Math.max(startOffset, endOffset)));
+      const liveContent = plainInfo.segments.map((s) => s.text).join("");
+      const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
+      const beforeMd = liveContent.slice(0, safeStart);
+      const selectedMd = liveContent.slice(safeStart, safeEnd);
+      const afterMd = liveContent.slice(safeEnd);
+      const nextContent = beforeMd + ins.md + afterMd;
+      return {
+        coversAll,
+        expectedBlockContent,
+        liveContent,
+        beforeMd,
+        selectedMd,
+        afterMd,
+        nextContent,
+        caretStartOffset: safeStart,
+        caretAfterOffset: safeStart + ins.plainLen,
+      };
+    }
+  }
+
+  const liveContent = domToInlineMarkdown(editable);
+  const caretStartOffset = getCaretOffsetInText(editable);
+  if (coversAll) {
+    const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
+    return {
+      coversAll: true,
+      expectedBlockContent,
+      liveContent,
+      beforeMd: "",
+      selectedMd: liveContent,
+      afterMd: "",
+      nextContent: ins.md,
+      caretStartOffset: 0,
+      caretAfterOffset: ins.plainLen,
+    };
+  }
+
+  const startPath = nodePathFromRoot(editable, range.startContainer);
+  const endPath = nodePathFromRoot(editable, range.endContainer);
+  if (!startPath || !endPath) return null;
+
+  const { before: beforeMd, after: afterMd } = extractInlineMdBeforeAndAfterCaret(editable);
+  const clone = editable.cloneNode(true);
+  const cStart = resolveNodePath(clone, startPath);
+  const cEnd = resolveNodePath(clone, endPath);
+  if (!cStart || !cEnd) return null;
+
+  const cloneRange = document.createRange();
+  cloneRange.setStart(cStart, range.startOffset);
+  cloneRange.setEnd(cEnd, range.endOffset);
+
+  const anchorEl =
+    cStart.nodeType === Node.ELEMENT_NODE ? cStart : cStart.parentElement;
+  const insideCode = Boolean(anchorEl?.closest?.("code"));
+
+  // Preserve enclosing inline formatting wrappers when capturing selected Markdown.
+  const selWrap = document.createElement("div");
+  selWrap.appendChild(cloneRange.cloneContents());
+  let anc = cloneRange.commonAncestorContainer;
+  if (anc && anc.nodeType !== Node.ELEMENT_NODE) anc = anc.parentElement;
+  const wrappers = [];
+  while (anc && anc !== clone) {
+    if (isInlineFormattingWrapper(anc)) {
+      wrappers.push(anc.cloneNode(false));
+    }
+    anc = anc.parentElement;
+  }
+  let wrappedRoot = selWrap;
+  if (wrappers.length > 0) {
+    const outer = document.createElement("div");
+    let cur = outer;
+    for (let i = wrappers.length - 1; i >= 0; i--) {
+      cur.appendChild(wrappers[i]);
+      cur = wrappers[i];
+    }
+    while (selWrap.firstChild) cur.appendChild(selWrap.firstChild);
+    wrappedRoot = outer;
+  }
+  const selectedMd = domToInlineMarkdown(wrappedRoot);
+
+  const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, insideCode);
+  cloneRange.deleteContents();
+  if (insertStr) {
+    if (isInlinePaste && ins.html !== null) {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = ins.html;
+      cloneRange.insertNode(tpl.content);
+    } else if (!isInlinePaste && insertStr === "\n") {
+      const br = document.createElement("br");
+      cloneRange.insertNode(br);
+      if (!br.nextSibling) {
+        br.parentNode?.appendChild(document.createElement("br"));
+      }
+    } else {
+      cloneRange.insertNode(document.createTextNode(isInlinePaste ? ins.md : insertStr));
+    }
+  }
+  const nextContent = domToInlineMarkdown(clone);
+
+  return {
+    coversAll: false,
+    expectedBlockContent,
+    liveContent,
+    beforeMd,
+    selectedMd,
+    afterMd,
+    nextContent,
+    caretStartOffset,
+    caretAfterOffset: caretStartOffset + ins.plainLen,
+  };
+}
+
 export function extractInlineMdBeforeAndAfterCaret(editableEl) {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || !editableEl.contains(sel.getRangeAt(0).startContainer)) {

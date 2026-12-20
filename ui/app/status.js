@@ -98,7 +98,13 @@ export function createStatusHandlers(ctx) {
     }
 
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !ctx.el.blocksContainer) {
+    if (!sel || sel.rangeCount === 0 || !ctx.el.blocksContainer) {
+      return null;
+    }
+    if (sel.anchorNode === sel.focusNode && sel.anchorOffset === sel.focusOffset) {
+      return null;
+    }
+    if (sel.isCollapsed) {
       return null;
     }
     const range = sel.getRangeAt(0);

@@ -160,7 +160,11 @@ export function createConflictHandlers(ctx) {
     }
 
     ctx.renderBacklinks(disk.backlinks || []);
-    ctx.updateStatusBarMetrics();
+    if (typeof ctx.scheduleStatusMetricsUpdate === "function") {
+      ctx.scheduleStatusMetricsUpdate(60);
+    } else {
+      ctx.updateStatusBarMetrics();
+    }
   }
 
   async function resolveConflictReload() {

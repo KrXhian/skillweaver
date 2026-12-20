@@ -183,6 +183,15 @@
         <!-- Fast Folder Explorer View -->
         <section id="folder-view" class="folder-view" aria-label="Folder Explorer" hidden></section>
 
+        <!-- In-editor Find Bar (shared by Block Mode and Raw Mode) -->
+        <div id="editor-find-bar" class="editor-find-bar" hidden>
+          <input id="editor-find-input" class="editor-find-input" type="search" placeholder="Find in note..." autocomplete="off" aria-label="Find in note" />
+          <span id="editor-find-count" class="editor-find-count"></span>
+          <button id="editor-find-prev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>
+          <button id="editor-find-next" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">&#8595;</button>
+          <button id="editor-find-close" class="icon-btn" type="button" title="Close (Escape)" aria-label="Close find">&times;</button>
+        </div>
+
         <!-- Block Editor Stage (Sticky Format Bar + Left Collapsible Outline + Document Scroll) -->
         <div id="editor-stage" class="editor-stage" hidden>
           <div id="editor-format-bar" class="editor-format-bar" role="toolbar" aria-label="Formatting toolbar">
@@ -241,13 +250,6 @@
               <button id="fmt-more-btn" class="fmt-btn fmt-more-btn" type="button" title="More Blocks (Quote, Callout, Divider, Properties, Raw MD)" aria-haspopup="menu" aria-expanded="false" aria-pressed="false">···</button>
             </div>
             <input id="fmt-image-input" type="file" accept="image/*" hidden />
-          </div>
-          <div id="editor-find-bar" class="editor-find-bar" hidden>
-            <input id="editor-find-input" class="editor-find-input" type="search" placeholder="Find in note..." autocomplete="off" aria-label="Find in note" />
-            <span id="editor-find-count" class="editor-find-count"></span>
-            <button id="editor-find-prev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>
-            <button id="editor-find-next" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">&#8595;</button>
-            <button id="editor-find-close" class="icon-btn" type="button" title="Close (Escape)" aria-label="Close find">&times;</button>
           </div>
           <div class="editor-stage-body">
             <aside id="doc-outline-panel" class="doc-outline-panel" aria-label="Document Outline" hidden></aside>
@@ -809,6 +811,7 @@
       <input id="input-modal-field" class="input-modal-field" type="text" aria-label="Name" autocomplete="off" />
       <div class="input-modal-actions">
         <button id="input-modal-cancel" class="secondary-btn">Cancel</button>
+        <button id="input-modal-alt" class="secondary-btn" type="button" hidden></button>
         <button id="input-modal-confirm" class="primary-btn">Confirm</button>
       </div>
     </div>

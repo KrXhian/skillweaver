@@ -683,3 +683,218 @@ fn d2_overwrite_crash_before_and_after_publication_via_subprocess_termination() 
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(windows)]
+mod d4_windows_save_retry {
+    use super::temp_vault;
+    use skillweaver_lib::vault::{
+        append_to_note_with_history_with_retry_hook, content_hash, create_note_with_content,
+        read_note, update_history_settings, write_note_with_history_with_retry_hook,
+        AppendNoteOutcome, CheckedWriteOutcome, HistoryRequirement, HistoryTrigger,
+    };
+    use std::fs::{self, OpenOptions};
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+    fn open_no_delete_rw(path: &Path) -> fs::File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .unwrap()
+    }
+
+    fn assert_no_swtmp_leftovers(dir: &Path) {
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".swtmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn d4_control_unchanged_handle_release_succeeds_and_exhaustion_errors() {
+        let root = temp_vault("d4_control");
+        create_note_with_content(&root, "note.md", "base").unwrap();
+        let note_path = root.join("note.md");
+        let base_hash = content_hash("base");
+
+        // 1. Release handle without modifying: save succeeds.
+        let holder = Arc::new(Mutex::new(Some(open_no_delete_rw(&note_path))));
+        let holder_cb = Arc::clone(&holder);
+        let outcome = write_note_with_history_with_retry_hook(
+            &root,
+            "note.md",
+            "ours",
+            Some(&base_hash),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+            move |_attempt| {
+                let _ = holder_cb.lock().unwrap().take();
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, CheckedWriteOutcome::Saved { .. }));
+        assert_eq!(read_note(&root, "note.md").unwrap(), "ours");
+        assert_no_swtmp_leftovers(&root);
+
+        // 2. Hold handle through retry exhaustion: returns Err and leaves bytes intact.
+        let _held = open_no_delete_rw(&note_path);
+        let ours_hash = content_hash("ours");
+        let err = write_note_with_history_with_retry_hook(
+            &root,
+            "note.md",
+            "exhausted",
+            Some(&ours_hash),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+            |_attempt| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("rename"), "unexpected error: {err}");
+        assert_eq!(read_note(&root, "note.md").unwrap(), "ours");
+        assert_no_swtmp_leftovers(&root);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn d4_external_edit_during_retry_returns_conflict_and_preserves_competing_bytes() {
+        for (label, enable_history, requirement, trigger) in [
+            (
+                "history_off_auto",
+                false,
+                HistoryRequirement::BestEffort,
+                HistoryTrigger::AutoSave,
+            ),
+            (
+                "history_on_auto",
+                true,
+                HistoryRequirement::BestEffort,
+                HistoryTrigger::AutoSave,
+            ),
+            (
+                "history_on_required_rollback",
+                true,
+                HistoryRequirement::RequiredRollback,
+                HistoryTrigger::PreAiEdit,
+            ),
+        ] {
+            let root = temp_vault(&format!("d4_conflict_{label}"));
+            if enable_history {
+                update_history_settings(&root, true, false).unwrap();
+            }
+            create_note_with_content(&root, "note.md", "base").unwrap();
+            let note_path = root.join("note.md");
+            let base_hash = content_hash("base");
+
+            let holder = Arc::new(Mutex::new(Some(open_no_delete_rw(&note_path))));
+            let holder_cb = Arc::clone(&holder);
+            let outcome = write_note_with_history_with_retry_hook(
+                &root,
+                "note.md",
+                "ours",
+                Some(&base_hash),
+                false,
+                trigger,
+                requirement,
+                move |_attempt| {
+                    if let Some(mut f) = holder_cb.lock().unwrap().take() {
+                        f.set_len(0).unwrap();
+                        f.seek(SeekFrom::Start(0)).unwrap();
+                        f.write_all(b"external-change").unwrap();
+                        f.sync_all().unwrap();
+                    }
+                },
+            )
+            .unwrap();
+
+            match outcome {
+                CheckedWriteOutcome::ModifiedOnDisk {
+                    disk_md, disk_hash, ..
+                } => {
+                    assert_eq!(disk_md, "external-change", "{label}");
+                    assert_eq!(disk_hash, content_hash("external-change"), "{label}");
+                }
+                other => panic!("{label}: expected ModifiedOnDisk, got {other:?}"),
+            }
+            assert_eq!(
+                read_note(&root, "note.md").unwrap(),
+                "external-change",
+                "{label}"
+            );
+            assert_no_swtmp_leftovers(&root);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn d4_external_delete_and_mcp_append_conflict_during_retry() {
+        // 1. Destination deleted during backoff must return DeletedOnDisk without recreating.
+        let root = temp_vault("d4_delete_during_retry");
+        create_note_with_content(&root, "note.md", "base").unwrap();
+        let note_path = root.join("note.md");
+        let base_hash = content_hash("base");
+        let note_path_cb = note_path.clone();
+
+        let holder = Arc::new(Mutex::new(Some(open_no_delete_rw(&note_path))));
+        let holder_cb = Arc::clone(&holder);
+        let outcome = write_note_with_history_with_retry_hook(
+            &root,
+            "note.md",
+            "ours",
+            Some(&base_hash),
+            false,
+            HistoryTrigger::AutoSave,
+            HistoryRequirement::BestEffort,
+            move |_attempt| {
+                let _ = holder_cb.lock().unwrap().take();
+                let _ = fs::remove_file(&note_path_cb);
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, CheckedWriteOutcome::DeletedOnDisk));
+        assert!(!note_path.exists());
+        assert_no_swtmp_leftovers(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        // 2. MCP append encountering external edit during retry returns Conflict.
+        let root = temp_vault("d4_mcp_append_conflict");
+        update_history_settings(&root, true, false).unwrap();
+        create_note_with_content(&root, "note.md", "base").unwrap();
+        let note_path = root.join("note.md");
+        let base_hash = content_hash("base");
+
+        let holder = Arc::new(Mutex::new(Some(open_no_delete_rw(&note_path))));
+        let holder_cb = Arc::clone(&holder);
+        let outcome = append_to_note_with_history_with_retry_hook(
+            &root,
+            "note.md",
+            "agent-addition",
+            Some(&base_hash),
+            move |_attempt| {
+                if let Some(mut f) = holder_cb.lock().unwrap().take() {
+                    f.set_len(0).unwrap();
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.write_all(b"external-change").unwrap();
+                    f.sync_all().unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, AppendNoteOutcome::Conflict));
+        assert_eq!(read_note(&root, "note.md").unwrap(), "external-change");
+        assert_no_swtmp_leftovers(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

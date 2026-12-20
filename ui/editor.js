@@ -29,11 +29,13 @@ import { editorDragMethods } from "./editor/drag.js";
 import { editorFormatBarMethods } from "./editor/format-bar.js";
 import { InlineAiController } from "./editor/inline-ai.js";
 import {
+  captureEditableSelectionSnapshot,
   cloneBlock,
   cloneBlocks,
   classifyImageSrc,
   collectLocalImageSrcs,
   computeMaxListIndentAt,
+  createRangeAtCharOffsets,
   detectCodeLanguage,
   editableSelectionCoversAll,
   extractClipboardImage,
@@ -48,6 +50,7 @@ import {
   loadLastUsedColor,
   normalizeCodeLangAlias,
   readFileAsDataUrl,
+  scrollRangeIntoContainer,
   setCaretAtCharOffset,
   setCaretAtEdge,
 } from "./editor/helpers.js";
@@ -70,6 +73,7 @@ import {
 
 const MAX_HISTORY_ENTRIES = 100;
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB combined undo/redo budget
+const GIANT_BLOCK_CHAR_THRESHOLD = 100000;
 
 function estimateValueBytes(val) {
   if (typeof val === "string") return val.length * 2 + 8;
@@ -103,6 +107,33 @@ export function estimateBlocksBytes(blocks) {
     total += estimateBlockBytes(blocks[i]);
   }
   return total;
+}
+
+function stripBlockText(block, includeRaw = false) {
+  if (!block || typeof block !== "object") return block;
+  const out = {};
+  const keys = Object.keys(block);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === "content" || (includeRaw && k === "raw")) continue;
+    const v = block[k];
+    out[k] = Array.isArray(v) ? cloneBlock({ v }).v : v;
+  }
+  return out;
+}
+
+function sameBlockMeta(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a).filter((k) => k !== "content");
+  const keysB = Object.keys(b).filter((k) => k !== "content");
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!valuesEqual(a[k], b[k])) return false;
+  }
+  return true;
 }
 
 function valuesEqual(va, vb) {
@@ -287,6 +318,7 @@ export class BlockEditor {
       onContinueInlineAiInSidebar = null,
       isAiSidebarStreaming = null,
       ensureBulkAiRollbackReady = null,
+      onConfirmOversizedDelete = null,
       getDocContext = null,
     }
   ) {
@@ -358,6 +390,7 @@ export class BlockEditor {
     this.onContinueInlineAiInSidebar = onContinueInlineAiInSidebar;
     this.isAiSidebarStreaming = isAiSidebarStreaming;
     this.ensureBulkAiRollbackReady = ensureBulkAiRollbackReady;
+    this.onConfirmOversizedDelete = onConfirmOversizedDelete;
     this.getDocContext = getDocContext;
     this._spaceInlineAiDismissedId = null;
 
@@ -412,6 +445,14 @@ export class BlockEditor {
     this._virtGapSpacers = [];
     this._virtFirstWindowIdx = 0;
     this._virtDocGen = 0;
+    this._lastVirtContainerWidth = 0;
+    this._lastVirtDpr = 1;
+    this._virtRowMarginPx = null;
+    this._virtAnchor = null;
+    this._revealSeq = 0;
+    this._pendingReveal = null;
+    this._virtCancelReveal = null;
+    this._virtRevealRaf = null;
 
     this.formatPopoverEl = document.createElement("div");
     this.formatPopoverEl.className = "popover format-dropdown-popover";
@@ -1008,6 +1049,7 @@ export class BlockEditor {
   }
 
   disposeVirtualizer() {
+    this._cancelPendingReveal();
     if (this._virtScrollRaf) {
       cancelAnimationFrame(this._virtScrollRaf);
       this._virtScrollRaf = null;
@@ -1016,24 +1058,217 @@ export class BlockEditor {
       this._virtResizeObserver.disconnect();
       this._virtResizeObserver = null;
     }
-    if (this._virtScrollEl && this._virtOnScroll) {
-      this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
+    if (this._virtScrollEl) {
+      if (this._virtOnScroll) {
+        this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
+      }
+      if (this._virtCancelReveal) {
+        this._virtScrollEl.removeEventListener?.("wheel", this._virtCancelReveal);
+        this._virtScrollEl.removeEventListener?.("pointerdown", this._virtCancelReveal);
+        this._virtScrollEl.removeEventListener?.("touchstart", this._virtCancelReveal);
+      }
     }
     this._virtScrollEl = null;
     this._virtOnScroll = null;
+    this._virtCancelReveal = null;
     this._mountedRows?.clear();
     this._virtTopSpacer = null;
     this._virtBottomSpacer = null;
     this._virtGapSpacers = [];
     this._virt = null;
+    this._lastVirtContainerWidth = 0;
+    this._lastVirtDpr = 1;
+    this._virtRowMarginPx = null;
+    this._virtAnchor = null;
+    this.containerEl?.classList?.remove?.("is-virtualized");
+  }
+
+  _cancelPendingReveal() {
+    this._revealSeq += 1;
+    this._pendingReveal = null;
+    if (this._virtRevealRaf) {
+      cancelAnimationFrame(this._virtRevealRaf);
+      this._virtRevealRaf = null;
+    }
+  }
+
+  _getVirtContainerWidth() {
+    const cr = typeof this.containerEl?.getBoundingClientRect === "function"
+      ? this.containerEl.getBoundingClientRect()
+      : null;
+    if (cr && cr.width > 0) return cr.width;
+    return this.containerEl?.clientWidth || this._getVirtScrollEl()?.clientWidth || 760;
+  }
+
+  _getContainerOffsetInScroll(scrollEl) {
+    if (!scrollEl || !this.containerEl) return 0;
+    if (
+      typeof scrollEl.getBoundingClientRect !== "function" ||
+      typeof this.containerEl.getBoundingClientRect !== "function"
+    ) {
+      return 0;
+    }
+    const sr = scrollEl.getBoundingClientRect();
+    const cr = this.containerEl.getBoundingClientRect();
+    return Math.max(0, cr.top - sr.top + (scrollEl.scrollTop || 0));
+  }
+
+  _measureRowExtent(row, cachedMarginPx = null) {
+    if (!row) return 0;
+    let boxH = 0;
+    if (typeof row.getBoundingClientRect === "function") {
+      const r = row.getBoundingClientRect();
+      if (r && r.height > 0) boxH = r.height;
+    }
+    if (boxH <= 0) boxH = row.offsetHeight || 0;
+    if (boxH <= 0) return 0;
+    let margin = 0;
+    if (cachedMarginPx !== null) {
+      margin = cachedMarginPx;
+    } else if (typeof getComputedStyle === "function" && row.nodeType === 1) {
+      const cs = getComputedStyle(row);
+      margin = (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+    }
+    return Math.max(1, boxH + margin);
+  }
+
+  _findFirstVisibleMountedRow(scrollEl) {
+    if (
+      !scrollEl ||
+      !this._lastVirtWin?.mountedIndices?.length ||
+      typeof scrollEl.getBoundingClientRect !== "function"
+    ) {
+      return null;
+    }
+    const scrollRect = scrollEl.getBoundingClientRect();
+    if (!scrollRect || scrollRect.height <= 0) return null;
+    for (const idx of this._lastVirtWin.mountedIndices) {
+      const id = this.blocks[idx]?.id;
+      if (!id) continue;
+      const row = this._mountedRows.get(id);
+      if (!row || row.isConnected === false || typeof row.getBoundingClientRect !== "function") continue;
+      const rr = row.getBoundingClientRect();
+      if (rr.height > 0 && rr.bottom > scrollRect.top + 1) {
+        return { id, idx, offsetInViewport: rr.top - scrollRect.top };
+      }
+    }
+    return null;
+  }
+
+  _updateVirtAnchor(scrollEl) {
+    const a = this._findFirstVisibleMountedRow(scrollEl);
+    if (a) this._virtAnchor = a;
+  }
+
+  _measureMountedRowsBatch(targetRows = null) {
+    if (!this._virt || !this._mountedRows?.size) return false;
+    // Cache margin-top + margin-bottom for plain rows once per reflow to avoid repeated getComputedStyle.
+    const updates = [];
+    const iter = targetRows
+      ? targetRows.map((row) => [row?.dataset?.id, row])
+      : this._mountedRows.entries();
+    for (const [id, row] of iter) {
+      if (!id || !row || row.isConnected === false) continue;
+      const idx = this.indexOfBlockId(id);
+      if (idx === -1) continue;
+      const isPlain = !row.classList?.contains?.("block-heading") && !row.classList?.contains?.("block-divider");
+      let margin = null;
+      if (isPlain) {
+        if (this._virtRowMarginPx === null && typeof getComputedStyle === "function" && row.nodeType === 1) {
+          const cs = getComputedStyle(row);
+          this._virtRowMarginPx = (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+        }
+        margin = this._virtRowMarginPx ?? 0;
+      }
+      const h = this._measureRowExtent(row, margin);
+      if (h > 0) updates.push([id, idx, h]);
+    }
+    // Write phase: update Fenwick tree and spacer heights in one batch.
+    let changed = false;
+    for (let k = 0; k < updates.length; k++) {
+      const [id, idx, h] = updates[k];
+      if (this._virt.setHeight(idx, h, true)) {
+        this._measuredHeights.set(id, h);
+        changed = true;
+      }
+    }
+    if (changed && this._virtTopSpacer && this._virtBottomSpacer && this._lastVirtWin) {
+      this._syncVirtSpacers(this._lastVirtWin.mountedIndices);
+    }
+    return changed;
+  }
+
+  _rebuildVirtForReflow(newWidth, newDpr) {
+    if (!this._virt || !this._visCache) return;
+    const scrollEl = this._getVirtScrollEl();
+    // Use the pre-reflow tracked anchor so CSS wrapping above the viewport cannot shift us off the row.
+    const anchor = !this._pendingReveal
+      ? (this._virtAnchor && this.indexOfBlockId(this._virtAnchor.id) !== -1
+          ? { ...this._virtAnchor, idx: this.indexOfBlockId(this._virtAnchor.id) }
+          : this._findFirstVisibleMountedRow(scrollEl))
+      : null;
+    this._lastVirtContainerWidth = newWidth;
+    this._lastVirtDpr = newDpr;
+    this._virtRowMarginPx = null;
+    this._measuredHeights.clear();
+
+    const heightsPx = new Array(this.blocks.length);
+    for (let i = 0; i < this.blocks.length; i++) {
+      heightsPx[i] = estimateBlockHeight(this.blocks[i], newWidth);
+    }
+    this._virt.build(heightsPx, this._visCache.visible);
+
+    if (this._pendingReveal) {
+      const pr = this._pendingReveal;
+      const cOff = this._getContainerOffsetInScroll(scrollEl);
+      const rowTop = this._virt.prefixSum(pr.targetIdx);
+      const rowH = this._virt.getHeight(pr.targetIdx);
+      const vh = scrollEl?.clientHeight || 720;
+      if (scrollEl) {
+        scrollEl.scrollTop =
+          pr.align === "start"
+            ? Math.max(0, cOff + rowTop - 12)
+            : Math.max(0, cOff + rowTop - Math.max(0, Math.floor((vh - rowH) / 2)));
+      }
+      this._applyVirtWindow(false, [pr.targetIdx]);
+      this._scheduleRevealSettle(pr.seq);
+      return;
+    }
+
+    if (anchor && scrollEl) {
+      const cOff = this._getContainerOffsetInScroll(scrollEl);
+      const nextTop = this._virt.prefixSum(anchor.idx);
+      scrollEl.scrollTop = Math.max(0, cOff + nextTop - anchor.offsetInViewport);
+      this._applyVirtWindow(false, [anchor.idx]);
+      const row = this._mountedRows.get(anchor.id);
+      if (row && typeof row.getBoundingClientRect === "function" && typeof scrollEl.getBoundingClientRect === "function") {
+        const sr = scrollEl.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        const err = (rr.top - sr.top) - anchor.offsetInViewport;
+        if (Math.abs(err) > 0.5) {
+          scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + err);
+        }
+      }
+      this._updateVirtAnchor(scrollEl);
+      return;
+    }
+
+    this._applyVirtWindow(false);
   }
 
   _ensureVirtInfra(genSnapshot) {
     this._virtDocGen = genSnapshot;
     const scrollEl = this._getVirtScrollEl();
     if (scrollEl && this._virtScrollEl !== scrollEl) {
-      if (this._virtScrollEl && this._virtOnScroll) {
-        this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
+      if (this._virtScrollEl) {
+        if (this._virtOnScroll) {
+          this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
+        }
+        if (this._virtCancelReveal) {
+          this._virtScrollEl.removeEventListener?.("wheel", this._virtCancelReveal);
+          this._virtScrollEl.removeEventListener?.("pointerdown", this._virtCancelReveal);
+          this._virtScrollEl.removeEventListener?.("touchstart", this._virtCancelReveal);
+        }
       }
       this._virtScrollEl = scrollEl;
       this._virtOnScroll = () => {
@@ -1043,34 +1278,84 @@ export class BlockEditor {
           if (this.docGen === this._virtDocGen && this._virt) this._applyVirtWindow();
         });
       };
+      this._virtCancelReveal = () => {
+        if (this._pendingReveal) this._cancelPendingReveal();
+      };
       scrollEl.addEventListener?.("scroll", this._virtOnScroll, { passive: true });
+      scrollEl.addEventListener?.("wheel", this._virtCancelReveal, { passive: true });
+      scrollEl.addEventListener?.("pointerdown", this._virtCancelReveal, { passive: true });
+      scrollEl.addEventListener?.("touchstart", this._virtCancelReveal, { passive: true });
     }
+    this._lastVirtContainerWidth = this._getVirtContainerWidth();
+    this._lastVirtDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
     if (typeof ResizeObserver !== "undefined" && !this._virtResizeObserver) {
       this._virtResizeObserver = new ResizeObserver((entries) => {
         if (this.docGen !== this._virtDocGen || !this._virt || this.isRendering) return;
-        let topDelta = 0;
-        let spacerDirty = false;
         const sEl = this._virtScrollEl;
+        const curDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+        let widthChanged = Math.abs(curDpr - this._lastVirtDpr) > 0.001;
+        let newWidth = this._lastVirtContainerWidth;
+
+        // Read phase: detect container width changes and row extent changes before writes.
+        const rowUpdates = [];
         for (const entry of entries) {
-          const row = entry.target;
-          const id = row?.dataset?.id;
+          const target = entry.target;
+          if (target === this.containerEl) {
+            const w = entry.contentRect?.width || this._getVirtContainerWidth();
+            if (w > 0 && Math.abs(w - this._lastVirtContainerWidth) > 1) {
+              widthChanged = true;
+              newWidth = w;
+            }
+            continue;
+          }
+          const id = target?.dataset?.id;
           if (!id) continue;
           const idx = this.indexOfBlockId(id);
           if (idx === -1) continue;
-          const h = entry.contentRect?.height || row.offsetHeight || 0;
-          if (h <= 0) continue;
-          const prevH = this._virt.getHeight(idx);
+          const h = this._measureRowExtent(target);
+          if (h > 0) rowUpdates.push([id, idx, h]);
+        }
+
+        if (widthChanged) {
+          this._rebuildVirtForReflow(newWidth > 0 ? newWidth : this._getVirtContainerWidth(), curDpr);
+          return;
+        }
+
+        if (!rowUpdates.length) return;
+        const anchor = !this._pendingReveal ? this._findFirstVisibleMountedRow(sEl) : null;
+        let anchorBeforeTop = null;
+        if (anchor && sEl && typeof sEl.getBoundingClientRect === "function") {
+          const aRow = this._mountedRows.get(anchor.id);
+          if (aRow && typeof aRow.getBoundingClientRect === "function") {
+            anchorBeforeTop = aRow.getBoundingClientRect().top;
+          }
+        }
+
+        let spacerDirty = false;
+        for (let k = 0; k < rowUpdates.length; k++) {
+          const [id, idx, h] = rowUpdates[k];
           if (this._virt.setHeight(idx, h, true)) {
             this._measuredHeights.set(id, h);
             spacerDirty = true;
-            if (idx < this._virtFirstWindowIdx && prevH > 0) topDelta += h - prevH;
           }
         }
-        if (topDelta && sEl && sEl.scrollTop > 0) sEl.scrollTop = Math.max(0, sEl.scrollTop + topDelta);
         if (spacerDirty && this._virtTopSpacer && this._virtBottomSpacer && this._lastVirtWin) {
           this._syncVirtSpacers(this._lastVirtWin.mountedIndices);
         }
+
+        if (this._pendingReveal) {
+          this._scheduleRevealSettle(this._pendingReveal.seq);
+        } else if (spacerDirty && anchor && anchorBeforeTop !== null && sEl && sEl.scrollTop > 0) {
+          const aRow = this._mountedRows.get(anchor.id);
+          if (aRow && typeof aRow.getBoundingClientRect === "function") {
+            const shift = aRow.getBoundingClientRect().top - anchorBeforeTop;
+            if (Math.abs(shift) > 0.5) {
+              sEl.scrollTop = Math.max(0, sEl.scrollTop + shift);
+            }
+          }
+        }
       });
+      this._virtResizeObserver.observe?.(this.containerEl);
     }
   }
 
@@ -1273,8 +1558,13 @@ export class BlockEditor {
 
   hotReloadDocument(blocks, viewState = null) {
     this.syncAllEditableFromDom();
-    const removed = cloneBlocks(this.blocks);
-    const sel0 = this.captureSelState();
+    const incomingBlocks = blocks?.length
+      ? cloneBlocks(blocks)
+      : [{ id: genBlockId(), type: "paragraph", content: "" }];
+    const estBytes = estimateBlocksBytes(this.blocks) + estimateBlocksBytes(incomingBlocks);
+    const trackUndo = estBytes <= MAX_HISTORY_BYTES;
+    const removed = trackUndo ? cloneBlocks(this.blocks) : null;
+    const sel0 = trackUndo ? this.captureSelState() : null;
     this.disposeVirtualizer();
     this._measuredHeights?.clear();
 
@@ -1283,12 +1573,17 @@ export class BlockEditor {
     const fmWasRaw = Boolean(prevFm && this.rawFrontmatterIds.has(prevFm.id));
 
     this.docGen += 1;
-    this.blocks = blocks?.length
-      ? cloneBlocks(blocks)
-      : [{ id: genBlockId(), type: "paragraph", content: "" }];
+    this.blocks = incomingBlocks;
     this.rebuildIndexMap();
-    const ops = [{ kind: "splice", index: 0, removed, inserted: cloneBlocks(this.blocks) }];
-    this.recordUndoTransaction(ops, sel0, { blockId: this.blocks[0]?.id || null, offset: null });
+    if (trackUndo) {
+      const ops = [{ kind: "splice", index: 0, removed, inserted: cloneBlocks(this.blocks) }];
+      this.recordUndoTransaction(ops, sel0, { blockId: this.blocks[0]?.id || null, offset: null });
+    } else {
+      this.undoStack = [];
+      this.redoStack = [];
+      this._docRevision = (this._docRevision || 0) + 1;
+      this.scheduleFormatBarSync();
+    }
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
     this.editingMermaidIds = new Set();
@@ -1597,6 +1892,18 @@ export class BlockEditor {
     if (op.kind === "block") {
       return 64 + estimateBlockBytes(op.before) + estimateBlockBytes(op.after);
     }
+    if (op.kind === "block_meta") {
+      return 64 + estimateBlockBytes(op.beforeMeta) + estimateBlockBytes(op.afterMeta);
+    }
+    if (op.kind === "split") {
+      return 128 + (op.removed?.length || 0) * 2 + estimateBlockBytes(op.rightMeta);
+    }
+    if (op.kind === "merge") {
+      return 128 + estimateBlockBytes(op.rightMeta);
+    }
+    if (op.kind === "move") {
+      return 64;
+    }
     if (op.kind === "splice") {
       let bytes = 64;
       for (const b of op.removed || []) bytes += estimateBlockBytes(b);
@@ -1679,10 +1986,10 @@ export class BlockEditor {
     if (bytes > MAX_HISTORY_BYTES) {
       this.undoStack = [];
       this.redoStack = [];
-      if (!this._undoOverflowNotified) {
-        this._undoOverflowNotified = true;
-        this.onToast?.("Undo history cleared: edit exceeds 8 MiB history limit", false);
-      }
+      this.onToast?.(
+        "Undo history cleared: edit exceeds the 8 MiB in-memory undo limit and cannot be undone with Ctrl+Z.",
+        false
+      );
       this.scheduleFormatBarSync();
       return false;
     }
@@ -1751,6 +2058,14 @@ export class BlockEditor {
       }
       if (validTextDiff && diffField === null) return null;
     }
+    if (before.content === after.content && before.raw === after.raw) {
+      return {
+        kind: "block_meta",
+        id: before.id,
+        beforeMeta: stripBlockText(before, true),
+        afterMeta: stripBlockText(after, true),
+      };
+    }
     return { kind: "block", id: before.id, before, after };
   }
 
@@ -1779,6 +2094,61 @@ export class BlockEditor {
     return res;
   }
 
+  _buildSpliceUndoOps(start, removed, inserted) {
+    const delCount = removed.length;
+    const insCount = inserted.length;
+    const ops = [];
+    if (
+      delCount === 1 &&
+      insCount === 2 &&
+      removed[0]?.id === inserted[0]?.id &&
+      typeof removed[0]?.content === "string" &&
+      typeof inserted[0]?.content === "string" &&
+      typeof inserted[1]?.content === "string" &&
+      sameBlockMeta(removed[0], inserted[0]) &&
+      inserted[0].content.length + inserted[1].content.length <= removed[0].content.length &&
+      removed[0].content.startsWith(inserted[0].content) &&
+      removed[0].content.endsWith(inserted[1].content)
+    ) {
+      const gap = removed[0].content.slice(
+        inserted[0].content.length,
+        removed[0].content.length - inserted[1].content.length
+      );
+      ops.push({
+        kind: "split",
+        index: start,
+        offset: inserted[0].content.length,
+        leftId: inserted[0].id,
+        removed: gap,
+        rightMeta: stripBlockText(inserted[1], false),
+      });
+    } else if (
+      delCount === 2 &&
+      insCount === 1 &&
+      removed[0]?.id === inserted[0]?.id &&
+      typeof removed[0]?.content === "string" &&
+      typeof removed[1]?.content === "string" &&
+      typeof inserted[0]?.content === "string" &&
+      sameBlockMeta(removed[0], inserted[0]) &&
+      inserted[0].content === removed[0].content + removed[1].content
+    ) {
+      ops.push({
+        kind: "merge",
+        leftIndex: start,
+        rightIndex: start + 1,
+        offset: removed[0].content.length,
+        leftId: removed[0].id,
+        rightMeta: stripBlockText(removed[1], false),
+      });
+    } else if (delCount === 1 && insCount === 1 && removed[0]?.id === inserted[0]?.id) {
+      const singleOp = this._diffSingleBlockOp(removed[0], inserted[0]);
+      if (singleOp) ops.push(singleOp);
+    } else {
+      ops.push({ kind: "splice", index: start, removed, inserted });
+    }
+    return ops;
+  }
+
   withSpliceUndo(index, deleteCount, fn, { beforeSel = null, trackCollapseIds = null } = {}) {
     const start = Math.max(0, Math.min(index, this.blocks.length));
     const delCount = Math.max(0, Math.min(deleteCount, this.blocks.length - start));
@@ -1792,7 +2162,7 @@ export class BlockEditor {
     const insCount = Math.max(0, this.blocks.length - (len0 - delCount));
     const inserted = cloneBlocks(this.blocks.slice(start, start + insCount));
     this.rebuildIndexMap();
-    const ops = [{ kind: "splice", index: start, removed, inserted }];
+    const ops = this._buildSpliceUndoOps(start, removed, inserted);
     if (trackCollapseIds) {
       const added = [];
       const remCol = [];
@@ -1928,7 +2298,7 @@ export class BlockEditor {
             if (op.field === "content") {
               const ed = row.querySelector?.(".block-editable");
               if (ed) {
-                ed.innerHTML = inlineMarkdownToHtml(nextVal, this.getPageLookup());
+                this._renderEditableHtml(ed, nextVal);
                 hydrateMathElements(ed);
                 const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
                 if (targetSel?.blockId === op.id && typeof targetSel.offset === "number") {
@@ -1985,6 +2355,73 @@ export class BlockEditor {
         if (idx !== -1 && src) {
           this.blocks[idx] = cloneBlock(src);
           focusId = src.id;
+        }
+      } else if (op.kind === "block_meta") {
+        const idx = this.indexOfBlockId(op.id);
+        const srcMeta = isUndo ? op.beforeMeta : op.afterMeta;
+        if (idx !== -1 && srcMeta) {
+          const cur = this.blocks[idx];
+          const next = cloneBlock(srcMeta);
+          if (Object.prototype.hasOwnProperty.call(cur, "content")) next.content = cur.content;
+          if (Object.prototype.hasOwnProperty.call(cur, "raw")) next.raw = cur.raw;
+          this.blocks[idx] = next;
+          focusId = next.id;
+        }
+      } else if (op.kind === "split") {
+        if (isUndo) {
+          const left = this.blocks[op.index];
+          const right = this.blocks[op.index + 1];
+          if (left) {
+            left.content = String(left.content ?? "") + String(op.removed ?? "") + String(right?.content ?? "");
+            if (right) this.blocks.splice(op.index + 1, 1);
+            this.rebuildIndexMap();
+            focusId = left.id;
+          }
+        } else {
+          const left = this.blocks[op.index];
+          if (left) {
+            const cur = String(left.content ?? "");
+            const remLen = op.removed ? op.removed.length : 0;
+            const splitPos = Math.max(0, Math.min(cur.length, op.offset));
+            const rightContent = cur.slice(Math.min(cur.length, splitPos + remLen));
+            left.content = cur.slice(0, splitPos);
+            const right = { ...cloneBlock(op.rightMeta), content: rightContent };
+            this.blocks.splice(op.index + 1, 0, right);
+            this.rebuildIndexMap();
+            focusId = right.id;
+          }
+        }
+      } else if (op.kind === "merge") {
+        if (isUndo) {
+          const left = this.blocks[op.leftIndex];
+          if (left) {
+            const cur = String(left.content ?? "");
+            const splitPos = Math.max(0, Math.min(cur.length, op.offset));
+            const rightContent = cur.slice(splitPos);
+            left.content = cur.slice(0, splitPos);
+            const right = { ...cloneBlock(op.rightMeta), content: rightContent };
+            this.blocks.splice(op.rightIndex, 0, right);
+            this.rebuildIndexMap();
+            focusId = right.id;
+          }
+        } else {
+          const left = this.blocks[op.leftIndex];
+          const right = this.blocks[op.rightIndex];
+          if (left && right) {
+            left.content = String(left.content ?? "") + String(right.content ?? "");
+            this.blocks.splice(op.rightIndex, 1);
+            this.rebuildIndexMap();
+            focusId = left.id;
+          }
+        }
+      } else if (op.kind === "move") {
+        const from = isUndo ? op.toIndex : op.fromIndex;
+        const to = isUndo ? op.fromIndex : op.toIndex;
+        if (from >= 0 && from < this.blocks.length && to >= 0 && to < this.blocks.length) {
+          const [item] = this.blocks.splice(from, 1);
+          this.blocks.splice(to, 0, item);
+          this.rebuildIndexMap();
+          focusId = item?.id || null;
         }
       } else if (op.kind === "splice") {
         const toRemove = isUndo ? op.inserted : op.removed;
@@ -2246,11 +2683,13 @@ export class BlockEditor {
     return { visible, hiddenCounts, depths, numberedSeq };
   }
 
-  _applyVirtWindow(forceFull = false) {
+  _applyVirtWindow(forceFull = false, extraPinned = []) {
     if (!this._virt || !this._visCache) return;
     const genSnapshot = this.docGen;
     const scrollEl = this._getVirtScrollEl();
     const scrollTop = scrollEl?.scrollTop || 0;
+    const containerOffset = this._getContainerOffsetInScroll(scrollEl);
+    const virtScrollTop = Math.max(0, scrollTop - containerOffset);
     const vh = scrollEl?.clientHeight || 720;
     const pinned = [];
     if (this._lastFocusedBlockId) {
@@ -2261,7 +2700,12 @@ export class BlockEditor {
       const ci = this.indexOfBlockId(this._composingBlockId);
       if (ci !== -1) pinned.push(ci);
     }
-    const win = this._virt.computeWindow(scrollTop, vh, OVERSCAN_PX, pinned);
+    if (extraPinned?.length) {
+      for (const ep of extraPinned) {
+        if (typeof ep === "number" && ep >= 0 && ep < this.blocks.length) pinned.push(ep);
+      }
+    }
+    const win = this._virt.computeWindow(virtScrollTop, vh, OVERSCAN_PX, pinned);
     this._lastVirtWin = win;
     this._virtFirstWindowIdx = win.startIdx;
 
@@ -2348,7 +2792,9 @@ export class BlockEditor {
           hydrateMathElements(row, { scrollRoot: scrollEl, owner: this.containerEl });
           hydrateMermaidElements(row);
         }
+        this._measureMountedRowsBatch(newlyMounted);
       }
+      this._updateVirtAnchor(scrollEl);
     } finally {
       this.isRendering = false;
     }
@@ -2370,7 +2816,10 @@ export class BlockEditor {
 
     if (this.blocks.length <= VIRTUALIZE_THRESHOLD) {
       if (this._virt) this.disposeVirtualizer();
-      else this._mountedRows.clear();
+      else {
+        this._mountedRows.clear();
+        this.containerEl?.classList?.remove?.("is-virtualized");
+      }
 
       this.isRendering = true;
       try {
@@ -2402,11 +2851,13 @@ export class BlockEditor {
       return;
     }
 
+    const containerWidth = this._getVirtContainerWidth();
     const heightsPx = new Array(this.blocks.length);
     for (let i = 0; i < this.blocks.length; i++) {
       const b = this.blocks[i];
-      heightsPx[i] = this._measuredHeights?.get(b.id) ?? estimateBlockHeight(b);
+      heightsPx[i] = this._measuredHeights?.get(b.id) ?? estimateBlockHeight(b, containerWidth);
     }
+    this.containerEl?.classList?.add?.("is-virtualized");
     this._virt = new HeightFenwick(this.blocks.length);
     this._virt.build(heightsPx, visible);
     this._ensureVirtInfra(genSnapshot);
@@ -2415,7 +2866,8 @@ export class BlockEditor {
       const fi = this.indexOfBlockId(focusBlockId);
       const scrollEl = this._getVirtScrollEl();
       if (fi !== -1 && scrollEl) {
-        const rowTop = this._virt.prefixSum(fi);
+        const cOff = this._getContainerOffsetInScroll(scrollEl);
+        const rowTop = cOff + this._virt.prefixSum(fi);
         const rowBot = rowTop + this._virt.getHeight(fi);
         const vh = scrollEl.clientHeight || 720;
         if (rowTop < scrollEl.scrollTop || rowBot > scrollEl.scrollTop + vh) {
@@ -2638,7 +3090,11 @@ export class BlockEditor {
       const ed = row.querySelector(".block-editable");
       if (ed) {
         if (typeof charOffset === "number") {
-          setCaretAtCharOffset(ed, charOffset);
+          setCaretAtCharOffset(ed, charOffset, true);
+          const caretRange = createRangeAtCharOffsets(ed, charOffset, charOffset);
+          if (caretRange) {
+            scrollRangeIntoContainer(this._getVirtScrollEl(), caretRange, "center");
+          }
         } else {
           setCaretAtEdge(ed, caretMode !== "start");
         }
@@ -2907,7 +3363,7 @@ export class BlockEditor {
               : block.type === "quote"
                 ? "Quote"
                 : "Type text, # for header, - for list, / for blocks, @@ to link...";
-      editable.innerHTML = inlineMarkdownToHtml(block.content, pageLookup);
+      this._renderEditableHtml(editable, block.content, pageLookup);
 
       this.attachEditableHandlers(editable, block.id);
       main.appendChild(editable);
@@ -3087,41 +3543,181 @@ export class BlockEditor {
       }
       if (!plain) return;
 
+      const pasteDocGen = this.docGen;
+      const pasteDocRev = this._docRevision || 0;
+      const pasteDocCtx = this.getDocContext?.() || null;
+      const pasteIdx = this.indexOfBlockId(blockId);
+      const pasteBlock = pasteIdx !== -1 ? this.blocks[pasteIdx] : null;
+      const pasteSnap = pasteBlock
+        ? captureEditableSelectionSnapshot(editable, pasteBlock, {
+            insertStr: plain,
+            isInlinePaste: true,
+            pageLookup: this.getPageLookup(),
+          })
+        : null;
+      const isPasteStillValid = (expectedContent) => {
+        if (this.docGen !== pasteDocGen || (this._docRevision || 0) !== pasteDocRev) return false;
+        if (!this._isDocContextStillValid(pasteDocCtx)) return false;
+        const liveIdx = this.indexOfBlockId(blockId);
+        if (liveIdx === -1) return false;
+        if (
+          typeof expectedContent === "string" &&
+          String(this.blocks[liveIdx]?.content ?? "") !== expectedContent
+        ) {
+          return false;
+        }
+        return true;
+      };
+
+      const computeMarkdownPasteInsertion = (cur, mapped, before, after) => {
+        let start = this.indexOfBlockId(cur.id);
+        if (start === -1) return null;
+        let delCount = 1;
+        let inserted = [];
+        let focusId = mapped[mapped.length - 1].id;
+        for (const mb of mapped) {
+          if (mb.type === "code" && mb.language) {
+            this.autoDetectedCodeIds.add(mb.id);
+          }
+        }
+        if (!before && !after) {
+          if (cur.type !== "paragraph" && mapped.length === 1 && mapped[0].type === "paragraph") {
+            inserted = [{ ...cloneBlock(cur), content: mapped[0].content }];
+            focusId = cur.id;
+          } else {
+            inserted = mapped;
+          }
+        } else if (before && !after) {
+          if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
+            const first = { ...cloneBlock(cur), content: before + mapped[0].content };
+            const rest = mapped.slice(1);
+            inserted = [first, ...rest];
+            focusId = rest.length > 0 ? rest[rest.length - 1].id : cur.id;
+          } else {
+            inserted = [{ ...cloneBlock(cur), content: before }, ...mapped];
+          }
+        } else if (!before && after) {
+          const lastPasted = mapped[mapped.length - 1];
+          if (cur.type === "paragraph" && lastPasted.type === "paragraph") {
+            const clonedMapped = mapped.map((b, i) =>
+              i === mapped.length - 1
+                ? { ...cloneBlock(b), content: (b.content || "") + after }
+                : b
+            );
+            inserted = clonedMapped;
+            focusId = clonedMapped[clonedMapped.length - 1].id;
+          } else {
+            inserted = [...mapped, { ...cloneBlock(cur), content: after }];
+          }
+        } else {
+          let rest = mapped;
+          if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
+            const first = { ...cloneBlock(cur), content: before + mapped[0].content };
+            rest = mapped.slice(1);
+            if (rest.length === 0) {
+              first.content += after;
+              inserted = [first];
+              focusId = cur.id;
+            } else {
+              const lastPasted = rest[rest.length - 1];
+              if (lastPasted.type === "paragraph") {
+                const clonedRest = rest.map((b, i) =>
+                  i === rest.length - 1
+                    ? { ...cloneBlock(b), content: (b.content || "") + after }
+                    : b
+                );
+                inserted = [first, ...clonedRest];
+                focusId = clonedRest[clonedRest.length - 1].id;
+              } else {
+                const trailing = { id: genBlockId(), type: "paragraph", content: after };
+                inserted = [first, ...rest, trailing];
+                focusId = lastPasted.id;
+              }
+            }
+          } else {
+            const head = { ...cloneBlock(cur), content: before };
+            const lastPasted = rest[rest.length - 1];
+            if (lastPasted.type === "paragraph") {
+              const clonedRest = rest.map((b, i) =>
+                i === rest.length - 1
+                  ? { ...cloneBlock(b), content: (b.content || "") + after }
+                  : b
+              );
+              inserted = [head, ...clonedRest];
+              focusId = clonedRest[clonedRest.length - 1].id;
+            } else {
+              const trailing = { id: genBlockId(), type: "paragraph", content: after };
+              inserted = [head, ...rest, trailing];
+              focusId = lastPasted.id;
+            }
+          }
+        }
+        return { start, delCount, inserted, focusId };
+      };
+
+      const savedCoversAll = pasteSnap ? pasteSnap.coversAll : null;
+      const savedBeforeAfter = pasteSnap
+        ? { before: pasteSnap.beforeMd, after: pasteSnap.afterMd }
+        : null;
+      const savedRange = window.getSelection()?.rangeCount
+        ? window.getSelection().getRangeAt(0).cloneRange()
+        : null;
+
       if (!forcePlain) {
         const parsedTable = tryParseMarkdownTable(plain.trim());
-        if (parsedTable) {
-          this.syncAllEditableFromDom();
-          const curIdx = this.indexOfBlockId(blockId);
-          if (curIdx !== -1) {
-            const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
-            const curBlock = this.blocks[curIdx];
-            const replaceCur = curBlock.type === "paragraph" && domToInlineMarkdown(editable).trim() === "";
-            const nextId = replaceCur ? curBlock.id : genBlockId();
+        if (parsedTable && pasteIdx !== -1 && pasteBlock) {
+          const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
+          const replaceCur =
+            pasteBlock.type === "paragraph" &&
+            (savedCoversAll === true || (pasteSnap ? pasteSnap.liveContent.trim() === "" : domToInlineMarkdown(editable).trim() === ""));
+          const nextId = replaceCur ? pasteBlock.id : genBlockId();
+          const newTable = { id: nextId, type: "table", ...norm };
+          const removed = replaceCur ? [cloneBlock(pasteBlock)] : [];
+          const ops = this._buildSpliceUndoOps(replaceCur ? pasteIdx : pasteIdx + 1, removed, [newTable]);
+          const estimatedBytes = this.estimateTxBytes(ops);
+          const applyTablePaste = () => {
+            if (!isPasteStillValid(pasteSnap?.expectedBlockContent)) {
+              this.onToast?.("Paste cancelled: note changed before applying.", true);
+              return;
+            }
+            const curIdx = this.indexOfBlockId(blockId);
+            if (curIdx === -1) return;
             this.withSpliceUndo(replaceCur ? curIdx : curIdx + 1, replaceCur ? 1 : 0, () => {
               if (replaceCur) {
-                this.blocks[curIdx] = { id: nextId, type: "table", ...norm };
+                this.blocks[curIdx] = newTable;
               } else {
-                this.blocks.splice(curIdx + 1, 0, { id: nextId, type: "table", ...norm });
+                this.blocks.splice(curIdx + 1, 0, newTable);
               }
             });
             this.render(nextId, { row: 0, col: 0, atEnd: false });
             this.onDirty();
+          };
+          if (estimatedBytes > MAX_HISTORY_BYTES) {
+            this._runWithOversizedDeleteGuard([pasteIdx], applyTablePaste, {
+              estimatedBytesOverride: estimatedBytes,
+              action: "replace_text",
+              targetIds: [blockId],
+            });
             return;
           }
+          applyTablePaste();
+          return;
         }
 
-        const initialIdx = this.indexOfBlockId(blockId);
-        const initialBlock = initialIdx !== -1 ? this.blocks[initialIdx] : null;
-        const curMd = domToInlineMarkdown(editable);
-        const coversAll = editableSelectionCoversAll(editable);
+        const coversAll =
+          typeof savedCoversAll === "boolean"
+            ? savedCoversAll
+            : editableSelectionCoversAll(editable);
         const isCurEmpty =
-          initialBlock?.type === "paragraph" && (curMd.trim() === "" || coversAll);
+          pasteBlock?.type === "paragraph" &&
+          (coversAll || (pasteSnap ? pasteSnap.liveContent.trim() === "" : domToInlineMarkdown(editable).trim() === ""));
 
-        if (initialBlock && this.onParseMarkdown && shouldParseMarkdownPaste(plain, isCurEmpty)) {
-          const { before, after } = coversAll
-            ? { before: "", after: "" }
-            : extractInlineMdBeforeAndAfterCaret(editable);
-          const pasteDocGen = this.docGen;
+        if (pasteBlock && this.onParseMarkdown && shouldParseMarkdownPaste(plain, isCurEmpty)) {
+          const { before, after } = savedBeforeAfter
+            ? savedBeforeAfter
+            : coversAll
+              ? { before: "", after: "" }
+              : extractInlineMdBeforeAndAfterCaret(editable);
           const normalizedMd = normalizeBareMermaidBlocks(plain);
           let parsed = null;
           try {
@@ -3129,85 +3725,91 @@ export class BlockEditor {
           } catch {
             parsed = null;
           }
-          if (pasteDocGen !== this.docGen) return;
+          if (!isPasteStillValid(pasteSnap?.expectedBlockContent)) return;
 
           if (Array.isArray(parsed) && parsed.length > 0) {
             const mapped = parsed.map((b) => this.normalizeBlock(b));
-            this.syncAllEditableFromDom();
             const curIdx = this.indexOfBlockId(blockId);
             if (curIdx === -1) return;
-
-            let focusId = mapped[mapped.length - 1].id;
-            this.withSpliceUndo(curIdx, 1, () => {
-              const cur = this.blocks[curIdx];
-              for (const mb of mapped) {
-                if (mb.type === "code" && mb.language) {
-                  this.autoDetectedCodeIds.add(mb.id);
+            const curBlock = this.blocks[curIdx];
+            const plan = computeMarkdownPasteInsertion(curBlock, mapped, before, after);
+            if (plan) {
+              const ops = this._buildSpliceUndoOps(plan.start, [cloneBlock(curBlock)], plan.inserted);
+              const estimatedBytes = this.estimateTxBytes(ops);
+              const applyMarkdownPaste = () => {
+                if (!isPasteStillValid(pasteSnap?.expectedBlockContent)) {
+                  this.onToast?.("Paste cancelled: note changed before applying.", true);
+                  return;
                 }
+                const liveIdx = this.indexOfBlockId(blockId);
+                if (liveIdx === -1) return;
+                this.withSpliceUndo(liveIdx, 1, () => {
+                  this.blocks.splice(liveIdx, 1, ...plan.inserted);
+                });
+                this.render(plan.focusId, "end");
+                this.onDirty();
+                this.scheduleFormatBarSync();
+              };
+              if (estimatedBytes > MAX_HISTORY_BYTES) {
+                this._runWithOversizedDeleteGuard([curIdx], applyMarkdownPaste, {
+                  estimatedBytesOverride: estimatedBytes,
+                  action: "replace_text",
+                  targetIds: [blockId],
+                });
+                return;
               }
-              if (!before && !after) {
-                if (cur.type !== "paragraph" && mapped.length === 1 && mapped[0].type === "paragraph") {
-                  cur.content = mapped[0].content;
-                  focusId = cur.id;
-                } else {
-                  this.blocks.splice(curIdx, 1, ...mapped);
-                }
-              } else if (before && !after) {
-                if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
-                  cur.content = before + mapped[0].content;
-                  const rest = mapped.slice(1);
-                  if (rest.length > 0) {
-                    this.blocks.splice(curIdx + 1, 0, ...rest);
-                    focusId = rest[rest.length - 1].id;
-                  } else {
-                    focusId = cur.id;
-                  }
-                } else {
-                  cur.content = before;
-                  this.blocks.splice(curIdx + 1, 0, ...mapped);
-                }
-              } else if (!before && after) {
-                const lastPasted = mapped[mapped.length - 1];
-                if (cur.type === "paragraph" && lastPasted.type === "paragraph") {
-                  lastPasted.content = (lastPasted.content || "") + after;
-                  this.blocks.splice(curIdx, 1, ...mapped);
-                } else {
-                  cur.content = after;
-                  this.blocks.splice(curIdx, 0, ...mapped);
-                }
-              } else {
-                let rest = mapped;
-                if (cur.type === "paragraph" && mapped[0].type === "paragraph") {
-                  cur.content = before + mapped[0].content;
-                  rest = mapped.slice(1);
-                  if (rest.length === 0) {
-                    cur.content += after;
-                    focusId = cur.id;
-                  }
-                } else {
-                  cur.content = before;
-                }
-                if (rest.length > 0) {
-                  const lastPasted = rest[rest.length - 1];
-                  if (lastPasted.type === "paragraph") {
-                    lastPasted.content = (lastPasted.content || "") + after;
-                    this.blocks.splice(curIdx + 1, 0, ...rest);
-                    focusId = lastPasted.id;
-                  } else {
-                    const trailing = { id: genBlockId(), type: "paragraph", content: after };
-                    this.blocks.splice(curIdx + 1, 0, ...rest, trailing);
-                    focusId = lastPasted.id;
-                  }
-                }
-              }
-            });
-
-            this.render(focusId, "end");
-            this.onDirty();
-            this.scheduleFormatBarSync();
-            return;
+              applyMarkdownPaste();
+              return;
+            }
           }
         }
+      }
+
+      if (pasteIdx !== -1 && pasteBlock) {
+        const inlineOv = this.getOversizedEditableEditInfo(editable, pasteBlock, {
+          insertStr: plain,
+          isInlinePaste: true,
+          precomputedSnap: pasteSnap,
+        });
+        if (inlineOv) {
+          this._runOversizedEditableSelectionEdit(pasteIdx, blockId, inlineOv, {
+            isCut: false,
+            action: "replace_text",
+          });
+          return;
+        }
+      }
+
+      if (savedCoversAll === true && pasteSnap) {
+        const liveIdx = this.indexOfBlockId(blockId);
+        if (liveIdx === -1) return;
+        const liveBlock = this.blocks[liveIdx];
+        const prevContent = liveBlock.content ?? "";
+        const sel0 = this.captureSelState();
+        liveBlock.content = pasteSnap.nextContent;
+        const liveRow = this._getMountedRow(blockId);
+        const liveEditable = liveRow?.querySelector?.(".block-editable") || editable;
+        if (liveEditable?.isConnected) {
+          this._renderEditableHtml(liveEditable, liveBlock.content);
+          hydrateMathElements(liveEditable);
+          setCaretAtCharOffset(liveEditable, pasteSnap.caretAfterOffset, true);
+        }
+        this.recordTextUndo(blockId, "content", prevContent, liveBlock.content, {
+          coalesce: false,
+          beforeSel: sel0,
+        });
+        this.onDirty("auto", {
+          blockId,
+          structural: false,
+          headingChanged: liveBlock.type === "heading",
+        });
+        return;
+      }
+
+      if (savedRange && editable.isConnected && editable.contains(savedRange.commonAncestorContainer)) {
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(savedRange);
       }
 
       forceNonCoalesceNextInput = true;
@@ -3216,31 +3818,95 @@ export class BlockEditor {
     });
 
     let localComposing = false;
+    let composeSession = null;
+    let suppressNextCompositionInput = false;
     editable.addEventListener("compositionstart", () => {
       localComposing = true;
       this._isComposing = true;
       this._composingBlockId = blockId;
       this.resetTypingUndoGroup();
       const idx = this.indexOfBlockId(blockId);
-      composeBeforeContent = idx !== -1 ? this.blocks[idx]?.content ?? "" : "";
-      composeBeforeSel = this.captureSelState();
+      const blk = idx !== -1 ? this.blocks[idx] : null;
+      composeSession = blk
+        ? {
+            beforeContent: String(blk.content ?? ""),
+            beforeSel: this.captureSelState(),
+            docGen: this.docGen,
+            docRev: this._docRevision || 0,
+            docCtx: this.getDocContext?.() || null,
+            startSnap: captureEditableSelectionSnapshot(editable, blk, {
+              insertStr: "",
+              pageLookup: this.getPageLookup(),
+            }),
+          }
+        : null;
     });
-    editable.addEventListener("compositionend", () => {
+    editable.addEventListener("compositionend", (e) => {
       localComposing = false;
       this._isComposing = false;
       this._composingBlockId = null;
+      suppressNextCompositionInput = true;
+      Promise.resolve().then(() => {
+        suppressNextCompositionInput = false;
+      });
+      const session = composeSession;
+      composeSession = null;
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
-      const prevVal = composeBeforeContent !== null ? composeBeforeContent : block.content ?? "";
-      composeBeforeContent = null;
+      if (
+        session &&
+        (this.docGen !== session.docGen ||
+          (this._docRevision || 0) !== session.docRev ||
+          String(block.content ?? "") !== session.beforeContent)
+      ) {
+        this._renderEditableHtml(editable, block.content ?? "");
+        hydrateMathElements(editable);
+        return;
+      }
+      const prevVal = session ? session.beforeContent : String(block.content ?? "");
+      if (typeof e?.data === "string" && e.data.length === 0) {
+        this._renderEditableHtml(editable, prevVal);
+        hydrateMathElements(editable);
+        setCaretAtCharOffset(editable, session?.startSnap?.caretStartOffset ?? 0, true);
+        return;
+      }
       const nextVal = domToInlineMarkdown(editable);
+      if (nextVal === prevVal) return;
+      const caretAfterOffset = getCaretOffsetInText(editable);
+      const estimatedBytes = this.estimateTextReplacementUndoBytes(prevVal, nextVal);
+      if (estimatedBytes > MAX_HISTORY_BYTES) {
+        this._renderEditableHtml(editable, prevVal);
+        hydrateMathElements(editable);
+        const info = {
+          estimatedBytes,
+          snap: {
+            coversAll: Boolean(session?.startSnap?.coversAll),
+            expectedBlockContent: prevVal,
+            liveContent: prevVal,
+            beforeMd: session?.startSnap?.beforeMd ?? "",
+            selectedMd: session?.startSnap?.selectedMd ?? prevVal,
+            afterMd: session?.startSnap?.afterMd ?? "",
+            nextContent: nextVal,
+            caretStartOffset: session?.startSnap?.caretStartOffset ?? 0,
+            caretAfterOffset,
+          },
+          docGen: session ? session.docGen : this.docGen,
+          docRevision: session ? session.docRev : (this._docRevision || 0),
+          docCtx: session ? session.docCtx : (this.getDocContext?.() || null),
+        };
+        this._runOversizedEditableSelectionEdit(idx, blockId, info, {
+          isCut: false,
+          action: "replace_text",
+        });
+        return;
+      }
       block.content = nextVal;
+      this._syncGiantBlockClass(editable, nextVal);
       this.recordTextUndo(blockId, "content", prevVal, nextVal, {
         coalesce: false,
-        beforeSel: composeBeforeSel,
+        beforeSel: session?.beforeSel || null,
       });
-      composeBeforeSel = null;
       this.onDirty("auto", {
         blockId,
         structural: false,
@@ -3253,8 +3919,11 @@ export class BlockEditor {
       if (idx === -1) return;
 
       const block = this.blocks[idx];
-      if (e?.isComposing || localComposing) {
-        block.content = domToInlineMarkdown(editable);
+      if (
+        e?.isComposing ||
+        localComposing ||
+        (suppressNextCompositionInput && e?.inputType === "insertCompositionText")
+      ) {
         return;
       }
       const prevContent = block.content ?? "";
@@ -3389,6 +4058,7 @@ export class BlockEditor {
       tryAutoFormatInline(editable);
       const nextContent = domToInlineMarkdown(editable);
       this.blocks[idx].content = nextContent;
+      this._syncGiantBlockClass(editable, nextContent);
       this.recordTextUndo(blockId, "content", prevContent, nextContent, {
         coalesce: !nonCoalesce,
         beforeSel: sel0,
@@ -3408,7 +4078,10 @@ export class BlockEditor {
 
     editable.addEventListener("blur", () => {
       this.resetTypingUndoGroup();
+      const wasComposing = localComposing;
+      const prevSession = composeSession;
       localComposing = false;
+      composeSession = null;
       composeBeforeContent = null;
       composeBeforeSel = null;
       if (this._composingBlockId === blockId) {
@@ -3424,16 +4097,110 @@ export class BlockEditor {
       if (!cur || cur.type === "code" || cur.type === "math" || cur.type === "divider" || cur.type === "table" || cur.type === "image") {
         return;
       }
+      if (wasComposing && prevSession) {
+        this._renderEditableHtml(editable, cur.content ?? "");
+        hydrateMathElements(editable);
+        return;
+      }
       const rawMd = domToInlineMarkdown(editable);
+      const unchangedGiant =
+        rawMd === cur.content &&
+        rawMd.length > GIANT_BLOCK_CHAR_THRESHOLD &&
+        editable.classList.contains("is-giant-block") &&
+        Boolean(editable.querySelector(".sw-giant-chunk"));
       cur.content = rawMd;
-      editable.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
-      hydrateMathElements(editable);
+      if (!unchangedGiant) {
+        this._renderEditableHtml(editable, rawMd);
+        hydrateMathElements(editable);
+      }
+    });
+
+    editable.addEventListener("beforeinput", (e) => {
+      if (e.isComposing || localComposing) return;
+      const inputType = String(e.inputType || "");
+      if (this.hasBlockSelection() && inputType.startsWith("delete")) {
+        e.preventDefault();
+        return;
+      }
+      if (
+        !inputType.startsWith("delete") &&
+        inputType !== "insertText" &&
+        inputType !== "insertReplacementText" &&
+        inputType !== "insertFromPaste" &&
+        inputType !== "insertFromDrop" &&
+        inputType !== "insertParagraph" &&
+        inputType !== "insertLineBreak"
+      ) {
+        return;
+      }
+      const idx = this.indexOfBlockId(blockId);
+      if (idx === -1) return;
+      const block = this.blocks[idx];
+      const insertStr =
+        inputType === "insertLineBreak" || inputType === "insertParagraph"
+          ? "\n"
+          : inputType === "insertFromPaste" || inputType === "insertFromDrop"
+            ? String(e.dataTransfer?.getData?.("text/plain") ?? e.data ?? "")
+            : inputType === "insertText" || inputType === "insertReplacementText"
+              ? String(e.data ?? "")
+              : "";
+      const isInlinePaste = inputType === "insertFromPaste" || inputType === "insertFromDrop";
+      const ov = this.getOversizedEditableEditInfo(editable, block, { insertStr, isInlinePaste });
+      if (!ov) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this._runOversizedEditableSelectionEdit(idx, blockId, ov, {
+        isCut: inputType === "deleteByCut",
+        action:
+          inputType === "deleteByCut"
+            ? "cut_text"
+            : inputType.startsWith("delete")
+              ? "delete_text"
+              : "replace_text",
+      });
+    });
+
+    editable.addEventListener("cut", (e) => {
+      if (this.hasBlockSelection()) {
+        e.preventDefault();
+        e.stopPropagation();
+        const firstId = Array.from(this.selectedBlockIds)[0] || blockId;
+        this.cutBlocksToClipboard(firstId);
+        return;
+      }
+      const idx = this.indexOfBlockId(blockId);
+      if (idx === -1) return;
+      const block = this.blocks[idx];
+      const ov = this.getOversizedEditableEditInfo(editable, block, { insertStr: "" });
+      if (!ov) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this._runOversizedEditableSelectionEdit(idx, blockId, ov, {
+        isCut: true,
+        action: "cut_text",
+      });
     });
 
     editable.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229 || localComposing) return;
       if (this.linkAutocomplete.handleKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
+
+      if (this.hasBlockSelection()) {
+        if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.deleteSelectedBlocks();
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
+          e.preventDefault();
+          e.stopPropagation();
+          const firstId = Array.from(this.selectedBlockIds)[0] || blockId;
+          this.cutBlocksToClipboard(firstId);
+          return;
+        }
+      }
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
         e.preventDefault();
@@ -3457,6 +4224,36 @@ export class BlockEditor {
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
+
+      if (
+        (e.key === "Backspace" || e.key === "Delete") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        const ov = this.getOversizedEditableEditInfo(editable, block, { insertStr: "" });
+        if (ov) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._runOversizedEditableSelectionEdit(idx, blockId, ov, {
+            isCut: false,
+            action: "delete_text",
+          });
+          return;
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "x") {
+        const ov = this.getOversizedEditableEditInfo(editable, block, { insertStr: "" });
+        if (ov) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._runOversizedEditableSelectionEdit(idx, blockId, ov, {
+            isCut: true,
+            action: "cut_text",
+          });
+          return;
+        }
+      }
 
       if (
         e.key === " " &&
@@ -3580,9 +4377,142 @@ export class BlockEditor {
 
       // Enter key
       if (e.key === "Enter") {
-        if (e.shiftKey) {
+        const isShift = Boolean(e.shiftKey);
+        if (isShift) {
+          const shiftOv = this.getOversizedEditableEditInfo(editable, block, { insertStr: "\n" });
+          if (shiftOv) {
+            e.preventDefault();
+            e.stopPropagation();
+            this._runOversizedEditableSelectionEdit(idx, blockId, shiftOv, {
+              isCut: false,
+              action: "replace_text",
+            });
+            return;
+          }
           // Soft newline within block
           return;
+        }
+        if (
+          typeof block.content === "string" &&
+          block.content.length * 2 + 512 > MAX_HISTORY_BYTES
+        ) {
+          const enterSnap = captureEditableSelectionSnapshot(editable, block, {
+            insertStr: "",
+            pageLookup: this.getPageLookup(),
+          });
+          if (enterSnap) {
+            const before = enterSnap.coversAll ? "" : enterSnap.beforeMd;
+            const after = enterSnap.coversAll ? "" : enterSnap.afterMd;
+            const prevContent = enterSnap.expectedBlockContent;
+            const nextBlockPreview =
+              block.type === "bullet_list" || block.type === "numbered_list" || block.type === "todo"
+                ? {
+                    id: genBlockId(),
+                    type: block.type,
+                    ...(block.type === "todo" ? { checked: false } : {}),
+                    ...(block.indent > 0 ? { indent: block.indent } : {}),
+                    ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
+                    content: after,
+                  }
+                : {
+                    id: genBlockId(),
+                    type: "paragraph",
+                    ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
+                    content: after,
+                  };
+            const wasCollapsed = block.type === "heading" && this.collapsedIds.has(block.id);
+            const previewOps = [];
+            let previewGap = "";
+            if (
+              prevContent.startsWith(before) &&
+              prevContent.endsWith(after) &&
+              before.length + after.length <= prevContent.length
+            ) {
+              previewGap = prevContent.slice(before.length, prevContent.length - after.length);
+            } else {
+              const normDiff = this.diffTextRange(prevContent, before + after);
+              if (normDiff) previewOps.push({ kind: "text", id: block.id, field: "content", ...normDiff });
+            }
+            previewOps.push({
+              kind: "split",
+              index: idx,
+              offset: before.length,
+              leftId: block.id,
+              removed: previewGap,
+              rightMeta: stripBlockText(nextBlockPreview, false),
+            });
+            if (wasCollapsed) {
+              previewOps.push({ kind: "collapse", added: [], removed: [block.id] });
+            }
+            const enterEstimatedBytes = this.estimateTxBytes(previewOps);
+            if (enterEstimatedBytes > MAX_HISTORY_BYTES) {
+              e.preventDefault();
+              e.stopPropagation();
+              const enterGen = this.docGen;
+              const enterRev = this._docRevision || 0;
+              const enterCtx = this.getDocContext?.() || null;
+              this._runWithOversizedDeleteGuard(
+                [idx],
+                () => {
+                  if (
+                    this.docGen !== enterGen ||
+                    (this._docRevision || 0) !== enterRev ||
+                    !this._isDocContextStillValid(enterCtx)
+                  ) {
+                    this.onToast?.("Edit cancelled: note changed before applying.", true);
+                    return;
+                  }
+                  const liveIdx = this.indexOfBlockId(blockId);
+                  if (liveIdx === -1) return;
+                  const liveBlock = this.blocks[liveIdx];
+                  if (String(liveBlock.content ?? "") !== prevContent) {
+                    this.onToast?.("Edit cancelled: note changed before applying.", true);
+                    return;
+                  }
+                  const nextBlock = { ...nextBlockPreview, id: genBlockId() };
+                  const sel0 = this.captureSelState();
+                  const liveCollapsed = liveBlock.type === "heading" && this.collapsedIds.has(liveBlock.id);
+                  const splitOps = [];
+                  let splitGap = "";
+                  if (
+                    prevContent.startsWith(before) &&
+                    prevContent.endsWith(after) &&
+                    before.length + after.length <= prevContent.length
+                  ) {
+                    splitGap = prevContent.slice(before.length, prevContent.length - after.length);
+                  } else {
+                    const normDiff = this.diffTextRange(prevContent, before + after);
+                    if (normDiff) splitOps.push({ kind: "text", id: liveBlock.id, field: "content", ...normDiff });
+                  }
+                  splitOps.push({
+                    kind: "split",
+                    index: liveIdx,
+                    offset: before.length,
+                    leftId: liveBlock.id,
+                    removed: splitGap,
+                    rightMeta: stripBlockText(nextBlock, false),
+                  });
+                  if (liveCollapsed) {
+                    this.collapsedIds.delete(liveBlock.id);
+                    splitOps.push({ kind: "collapse", added: [], removed: [liveBlock.id] });
+                    this.onCollapseChange(this.getCollapsedIndices());
+                  }
+                  this.blocks[liveIdx].content = before;
+                  this.blocks.splice(liveIdx + 1, 0, nextBlock);
+                  this.rebuildIndexMap();
+                  this.recordUndoTransaction(splitOps, sel0, { blockId: nextBlock.id, offset: 0 });
+                  this.render(nextBlock.id, "start");
+                  this.onDirty();
+                },
+                {
+                  estimatedBytesOverride: enterEstimatedBytes,
+                  action: "replace_text",
+                  targetIds: [blockId],
+                }
+              );
+              return;
+            }
+          }
         }
         e.preventDefault();
         const currentMd = domToInlineMarkdown(editable);
@@ -3706,19 +4636,38 @@ export class BlockEditor {
                 ...(block.outdent > 0 ? { outdent: block.outdent } : {}),
                 content: after,
               };
-        this.withSpliceUndo(
-          idx,
-          1,
-          () => {
-            if (block.type === "heading" && this.collapsedIds.has(block.id)) {
-              this.collapsedIds.delete(block.id);
-              this.onCollapseChange(this.getCollapsedIndices());
-            }
-            this.blocks[idx].content = before;
-            this.blocks.splice(idx + 1, 0, nextBlock);
-          },
-          { trackCollapseIds: block.type === "heading" ? [block.id] : null }
-        );
+        const sel0 = this.captureSelState();
+        const prevContent = String(block.content ?? "");
+        const wasCollapsed = block.type === "heading" && this.collapsedIds.has(block.id);
+        const splitOps = [];
+        let splitGap = "";
+        if (
+          prevContent.startsWith(before) &&
+          prevContent.endsWith(after) &&
+          before.length + after.length <= prevContent.length
+        ) {
+          splitGap = prevContent.slice(before.length, prevContent.length - after.length);
+        } else {
+          const normDiff = this.diffTextRange(prevContent, before + after);
+          if (normDiff) splitOps.push({ kind: "text", id: block.id, field: "content", ...normDiff });
+        }
+        splitOps.push({
+          kind: "split",
+          index: idx,
+          offset: before.length,
+          leftId: block.id,
+          removed: splitGap,
+          rightMeta: stripBlockText(nextBlock, false),
+        });
+        if (wasCollapsed) {
+          this.collapsedIds.delete(block.id);
+          splitOps.push({ kind: "collapse", added: [], removed: [block.id] });
+          this.onCollapseChange(this.getCollapsedIndices());
+        }
+        this.blocks[idx].content = before;
+        this.blocks.splice(idx + 1, 0, nextBlock);
+        this.rebuildIndexMap();
+        this.recordUndoTransaction(splitOps, sel0, { blockId: nextBlock.id, offset: 0 });
         this.render(nextBlock.id, "start");
         this.onDirty();
         return;
@@ -3826,23 +4775,25 @@ export class BlockEditor {
             const prevIdx = this.indexOfBlockId(prev.id);
             const currentMd = domToInlineMarkdown(editable);
             const sel0 = this.captureSelState();
-            if (prevIdx === idx - 1) {
-              this.withSpliceUndo(prevIdx, 2, () => {
-                prev.content = prev.content + currentMd;
-                this.blocks.splice(idx, 1);
-              }, { beforeSel: sel0 });
-            } else {
-              const beforePrev = prev.content;
-              const removedCur = cloneBlock(this.blocks[idx]);
-              prev.content = prev.content + currentMd;
-              this.blocks.splice(idx, 1);
-              this.rebuildIndexMap();
-              const tDiff = this.diffTextRange(beforePrev, prev.content);
-              const ops = [];
-              if (tDiff) ops.push({ kind: "text", id: prev.id, field: "content", ...tDiff });
-              ops.push({ kind: "splice", index: idx, removed: [removedCur], inserted: [] });
-              this.recordUndoTransaction(ops, sel0, { blockId: prev.id, offset: joinCharOffset });
+            const oldPrevContent = String(prev.content ?? "");
+            const oldCurContent = String(this.blocks[idx].content ?? "");
+            const mergeOps = [];
+            if (currentMd !== oldCurContent) {
+              const curDiff = this.diffTextRange(oldCurContent, currentMd);
+              if (curDiff) mergeOps.push({ kind: "text", id: this.blocks[idx].id, field: "content", ...curDiff });
             }
+            mergeOps.push({
+              kind: "merge",
+              leftIndex: prevIdx,
+              rightIndex: idx,
+              offset: oldPrevContent.length,
+              leftId: prev.id,
+              rightMeta: stripBlockText(this.blocks[idx], false),
+            });
+            prev.content = oldPrevContent + currentMd;
+            this.blocks.splice(idx, 1);
+            this.rebuildIndexMap();
+            this.recordUndoTransaction(mergeOps, sel0, { blockId: prev.id, offset: joinCharOffset });
             this.render(prev.id, "offset", joinCharOffset);
             this.onDirty();
             return;
@@ -4268,10 +5219,75 @@ export class BlockEditor {
     return { blockId: block?.id || "", block, text };
   }
 
+  _applyRevealCorrection(seq) {
+    const pr = this._pendingReveal;
+    if (!pr || pr.seq !== seq || !this._virt) return false;
+    const scrollEl = this._getVirtScrollEl();
+    if (!scrollEl) return false;
+    this._measureMountedRowsBatch();
+    const row = this._getMountedRow(pr.targetId);
+    if (!row) {
+      const cOff = this._getContainerOffsetInScroll(scrollEl);
+      const rowTop = this._virt.prefixSum(pr.targetIdx);
+      const rowH = this._virt.getHeight(pr.targetIdx);
+      const vh = scrollEl.clientHeight || 720;
+      scrollEl.scrollTop =
+        pr.align === "start"
+          ? Math.max(0, cOff + rowTop - 12)
+          : Math.max(0, cOff + rowTop - Math.max(0, Math.floor((vh - rowH) / 2)));
+      this._applyVirtWindow(false, [pr.targetIdx]);
+      return true;
+    }
+    if (
+      typeof scrollEl.getBoundingClientRect !== "function" ||
+      typeof row.getBoundingClientRect !== "function"
+    ) {
+      this._pendingReveal = null;
+      return false;
+    }
+    const sr = scrollEl.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    if (sr.height <= 0 || rr.height <= 0) return false;
+    const desiredTop =
+      pr.align === "start"
+        ? sr.top + 12
+        : rr.height >= sr.height - 24
+          ? sr.top + 12
+          : sr.top + (sr.height - rr.height) / 2;
+    const err = rr.top - desiredTop;
+    const inView = rr.top >= sr.top + 4 && rr.bottom <= sr.bottom - 4;
+    if (Math.abs(err) <= 2 || (inView && pr.passes >= 1)) {
+      this._pendingReveal = null;
+      this._updateVirtAnchor(scrollEl);
+      return false;
+    }
+    scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + err);
+    this._applyVirtWindow(false, [pr.targetIdx]);
+    return true;
+  }
+
+  _scheduleRevealSettle(seq) {
+    if (typeof requestAnimationFrame !== "function") return;
+    if (this._virtRevealRaf) return;
+    this._virtRevealRaf = requestAnimationFrame(() => {
+      this._virtRevealRaf = null;
+      const pr = this._pendingReveal;
+      if (!pr || pr.seq !== seq || !this._virt) return;
+      pr.passes += 1;
+      const needsMore = this._applyRevealCorrection(seq);
+      if (needsMore && pr.passes < 3 && this._pendingReveal && this._pendingReveal.seq === seq) {
+        this._scheduleRevealSettle(seq);
+      } else {
+        this._pendingReveal = null;
+      }
+    });
+  }
+
   revealBlock(targetIdx, { expandFolded = true, focus = false, highlightMatch = null, align = "center", flash = true } = {}) {
     if (typeof targetIdx !== "number" || targetIdx < 0 || targetIdx >= this.blocks.length) {
       return false;
     }
+    this._cancelPendingReveal();
 
     if (expandFolded) {
       let changedCollapse = false;
@@ -4300,19 +5316,42 @@ export class BlockEditor {
     const targetId = this.blocks[targetIdx].id;
     const scrollEl = this._getVirtScrollEl();
     if (this._virt && scrollEl) {
+      const seq = (this._revealSeq += 1);
+      this._pendingReveal = { seq, targetIdx, targetId, align, passes: 0 };
+      const cOff = this._getContainerOffsetInScroll(scrollEl);
       const rowTop = this._virt.prefixSum(targetIdx);
       const rowH = this._virt.getHeight(targetIdx);
       const vh = scrollEl.clientHeight || 720;
       scrollEl.scrollTop =
         align === "start"
-          ? Math.max(0, rowTop - 12)
-          : Math.max(0, rowTop - Math.max(0, Math.floor((vh - rowH) / 2)));
-      this._applyVirtWindow();
+          ? Math.max(0, cOff + rowTop - 12)
+          : Math.max(0, cOff + rowTop - Math.max(0, Math.floor((vh - rowH) / 2)));
+      this._applyVirtWindow(false, [targetIdx]);
+      // Run an immediate layout correction once the target row is mounted, then settle via bounded rAF.
+      const needsMore = this._applyRevealCorrection(seq);
+      if (needsMore && this._pendingReveal && this._pendingReveal.seq === seq) {
+        this._scheduleRevealSettle(seq);
+      }
     }
 
     const row = this._getMountedRow(targetId);
     if (!row) return false;
-    if (!this._virt && typeof row.scrollIntoView === "function") {
+    let hasMatchRange = false;
+    if (highlightMatch && highlightMatch.field === "content" && typeof highlightMatch.offset === "number") {
+      const ed = row.querySelector(".block-editable");
+      if (ed) {
+        const matchRange = createRangeAtCharOffsets(
+          ed,
+          highlightMatch.offset,
+          highlightMatch.offset + Math.max(1, highlightMatch.length || 1)
+        );
+        if (matchRange) {
+          hasMatchRange = true;
+          scrollRangeIntoContainer(scrollEl, matchRange, "center");
+        }
+      }
+    }
+    if (!this._virt && !hasMatchRange && typeof row.scrollIntoView === "function") {
       row.scrollIntoView({ behavior: "smooth", block: align === "start" ? "start" : "center" });
     }
     if (highlightMatch) {
@@ -4353,19 +5392,226 @@ export class BlockEditor {
     return this.revealBlock(targetIdx, { expandFolded: true, align: "start", flash: true });
   }
 
+  estimateDeleteIndicesBytes(indices) {
+    if (!Array.isArray(indices) || !indices.length) return 0;
+    const valid = Array.from(new Set(indices))
+      .filter((i) => typeof i === "number" && i >= 0 && i < this.blocks.length)
+      .sort((a, b) => a - b);
+    if (!valid.length) return 0;
+    if (valid.length >= this.blocks.length) {
+      return this.estimateTxBytes([
+        {
+          kind: "splice",
+          index: 0,
+          removed: this.blocks.slice(),
+          inserted: [{ id: "", type: "paragraph", content: "" }],
+        },
+      ]);
+    }
+    const ops = [];
+    for (let k = valid.length - 1; k >= 0; k--) {
+      const end = valid[k];
+      let start = end;
+      while (k > 0 && valid[k - 1] === start - 1) {
+        k -= 1;
+        start = valid[k];
+      }
+      ops.push({
+        kind: "splice",
+        index: start,
+        removed: this.blocks.slice(start, end + 1),
+        inserted: [],
+      });
+    }
+    return this.estimateTxBytes(ops);
+  }
+
+  estimateTextReplacementUndoBytes(beforeMd, afterMd) {
+    const diff = this.diffTextRange(String(beforeMd ?? ""), String(afterMd ?? ""));
+    if (!diff) return 0;
+    return this.estimateTxBytes([{ kind: "text", id: "", field: "content", ...diff }]);
+  }
+
+  _isDocContextStillValid(docCtx) {
+    if (!docCtx || typeof this.getDocContext !== "function") return true;
+    const cur = this.getDocContext() || null;
+    if (!cur) return false;
+    if (cur.activatingVault || cur.hasConflict) return false;
+    return (
+      cur.vaultRoot === docCtx.vaultRoot &&
+      cur.currentFile === docCtx.currentFile &&
+      cur.rawMode === docCtx.rawMode
+    );
+  }
+
+  wouldDeleteExceedUndoBudget(indices) {
+    return this.estimateDeleteIndicesBytes(indices) > MAX_HISTORY_BYTES;
+  }
+
+  _syncGiantBlockClass(editable, text) {
+    if (!editable?.classList?.toggle) return;
+    editable.classList.toggle(
+      "is-giant-block",
+      typeof text === "string" && text.length > GIANT_BLOCK_CHAR_THRESHOLD
+    );
+  }
+
+  _renderEditableHtml(editable, content, pageLookup = this.getPageLookup()) {
+    this._syncGiantBlockClass(editable, content);
+    const chunkGiantRuns =
+      typeof content === "string" && content.length > GIANT_BLOCK_CHAR_THRESHOLD;
+    editable.innerHTML = inlineMarkdownToHtml(content, pageLookup, { chunkGiantRuns });
+  }
+
+  async writeClipboardTextChecked(text) {
+    if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+      throw new Error("Clipboard API unavailable");
+    }
+    await navigator.clipboard.writeText(String(text ?? ""));
+  }
+
+  getOversizedEditableEditInfo(
+    editable,
+    block,
+    { insertStr = "", isInlinePaste = false, precomputedSnap = null } = {}
+  ) {
+    if (!block || typeof block.content !== "string") return null;
+    const insLen = String(insertStr ?? "").length;
+    if (160 + (block.content.length + insLen) * 2 <= MAX_HISTORY_BYTES) return null;
+    const snap =
+      precomputedSnap ||
+      captureEditableSelectionSnapshot(editable, block, {
+        insertStr,
+        isInlinePaste,
+        pageLookup: this.getPageLookup(),
+      });
+    if (!snap) return null;
+    const estimatedBytes = this.estimateTextReplacementUndoBytes(
+      snap.expectedBlockContent,
+      snap.nextContent
+    );
+    if (estimatedBytes <= MAX_HISTORY_BYTES) return null;
+    return {
+      estimatedBytes,
+      snap,
+      docGen: this.docGen,
+      docRevision: this._docRevision || 0,
+      docCtx: this.getDocContext?.() || null,
+    };
+  }
+
+  _runOversizedEditableSelectionEdit(idx, blockId, info, { isCut = false, action = null } = {}) {
+    if (!info?.snap) return;
+    const snap = info.snap;
+    const isStillValid = () => {
+      if (this.docGen !== info.docGen || (this._docRevision || 0) !== info.docRevision) {
+        return false;
+      }
+      if (!this._isDocContextStillValid(info.docCtx)) return false;
+      const liveIdx = this.indexOfBlockId(blockId);
+      if (liveIdx === -1) return false;
+      return String(this.blocks[liveIdx]?.content ?? "") === snap.expectedBlockContent;
+    };
+
+    this._runWithOversizedDeleteGuard(
+      [idx],
+      async () => {
+        if (!isStillValid()) {
+          this.onToast?.("Edit cancelled: note changed before applying.", true);
+          return;
+        }
+        const liveIdx = this.indexOfBlockId(blockId);
+        if (liveIdx === -1) return;
+        const liveBlock = this.blocks[liveIdx];
+        if (!liveBlock || typeof liveBlock.content !== "string") return;
+        const prevContent = liveBlock.content;
+        if (isCut) {
+          if (!snap.selectedMd) {
+            this.onToast?.("Cut cancelled: selection is empty.", true);
+            return;
+          }
+          try {
+            await this.writeClipboardTextChecked(snap.selectedMd);
+          } catch (err) {
+            this.onToast?.(`Cut cancelled: failed to copy to clipboard (${err?.message || err})`, true);
+            return;
+          }
+          if (!isStillValid()) {
+            this.onToast?.("Cut cancelled: note changed while copying to clipboard.", true);
+            return;
+          }
+        }
+        const finalIdx = this.indexOfBlockId(blockId);
+        if (finalIdx === -1) return;
+        const finalBlock = this.blocks[finalIdx];
+        const sel0 = { blockId, offset: snap.caretStartOffset, selectedIds: null };
+        finalBlock.content = snap.nextContent;
+        const liveRow = this._getMountedRow(blockId);
+        const liveEditable = liveRow?.querySelector?.(".block-editable");
+        if (liveEditable?.isConnected) {
+          this._renderEditableHtml(liveEditable, finalBlock.content);
+          hydrateMathElements(liveEditable);
+          setCaretAtCharOffset(liveEditable, snap.caretAfterOffset, true);
+        }
+        this.recordTextUndo(blockId, "content", prevContent, finalBlock.content, {
+          coalesce: false,
+          beforeSel: sel0,
+        });
+        this.onDirty("auto", {
+          blockId,
+          structural: false,
+          headingChanged: finalBlock.type === "heading",
+        });
+      },
+      {
+        estimatedBytesOverride: info.estimatedBytes,
+        action: action || (isCut ? "cut_text" : "delete_text"),
+        targetIds: [blockId],
+      }
+    );
+  }
+
+  _runWithOversizedDeleteGuard(indices, executeFn, { estimatedBytesOverride = null, action = "delete", targetIds = null } = {}) {
+    const estimatedBytes =
+      typeof estimatedBytesOverride === "number"
+        ? estimatedBytesOverride
+        : this.estimateDeleteIndicesBytes(indices);
+    if (estimatedBytes <= MAX_HISTORY_BYTES || typeof this.onConfirmOversizedDelete !== "function") {
+      executeFn();
+      return;
+    }
+    const resolvedTargetIds =
+      Array.isArray(targetIds) ? targetIds : indices.map((i) => this.blocks[i]?.id).filter(Boolean);
+    const decision = this.onConfirmOversizedDelete({
+      estimatedBytes,
+      limitBytes: MAX_HISTORY_BYTES,
+      blockCount: indices.length,
+      hasUndoHistory: this.undoStack.length > 0,
+      action,
+      targetIds: resolvedTargetIds,
+    });
+    if (decision && typeof decision.then === "function") {
+      const gen = this.docGen;
+      const rev = this._docRevision || 0;
+      decision.then((ok) => {
+        if (ok === true && this.docGen === gen && (this._docRevision || 0) === rev) {
+          executeFn();
+        }
+      });
+      return;
+    }
+    if (decision === true) executeFn();
+  }
+
   moveBlock(idx, delta) {
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= this.blocks.length) return;
     const sel0 = this.captureSelState();
-    const snap = cloneBlock(this.blocks[idx]);
     const [item] = this.blocks.splice(idx, 1);
     this.blocks.splice(nextIdx, 0, item);
     this.rebuildIndexMap();
     this.recordUndoTransaction(
-      [
-        { kind: "splice", index: idx, removed: [snap], inserted: [] },
-        { kind: "splice", index: nextIdx, removed: [], inserted: [cloneBlock(snap)] },
-      ],
+      [{ kind: "move", fromIndex: idx, toIndex: nextIdx }],
       sel0,
       { blockId: item.id, offset: null }
     );
@@ -4375,33 +5621,40 @@ export class BlockEditor {
 
   deleteBlock(idx) {
     const removed = this.blocks[idx];
-    const trackImage = Boolean(removed?.type === "image" && isLocalAssetImageSrc(removed.src));
-    const beforeSrcs = trackImage ? collectLocalImageSrcs(this.blocks) : null;
-    let nextFocusId;
-    this.withSpliceUndo(
-      idx,
-      1,
-      () => {
-        if (removed) {
+    if (!removed) return;
+    const execute = () => {
+      const liveIdx = this.indexOfBlockId(removed.id);
+      if (liveIdx === -1) return;
+      const trackImage = Boolean(removed.type === "image" && isLocalAssetImageSrc(removed.src));
+      const beforeSrcs = trackImage ? collectLocalImageSrcs(this.blocks) : null;
+      let nextFocusId;
+      this.withSpliceUndo(
+        liveIdx,
+        1,
+        () => {
           this.collapsedIds.delete(removed.id);
           this.collapsedFrontmatterIds.delete(removed.id);
           this.rawFrontmatterIds.delete(removed.id);
-        }
-        if (this.blocks.length === 1) {
-          this.blocks[0] = { id: genBlockId(), type: "paragraph", content: "" };
-          nextFocusId = this.blocks[0].id;
-        } else {
-          this.blocks.splice(idx, 1);
-          nextFocusId = this.blocks[Math.max(0, idx - 1)].id;
-        }
-      },
-      { trackCollapseIds: removed?.type === "heading" ? [removed.id] : null }
-    );
-    if (trackImage) {
-      this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
-    }
-    this.render(nextFocusId, this.blocks.length === 1 ? "start" : "end");
-    this.onDirty();
+          if (this.blocks.length === 1) {
+            this.blocks[0] = { id: genBlockId(), type: "paragraph", content: "" };
+            nextFocusId = this.blocks[0].id;
+          } else {
+            this.blocks.splice(liveIdx, 1);
+            nextFocusId = this.blocks[Math.max(0, liveIdx - 1)].id;
+          }
+        },
+        { trackCollapseIds: removed.type === "heading" ? [removed.id] : null }
+      );
+      if (trackImage) {
+        this.notifyImageSrcDiff(beforeSrcs, collectLocalImageSrcs(this.blocks));
+      }
+      this.render(nextFocusId, this.blocks.length === 1 ? "start" : "end");
+      this.onDirty();
+    };
+    this._runWithOversizedDeleteGuard([idx], execute, {
+      action: "delete_block",
+      targetIds: [removed.id],
+    });
   }
 }
 

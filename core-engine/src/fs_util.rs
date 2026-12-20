@@ -609,6 +609,149 @@ fn rename_replace_durable_with_transient_retry(
     unreachable!()
 }
 
+pub(crate) enum PreAttemptCheck<E> {
+    Ok,
+    RetryTransient(std::io::Error),
+    Abort(E),
+}
+
+pub(crate) enum CheckedPublishError<E> {
+    Check(E),
+    Io(std::io::Error),
+}
+
+pub(crate) fn is_transient_fs_error(err: &std::io::Error) -> bool {
+    is_transient_windows_fs_error(err)
+}
+
+pub(crate) fn publish_staged_temp_durable_checked<E, C>(
+    guard: &mut OwnedTempGuard,
+    dest: &Path,
+    durable: bool,
+    mut pre_attempt_check: C,
+    mut on_transient_retry: Option<&mut dyn FnMut(usize)>,
+) -> Result<DurablePublishOutcome, CheckedPublishError<E>>
+where
+    C: FnMut() -> PreAttemptCheck<E>,
+{
+    let started = Instant::now();
+    for (idx, delay_ms) in TRANSIENT_RETRY_BACKOFFS_MS
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .enumerate()
+    {
+        // Re-verify expected destination revision before the initial publish attempt
+        // and again after every transient backoff so a competing external write or
+        // deletion during retry is never overwritten. Note: for writers outside the
+        // Skillweaver vault lock, a narrow OS-level TOCTOU window still remains
+        // between this check and the final Win32 `MoveFileExW` / POSIX `rename` call.
+        match pre_attempt_check() {
+            PreAttemptCheck::Ok => {}
+            PreAttemptCheck::Abort(check_err) => {
+                return Err(CheckedPublishError::Check(check_err));
+            }
+            PreAttemptCheck::RetryTransient(err) => {
+                if idx < TRANSIENT_RETRY_BACKOFFS_MS.len() && !is_permanent_readonly(dest) {
+                    if let Some(hook) = on_transient_retry.as_deref_mut() {
+                        hook(idx);
+                    }
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+                return Err(CheckedPublishError::Io(format_stage_io_error(
+                    "check",
+                    dest,
+                    idx + 1,
+                    started,
+                    &err,
+                )));
+            }
+        }
+
+        let rename_res: std::io::Result<Option<String>> = if durable {
+            #[cfg(windows)]
+            {
+                native_rename_replace_durable_once(&guard.path, dest)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(&guard.path, dest).map(|()| None)
+            }
+        } else {
+            fs::rename(&guard.path, dest).map(|()| None)
+        };
+
+        match rename_res {
+            Ok(wt_warning) => {
+                guard.armed = false;
+                let mut warnings = Vec::new();
+                if let Some(w) = wt_warning {
+                    warnings.push(w);
+                }
+                if durable {
+                    if let Err(w) = sync_parent_dir(dest) {
+                        warnings.push(w);
+                    }
+                }
+                let dir_sync_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+                return Ok(DurablePublishOutcome {
+                    dir_sync_warning,
+                    cleanup_warning: None,
+                });
+            }
+            Err(err)
+                if is_transient_windows_fs_error(&err)
+                    && idx < TRANSIENT_RETRY_BACKOFFS_MS.len()
+                    && !is_permanent_readonly(dest) =>
+            {
+                if let Some(hook) = on_transient_retry.as_deref_mut() {
+                    hook(idx);
+                }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => {
+                return Err(CheckedPublishError::Io(format_stage_io_error(
+                    "rename",
+                    dest,
+                    idx + 1,
+                    started,
+                    &err,
+                )));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn write_atomic_durable_checked<E, C>(
+    path: &Path,
+    bytes: &[u8],
+    pre_attempt_check: C,
+    on_transient_retry: Option<&mut dyn FnMut(usize)>,
+) -> Result<DurablePublishOutcome, CheckedPublishError<E>>
+where
+    C: FnMut() -> PreAttemptCheck<E>,
+{
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent).map_err(CheckedPublishError::Io)?;
+    }
+
+    let mut guard =
+        create_exclusive_sibling_temp(parent, bytes, true).map_err(CheckedPublishError::Io)?;
+    publish_staged_temp_durable_checked(
+        &mut guard,
+        path,
+        true,
+        pre_attempt_check,
+        on_transient_retry,
+    )
+}
+
 pub(crate) fn publish_staged_temp_durable(
     guard: &mut OwnedTempGuard,
     dest: &Path,
