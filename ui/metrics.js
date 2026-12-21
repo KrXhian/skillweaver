@@ -16,53 +16,165 @@
  * Lightweight, zero-dependency word, character, reading-time, and BPE-aware token estimators.
  */
 
-const TOKEN_SEGMENT_RE =
-  /(?:[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef])|(?:[A-Za-z0-9]+)|(?:[^\sA-Za-z0-9\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+)/g;
-const WORD_RE = /[\p{L}\p{N}]+(?:['’\-_\/\.][\p{L}\p{N}]+)*/gu;
-const CAMEL_TRANSITION_RE = /[a-z][A-Z]/g;
+const UNICODE_WORD_CHAR_RE = /^[\p{L}\p{N}]$/u;
+
+function isAsciiWordCode(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+}
+
+function isJsWhitespaceCode(c) {
+  return (
+    c === 9 ||
+    c === 10 ||
+    c === 11 ||
+    c === 12 ||
+    c === 13 ||
+    c === 32 ||
+    c === 0x00a0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
+function isCjkTokenCode(c) {
+  return (
+    (c >= 0x3000 && c <= 0x9fff) ||
+    (c >= 0xac00 && c <= 0xd7af) ||
+    (c >= 0xff00 && c <= 0xffef)
+  );
+}
+
+function isWordJoinerCodePoint(cp) {
+  return cp === 39 || cp === 0x2019 || cp === 45 || cp === 95 || cp === 47 || cp === 46;
+}
+
+function isWordCharCodePoint(cp, ch) {
+  if (cp < 128) return isAsciiWordCode(cp);
+  return UNICODE_WORD_CHAR_RE.test(ch);
+}
 
 /**
  * Estimates LLM input token count for text without loading a heavy tokenizer binary.
+ * Uses an iterative zero-regex scan matching TOKEN_SEGMENT_RE and trim() parity
+ * while avoiding recursion/stack limits on multi-megabyte lines.
  */
 export function estimateTokens(text) {
-  const clean = String(text || "").replace(/\r/g, "").replace(/\u200B/g, "");
-  if (clean.trim().length === 0) return 0;
+  const s = String(text || "");
+  const len = s.length;
+  if (len === 0) return 0;
 
   let total = 0;
-  let match;
-  TOKEN_SEGMENT_RE.lastIndex = 0;
+  let hasNonWhitespace = false;
+  let i = 0;
 
-  while ((match = TOKEN_SEGMENT_RE.exec(clean)) !== null) {
-    const seg = match[0];
-    const code = seg.charCodeAt(0);
-    if (
-      (code >= 0x3000 && code <= 0x9fff) ||
-      (code >= 0xac00 && code <= 0xd7af) ||
-      (code >= 0xff00 && code <= 0xffef)
-    ) {
-      total += 1.5;
-    } else if (/^[A-Za-z0-9]/.test(seg)) {
-      total += seg.length <= 7 ? 1 : Math.ceil(seg.length / 4.5);
-      const camelMatches = seg.match(CAMEL_TRANSITION_RE);
-      if (camelMatches) {
-        total += camelMatches.length * 0.5;
-      }
-    } else {
-      total += seg.length === 1 ? 0.5 : Math.ceil(seg.length / 2);
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    if (c === 13 || c === 0x200b) {
+      i += 1;
+      continue;
     }
+    if (isCjkTokenCode(c)) {
+      total += 1.5;
+      if (c !== 0x3000) hasNonWhitespace = true;
+      i += 1;
+      continue;
+    }
+    if (isJsWhitespaceCode(c)) {
+      i += 1;
+      continue;
+    }
+    hasNonWhitespace = true;
+    if (isAsciiWordCode(c)) {
+      let segLen = 1;
+      let camel = 0;
+      let prevLower = c >= 97 && c <= 122;
+      i += 1;
+      while (i < len) {
+        const nc = s.charCodeAt(i);
+        if (nc === 13 || nc === 0x200b) {
+          i += 1;
+          continue;
+        }
+        if (!isAsciiWordCode(nc)) break;
+        if (prevLower && nc >= 65 && nc <= 90) camel += 1;
+        prevLower = nc >= 97 && nc <= 122;
+        segLen += 1;
+        i += 1;
+      }
+      total += (segLen <= 7 ? 1 : Math.ceil(segLen / 4.5)) + camel * 0.5;
+      continue;
+    }
+
+    let segLen = 1;
+    i += 1;
+    while (i < len) {
+      const nc = s.charCodeAt(i);
+      if (nc === 13 || nc === 0x200b) {
+        i += 1;
+        continue;
+      }
+      if (isCjkTokenCode(nc) || isJsWhitespaceCode(nc) || isAsciiWordCode(nc)) break;
+      segLen += 1;
+      i += 1;
+    }
+    total += segLen === 1 ? 0.5 : Math.ceil(segLen / 2);
   }
 
-  return Math.max(1, Math.round(total));
+  return hasNonWhitespace ? Math.max(1, Math.round(total)) : 0;
 }
 
 /**
  * Counts human-readable words across Latin, numeric, and Unicode text.
+ * Uses an iterative state machine so multi-megabyte lines never hit regex recursion/stack limits.
  */
 export function countWords(text) {
-  const clean = String(text || "").replace(/\u200B/g, "");
-  if (!clean.trim()) return 0;
-  const matches = clean.match(WORD_RE);
-  return matches ? matches.length : 0;
+  const s = String(text || "");
+  const len = s.length;
+  let words = 0;
+  // state: 0 = outside word, 1 = inside word, 2 = saw single joiner after word
+  let state = 0;
+  let i = 0;
+
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    if (c === 0x200b) {
+      i += 1;
+      continue;
+    }
+    if (c < 128) {
+      if (isAsciiWordCode(c)) {
+        if (state === 0) words += 1;
+        state = 1;
+      } else if (state === 1 && isWordJoinerCodePoint(c)) {
+        state = 2;
+      } else {
+        state = 0;
+      }
+      i += 1;
+      continue;
+    }
+
+    const cp = s.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = step === 2 ? s.slice(i, i + 2) : s[i];
+    if (isWordCharCodePoint(cp, ch)) {
+      if (state === 0) words += 1;
+      state = 1;
+    } else if (state === 1 && isWordJoinerCodePoint(cp)) {
+      state = 2;
+    } else {
+      state = 0;
+    }
+    i += step;
+  }
+
+  return words;
 }
 
 /**
@@ -78,7 +190,9 @@ export function computeTextMetrics(text, tokenSourceText = null) {
 }
 
 function stripInlineSyntaxForProse(md) {
-  return String(md || "")
+  const s = String(md || "");
+  if (!/[\u200B<\[`*~=$]/.test(s)) return s;
+  return s
     .replace(/\u200B/g, "")
     .replace(/<span\b[^>]*>([\s\S]*?)<\/span>/gi, "$1")
     .replace(/\[\[([^\]|\n]+)\|([^\]\n]+)\]\]/g, "$2")
@@ -91,6 +205,57 @@ function stripInlineSyntaxForProse(md) {
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1$2");
 }
 
+function extractBlockTextParts(b) {
+  if (!b || typeof b !== "object") return { prose: "", token: "" };
+  if (b.type === "divider") return { prose: "", token: "---" };
+  if (b.type === "image") {
+    const alt = String(b.alt || "").trim();
+    return { prose: alt, token: `![${alt}](${String(b.src || "")})` };
+  }
+  if (b.type === "code") {
+    const code = String(b.content || "");
+    return {
+      prose: code.trim() ? code : "",
+      token: `\`\`\`${String(b.language || "")}\n${code}\n\`\`\``,
+    };
+  }
+  if (b.type === "math") {
+    const latex = String(b.content || "");
+    return { prose: latex.trim() ? latex : "", token: `$$\n${latex}\n$$` };
+  }
+  if (b.type === "table") {
+    const rows = Array.isArray(b.rows) ? b.rows : [];
+    const rowTexts = [];
+    const mdRows = [];
+    for (const row of rows) {
+      const cells = Array.isArray(row) ? row : [];
+      rowTexts.push(cells.map((c) => stripInlineSyntaxForProse(c)).join(" "));
+      mdRows.push(`| ${cells.map((c) => String(c || "")).join(" | ")} |`);
+    }
+    const joinedProse = rowTexts.join("\n").trim();
+    return { prose: joinedProse, token: mdRows.length ? mdRows.join("\n") : "" };
+  }
+  const content = String(b.content || "");
+  const cleanProse = stripInlineSyntaxForProse(content);
+  const prose = cleanProse.trim() ? cleanProse : "";
+  let token = "";
+  if (b.type === "heading") {
+    const hashes = "#".repeat(Math.min(6, Math.max(1, Number(b.level) || 1)));
+    token = `${hashes} ${content}`;
+  } else if (b.type === "bullet_list") {
+    token = `- ${content}`;
+  } else if (b.type === "numbered_list") {
+    token = `1. ${content}`;
+  } else if (b.type === "todo") {
+    token = `- [${b.checked ? "x" : " "}] ${content}`;
+  } else if (b.type === "quote") {
+    token = `> ${content}`;
+  } else if (content) {
+    token = content;
+  }
+  return { prose, token };
+}
+
 /**
  * Computes metrics directly from in-memory editor blocks (zero Rust IPC overhead).
  */
@@ -101,68 +266,9 @@ export function extractBlocksMetrics(blocks = []) {
 
   for (const b of list) {
     if (!b || typeof b !== "object") continue;
-
-    if (b.type === "divider") {
-      tokenParts.push("---");
-      continue;
-    }
-
-    if (b.type === "image") {
-      const alt = String(b.alt || "").trim();
-      if (alt) proseParts.push(alt);
-      tokenParts.push(`![${alt}](${String(b.src || "")})`);
-      continue;
-    }
-
-    if (b.type === "code") {
-      const code = String(b.content || "");
-      if (code.trim()) proseParts.push(code);
-      tokenParts.push(`\`\`\`${String(b.language || "")}\n${code}\n\`\`\``);
-      continue;
-    }
-
-    if (b.type === "math") {
-      const latex = String(b.content || "");
-      if (latex.trim()) proseParts.push(latex);
-      tokenParts.push(`$$\n${latex}\n$$`);
-      continue;
-    }
-
-    if (b.type === "table") {
-      const rows = Array.isArray(b.rows) ? b.rows : [];
-      const rowTexts = [];
-      const mdRows = [];
-      for (const row of rows) {
-        const cells = Array.isArray(row) ? row : [];
-        rowTexts.push(cells.map((c) => stripInlineSyntaxForProse(c)).join(" "));
-        mdRows.push(`| ${cells.map((c) => String(c || "")).join(" | ")} |`);
-      }
-      const joinedProse = rowTexts.join("\n").trim();
-      if (joinedProse) proseParts.push(joinedProse);
-      if (mdRows.length) tokenParts.push(mdRows.join("\n"));
-      continue;
-    }
-
-    const content = String(b.content || "");
-    const cleanProse = stripInlineSyntaxForProse(content);
-    if (cleanProse.trim()) {
-      proseParts.push(cleanProse);
-    }
-
-    if (b.type === "heading") {
-      const hashes = "#".repeat(Math.min(6, Math.max(1, Number(b.level) || 1)));
-      tokenParts.push(`${hashes} ${content}`);
-    } else if (b.type === "bullet_list") {
-      tokenParts.push(`- ${content}`);
-    } else if (b.type === "numbered_list") {
-      tokenParts.push(`1. ${content}`);
-    } else if (b.type === "todo") {
-      tokenParts.push(`- [${b.checked ? "x" : " "}] ${content}`);
-    } else if (b.type === "quote") {
-      tokenParts.push(`> ${content}`);
-    } else if (content) {
-      tokenParts.push(content);
-    }
+    const { prose, token } = extractBlockTextParts(b);
+    if (prose) proseParts.push(prose);
+    if (token) tokenParts.push(token);
   }
 
   const proseText = proseParts.join("\n");
@@ -174,13 +280,95 @@ export function extractBlocksMetrics(blocks = []) {
 }
 
 /**
+ * Maintains per-block cached counts so single-block typing updates metrics in O(block_len).
+ */
+export class IncrementalBlockMetrics {
+  constructor() {
+    this.byId = new Map();
+    this.totalWords = 0;
+    this.totalProseChars = 0;
+    this.nonEmptyProse = 0;
+    this.totalTokens = 0;
+    this.blockCount = 0;
+  }
+
+  measureOne(b) {
+    const { prose, token } = extractBlockTextParts(b);
+    let cleanProse = prose;
+    if (cleanProse.includes("\r")) cleanProse = cleanProse.replace(/\r/g, "");
+    if (cleanProse.includes("\u200B")) cleanProse = cleanProse.replace(/\u200B/g, "");
+    const words = countWords(cleanProse);
+    const proseChars = cleanProse.length;
+    const tokens = estimateTokens(token);
+    return {
+      words,
+      proseChars,
+      hasProse: prose.length > 0 ? 1 : 0,
+      tokens,
+    };
+  }
+
+  reset(blocks = []) {
+    this.byId.clear();
+    this.totalWords = 0;
+    this.totalProseChars = 0;
+    this.nonEmptyProse = 0;
+    this.totalTokens = 0;
+    const list = Array.isArray(blocks) ? blocks : [];
+    this.blockCount = list.length;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (!b || !b.id) continue;
+      const m = this.measureOne(b);
+      this.byId.set(b.id, m);
+      this.totalWords += m.words;
+      this.totalProseChars += m.proseChars;
+      this.nonEmptyProse += m.hasProse;
+      this.totalTokens += m.tokens;
+    }
+    return this.snapshot();
+  }
+
+  updateBlock(block, totalBlocks) {
+    if (!block?.id || this.byId.size === 0 || totalBlocks !== this.blockCount) {
+      return null;
+    }
+    const prev = this.byId.get(block.id);
+    if (!prev) return null;
+    const next = this.measureOne(block);
+    this.totalWords += next.words - prev.words;
+    this.totalProseChars += next.proseChars - prev.proseChars;
+    this.nonEmptyProse += next.hasProse - prev.hasProse;
+    this.totalTokens += next.tokens - prev.tokens;
+    this.byId.set(block.id, next);
+    return this.snapshot();
+  }
+
+  snapshot() {
+    const words = Math.max(0, this.totalWords);
+    const chars = Math.max(
+      0,
+      this.totalProseChars + Math.max(0, this.nonEmptyProse - 1)
+    );
+    const tokens = Math.max(0, this.totalTokens);
+    const readMins = words === 0 ? 0 : Math.max(1, Math.round(words / 225));
+    return { words, chars, tokens, readMins, blockCount: this.blockCount };
+  }
+}
+
+/**
  * Computes metrics from raw Markdown text, keeping metadata comments out of human word/char counts.
  */
 export function extractRawMarkdownMetrics(rawMd) {
-  const full = String(rawMd || "").replace(/\r/g, "");
-  const withoutMeta = full
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/(?:^|\s)\^[a-zA-Z0-9_-]{2,32}(?=\s|$)/gm, "");
+  const rawStr = String(rawMd || "");
+  const full = rawStr.includes("\r") ? rawStr.replace(/\r/g, "") : rawStr;
+  let withoutMeta = full;
+  if (withoutMeta.includes("<!--")) {
+    withoutMeta = withoutMeta.replace(/<!--[\s\S]*?-->/g, "");
+  }
+  if (withoutMeta.includes("^")) {
+    withoutMeta = withoutMeta.replace(/(?:^|\s)\^[a-zA-Z0-9_-]{2,32}(?=\s|$)/gm, "");
+  }
   const prose = stripInlineSyntaxForProse(withoutMeta).trim();
   return computeTextMetrics(prose, full);
 }

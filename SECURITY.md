@@ -40,14 +40,25 @@ Running `skillweaver.exe --mcp "<vault-folder>"` starts a zero-dependency stdio 
 - **Protected directory & dotfile exclusion**: Blocks all dot-prefixed files and folders (`.git`, `.env`, `.skillweaver`, `.hidden.md`) as well as `node_modules` and `target` across all MCP tools including `read_note`, `resolve_block`, `create_note`, and `append_to_note`.
 - **Markdown-only scope & bounded RPC**: Restricts MCP reads and writes strictly to `.md` files (note titles resolve only to indexed Markdown notes) and caps incoming JSON-RPC request lines to 2 MiB (`MAX_JSONRPC_LINE_BYTES`).
 - **Atomic create, optimistic concurrency & no delete**: `create_note` uses OS-level `create_new(true)` (`CREATE_NEW`) to prevent concurrent overwrite races, `append_to_note` accepts an FNV-1a `expected_hash` from `read_note` to detect concurrent edits on disk, and the MCP server exposes **no delete, rename, or full-file overwrite tools**.
-- **WebView CSP & HTML escaping**: The desktop WebView2 shell enforces `default-src 'self'; script-src 'self'` (blocking inline scripts and `'unsafe-eval'` in [`core-engine/tauri.conf.json`](core-engine/tauri.conf.json)) and escapes untrusted Markdown, terminal ANSI output, folder names, and AI messages before DOM insertion.
+- **WebView CSP, remote image consent & HTML escaping**: The desktop WebView2 shell enforces `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:` (blocking inline scripts, `'unsafe-eval'`, and automatic remote HTTPS image requests in [`core-engine/tauri.conf.json`](core-engine/tauri.conf.json)). Vendored KaTeX and Mermaid require `style-src 'self' 'unsafe-inline'`; all 6 first-party inline `style` attributes were removed in v1.6.4. Remote Markdown images are blocked by default behind a per-row `(docGen, block.id, block.src)` one-time **Load once** prompt backed by native SSRF-hardened `fetch_remote_image` (`core-engine/src/vault/remote_image.rs`: HTTPS-only, no credentials/redirects/referrers/cookies, `10 s` / `10 MiB` caps, DNS and `remote_addr()` IP validation, raster magic-byte/dimension checks rejecting SVG/HTML/XML), served via temporary `blob:` URLs revoked on disposal or reopen. Mermaid SVG output strips external `http:`/`https:`/`//`/`@import`/`url(...)` references.
+- **Windows save durability & conflict verification**: Durable file writes flush staged bytes with `FILE_FLAG_WRITE_THROUGH` (falling back with a warning on unsupported filesystems) and publish via `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` for overwrites, `MOVEFILE_WRITE_THROUGH` for exclusive creates). Checked writes re-verify the destination hash before attempt 0 and after every transient retry backoff so competing edits or deletions during Windows lock retries return a conflict instead of being overwritten (a narrow OS-level TOCTOU window remains for writers outside Skillweaver's vault lock between the final check and `MoveFileExW`). Subprocess crash tests verify process-termination safety only; sudden power-loss survival requires separate abrupt-shutdown filesystem testing.
 - **Prompt-injection boundary**: Untrusted third-party Markdown served via `--mcp` is returned verbatim to the connected client agent; default read-only mode prevents untrusted vault content from driving file writes unless you explicitly opt in with `--allow-writes`. Built-in Skillweaver AI wraps context data cleanly and requires explicit user clicks before applying `skillweaver-edits` or `skillweaver-skill` proposals.
 
 > **Recommendation**: Keep `--mcp` in default read-only mode when inspecting third-party vaults, and keep your vault tracked in Git before passing `--allow-writes`.
 
 ---
 
-## 4. Release Build Verification
+## 4. Opt-In Local Version History & Fail-Closed Recovery
+
+Skillweaver's per-vault local version history ([`core-engine/src/vault/history.rs`](core-engine/src/vault/history.rs)) is designed around explicit privacy and crash safety:
+
+- **Opt-in by default & Git isolation**: Both capture (`enabled: false`) and Git sharing (`git_share: false`) default to disabled on new and existing vaults so deleted or sensitive note contents are never retained or committed implicitly. When `git_share` is disabled, Skillweaver maintains a managed `.gitignore` block excluding `.skillweaver/history/` while leaving unrelated custom ignore rules untouched.
+- **Fail-closed configuration & preserved snapshots**: Corrupt history configurations or pending transaction records surface explicit warnings and halt capture instead of silently disabling safeguards or overwriting history. Turning capture off preserves existing snapshots until the user explicitly purges a note or vault history.
+- **Mandatory rollback checkpoints**: Multi-operation, multi-block, whole-note AI edits and version restores over existing note contents require durable rollback checkpoints preserved across save queues and conflict retries. Compaction and rollback track only owned `.swtmp-*` temporary files in `prune-txn.json`, propagating file lock errors cleanly without modifying unrelated temp files.
+
+---
+
+## 5. Release Build Verification
 
 Portable Windows x64 and ARM64 executables (`skillweaver-windows-x64.exe` and `skillweaver-windows-arm64.exe`) attached to [GitHub Releases](https://github.com/KrXhian/skillweaver/releases) are compiled directly on GitHub Actions runners with `cargo build --release --locked` ([`.github/workflows/release.yml`](.github/workflows/release.yml)), continuously audited with `cargo audit` ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), never manually uploaded, and include:
 
@@ -62,6 +73,6 @@ You can also inspect and compile the full source yourself via `cargo build --rel
 
 ---
 
-## 5. Reporting a Vulnerability
+## 6. Reporting a Vulnerability
 
 If you discover a security issue in Skillweaver, please avoid disclosing exploit details in a public issue before a fix is available. Report it privately via **GitHub Security Advisories** (`Security` -> `Report a vulnerability` on [`KrXhian/skillweaver`](https://github.com/KrXhian/skillweaver/security/advisories)) or contact `@KrXhian` through GitHub.

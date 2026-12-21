@@ -66,7 +66,8 @@ pub struct FolderOverview {
 pub use overview::{extract_fast_note_title, get_folder_overview};
 pub use properties::{read_folder_properties, save_folder_properties};
 pub use templates::{
-    create_note_from_template, delete_folder_template, read_folder_templates, save_folder_template,
+    create_note_from_template, create_note_from_template_detailed, delete_folder_template,
+    read_folder_templates, save_folder_template,
 };
 
 /// Validates and resolves `folder_rel` (`""` for vault root) to `(norm_rel, canonical_dir, display_name)`.

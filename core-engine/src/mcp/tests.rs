@@ -53,7 +53,7 @@ fn mcp_initialize_ping_and_notifications() {
 }
 
 #[test]
-fn mcp_tools_list_exposes_all_nine_tools_when_writes_allowed() {
+fn mcp_tools_list_exposes_write_enabled_registry() {
     let root = temp_vault("list");
     let opts = McpOptions { read_only: false };
     let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;

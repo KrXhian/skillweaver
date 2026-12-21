@@ -73,3 +73,8 @@ pub fn read_image_data_url(
     let root = active_root(&state)?;
     vault::read_image_data_url(&root, current_rel.as_deref(), &src)
 }
+
+#[tauri::command]
+pub async fn fetch_remote_image(url: String) -> Result<vault::RemoteImagePayload, String> {
+    vault::fetch_remote_image(&url).await
+}

@@ -20,7 +20,13 @@ import { escapeHtml } from "./inline.js";
  */
 
 const MERMAID_CACHE_MAX = 48;
+const MERMAID_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const svgCache = new Map();
+let svgCacheBytes = 0;
+
+function estimateSvgBytes(svg) {
+  return String(svg || "").length * 2;
+}
 
 let mermaidLoadPromise = null;
 let initializedTheme = null;
@@ -46,18 +52,24 @@ export function getMermaidTheme() {
 }
 
 function cacheRemember(key, svg) {
+  const bytes = estimateSvgBytes(svg);
+  if (bytes > MERMAID_CACHE_MAX_BYTES) return;
   if (svgCache.has(key)) {
+    svgCacheBytes = Math.max(0, svgCacheBytes - estimateSvgBytes(svgCache.get(key)));
     svgCache.delete(key);
   }
   svgCache.set(key, svg);
-  while (svgCache.size > MERMAID_CACHE_MAX) {
+  svgCacheBytes += bytes;
+  while ((svgCache.size > MERMAID_CACHE_MAX || svgCacheBytes > MERMAID_CACHE_MAX_BYTES) && svgCache.size > 0) {
     const oldest = svgCache.keys().next().value;
+    svgCacheBytes = Math.max(0, svgCacheBytes - estimateSvgBytes(svgCache.get(oldest)));
     svgCache.delete(oldest);
   }
 }
 
 export function clearMermaidCache() {
   svgCache.clear();
+  svgCacheBytes = 0;
   initializedTheme = null;
 }
 
@@ -126,6 +138,55 @@ function removeOrphanRenderNodes(id) {
 }
 
 /**
+ * Strips external image/style network references (`http:`, `https:`, `//`, `@import`)
+ * from Mermaid diagram source before calling `mermaid.render()` so temporary
+ * HTML-label measurement nodes never trigger browser requests or CSP violations.
+ */
+export function sanitizeMermaidSource(code) {
+  let out = String(code || "");
+  if (!out) return out;
+  out = out.replace(/<img\b[^>]*>/gi, (tag) =>
+    /\bsrc\s*=\s*(?:"\s*(?:https?:|\/\/)|'\s*(?:https?:|\/\/)|(?:https?:|\/\/))/i.test(tag) ||
+    !/\bsrc\s*=/i.test(tag)
+      ? ""
+      : tag
+  );
+  out = out.replace(/<image\b[^>]*>/gi, (tag) =>
+    /\b(?:xlink:)?href\s*=\s*(?:"\s*(?:https?:|\/\/)|'\s*(?:https?:|\/\/)|(?:https?:|\/\/))/i.test(tag)
+      ? ""
+      : tag
+  );
+  out = out.replace(
+    /\b(href|xlink:href|src)\s*=\s*(?:"\s*(?:https?:|\/\/)[^"]*"|'\s*(?:https?:|\/\/)[^']*'|(?:https?:|\/\/)[^\s>"']+)/gi,
+    '$1=""'
+  );
+  out = out.replace(/@import\b[^;]*(?:;|$)/gi, "");
+  out = out.replace(/url\(\s*(?:["'])?\s*(?:https?:|\/\/)[^)]*\)/gi, "none");
+  return out;
+}
+
+/**
+ * Strips external image/style network references (`http:`, `https:`, `//`, `@import`)
+ * from generated Mermaid SVGs so diagrams never trigger implicit remote requests.
+ */
+export function sanitizeMermaidSvg(svgText) {
+  let out = String(svgText || "");
+  if (!out) return out;
+  out = out.replace(/<img\b[^>]*>/gi, (tag) =>
+    /\bsrc\s*=\s*(?:"\s*(?:https?:|\/\/)|'\s*(?:https?:|\/\/)|(?:https?:|\/\/))/i.test(tag)
+      ? ""
+      : tag
+  );
+  out = out.replace(
+    /\b(href|xlink:href|src)\s*=\s*(?:"\s*(?:https?:|\/\/)[^"]*"|'\s*(?:https?:|\/\/)[^']*')/gi,
+    '$1=""'
+  );
+  out = out.replace(/@import\b[^;]*(?:;|$)/gi, "");
+  out = out.replace(/url\(\s*(?:["'])?\s*(?:https?:|\/\/)[^)]*\)/gi, "none");
+  return out;
+}
+
+/**
  * Serializes Mermaid rendering calls, tracks Light/Dark theme initialization,
  * and caches compiled SVGs by theme + diagram source.
  */
@@ -173,8 +234,10 @@ export function renderMermaidToSvg(code) {
 
     const id = `sw-mmd-${++renderSeq}`;
     try {
-      const out = await window.mermaid.render(id, trimmed);
-      const svg = typeof out === "string" ? out : String(out?.svg || "");
+      const safeSource = sanitizeMermaidSource(trimmed);
+      const out = await window.mermaid.render(id, safeSource);
+      const rawSvg = typeof out === "string" ? out : String(out?.svg || "");
+      const svg = sanitizeMermaidSvg(rawSvg);
       if (!svg) {
         return { ok: false, error: "Mermaid produced empty output" };
       }
@@ -217,7 +280,7 @@ export async function hydrateMermaidElements(container, { force = false } = {}) 
     const res = await renderMermaidToSvg(raw);
     if (!el.isConnected) continue;
     if (res.ok) {
-      slot.innerHTML = res.svg;
+      slot.innerHTML = sanitizeMermaidSvg(res.svg);
     } else {
       const highlighted = highlightCode(raw, "mermaid");
       slot.innerHTML = `<div class="sw-mermaid-error">${escapeHtml(

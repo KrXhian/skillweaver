@@ -126,6 +126,60 @@ function highlightMermaid(code) {
   return out;
 }
 
+let prismLoadPromise = null;
+
+export function isPrismReady() {
+  return typeof window !== "undefined" && Boolean(window.Prism?.highlight && window.Prism?.languages);
+}
+
+/**
+ * Lazily injects vendored Prism.js once on first non-trivial code block render.
+ */
+export function ensurePrismLoaded() {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return Promise.resolve(null);
+  }
+  if (isPrismReady()) {
+    return Promise.resolve(window.Prism);
+  }
+  if (prismLoadPromise) {
+    return prismLoadPromise;
+  }
+  prismLoadPromise = new Promise((resolve, reject) => {
+    const head = document.head || document.documentElement;
+    const existing = head.querySelector('script[data-sw-prism="js"]');
+    if (existing) {
+      if (isPrismReady()) {
+        resolve(window.Prism);
+        return;
+      }
+      existing.addEventListener("load", () => resolve(window.Prism || null), { once: true });
+      existing.addEventListener(
+        "error",
+        () => reject(new Error("Failed to load vendored Prism script")),
+        { once: true }
+      );
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "vendor/prism.min.js";
+    script.async = true;
+    script.setAttribute("data-manual", "");
+    script.dataset.swPrism = "js";
+    script.addEventListener("load", () => resolve(window.Prism || null), { once: true });
+    script.addEventListener(
+      "error",
+      () => {
+        prismLoadPromise = null;
+        reject(new Error("Failed to load vendored Prism script"));
+      },
+      { once: true }
+    );
+    head.appendChild(script);
+  });
+  return prismLoadPromise;
+}
+
 /**
  * Highlights source code into safe HTML tokens via vendored Prism.js (plus built-in Mermaid support).
  * Always returns HTML-escaped output; falls back to plain escaped text for `text` or unknown languages.

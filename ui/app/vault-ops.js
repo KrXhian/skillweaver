@@ -83,11 +83,11 @@ export function createVaultOpsHandlers(ctx) {
       if (currentVaultRoot() !== targetVaultRoot) return;
       await ctx.openNote(res.rel_path);
       if (currentVaultRoot() === targetVaultRoot) {
-        if (res.sidecar_error) {
-          ctx.showToast(
-            `Note created, but block anchor sync failed: ${res.sidecar_error}`,
-            true
-          );
+        const warnParts = [];
+        if (res.sidecar_error) warnParts.push(`block anchor sync failed (${res.sidecar_error})`);
+        if (res.publish_warning) warnParts.push(res.publish_warning);
+        if (warnParts.length) {
+          ctx.showToast(`Note created with warning: ${warnParts.join("; ")}`, true);
         }
         ctx.editor.focusBottomOrCreate();
       }
@@ -108,6 +108,13 @@ export function createVaultOpsHandlers(ctx) {
       });
       if (currentVaultRoot() !== targetVaultRoot) return null;
       await ctx.applyVaultSnapshot(res.vault, false);
+      if (currentVaultRoot() !== targetVaultRoot) return null;
+      const warnParts = [];
+      if (res.sidecar_error) warnParts.push(`block anchor sync failed (${res.sidecar_error})`);
+      if (res.publish_warning) warnParts.push(res.publish_warning);
+      if (warnParts.length) {
+        ctx.showToast(`Page created with warning: ${warnParts.join("; ")}`, true);
+      }
       return res.rel_path;
     } catch (err) {
       ctx.showToast(`Could not create page: ${err}`, true);
@@ -231,6 +238,10 @@ export function createVaultOpsHandlers(ctx) {
           : null;
       await ctx.applyVaultSnapshot(res.vault, false);
       if (currentVaultRoot() !== targetVaultRoot) return;
+      ctx.onHistoryInvalidate?.("Note or folder renamed");
+      if (Array.isArray(res.warnings) && res.warnings.length) {
+        ctx.showToast(`Renamed with warning: ${res.warnings.join("; ")}`, true);
+      }
       if (wasCurrent) {
         await ctx.openNote(res.new_rel);
       } else if (renamedActiveChild) {
@@ -287,6 +298,7 @@ export function createVaultOpsHandlers(ctx) {
     return {
       relPath: created.rel_path,
       sidecarError: created.sidecar_error || null,
+      publishWarning: created.publish_warning || null,
     };
   }
 
@@ -356,7 +368,7 @@ export function createVaultOpsHandlers(ctx) {
         }
         assertSameVault(targetVaultRoot);
       }
-      const sidecarErrors = [];
+      const copyWarnings = [];
       for (const file of files) {
         if (!file.rel_path.startsWith(prefix)) continue;
         const rest = file.rel_path.slice(prefix.length);
@@ -366,16 +378,19 @@ export function createVaultOpsHandlers(ctx) {
           targetVaultRoot
         );
         if (copied.sidecarError) {
-          sidecarErrors.push(`${copied.relPath}: ${copied.sidecarError}`);
+          copyWarnings.push(`${copied.relPath}: ${copied.sidecarError}`);
+        }
+        if (copied.publishWarning) {
+          copyWarnings.push(`${copied.relPath}: ${copied.publishWarning}`);
         }
         assertSameVault(targetVaultRoot);
       }
       const snapshot = await ctx.invoke("refresh_vault");
       assertSameVault(targetVaultRoot);
       await ctx.applyVaultSnapshot(snapshot, false);
-      if (sidecarErrors.length > 0) {
+      if (copyWarnings.length > 0) {
         ctx.showToast(
-          `Copied folder to "${destFolder}", with ${sidecarErrors.length} block anchor sync warning(s)`,
+          `Copied folder to "${destFolder}", with ${copyWarnings.length} warning(s): ${copyWarnings.join("; ")}`,
           true
         );
       } else {
@@ -402,9 +417,16 @@ export function createVaultOpsHandlers(ctx) {
     const snapshot = await ctx.invoke("refresh_vault");
     assertSameVault(targetVaultRoot);
     await ctx.applyVaultSnapshot(snapshot, false);
+    const copyWarnings = [];
     if (copied.sidecarError) {
+      copyWarnings.push(`block anchor sync failed: ${copied.sidecarError}`);
+    }
+    if (copied.publishWarning) {
+      copyWarnings.push(copied.publishWarning);
+    }
+    if (copyWarnings.length) {
       ctx.showToast(
-        `Copied note to "${copied.relPath}", but block anchor sync failed: ${copied.sidecarError}`,
+        `Copied note to "${copied.relPath}", but ${copyWarnings.join("; ")}`,
         true
       );
     } else {
@@ -506,10 +528,15 @@ export function createVaultOpsHandlers(ctx) {
 
       await ctx.applyVaultSnapshot(res.vault, false);
       if (currentVaultRoot() !== targetVaultRoot) return;
+      ctx.onHistoryInvalidate?.("Note or folder moved");
       if (nextCurrent) {
         await ctx.openNote(nextCurrent);
       }
-      ctx.showToast(`Moved to "${targetFolder || "root"}"`);
+      if (Array.isArray(res.warnings) && res.warnings.length) {
+        ctx.showToast(`Moved with warning: ${res.warnings.join("; ")}`, true);
+      } else {
+        ctx.showToast(`Moved to "${targetFolder || "root"}"`);
+      }
     } catch (err) {
       ctx.showToast(`Move failed: ${err}`, true);
     }
@@ -532,14 +559,42 @@ export function createVaultOpsHandlers(ctx) {
 
     try {
       assertSameVault(targetVaultRoot);
-      const snap = await ctx.invoke("delete_entry", {
-        relPath: node.rel_path,
-        expectedVaultRoot: targetVaultRoot,
-      });
+      let snap;
+      try {
+        snap = await ctx.invoke("delete_entry", {
+          relPath: node.rel_path,
+          expectedVaultRoot: targetVaultRoot,
+        });
+      } catch (err) {
+        const errMsg = String(err || "");
+        if (!errMsg.includes("DELETE_MISSING_HISTORY:")) {
+          throw err;
+        }
+        const detail = errMsg.replace(/^.*DELETE_MISSING_HISTORY:\s*/i, "");
+        const proceed = await ctx.modal.confirm({
+          title: "Delete Without Recovery Copy?",
+          description: `${detail} Delete "${node.rel_path}" permanently anyway?`,
+          confirmLabel: "Delete Permanently",
+          danger: true,
+        });
+        if (!proceed || ctx.state.activatingVault || currentVaultRoot() !== targetVaultRoot) {
+          return;
+        }
+        assertSameVault(targetVaultRoot);
+        snap = await ctx.invoke("delete_entry", {
+          relPath: node.rel_path,
+          expectedVaultRoot: targetVaultRoot,
+          allowMissingHistory: true,
+        });
+      }
       if (currentVaultRoot() !== targetVaultRoot) return;
       if (isAsset) {
         ctx.assets.invalidateAssetEntry(node.name, node.rel_path);
-      } else if (node.is_dir && node.name.toLowerCase() === "assets") {
+      } else if (
+        node.is_dir &&
+        (node.name.toLowerCase() === "assets" ||
+          node.name.toLowerCase() === String(ctx.state.vault?.assets_dir || "_assets").toLowerCase())
+      ) {
         ctx.assets.imageCacheClear();
         ctx.assets.closeAssetPreview();
       }
@@ -555,6 +610,8 @@ export function createVaultOpsHandlers(ctx) {
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
+        if (ctx.rawEditor) ctx.rawEditor.setValue("");
+        else if (ctx.el?.rawTextarea) ctx.el.rawTextarea.value = "";
       }
 
       if (
@@ -567,8 +624,14 @@ export function createVaultOpsHandlers(ctx) {
         ctx.sidebar.setActiveFolder(null);
       }
 
-      await ctx.applyVaultSnapshot(snap, false);
+      const deleteWarnings = Array.isArray(snap?.warnings) ? snap.warnings : [];
+      const snapshotPayload = snap?.vault ?? snap;
+      ctx.onHistoryInvalidate?.("Note or folder deleted");
+      await ctx.applyVaultSnapshot(snapshotPayload, false);
       ctx.updateViewVisibility();
+      if (deleteWarnings.length) {
+        ctx.showToast(`Deleted with warning: ${deleteWarnings.join("; ")}`, true);
+      }
     } catch (err) {
       ctx.showToast(`Delete failed: ${err}`, true);
     }
@@ -670,6 +733,12 @@ export function createVaultOpsHandlers(ctx) {
       if (currentVaultRoot() !== targetVaultRoot) return;
       await ctx.openNote(res.rel_path);
       if (currentVaultRoot() === targetVaultRoot) {
+        const linkWarnings = [];
+        if (res.sidecar_error) linkWarnings.push(`block anchor sync failed (${res.sidecar_error})`);
+        if (res.publish_warning) linkWarnings.push(res.publish_warning);
+        if (linkWarnings.length) {
+          ctx.showToast(`Note created with warning: ${linkWarnings.join("; ")}`, true);
+        }
         ctx.editor.focusBottomOrCreate();
       }
     } catch (err) {

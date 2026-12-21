@@ -95,7 +95,7 @@ export function getTickWidthPx(depth) {
 }
 
 /**
- * Right-edge document outline minimap tick rail + hover popover, plus docked outline drawer.
+ * Left-edge document outline minimap tick rail + hover popover, plus docked outline drawer.
  */
 export class DocOutline {
   constructor(
@@ -113,6 +113,8 @@ export class DocOutline {
 
     this.getBlocks = callbacks.getBlocks || (() => []);
     this.getCollapsedIds = callbacks.getCollapsedIds || (() => new Set());
+    this.getCachedMetrics = callbacks.getCachedMetrics || null;
+    this.getTopVisibleBlockIndex = callbacks.getTopVisibleBlockIndex || null;
     this.onJumpToBlock = callbacks.onJumpToBlock || (() => {});
     this.onToggleHeadingCollapse = callbacks.onToggleHeadingCollapse || (() => {});
     this.onResizeEnd = callbacks.onResizeEnd || (() => {});
@@ -123,12 +125,18 @@ export class DocOutline {
     this.visible = false;
     this.isPanelOpen = false;
     this.popoverOpen = false;
+    this._popoverDirty = true;
+    this._cachedMetaText = "";
     this.entries = [];
     this.visibleEntries = [];
     this.activeHeadingId = null;
     this._scrollRaf = null;
     this._refreshTimer = null;
     this._closePopoverTimer = null;
+
+    this.bindOutlineListHandlers(this.ticksEl, { closePopoverOnJump: false });
+    this.bindOutlineListHandlers(this.popoverEl, { closePopoverOnJump: false });
+    this.bindOutlineListHandlers(this.panelEl, { closePopoverOnJump: false });
 
     this.toggleBtn?.addEventListener("click", () => this.toggle());
     this.minimapEl?.addEventListener("mouseenter", () => this.openPopover());
@@ -161,6 +169,9 @@ export class DocOutline {
     this._closePopoverTimer = null;
     if (!this.visible || this.isPanelOpen || !this.visibleEntries.length || !this.popoverEl) {
       return;
+    }
+    if (this._popoverDirty) {
+      this.renderPopoverContent();
     }
     this.popoverOpen = true;
     this.popoverEl.hidden = false;
@@ -264,8 +275,12 @@ export class DocOutline {
     }
   }
 
-  scheduleRefresh(delayMs = 180) {
+  scheduleRefresh(delayMs = 180, meta = null) {
     if (!this.visible) return;
+    if (meta && !meta.structural && !meta.headingChanged) {
+      // Ordinary non-heading text edits only update footer metrics when visible, without rebuilding outline DOM.
+      return;
+    }
     clearTimeout(this._refreshTimer);
     this._refreshTimer = setTimeout(() => {
       this._refreshTimer = null;
@@ -291,7 +306,7 @@ export class DocOutline {
         return `
           <div class="doc-outline-row${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
             h.id
-          )}" style="padding-left: ${6 + h.depth * indentStepPx}px">
+          )}" data-depth="${h.depth}" data-indent-step="${indentStepPx}">
             ${chevHtml}
             <button type="button" class="doc-outline-item" data-outline-jump="${h.idx}" title="${escapeHtml(
               h.text
@@ -308,19 +323,30 @@ export class DocOutline {
   bindOutlineListHandlers(rootEl, { closePopoverOnJump = false } = {}) {
     if (!rootEl) return;
 
-    rootEl.querySelectorAll("[data-outline-fold]").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
+    rootEl.addEventListener("click", (e) => {
+      const pinBtn = e.target.closest?.("[data-outline-pin]");
+      if (pinBtn) {
         e.stopPropagation();
-        const blockId = btn.dataset.outlineFold;
+        this.toggle(true);
+        return;
+      }
+      const closeBtn = e.target.closest?.("[data-outline-close]");
+      if (closeBtn) {
+        this.toggle(false);
+        return;
+      }
+      const foldBtn = e.target.closest?.("[data-outline-fold]");
+      if (foldBtn) {
+        e.stopPropagation();
+        const blockId = foldBtn.dataset.outlineFold;
         if (blockId) this.onToggleHeadingCollapse(blockId);
-      });
-    });
-
-    rootEl.querySelectorAll("[data-outline-jump]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.outlineJump);
-        const targetEl = btn.closest("[data-outline-id]") || btn;
-        if (targetEl?.dataset.outlineId) {
+        return;
+      }
+      const jumpBtn = e.target.closest?.("[data-outline-jump]");
+      if (jumpBtn) {
+        const idx = Number(jumpBtn.dataset.outlineJump);
+        const targetEl = jumpBtn.closest?.("[data-outline-id]") || jumpBtn;
+        if (targetEl?.dataset?.outlineId) {
           this.activeHeadingId = targetEl.dataset.outlineId;
           this.syncActiveClasses();
         }
@@ -330,8 +356,30 @@ export class DocOutline {
         if (closePopoverOnJump) {
           this.closePopoverImmediate();
         }
-      });
+      }
     });
+  }
+
+  renderPopoverContent() {
+    if (!this.popoverEl) return;
+    const listHtml = this.renderOutlineListHtml(12);
+    this.popoverEl.innerHTML = `
+      <div class="doc-outline-header">
+        <div class="doc-outline-header-left">
+          <span class="doc-outline-label">OUTLINE</span>
+          <span class="doc-outline-count">${this.entries.length}</span>
+        </div>
+        <button type="button" class="doc-outline-pin-btn" data-outline-pin="1" title="Pin Outline Panel (Ctrl+Shift+O)" aria-label="Pin Outline Panel">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+            <path d="M6 2.5v11"/>
+          </svg>
+        </button>
+      </div>
+      <div class="doc-outline-list">${listHtml}</div>
+      <div class="doc-outline-footer">${escapeHtml(this._cachedMetaText)}</div>
+    `;
+    this._popoverDirty = false;
   }
 
   refresh() {
@@ -342,11 +390,12 @@ export class DocOutline {
     this.entries = extractOutlineEntries(blocks, collapsedIds);
     this.visibleEntries = this.entries.filter((e) => !e.hiddenByParent);
 
-    const metrics = extractBlocksMetrics(blocks);
+    const metrics = this.getCachedMetrics?.() || extractBlocksMetrics(blocks);
     const metaText =
       metrics.tokens > 0
         ? `${metrics.words.toLocaleString()} words · ~${metrics.tokens.toLocaleString()} tok · ${metrics.readMins} min`
         : `${metrics.words.toLocaleString()} words`;
+    this._cachedMetaText = metaText;
 
     this.syncVisibility();
 
@@ -354,40 +403,18 @@ export class DocOutline {
       this.ticksEl.innerHTML = this.visibleEntries
         .map((h) => {
           const isActive = h.id === this.activeHeadingId;
-          const widthPx = getTickWidthPx(h.depth);
           return `<button type="button" class="doc-outline-tick${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
             h.id
           )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
             h.text
-          )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar" style="width:${widthPx}px"></span></button>`;
+          )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
         })
         .join("");
-      this.bindOutlineListHandlers(this.ticksEl, { closePopoverOnJump: false });
     }
 
-    if (this.popoverEl) {
-      const listHtml = this.renderOutlineListHtml(12);
-      this.popoverEl.innerHTML = `
-        <div class="doc-outline-header">
-          <div class="doc-outline-header-left">
-            <span class="doc-outline-label">OUTLINE</span>
-            <span class="doc-outline-count">${this.entries.length}</span>
-          </div>
-          <button type="button" class="doc-outline-pin-btn" data-outline-pin="1" title="Pin Outline Panel (Ctrl+Shift+O)" aria-label="Pin Outline Panel">
-            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
-              <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
-              <path d="M6 2.5v11"/>
-            </svg>
-          </button>
-        </div>
-        <div class="doc-outline-list">${listHtml}</div>
-        <div class="doc-outline-footer">${escapeHtml(metaText)}</div>
-      `;
-      this.popoverEl.querySelector("[data-outline-pin]")?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        this.toggle(true);
-      });
-      this.bindOutlineListHandlers(this.popoverEl, { closePopoverOnJump: false });
+    this._popoverDirty = true;
+    if (this.popoverEl && this.popoverOpen) {
+      this.renderPopoverContent();
     }
 
     if (this.panelEl && this.isPanelOpen) {
@@ -410,10 +437,6 @@ export class DocOutline {
         <div class="doc-outline-list">${listHtml}</div>
         <div class="doc-outline-footer">${escapeHtml(metaText)}</div>
       `;
-      this.panelEl.querySelector("[data-outline-close]")?.addEventListener("click", () => {
-        this.toggle(false);
-      });
-      this.bindOutlineListHandlers(this.panelEl, { closePopoverOnJump: false });
     }
 
     this.updateActiveSection();
@@ -431,8 +454,30 @@ export class DocOutline {
     if (!this.visible || !this.visibleEntries.length) return;
     if (!this.scrollEl || !this.blocksContainerEl) return;
 
-    const scrollTopLine = this.scrollEl.getBoundingClientRect().top + 96;
     let bestId = this.visibleEntries[0]?.id || null;
+    if (this.getTopVisibleBlockIndex) {
+      const topIdx = this.getTopVisibleBlockIndex();
+      if (Number.isFinite(topIdx) && topIdx >= 0) {
+        let lo = 0;
+        let hi = this.visibleEntries.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (this.visibleEntries[mid].idx <= topIdx) {
+            bestId = this.visibleEntries[mid].id;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (bestId !== this.activeHeadingId) {
+          this.activeHeadingId = bestId;
+          this.syncActiveClasses();
+        }
+        return;
+      }
+    }
+
+    const scrollTopLine = this.scrollEl.getBoundingClientRect().top + 96;
 
     for (let i = 0; i < this.visibleEntries.length; i++) {
       const entry = this.visibleEntries[i];

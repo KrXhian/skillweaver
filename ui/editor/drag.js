@@ -109,7 +109,7 @@ export const editorDragMethods = {
       this.linkAutocomplete.close();
       this.hideSelectionToolbar();
 
-      const sourceIdx = this.blocks.findIndex((b) => b.id === drag.blockId);
+      const sourceIdx = this.indexOfBlockId(drag.blockId);
       if (sourceIdx === -1) {
         this.cleanupPointerDrag();
         return;
@@ -497,28 +497,30 @@ export const editorDragMethods = {
       outdentTargets.some((i) => (this.blocks[i].outdent || 0) !== desiredOutdent);
 
     if (isReorder || isOutdentChange || isIndentChange) {
-      this.pushUndoSnapshot();
-      if (isOutdentChange) {
-        for (const idx of outdentTargets) {
-          if (desiredOutdent > 0) {
-            this.blocks[idx].outdent = desiredOutdent;
-          } else {
-            delete this.blocks[idx].outdent;
+      const sortedDragAsc = Array.from(dragIndices).sort((a, b) => a - b);
+      const touchedIds = Array.from(new Set([...outdentTargets, ...indentTargets]))
+        .map((i) => this.blocks[i]?.id)
+        .filter(Boolean);
+      const sel0 = this.captureSelState();
+      const applyPropChanges = () => {
+        if (isOutdentChange) {
+          for (const idx of outdentTargets) {
+            if (desiredOutdent > 0) this.blocks[idx].outdent = desiredOutdent;
+            else delete this.blocks[idx].outdent;
           }
         }
-      }
-      if (isIndentChange) {
-        for (const idx of indentTargets) {
-          const cur = Math.max(0, Number(this.blocks[idx].indent) || 0);
-          const next = Math.max(0, Math.min(12, cur + indentDelta));
-          if (next > 0) {
-            this.blocks[idx].indent = next;
-          } else {
-            delete this.blocks[idx].indent;
+        if (isIndentChange) {
+          for (const idx of indentTargets) {
+            const cur = Math.max(0, Number(this.blocks[idx].indent) || 0);
+            const next = Math.max(0, Math.min(12, cur + indentDelta));
+            if (next > 0) this.blocks[idx].indent = next;
+            else delete this.blocks[idx].indent;
           }
         }
-      }
+      };
       if (isReorder) {
+        const remOps = this._buildDeleteIndicesOps(sortedDragAsc);
+        applyPropChanges();
         const remaining = [];
         const moved = [];
         for (let i = 0; i < this.blocks.length; i++) {
@@ -529,17 +531,21 @@ export const editorDragMethods = {
         const insertAt = Math.max(0, Math.min(remaining.length, insertIndex - removedBefore));
         remaining.splice(insertAt, 0, ...moved);
         this.blocks = remaining;
+        this.recordMovedReorderUndo(remOps, insertAt, moved, sel0);
         if (isMultiGroup) {
           this.render();
           this.syncSelectedClasses();
         } else {
           this.render(moved[0].id, "end");
         }
-      } else if (isMultiGroup) {
-        this.render();
-        this.syncSelectedClasses();
       } else {
-        this.render(draggedBlock.id, "end");
+        this.withMultiBlockUndo(touchedIds, applyPropChanges, { beforeSel: sel0 });
+        if (isMultiGroup) {
+          this.render();
+          this.syncSelectedClasses();
+        } else {
+          this.render(draggedBlock.id, "end");
+        }
       }
       this.onDirty();
       this.onCollapseChange(this.getCollapsedIndices());

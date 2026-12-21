@@ -638,15 +638,145 @@ export function insertPastedInlineMarkdown(targetEl, plain, pageLookup) {
   sel.addRange(nextRange);
 }
 
+function cleanTextLength(str) {
+  if (!str) return 0;
+  return str.includes("\u200B") ? str.replace(/\u200B/g, "").length : str.length;
+}
+
+export function gcBitAdd(bit, index, delta) {
+  for (let i = index + 1; i < bit.length; i += i & -i) {
+    bit[i] += delta;
+  }
+}
+
+export function gcBitPrefixSum(bit, count) {
+  let sum = 0;
+  for (let i = count; i > 0; i -= i & -i) {
+    sum += bit[i];
+  }
+  return sum;
+}
+
+export function gcBitFindIndex(bit, count, targetOffset) {
+  const n = Math.max(0, count | 0);
+  if (n === 0) return { index: 0, chunkStart: 0 };
+  const target = Math.max(0, Number(targetOffset) || 0);
+  let idx = 0;
+  let acc = 0;
+  let step = 1;
+  while ((step << 1) <= n) step <<= 1;
+  while (step > 0) {
+    const next = idx + step;
+    if (next <= n && acc + bit[next] <= target) {
+      idx = next;
+      acc += bit[next];
+    }
+    step >>= 1;
+  }
+  if (idx >= n) {
+    idx = n - 1;
+    return { index: idx, chunkStart: gcBitPrefixSum(bit, idx) };
+  }
+  return { index: idx, chunkStart: acc };
+}
+
+function resolveGiantPointByOffset(root, target) {
+  if (!root?.classList?.contains("is-giant-block")) return null;
+  const gc = root._swGiantChunks;
+  if (!gc?.bit || !Array.isArray(gc.chunks) || gc.chunks.length === 0) return null;
+  if (!root.childNodes || root.childNodes.length !== gc.chunks.length) return null;
+  const { index, chunkStart } = gcBitFindIndex(gc.bit, gc.chunks.length, target);
+  const chunk = gc.chunks[index];
+  if (!chunk || !chunk.childNodes || chunk.childNodes.length !== 1) return null;
+  const textNode = chunk.firstChild;
+  if (!textNode || textNode.nodeType !== 3) return null;
+  const val = textNode.nodeValue || "";
+  return { node: textNode, offset: mapCleanOffsetToDom(val, Math.max(0, target - chunkStart)) };
+}
+
+function resolvePointOffsetInText(root, container, offset, fallbackRange = null) {
+  if (!root || !container || !root.contains(container)) return null;
+  if (root.classList?.contains("is-giant-block") && root.childNodes.length > 0) {
+    const children = root.childNodes;
+    const gc = root._swGiantChunks;
+    const hasBit = Boolean(gc?.bit && gc.chunks.length === children.length);
+    if (container === root) {
+      const limit = Math.min(offset, children.length);
+      if (hasBit) {
+        return gcBitPrefixSum(gc.bit, limit);
+      }
+      let sum = 0;
+      for (let i = 0; i < limit; i++) {
+        sum += cleanTextLength(children[i].textContent || "");
+      }
+      return sum;
+    }
+    let targetChild = container;
+    while (targetChild && targetChild.parentNode !== root) {
+      targetChild = targetChild.parentNode;
+    }
+    if (targetChild) {
+      let prefixLen = 0;
+      const cIdx = targetChild._swChunkIdx;
+      if (hasBit && typeof cIdx === "number" && gc.chunks[cIdx] === targetChild) {
+        prefixLen = gcBitPrefixSum(gc.bit, cIdx);
+      } else {
+        for (let i = 0; i < children.length; i++) {
+          const ch = children[i];
+          if (ch === targetChild) break;
+          prefixLen += cleanTextLength(ch.textContent || "");
+        }
+      }
+      if (
+        container.nodeType === Node.TEXT_NODE &&
+        container.parentNode === targetChild &&
+        targetChild.childNodes.length === 1
+      ) {
+        const val = container.nodeValue || "";
+        return prefixLen + cleanTextLength(val.slice(0, offset));
+      }
+      const localPre = fallbackRange ? fallbackRange.cloneRange() : document.createRange();
+      localPre.selectNodeContents(targetChild);
+      localPre.setEnd(container, offset);
+      return prefixLen + cleanTextLength(localPre.toString());
+    }
+  }
+  const pre = fallbackRange ? fallbackRange.cloneRange() : document.createRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(container, offset);
+  return cleanTextLength(pre.toString());
+}
+
 export function getCaretOffsetInText(root) {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return 0;
   const range = sel.getRangeAt(0);
   if (!root.contains(range.startContainer)) return 0;
-  const pre = range.cloneRange();
-  pre.selectNodeContents(root);
-  pre.setEnd(range.startContainer, range.startOffset);
-  return pre.toString().replace(/\u200B/g, "").length;
+  return resolvePointOffsetInText(root, range.startContainer, range.startOffset, range) ?? 0;
+}
+
+export function getSelectionCharOffsets(root) {
+  if (!root) return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const anchorNode = sel.anchorNode || range.startContainer;
+  const anchorDomOff = sel.anchorNode ? sel.anchorOffset : range.startOffset;
+  const focusNode = sel.focusNode || range.endContainer;
+  const focusDomOff = sel.focusNode ? sel.focusOffset : range.endOffset;
+  if (!root.contains(anchorNode) || !root.contains(focusNode)) return null;
+  const anchor = resolvePointOffsetInText(root, anchorNode, anchorDomOff, null);
+  const focus =
+    anchorNode === focusNode && anchorDomOff === focusDomOff
+      ? anchor
+      : resolvePointOffsetInText(root, focusNode, focusDomOff, null);
+  if (anchor === null || focus === null) return null;
+  return {
+    anchor,
+    focus,
+    start: Math.min(anchor, focus),
+    end: Math.max(anchor, focus),
+  };
 }
 
 export function getTotalTextLength(root) {
@@ -696,6 +826,14 @@ export function setCaretAtCharOffset(root, targetOffset, preventScroll = false) 
   root.focus(preventScroll ? { preventScroll: true } : undefined);
   const sel = window.getSelection();
   const range = document.createRange();
+  const fastPt = resolveGiantPointByOffset(root, Math.max(0, targetOffset));
+  if (fastPt) {
+    range.setStart(fastPt.node, fastPt.offset);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
   let remaining = Math.max(0, targetOffset);
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   let lastText = null;
@@ -723,6 +861,446 @@ export function setCaretAtCharOffset(root, targetOffset, preventScroll = false) 
   range.collapse(true);
   sel.removeAllRanges();
   sel.addRange(range);
+}
+
+function mapCleanOffsetToDom(val, cleanTarget) {
+  if (!val.includes("\u200B")) return Math.min(cleanTarget, val.length);
+  let seen = 0;
+  for (let i = 0; i < val.length; i++) {
+    if (seen === cleanTarget) return i;
+    if (val[i] !== "\u200B") seen += 1;
+  }
+  return val.length;
+}
+
+export function setSelectionByCharOffsets(root, anchorOffset, focusOffset, preventScroll = false) {
+  if (!root) return;
+  const aTarget = Math.max(0, Number(anchorOffset) || 0);
+  const fTarget = Math.max(0, Number(focusOffset) || 0);
+  if (aTarget === fTarget) {
+    setCaretAtCharOffset(root, fTarget, preventScroll);
+    return;
+  }
+  root.focus(preventScroll ? { preventScroll: true } : undefined);
+  const sel = window.getSelection();
+  if (!sel) return;
+
+  const findPoint = (target) => {
+    const fastPt = resolveGiantPointByOffset(root, target);
+    if (fastPt) return fastPt;
+    let remaining = Math.max(0, target);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    let lastText = null;
+    let node = walker.nextNode();
+    while (node) {
+      const val = node.nodeValue || "";
+      const cleanLen = cleanTextLength(val);
+      lastText = node;
+      if (remaining <= cleanLen) {
+        return { node, offset: mapCleanOffsetToDom(val, remaining) };
+      }
+      remaining -= cleanLen;
+      node = walker.nextNode();
+    }
+    if (lastText) {
+      return { node: lastText, offset: (lastText.nodeValue || "").length };
+    }
+    return null;
+  };
+
+  const aPt = findPoint(aTarget);
+  const fPt = findPoint(fTarget);
+  if (!aPt || !fPt) {
+    setCaretAtCharOffset(root, fTarget, preventScroll);
+    return;
+  }
+  if (typeof sel.setBaseAndExtent === "function") {
+    sel.setBaseAndExtent(aPt.node, aPt.offset, fPt.node, fPt.offset);
+    return;
+  }
+  const range = document.createRange();
+  const isForward = aTarget <= fTarget;
+  const startPt = isForward ? aPt : fPt;
+  const endPt = isForward ? fPt : aPt;
+  range.setStart(startPt.node, startPt.offset);
+  range.setEnd(endPt.node, endPt.offset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+export function createRangeAtCharOffsets(root, startOffset, endOffset = startOffset) {
+  if (!root || typeof document === "undefined") return null;
+  const targetStart = Math.max(0, startOffset);
+  const targetEnd = Math.max(targetStart, endOffset);
+  const fastStart = resolveGiantPointByOffset(root, targetStart);
+  if (fastStart) {
+    const fastEnd = targetEnd === targetStart ? fastStart : resolveGiantPointByOffset(root, targetEnd);
+    if (fastEnd) {
+      const range = document.createRange();
+      range.setStart(fastStart.node, fastStart.offset);
+      range.setEnd(fastEnd.node, fastEnd.offset);
+      return range;
+    }
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  let remainingStart = targetStart;
+  let remainingEnd = targetEnd;
+  let startNode = null;
+  let startNodeOff = 0;
+  let endNode = null;
+  let endNodeOff = 0;
+  let lastText = null;
+  let node = walker.nextNode();
+
+  while (node) {
+    const val = node.nodeValue || "";
+    const cleanLen = val.includes("\u200B") ? val.replace(/\u200B/g, "").length : val.length;
+    lastText = node;
+    if (!startNode && remainingStart <= cleanLen) {
+      startNode = node;
+      startNodeOff = mapCleanOffsetToDom(val, remainingStart);
+    }
+    if (!endNode && remainingEnd <= cleanLen) {
+      endNode = node;
+      endNodeOff = mapCleanOffsetToDom(val, remainingEnd);
+      break;
+    }
+    remainingStart -= cleanLen;
+    remainingEnd -= cleanLen;
+    node = walker.nextNode();
+  }
+
+  const range = document.createRange();
+  if (startNode) {
+    range.setStart(startNode, startNodeOff);
+  } else if (lastText) {
+    range.setStart(lastText, (lastText.nodeValue || "").length);
+  } else {
+    return null;
+  }
+  if (endNode) {
+    range.setEnd(endNode, endNodeOff);
+  } else if (lastText) {
+    range.setEnd(lastText, (lastText.nodeValue || "").length);
+  } else {
+    range.collapse(true);
+  }
+  return range;
+}
+
+export function scrollRangeIntoContainer(scrollEl, range, align = "center") {
+  if (
+    !scrollEl ||
+    !range ||
+    typeof scrollEl.getBoundingClientRect !== "function" ||
+    typeof range.getBoundingClientRect !== "function"
+  ) {
+    return false;
+  }
+  let scrolled = false;
+  for (let pass = 0; pass < 3; pass++) {
+    const sr = scrollEl.getBoundingClientRect();
+    if (sr.height <= 0) return scrolled;
+    const rawScaleY = scrollEl.clientHeight > 0 ? sr.height / scrollEl.clientHeight : 1;
+    const scaleY = Number.isFinite(rawScaleY) && rawScaleY > 0.05 ? rawScaleY : 1;
+    let rr = range.getBoundingClientRect();
+    if (rr.height <= 0 && typeof range.getClientRects === "function") {
+      const rects = range.getClientRects();
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i] && rects[i].height > 0) {
+          rr = rects[i];
+          break;
+        }
+      }
+    }
+    if (rr.height <= 0) {
+      const sc = range.startContainer;
+      const baseEl = sc && sc.nodeType === 1 ? sc : sc?.parentElement || null;
+      const fallbackEl =
+        (typeof baseEl?.closest === "function" ? baseEl.closest(".sw-giant-chunk") : null) || baseEl;
+      if (!fallbackEl || typeof fallbackEl.getBoundingClientRect !== "function") return scrolled;
+      const pr = fallbackEl.getBoundingClientRect();
+      if (pr.height <= 0) return scrolled;
+      if (pr.top >= sr.top + 8 && pr.bottom <= sr.bottom - 8) return scrolled;
+      const desiredFallbackTop =
+        align === "start"
+          ? sr.top + 24
+          : sr.top + Math.max(24, (sr.height - pr.height) / 2);
+      const nextFallbackTop = Math.max(0, scrollEl.scrollTop + (pr.top - desiredFallbackTop) / scaleY);
+      if (Math.abs(nextFallbackTop - scrollEl.scrollTop) < 1) return scrolled;
+      scrollEl.scrollTop = nextFallbackTop;
+      scrolled = true;
+      continue;
+    }
+    if (rr.top >= sr.top + 8 && rr.bottom <= sr.bottom - 8) return scrolled;
+    const desiredTop =
+      align === "start"
+        ? sr.top + 24
+        : sr.top + Math.max(24, (sr.height - rr.height) / 2);
+    const nextTop = Math.max(0, scrollEl.scrollTop + (rr.top - desiredTop) / scaleY);
+    if (Math.abs(nextTop - scrollEl.scrollTop) < 1) return scrolled;
+    scrollEl.scrollTop = nextTop;
+    scrolled = true;
+  }
+  return scrolled;
+}
+
+function nodePathFromRoot(root, node) {
+  const path = [];
+  let cur = node;
+  while (cur && cur !== root) {
+    const parent = cur.parentNode;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.childNodes, cur);
+    if (idx === -1) return null;
+    path.push(idx);
+    cur = parent;
+  }
+  return cur === root ? path.reverse() : null;
+}
+
+function resolveNodePath(root, path) {
+  let cur = root;
+  for (let i = 0; i < path.length; i++) {
+    cur = cur?.childNodes?.[path[i]];
+    if (!cur) return null;
+  }
+  return cur;
+}
+
+function getPlainOrChunkedSegments(editable) {
+  if (!editable) return null;
+  const segments = [];
+  let total = 0;
+  for (const child of editable.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      const val = child.nodeValue || "";
+      if (val.includes("\u200B")) return null;
+      segments.push({ node: child, text: val, start: total, end: total + val.length });
+      total += val.length;
+    } else if (
+      child.nodeType === Node.ELEMENT_NODE &&
+      child.tagName === "SPAN" &&
+      child.classList?.contains("sw-giant-chunk") &&
+      child.childNodes.length <= 1
+    ) {
+      if (child.childNodes.length === 1) {
+        const tn = child.childNodes[0];
+        if (tn.nodeType !== Node.TEXT_NODE) return null;
+        const val = tn.nodeValue || "";
+        if (val.includes("\u200B")) return null;
+        segments.push({ node: tn, el: child, text: val, start: total, end: total + val.length });
+        total += val.length;
+      } else {
+        segments.push({ node: null, el: child, text: "", start: total, end: total });
+      }
+    } else {
+      return null;
+    }
+  }
+  return { segments, total };
+}
+
+function resolveBoundaryInSegments(segments, total, container, offset) {
+  if (!container) return null;
+  if (container.nodeType === Node.TEXT_NODE) {
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].node === container) {
+        return Math.min(segments[i].end, segments[i].start + Math.max(0, offset));
+      }
+    }
+    return null;
+  }
+  if (container.nodeType === Node.ELEMENT_NODE && container.classList?.contains("sw-giant-chunk")) {
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].el === container) {
+        return offset <= 0 ? segments[i].start : segments[i].end;
+      }
+    }
+    return null;
+  }
+  if (container.nodeType === Node.ELEMENT_NODE) {
+    // Container is the editable root: offset is child index.
+    const kids = container.childNodes;
+    if (offset <= 0) return 0;
+    if (offset >= kids.length) return total;
+    const targetChild = kids[offset];
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].node === targetChild || segments[i].el === targetChild) {
+        return segments[i].start;
+      }
+    }
+  }
+  return null;
+}
+
+function isInlineFormattingWrapper(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+  const tag = el.tagName.toUpperCase();
+  if (tag === "STRONG" || tag === "B" || tag === "EM" || tag === "I" || tag === "DEL" || tag === "S" || tag === "STRIKE" || tag === "MARK" || tag === "CODE") {
+    return true;
+  }
+  return el.classList?.contains("sw-inline-color") || false;
+}
+
+function computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, insideCode = false) {
+  const raw = String(insertStr ?? "");
+  if (!raw) return { md: "", plainLen: 0, html: "" };
+  const normalized = isInlinePaste ? raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : raw;
+  if (!isInlinePaste || insideCode || !/[\n[\]`\\$=~*<&>"]/.test(normalized)) {
+    return { md: normalized, plainLen: normalized.length, html: null };
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = inlineMarkdownToHtml(normalized, pageLookup);
+  const wrap = document.createElement("div");
+  wrap.appendChild(tpl.content.cloneNode(true));
+  return {
+    md: domToInlineMarkdown(wrap),
+    plainLen: (wrap.textContent || "").replace(/\u200B/g, "").length,
+    html: tpl.innerHTML,
+  };
+}
+
+/**
+ * Captures an immutable snapshot of the current editable selection and the
+ * exact resulting Markdown before any modal steals focus or blurs the DOM.
+ */
+export function captureEditableSelectionSnapshot(
+  editable,
+  block,
+  { insertStr = "", isInlinePaste = false, pageLookup = null } = {}
+) {
+  if (!editable || typeof window === "undefined") return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const host = range.commonAncestorContainer;
+  if (host !== editable && !editable.contains(host)) return null;
+
+  const coversAll = !range.collapsed && editableSelectionCoversAll(editable);
+  const expectedBlockContent = String(block?.content ?? "");
+  const plainInfo = getPlainOrChunkedSegments(editable);
+
+  if (plainInfo) {
+    const startOffset = coversAll
+      ? 0
+      : resolveBoundaryInSegments(plainInfo.segments, plainInfo.total, range.startContainer, range.startOffset);
+    const endOffset = coversAll
+      ? plainInfo.total
+      : resolveBoundaryInSegments(plainInfo.segments, plainInfo.total, range.endContainer, range.endOffset);
+    if (typeof startOffset === "number" && typeof endOffset === "number") {
+      const safeStart = Math.max(0, Math.min(plainInfo.total, Math.min(startOffset, endOffset)));
+      const safeEnd = Math.max(safeStart, Math.min(plainInfo.total, Math.max(startOffset, endOffset)));
+      const liveContent = plainInfo.segments.map((s) => s.text).join("");
+      const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
+      const beforeMd = liveContent.slice(0, safeStart);
+      const selectedMd = liveContent.slice(safeStart, safeEnd);
+      const afterMd = liveContent.slice(safeEnd);
+      const nextContent = beforeMd + ins.md + afterMd;
+      return {
+        coversAll,
+        expectedBlockContent,
+        liveContent,
+        beforeMd,
+        selectedMd,
+        afterMd,
+        nextContent,
+        caretStartOffset: safeStart,
+        caretAfterOffset: safeStart + ins.plainLen,
+      };
+    }
+  }
+
+  const liveContent = domToInlineMarkdown(editable);
+  const caretStartOffset = getCaretOffsetInText(editable);
+  if (coversAll) {
+    const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
+    return {
+      coversAll: true,
+      expectedBlockContent,
+      liveContent,
+      beforeMd: "",
+      selectedMd: liveContent,
+      afterMd: "",
+      nextContent: ins.md,
+      caretStartOffset: 0,
+      caretAfterOffset: ins.plainLen,
+    };
+  }
+
+  const startPath = nodePathFromRoot(editable, range.startContainer);
+  const endPath = nodePathFromRoot(editable, range.endContainer);
+  if (!startPath || !endPath) return null;
+
+  const { before: beforeMd, after: afterMd } = extractInlineMdBeforeAndAfterCaret(editable);
+  const clone = editable.cloneNode(true);
+  const cStart = resolveNodePath(clone, startPath);
+  const cEnd = resolveNodePath(clone, endPath);
+  if (!cStart || !cEnd) return null;
+
+  const cloneRange = document.createRange();
+  cloneRange.setStart(cStart, range.startOffset);
+  cloneRange.setEnd(cEnd, range.endOffset);
+
+  const anchorEl =
+    cStart.nodeType === Node.ELEMENT_NODE ? cStart : cStart.parentElement;
+  const insideCode = Boolean(anchorEl?.closest?.("code"));
+
+  // Preserve enclosing inline formatting wrappers when capturing selected Markdown.
+  const selWrap = document.createElement("div");
+  selWrap.appendChild(cloneRange.cloneContents());
+  let anc = cloneRange.commonAncestorContainer;
+  if (anc && anc.nodeType !== Node.ELEMENT_NODE) anc = anc.parentElement;
+  const wrappers = [];
+  while (anc && anc !== clone) {
+    if (isInlineFormattingWrapper(anc)) {
+      wrappers.push(anc.cloneNode(false));
+    }
+    anc = anc.parentElement;
+  }
+  let wrappedRoot = selWrap;
+  if (wrappers.length > 0) {
+    const outer = document.createElement("div");
+    let cur = outer;
+    for (let i = wrappers.length - 1; i >= 0; i--) {
+      cur.appendChild(wrappers[i]);
+      cur = wrappers[i];
+    }
+    while (selWrap.firstChild) cur.appendChild(selWrap.firstChild);
+    wrappedRoot = outer;
+  }
+  const selectedMd = domToInlineMarkdown(wrappedRoot);
+
+  const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, insideCode);
+  cloneRange.deleteContents();
+  if (insertStr) {
+    if (isInlinePaste && ins.html !== null) {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = ins.html;
+      cloneRange.insertNode(tpl.content);
+    } else if (!isInlinePaste && insertStr === "\n") {
+      const br = document.createElement("br");
+      cloneRange.insertNode(br);
+      if (!br.nextSibling) {
+        br.parentNode?.appendChild(document.createElement("br"));
+      }
+    } else {
+      cloneRange.insertNode(document.createTextNode(isInlinePaste ? ins.md : insertStr));
+    }
+  }
+  const nextContent = domToInlineMarkdown(clone);
+
+  return {
+    coversAll: false,
+    expectedBlockContent,
+    liveContent,
+    beforeMd,
+    selectedMd,
+    afterMd,
+    nextContent,
+    caretStartOffset,
+    caretAfterOffset: caretStartOffset + ins.plainLen,
+  };
 }
 
 export function extractInlineMdBeforeAndAfterCaret(editableEl) {
@@ -753,8 +1331,33 @@ export function extractInlineMdBeforeAndAfterCaret(editableEl) {
 export function isLocalAssetImageSrc(src) {
   if (!src) return false;
   const s = String(src).trim();
-  if (!s || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+  if (!s || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith("//")) return false;
   return true;
+}
+
+export function classifyImageSrc(src) {
+  const s = String(src || "").trim();
+  if (!s) return { kind: "invalid", host: "", isHttps: false, isAllowedData: false };
+  const lower = s.toLowerCase();
+  if (lower.startsWith("https://") || lower.startsWith("http://") || s.startsWith("//")) {
+    const isHttps = lower.startsWith("https://");
+    let host = "";
+    try {
+      const normalized = s.startsWith("//") ? `https:${s}` : s;
+      host = new URL(normalized).host || "";
+    } catch {
+      host = "";
+    }
+    return { kind: "remote", host, isHttps, isAllowedData: false };
+  }
+  if (lower.startsWith("data:")) {
+    const isAllowedData = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,/i.test(s);
+    return { kind: "data", host: "", isHttps: false, isAllowedData };
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    return { kind: "invalid", host: "", isHttps: false, isAllowedData: false };
+  }
+  return { kind: "local", host: "", isHttps: false, isAllowedData: false };
 }
 
 export function collectLocalImageSrcs(blocks) {

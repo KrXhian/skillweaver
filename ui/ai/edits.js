@@ -1017,7 +1017,8 @@ export function renderAssistantMarkdown(text, ungroundedSet = null) {
       const colCount = Math.max(headers.length, aligns.length);
       const theadCells = Array.from({ length: colCount }, (_, cIdx) => {
         const align = aligns[cIdx] || "left";
-        return `<th style="text-align:${align}">${renderInlineFormattedText(headers[cIdx] || "", ungroundedSet)}</th>`;
+        const alignCls = align === "center" ? "ai-align-center" : align === "right" ? "ai-align-right" : "ai-align-left";
+        return `<th class="${alignCls}">${renderInlineFormattedText(headers[cIdx] || "", ungroundedSet)}</th>`;
       }).join("");
       i += 2;
       const bodyRows = [];
@@ -1030,7 +1031,8 @@ export function renderAssistantMarkdown(text, ungroundedSet = null) {
         const cells = splitTableRow(lines[i]);
         const rowHtml = Array.from({ length: colCount }, (_, cIdx) => {
           const align = aligns[cIdx] || "left";
-          return `<td style="text-align:${align}">${renderInlineFormattedText(cells[cIdx] || "", ungroundedSet)}</td>`;
+          const alignCls = align === "center" ? "ai-align-center" : align === "right" ? "ai-align-right" : "ai-align-left";
+          return `<td class="${alignCls}">${renderInlineFormattedText(cells[cIdx] || "", ungroundedSet)}</td>`;
         }).join("");
         bodyRows.push(`<tr>${rowHtml}</tr>`);
         i += 1;

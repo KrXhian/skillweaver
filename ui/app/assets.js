@@ -27,8 +27,8 @@ export function computeRelativeAssetRef(assetRelPath, fromNoteRel) {
  * Asset image LRU cache, sequential trash/restore queue, and preview modal handlers.
  */
 export function createAssetHandlers(ctx) {
-  const IMAGE_CACHE_MAX_ENTRIES = 24;
-  const IMAGE_CACHE_MAX_CHARS = 32 * 1024 * 1024;
+  const IMAGE_CACHE_MAX_ENTRIES = 16;
+  const IMAGE_CACHE_MAX_CHARS = 16 * 1024 * 1024;
   const imageCache = new Map();
   let imageCacheChars = 0;
 
@@ -38,6 +38,10 @@ export function createAssetHandlers(ctx) {
 
   function imageCacheRemember(key, dataUrl) {
     if (!key || typeof dataUrl !== "string") return;
+    if (dataUrl.length > IMAGE_CACHE_MAX_CHARS) {
+      imageCacheForget(key);
+      return;
+    }
     if (imageCache.has(key)) {
       imageCacheChars -= imageCache.get(key).length;
       imageCache.delete(key);
@@ -45,7 +49,7 @@ export function createAssetHandlers(ctx) {
     imageCache.set(key, dataUrl);
     imageCacheChars += dataUrl.length;
     while (
-      imageCache.size > 1 &&
+      imageCache.size > 0 &&
       (imageCache.size > IMAGE_CACHE_MAX_ENTRIES || imageCacheChars > IMAGE_CACHE_MAX_CHARS)
     ) {
       const oldest = imageCache.keys().next().value;

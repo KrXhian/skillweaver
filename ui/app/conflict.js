@@ -19,7 +19,7 @@
 export function createConflictHandlers(ctx) {
   async function getCurrentMineMarkdown() {
     if (ctx.state.rawMode) {
-      return ctx.el.rawTextarea.value;
+      return ctx.rawEditor ? ctx.rawEditor.getValue() : ctx.el.rawTextarea.value;
     }
     return ctx.invoke("serialize_blocks_to_md", { blocks: ctx.editor.getBlocks() });
   }
@@ -28,6 +28,7 @@ export function createConflictHandlers(ctx) {
     ctx.state.externalConflict = conflict;
     ctx.clearAutoSaveTimer?.();
     ctx.setSaveStatus("conflict");
+    ctx.onHistoryInvalidate?.("Disk conflict detected. Resolve the conflict and refresh history.");
 
     if (conflict.kind === "deleted") {
       ctx.el.conflictBannerText.textContent =
@@ -79,27 +80,71 @@ export function createConflictHandlers(ctx) {
   }
 
   function applyHotReloadFromDisk(disk) {
+    const prevDiskMd = ctx.state.lastKnownDiskMd;
+    const nextDiskMd = disk.raw_md ?? "";
+    ctx.onHistoryInvalidate?.("Note changed on disk. Click Refresh to review the latest version.");
+    if (ctx.state.currentFile && prevDiskMd !== nextDiskMd) {
+      if (typeof prevDiskMd === "string") {
+        ctx
+          .invoke("history_record_external_reload", {
+            relPath: ctx.state.currentFile,
+            previousMd: prevDiskMd,
+            expectedVaultRoot: ctx.state.vault?.root_path || null,
+          })
+          .then((res) => {
+            if (res?.warning) {
+              ctx.showToast(
+                `Note reloaded, but version history could not save previous text: ${res.warning}`,
+                true
+              );
+            }
+          })
+          .catch((err) => {
+            ctx.showToast(
+              `Note reloaded, but version history failed to record previous text: ${err}`,
+              true
+            );
+          });
+      } else {
+        ctx
+          .invoke("history_get_settings")
+          .then((cfg) => {
+            if (cfg?.enabled) {
+              ctx.showToast(
+                "Note reloaded from disk; previous text was unavailable for version history",
+                true
+              );
+            }
+          })
+          .catch(() => {});
+      }
+    }
     ctx.state.lastKnownDiskHash = disk.disk_hash || null;
     ctx.state.lastKnownMtimeMs = disk.mtime_ms ?? null;
-    ctx.state.lastKnownDiskMd = disk.raw_md ?? "";
+    ctx.state.lastKnownDiskMd = nextDiskMd;
     ctx.state.docMetricsDirty = true;
     ctx.state.cachedDocMetrics = null;
 
     if (ctx.state.rawMode) {
       const ta = ctx.el.rawTextarea;
       const wasFocused = document.activeElement === ta;
-      const scrollTop = ta.scrollTop;
-      const selStart = ta.selectionStart ?? 0;
-      const selEnd = ta.selectionEnd ?? 0;
-      ta.value = disk.raw_md ?? "";
-      if (wasFocused) {
-        const len = ta.value.length;
-        ta.setSelectionRange(Math.min(selStart, len), Math.min(selEnd, len));
+      const scrollTop = ta?.scrollTop ?? 0;
+      if (ctx.rawEditor) {
+        ctx.rawEditor.setValue(disk.raw_md ?? "", { preserveScroll: true, keepSelection: wasFocused });
+      } else {
+        const selStart = ta.selectionStart ?? 0;
+        const selEnd = ta.selectionEnd ?? 0;
+        ta.value = disk.raw_md ?? "";
+        if (wasFocused) {
+          const len = ta.value.length;
+          ta.setSelectionRange(Math.min(selStart, len), Math.min(selEnd, len));
+        }
+        ta.scrollTop = scrollTop;
       }
-      ta.scrollTop = scrollTop;
     } else {
       const viewState = ctx.editor.captureViewState();
-      ctx.el.rawTextarea.value = disk.raw_md ?? "";
+      if (ctx.rawEditor) ctx.rawEditor.setValue("");
+      else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       ctx.editor.hotReloadDocument(disk.blocks || [], viewState);
       if (ctx.state.currentFile) {
         const collapsed = ctx.editor.getCollapsedIndices();
@@ -115,7 +160,11 @@ export function createConflictHandlers(ctx) {
     }
 
     ctx.renderBacklinks(disk.backlinks || []);
-    ctx.updateStatusBarMetrics();
+    if (typeof ctx.scheduleStatusMetricsUpdate === "function") {
+      ctx.scheduleStatusMetricsUpdate(60);
+    } else {
+      ctx.updateStatusBarMetrics();
+    }
   }
 
   async function resolveConflictReload() {
@@ -130,6 +179,8 @@ export function createConflictHandlers(ctx) {
       ctx.state.lastKnownDiskHash = null;
       ctx.state.lastKnownMtimeMs = null;
       ctx.state.lastKnownDiskMd = null;
+      if (ctx.rawEditor) ctx.rawEditor.setValue("");
+      else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       await ctx.handleRefreshVault();
       ctx.updateViewVisibility();
       ctx.showToast("Closed deleted note");
@@ -227,6 +278,9 @@ export function createConflictHandlers(ctx) {
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
+        if (ctx.rawEditor) ctx.rawEditor.setValue("");
+        else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+        ctx.onHistoryInvalidate?.("Active note was deleted on disk");
         ctx.updateViewVisibility();
         ctx.showToast("Active note was deleted on disk");
       }

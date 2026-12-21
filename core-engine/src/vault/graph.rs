@@ -869,7 +869,7 @@ fn build_vault_graph_arc_with_gen(
     let full = derived
         .full_graph
         .get_or_init(|| Arc::new(materialize_full_graph(&derived, &cached_notes)));
-    Ok((Arc::clone(full), gen_at_start))
+    Ok((full, gen_at_start))
 }
 
 /// Caps a full [`VaultGraph`] to the top `max_nodes` hubs by centrality and degree.

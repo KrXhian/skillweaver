@@ -35,13 +35,306 @@ use std::sync::atomic::Ordering;
 #[cfg(not(test))]
 use tauri::{Emitter, Manager};
 
+#[cfg(any(windows, test))]
+mod memory_hint {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    pub(crate) const UNFOCUSED_LOW_DELAY: Duration = Duration::from_secs(30);
+    pub(crate) const MINIMIZED_LOW_DELAY: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy)]
+    struct PendingLow {
+        token: u64,
+        deadline: Instant,
+    }
+
+    struct HintInner {
+        focused: bool,
+        minimized: bool,
+        applied_low: bool,
+        pending: Option<PendingLow>,
+        shutdown: bool,
+    }
+
+    type ApplyHintFn = Arc<dyn Fn(bool) + Send + Sync>;
+
+    struct HintShared {
+        token_gen: AtomicU64,
+        inner: Mutex<HintInner>,
+        cvar: Condvar,
+        apply_low: ApplyHintFn,
+    }
+
+    /// Coordinates delayed WebView2 memory-target transitions so brief Alt-Tab
+    /// switches do not cause unnecessary page-cache trimming or resume stutter.
+    pub(crate) struct MemoryHintController {
+        shared: Arc<HintShared>,
+        unfocused_delay: Duration,
+        minimized_delay: Duration,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl MemoryHintController {
+        pub(crate) fn new(apply_low: ApplyHintFn) -> Self {
+            Self::new_with_delays(apply_low, UNFOCUSED_LOW_DELAY, MINIMIZED_LOW_DELAY)
+        }
+
+        pub(crate) fn new_with_delays(
+            apply_low: ApplyHintFn,
+            unfocused_delay: Duration,
+            minimized_delay: Duration,
+        ) -> Self {
+            let shared = Arc::new(HintShared {
+                token_gen: AtomicU64::new(0),
+                inner: Mutex::new(HintInner {
+                    focused: true,
+                    minimized: false,
+                    applied_low: false,
+                    pending: None,
+                    shutdown: false,
+                }),
+                cvar: Condvar::new(),
+                apply_low,
+            });
+            Self {
+                shared,
+                unfocused_delay,
+                minimized_delay,
+                worker: Mutex::new(None),
+            }
+        }
+
+        fn ensure_worker(&self) {
+            let Ok(mut guard) = self.worker.lock() else {
+                return;
+            };
+            if guard.is_some() {
+                return;
+            }
+            let shared = Arc::clone(&self.shared);
+            let handle = std::thread::Builder::new()
+                .name("sw-memory-hint".to_string())
+                .spawn(move || Self::worker_loop(shared))
+                .ok();
+            *guard = handle;
+        }
+
+        fn worker_loop(shared: Arc<HintShared>) {
+            loop {
+                let pending_token: u64;
+                {
+                    let Ok(mut guard) = shared.inner.lock() else {
+                        return;
+                    };
+                    loop {
+                        if guard.shutdown {
+                            return;
+                        }
+                        if guard.focused {
+                            guard.pending = None;
+                            let Ok(next) = shared.cvar.wait(guard) else {
+                                return;
+                            };
+                            guard = next;
+                            continue;
+                        }
+                        let Some(pending) = guard.pending else {
+                            let Ok(next) = shared.cvar.wait(guard) else {
+                                return;
+                            };
+                            guard = next;
+                            continue;
+                        };
+                        let now = Instant::now();
+                        if now >= pending.deadline {
+                            guard.pending = None;
+                            pending_token = pending.token;
+                            if shared.token_gen.load(Ordering::SeqCst) == pending_token {
+                                guard.applied_low = true;
+                            }
+                            break;
+                        }
+                        let wait_for = pending.deadline.saturating_duration_since(now);
+                        let Ok((next, _)) = shared.cvar.wait_timeout(guard, wait_for) else {
+                            return;
+                        };
+                        guard = next;
+                    }
+                }
+
+                // Re-check atomic generation token outside the mutex so a concurrent
+                // Focused(true) transition cancels stale LOW writes deterministically.
+                if shared.token_gen.load(Ordering::SeqCst) == pending_token {
+                    (shared.apply_low)(true);
+                }
+            }
+        }
+
+        pub(crate) fn select_delay(&self, minimized: bool) -> Duration {
+            if minimized {
+                self.minimized_delay
+            } else {
+                self.unfocused_delay
+            }
+        }
+
+        pub(crate) fn on_focus_changed(&self, focused: bool, minimized: bool) {
+            if focused {
+                self.shared.token_gen.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut guard) = self.shared.inner.lock() {
+                    guard.focused = true;
+                    guard.minimized = minimized;
+                    guard.applied_low = false;
+                    guard.pending = None;
+                    self.shared.cvar.notify_all();
+                }
+                (self.shared.apply_low)(false);
+                return;
+            }
+
+            let delay = self.select_delay(minimized);
+            let deadline = Instant::now() + delay;
+            self.ensure_worker();
+            if let Ok(mut guard) = self.shared.inner.lock() {
+                let token = self.shared.token_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                guard.focused = false;
+                guard.minimized = minimized;
+                guard.applied_low = false;
+                guard.pending = Some(PendingLow { token, deadline });
+                self.shared.cvar.notify_all();
+            }
+        }
+
+        pub(crate) fn on_minimized_changed(&self, minimized: bool) {
+            let short_deadline = Instant::now() + self.minimized_delay;
+            let mut needs_worker = false;
+            if let Ok(mut guard) = self.shared.inner.lock() {
+                guard.minimized = minimized;
+                if !guard.focused && minimized && !guard.applied_low {
+                    let deadline = match guard.pending {
+                        Some(p) if p.deadline <= short_deadline => p.deadline,
+                        _ => short_deadline,
+                    };
+                    let token = self.shared.token_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    guard.pending = Some(PendingLow { token, deadline });
+                    needs_worker = true;
+                    self.shared.cvar.notify_all();
+                }
+            }
+            if needs_worker {
+                self.ensure_worker();
+            }
+        }
+    }
+
+    impl Drop for MemoryHintController {
+        fn drop(&mut self) {
+            self.shared.token_gen.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = self.shared.inner.lock() {
+                guard.shutdown = true;
+                guard.pending = None;
+                self.shared.cvar.notify_all();
+            }
+            if let Ok(mut worker) = self.worker.lock() {
+                if let Some(handle) = worker.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc;
+
+        #[test]
+        fn selects_expected_delays_for_unfocused_and_minimized() {
+            let ctrl = MemoryHintController::new(Arc::new(|_| {}));
+            assert_eq!(ctrl.select_delay(false), Duration::from_secs(30));
+            assert_eq!(ctrl.select_delay(true), Duration::from_secs(5));
+        }
+
+        #[test]
+        fn quick_focus_restore_cancels_pending_low_and_emits_normal() {
+            let (tx, rx) = mpsc::channel();
+            let ctrl = MemoryHintController::new_with_delays(
+                Arc::new(move |low| {
+                    let _ = tx.send(low);
+                }),
+                Duration::from_millis(60),
+                Duration::from_millis(15),
+            );
+
+            ctrl.on_focus_changed(false, false);
+            std::thread::sleep(Duration::from_millis(15));
+            ctrl.on_focus_changed(true, false);
+
+            // Immediately receives Normal (false), and wait past original 60ms deadline
+            // to prove cancelled LOW never fires.
+            assert!(!rx.recv_timeout(Duration::from_millis(50)).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        }
+
+        #[test]
+        fn minimizing_while_unfocused_tightens_delay_to_minimized_window() {
+            let (tx, rx) = mpsc::channel();
+            let ctrl = MemoryHintController::new_with_delays(
+                Arc::new(move |low| {
+                    let _ = tx.send(low);
+                }),
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+            );
+
+            ctrl.on_focus_changed(false, false);
+            ctrl.on_minimized_changed(true);
+            assert!(rx.recv_timeout(Duration::from_millis(250)).unwrap());
+        }
+
+        #[test]
+        fn stale_token_never_applies_low_hint() {
+            let (tx, rx) = mpsc::channel();
+            let shared = Arc::new(HintShared {
+                token_gen: AtomicU64::new(2),
+                inner: Mutex::new(HintInner {
+                    focused: false,
+                    minimized: false,
+                    applied_low: false,
+                    pending: Some(PendingLow {
+                        token: 1, // Already superseded by token 2
+                        deadline: Instant::now(),
+                    }),
+                    shutdown: false,
+                }),
+                cvar: Condvar::new(),
+                apply_low: Arc::new(move |low| {
+                    let _ = tx.send(low);
+                }),
+            });
+
+            let s2 = Arc::clone(&shared);
+            let handle = std::thread::spawn(move || MemoryHintController::worker_loop(s2));
+            assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+            if let Ok(mut guard) = shared.inner.lock() {
+                guard.shutdown = true;
+                shared.cvar.notify_all();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(not(test))]
     {
-        tauri::Builder::default()
+        let builder = tauri::Builder::default()
             .setup(|app| {
-                let saved = prefs::load_prefs();
+                let saved = prefs::load_prefs_and_migrate();
                 if let Some(win) = app.get_webview_window("main") {
                     let bg = if saved.theme.eq_ignore_ascii_case("light") {
                         tauri::window::Color(255, 255, 255, 255)
@@ -49,20 +342,66 @@ pub fn run() {
                         tauri::window::Color(25, 25, 25, 255)
                     };
                     let _ = win.set_background_color(Some(bg));
-                    if saved.zoom_percent != prefs::ZOOM_DEFAULT_PERCENT {
-                        let _ = win.set_zoom((saved.zoom_percent as f64) / 100.0);
-                    }
+                    let _ = win.set_zoom(prefs::effective_zoom_factor(saved.zoom_percent));
                 }
 
                 let prewarm_handle = std::thread::spawn(commands::prepare_startup_data);
                 if let Ok(mut guard) = app.state::<AppState>().prewarm_handle.lock() {
                     *guard = Some(prewarm_handle);
                 }
+                #[cfg(windows)]
+                {
+                    let (_, slot) = &*app.state::<(
+                        memory_hint::MemoryHintController,
+                        std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
+                    )>();
+                    let _ = slot.set(app.handle().clone());
+                }
                 Ok(())
             })
             .manage(AppState::default())
             .manage(terminal::TerminalState::default())
-            .manage(ai::AiState::default())
+            .manage(ai::AiState::default());
+
+        #[cfg(windows)]
+        let builder = {
+            let handle_slot: std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>> =
+                std::sync::Arc::new(std::sync::OnceLock::new());
+            let apply_slot = std::sync::Arc::clone(&handle_slot);
+            let hint_ctrl =
+                memory_hint::MemoryHintController::new(std::sync::Arc::new(move |low| {
+                    let Some(app_handle) = apply_slot.get() else {
+                        return;
+                    };
+                    if let Some(wv_win) = app_handle.get_webview_window("main") {
+                        let _ = wv_win.with_webview(move |wv| {
+                            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                            };
+                            use windows_core::Interface;
+                            // SAFETY: `wv.controller()` returns a valid `ICoreWebView2Controller` owned by WebView2
+                            // on the UI thread inside `with_webview`. Querying `ICoreWebView2_19` via COM `cast`
+                            // gracefully returns `Err` on older WebView2 runtimes and sets the memory target level.
+                            unsafe {
+                                if let Ok(core) = wv.controller().CoreWebView2() {
+                                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                                        let level = if low {
+                                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                                        } else {
+                                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                                        };
+                                        let _ = core19.SetMemoryUsageTargetLevel(level);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }));
+            builder.manage((hint_ctrl, handle_slot))
+        };
+
+        builder
             .manage(watcher::VaultWatcherState::default())
             .invoke_handler(tauri::generate_handler![
                 commands::vault::get_startup_state,
@@ -83,10 +422,12 @@ pub fn run() {
                 commands::vault::resolve_link,
                 commands::vault::save_ui_prefs,
                 commands::vault::set_window_zoom,
+                commands::vault::notify_graph_closed,
                 commands::assets::save_pasted_image,
                 commands::assets::trash_unused_asset,
                 commands::assets::restore_trashed_asset,
                 commands::assets::read_image_data_url,
+                commands::assets::fetch_remote_image,
                 commands::terminal::terminal_start,
                 commands::terminal::terminal_run,
                 commands::terminal::terminal_interrupt,
@@ -122,6 +463,16 @@ pub fn run() {
                 commands::folders::save_folder_template,
                 commands::folders::delete_folder_template,
                 commands::folders::create_note_from_template,
+                commands::history::history_get_settings,
+                commands::history::history_update_settings,
+                commands::history::history_list_note_versions,
+                commands::history::history_list_deleted_notes,
+                commands::history::history_list_versions_by_id,
+                commands::history::history_read_version,
+                commands::history::history_restore_version,
+                commands::history::history_record_external_reload,
+                commands::history::history_purge_note,
+                commands::history::history_purge_vault,
             ])
             .on_window_event(|window, event| match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -138,31 +489,21 @@ pub fn run() {
                 }
                 #[cfg(windows)]
                 tauri::WindowEvent::Focused(focused) => {
-                    let is_focused = *focused;
-                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
-                        let _ = wv_win.with_webview(move |wv| {
-                            use webview2_com::Microsoft::Web::WebView2::Win32::{
-                                ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                            };
-                            use windows_core::Interface;
-                            // SAFETY: `wv.controller()` returns a valid `ICoreWebView2Controller` owned by WebView2
-                            // on the UI thread inside `with_webview`. Querying `ICoreWebView2_19` via COM `cast`
-                            // gracefully returns `Err` on older WebView2 runtimes and sets the memory target level.
-                            unsafe {
-                                if let Ok(core) = wv.controller().CoreWebView2() {
-                                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                                        let level = if is_focused {
-                                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                                        } else {
-                                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                                        };
-                                        let _ = core19.SetMemoryUsageTargetLevel(level);
-                                    }
-                                }
-                            }
-                        });
-                    }
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let (ctrl, _) = &*window.app_handle().state::<(
+                        memory_hint::MemoryHintController,
+                        std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
+                    )>();
+                    ctrl.on_focus_changed(*focused, minimized);
+                }
+                #[cfg(windows)]
+                tauri::WindowEvent::Resized(_) => {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let (ctrl, _) = &*window.app_handle().state::<(
+                        memory_hint::MemoryHintController,
+                        std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
+                    )>();
+                    ctrl.on_minimized_changed(minimized);
                 }
                 _ => {}
             })

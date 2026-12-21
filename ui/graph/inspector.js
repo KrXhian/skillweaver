@@ -230,7 +230,7 @@ export const graphInspectorMethods = {
             data-group-key="${escapeHtml(k)}"
             title="${isActive ? "Click to show all groups" : `Filter graph to ${escapeHtml(label)}`}"
           >
-            <span class="graph-legend-dot" style="background:${dotColor}"></span>
+            <span class="graph-legend-dot"></span>
             <span>${escapeHtml(label)}</span>
             <span class="graph-legend-count">${count}</span>
           </button>
@@ -240,6 +240,8 @@ export const graphInspectorMethods = {
 
     this.legendEl.querySelectorAll("[data-group-key]").forEach((btn) => {
       const k = btn.dataset.groupKey;
+      const dotEl = btn.querySelector(".graph-legend-dot");
+      if (dotEl) dotEl.style.backgroundColor = this.groupColor(k, colors);
       btn.addEventListener("mouseenter", () => {
         this.hoveredFolderGroup = k;
         this.scheduleDraw();
@@ -292,7 +294,7 @@ export const graphInspectorMethods = {
       <button type="button" class="graph-side-footer-node" data-side-locate="1" title="Center camera on ${escapeHtml(
         node.label
       )}">
-        <span class="graph-side-footer-dot${isCurrent ? " is-current" : ""}" style="background:${dotColor}"></span>
+        <span class="graph-side-footer-dot${isCurrent ? " is-current" : ""}"></span>
         <span class="graph-side-footer-title">${escapeHtml(node.label)}</span>
       </button>
       <div class="graph-side-footer-right">
@@ -304,6 +306,9 @@ export const graphInspectorMethods = {
         }
       </div>
     `;
+
+    const sideDotEl = this.sideFooterEl.querySelector(".graph-side-footer-dot");
+    if (sideDotEl) sideDotEl.style.backgroundColor = dotColor;
 
     this.sideFooterEl.querySelector("[data-side-locate]")?.addEventListener("click", () => {
       this.activePulseUntil = performance.now() + 900;
