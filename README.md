@@ -105,7 +105,7 @@
 
 ## Architecture
 
-Skillweaver v1.6.4 ships as a single **Tauri v2 desktop binary (`core-engine/`, `6.79 MiB` on Windows x64)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
+Skillweaver v1.6.4 ships as a single **Tauri v2 desktop binary (`core-engine/`, `6.80 MiB` on Windows x64)** with an embedded **vanilla ES-module frontend (`ui/`)** with zero bundler and zero Node.js runtime:
 
 - `core-engine/src/main.rs` & `lib.rs`: Binary entrypoint (`--mcp` headless stdio server vs. Tauri GUI shell) and Tauri command wiring.
 - `core-engine/src/commands/`: Tauri command handlers split by domain (`vault.rs`, `notes.rs`, `history.rs`, `assets.rs`, `ai.rs`, `terminal.rs`, `folders.rs`, `tests.rs`).

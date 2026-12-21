@@ -1259,15 +1259,23 @@ export const editorFormatBarMethods = {
   },
 
   syncFormatBarState() {
-    if (!this.formatBarEl) return;
+    if (!this.formatBarEl || this.formatBarEl.hidden) return;
 
-    if (this.fmtUndoBtn) this.fmtUndoBtn.disabled = this.undoStack.length === 0;
-    if (this.fmtRedoBtn) this.fmtRedoBtn.disabled = this.redoStack.length === 0;
+    const wantUndoDisabled = this.undoStack.length === 0;
+    const wantRedoDisabled = this.redoStack.length === 0;
+    if (this.fmtUndoBtn && this.fmtUndoBtn.disabled !== wantUndoDisabled) {
+      this.fmtUndoBtn.disabled = wantUndoDisabled;
+    }
+    if (this.fmtRedoBtn && this.fmtRedoBtn.disabled !== wantRedoDisabled) {
+      this.fmtRedoBtn.disabled = wantRedoDisabled;
+    }
 
     const setActive = (btn, active) => {
       if (!btn) return;
+      const next = active ? "true" : "false";
+      if (btn.getAttribute("aria-pressed") === next) return;
       btn.classList.toggle("active", Boolean(active));
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.setAttribute("aria-pressed", next);
     };
 
     // 1. Inline mark active states

@@ -779,17 +779,21 @@ export class RawEditorController {
       this._winEnd = nextFull.length;
       this._renderWindow(globalSelStart, globalSelEnd);
     } else {
-      const center = Math.max(0, Math.min(nextFull.length, globalSelStart));
-      const lineSpanEnd = nextFull.indexOf("\n", center);
-      const lineSpanStart = nextFull.lastIndexOf("\n", Math.max(0, center - 1)) + 1;
-      const curLineLen = (lineSpanEnd === -1 ? nextFull.length : lineSpanEnd) - lineSpanStart;
-      const maxSlice = (curLineLen > RAW_GIANT_LINE_SLICE ? RAW_GIANT_LINE_SLICE : RAW_WINDOW_CHARS) + 4096;
-      if (localVal.length > maxSlice) {
-        [this._winStart, this._winEnd] = this._computeWindowSlice(center);
-        const winLen = this._winEnd - this._winStart;
-        const localSelStart = Math.max(0, Math.min(winLen, globalSelStart - this._winStart));
-        const localSelEnd = Math.max(localSelStart, Math.min(winLen, globalSelEnd - this._winStart));
-        this._renderWindow(localSelStart, localSelEnd);
+      if (localVal.length > RAW_GIANT_LINE_SLICE + 4096) {
+        const center = Math.max(0, Math.min(nextFull.length, globalSelStart));
+        const lineSpanEnd = nextFull.indexOf("\n", center);
+        const lineSpanStart = nextFull.lastIndexOf("\n", Math.max(0, center - 1)) + 1;
+        const curLineLen = (lineSpanEnd === -1 ? nextFull.length : lineSpanEnd) - lineSpanStart;
+        const maxSlice = (curLineLen > RAW_GIANT_LINE_SLICE ? RAW_GIANT_LINE_SLICE : RAW_WINDOW_CHARS) + 4096;
+        if (localVal.length > maxSlice) {
+          [this._winStart, this._winEnd] = this._computeWindowSlice(center);
+          const winLen = this._winEnd - this._winStart;
+          const localSelStart = Math.max(0, Math.min(winLen, globalSelStart - this._winStart));
+          const localSelEnd = Math.max(localSelStart, Math.min(winLen, globalSelEnd - this._winStart));
+          this._renderWindow(localSelStart, localSelEnd);
+        } else {
+          this._syncBar();
+        }
       } else {
         this._syncBar();
       }

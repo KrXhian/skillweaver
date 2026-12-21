@@ -386,6 +386,13 @@ body.is-dragging-block * {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: break-word;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 700px;
+}
+
+.sw-giant-chunk:first-child,
+.sw-giant-chunk:last-child {
+  content-visibility: visible;
 }
 
 .block-editable:empty::before {

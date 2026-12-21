@@ -22,6 +22,7 @@ import {
   isMermaidLanguage,
   refreshMermaidTheme,
   renderMermaidToSvg,
+  sanitizeMermaidSource,
   sanitizeMermaidSvg,
 } from "../ui/mermaid.js";
 
@@ -190,4 +191,50 @@ test("sanitizeMermaidSvg strips external img/image/href/url()/@import references
   const clean = sanitizeMermaidSvg(dirty);
   assert.equal(clean.includes("evil.example"), false);
   assert.equal(clean.includes("<span>OK</span>"), true);
+});
+
+test("sanitizeMermaidSource strips external refs before renderMermaidToSvg invokes mermaid.render", async () => {
+  const src = [
+    "graph TD",
+    `  A["node <img src='https://evil.example/a.png'>"] --> B["<img src=\"http://evil.example/b.png\">"]`,
+    `  B --> C["<img src=//evil.example/c.png> <image xlink:href=\"https://evil.example/d.png\"/>"]`,
+    `  %% @import url("https://evil.example/e.css"); background: url(https://evil.example/bg.png)`,
+    "  C --> D[Done]",
+  ].join("\n");
+
+  const sanitized = sanitizeMermaidSource(src);
+  assert.equal(sanitized.includes("evil.example"), false);
+  assert.equal(sanitized.includes("<img"), false);
+  assert.equal(sanitized.includes("<image"), false);
+  assert.match(sanitized, /graph TD/);
+  assert.match(sanitized, /D\[Done\]/);
+
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  clearMermaidCache();
+  let seenSource = null;
+  globalThis.document = {
+    documentElement: { getAttribute: () => "dark" },
+    getElementById: () => null,
+  };
+  globalThis.window = {
+    mermaid: {
+      initialize: () => {},
+      render: async (_id, input) => {
+        seenSource = input;
+        return { svg: "<svg><g>OK</g></svg>" };
+      },
+    },
+  };
+  try {
+    const res = await renderMermaidToSvg(src);
+    assert.equal(res.ok, true);
+    assert.ok(seenSource !== null);
+    assert.equal(seenSource.includes("evil.example"), false);
+    assert.equal(seenSource.includes("<img"), false);
+  } finally {
+    clearMermaidCache();
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
 });

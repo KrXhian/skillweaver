@@ -610,6 +610,12 @@ export function tryAutoFormatInline(el) {
 
   const offset = range.startOffset;
   const full = textNode.nodeValue || "";
+  if (offset < 2) return false;
+  const lastCh = full.charCodeAt(offset - 1);
+  // Only run formatting regexes when typing a closing marker (` * = ~).
+  if (lastCh !== 96 && lastCh !== 42 && lastCh !== 61 && lastCh !== 126) {
+    return false;
+  }
   const before = full.slice(0, offset);
   const after = full.slice(offset);
 

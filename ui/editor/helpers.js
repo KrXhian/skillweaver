@@ -638,15 +638,145 @@ export function insertPastedInlineMarkdown(targetEl, plain, pageLookup) {
   sel.addRange(nextRange);
 }
 
+function cleanTextLength(str) {
+  if (!str) return 0;
+  return str.includes("\u200B") ? str.replace(/\u200B/g, "").length : str.length;
+}
+
+export function gcBitAdd(bit, index, delta) {
+  for (let i = index + 1; i < bit.length; i += i & -i) {
+    bit[i] += delta;
+  }
+}
+
+export function gcBitPrefixSum(bit, count) {
+  let sum = 0;
+  for (let i = count; i > 0; i -= i & -i) {
+    sum += bit[i];
+  }
+  return sum;
+}
+
+export function gcBitFindIndex(bit, count, targetOffset) {
+  const n = Math.max(0, count | 0);
+  if (n === 0) return { index: 0, chunkStart: 0 };
+  const target = Math.max(0, Number(targetOffset) || 0);
+  let idx = 0;
+  let acc = 0;
+  let step = 1;
+  while ((step << 1) <= n) step <<= 1;
+  while (step > 0) {
+    const next = idx + step;
+    if (next <= n && acc + bit[next] <= target) {
+      idx = next;
+      acc += bit[next];
+    }
+    step >>= 1;
+  }
+  if (idx >= n) {
+    idx = n - 1;
+    return { index: idx, chunkStart: gcBitPrefixSum(bit, idx) };
+  }
+  return { index: idx, chunkStart: acc };
+}
+
+function resolveGiantPointByOffset(root, target) {
+  if (!root?.classList?.contains("is-giant-block")) return null;
+  const gc = root._swGiantChunks;
+  if (!gc?.bit || !Array.isArray(gc.chunks) || gc.chunks.length === 0) return null;
+  if (!root.childNodes || root.childNodes.length !== gc.chunks.length) return null;
+  const { index, chunkStart } = gcBitFindIndex(gc.bit, gc.chunks.length, target);
+  const chunk = gc.chunks[index];
+  if (!chunk || !chunk.childNodes || chunk.childNodes.length !== 1) return null;
+  const textNode = chunk.firstChild;
+  if (!textNode || textNode.nodeType !== 3) return null;
+  const val = textNode.nodeValue || "";
+  return { node: textNode, offset: mapCleanOffsetToDom(val, Math.max(0, target - chunkStart)) };
+}
+
+function resolvePointOffsetInText(root, container, offset, fallbackRange = null) {
+  if (!root || !container || !root.contains(container)) return null;
+  if (root.classList?.contains("is-giant-block") && root.childNodes.length > 0) {
+    const children = root.childNodes;
+    const gc = root._swGiantChunks;
+    const hasBit = Boolean(gc?.bit && gc.chunks.length === children.length);
+    if (container === root) {
+      const limit = Math.min(offset, children.length);
+      if (hasBit) {
+        return gcBitPrefixSum(gc.bit, limit);
+      }
+      let sum = 0;
+      for (let i = 0; i < limit; i++) {
+        sum += cleanTextLength(children[i].textContent || "");
+      }
+      return sum;
+    }
+    let targetChild = container;
+    while (targetChild && targetChild.parentNode !== root) {
+      targetChild = targetChild.parentNode;
+    }
+    if (targetChild) {
+      let prefixLen = 0;
+      const cIdx = targetChild._swChunkIdx;
+      if (hasBit && typeof cIdx === "number" && gc.chunks[cIdx] === targetChild) {
+        prefixLen = gcBitPrefixSum(gc.bit, cIdx);
+      } else {
+        for (let i = 0; i < children.length; i++) {
+          const ch = children[i];
+          if (ch === targetChild) break;
+          prefixLen += cleanTextLength(ch.textContent || "");
+        }
+      }
+      if (
+        container.nodeType === Node.TEXT_NODE &&
+        container.parentNode === targetChild &&
+        targetChild.childNodes.length === 1
+      ) {
+        const val = container.nodeValue || "";
+        return prefixLen + cleanTextLength(val.slice(0, offset));
+      }
+      const localPre = fallbackRange ? fallbackRange.cloneRange() : document.createRange();
+      localPre.selectNodeContents(targetChild);
+      localPre.setEnd(container, offset);
+      return prefixLen + cleanTextLength(localPre.toString());
+    }
+  }
+  const pre = fallbackRange ? fallbackRange.cloneRange() : document.createRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(container, offset);
+  return cleanTextLength(pre.toString());
+}
+
 export function getCaretOffsetInText(root) {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return 0;
   const range = sel.getRangeAt(0);
   if (!root.contains(range.startContainer)) return 0;
-  const pre = range.cloneRange();
-  pre.selectNodeContents(root);
-  pre.setEnd(range.startContainer, range.startOffset);
-  return pre.toString().replace(/\u200B/g, "").length;
+  return resolvePointOffsetInText(root, range.startContainer, range.startOffset, range) ?? 0;
+}
+
+export function getSelectionCharOffsets(root) {
+  if (!root) return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const anchorNode = sel.anchorNode || range.startContainer;
+  const anchorDomOff = sel.anchorNode ? sel.anchorOffset : range.startOffset;
+  const focusNode = sel.focusNode || range.endContainer;
+  const focusDomOff = sel.focusNode ? sel.focusOffset : range.endOffset;
+  if (!root.contains(anchorNode) || !root.contains(focusNode)) return null;
+  const anchor = resolvePointOffsetInText(root, anchorNode, anchorDomOff, null);
+  const focus =
+    anchorNode === focusNode && anchorDomOff === focusDomOff
+      ? anchor
+      : resolvePointOffsetInText(root, focusNode, focusDomOff, null);
+  if (anchor === null || focus === null) return null;
+  return {
+    anchor,
+    focus,
+    start: Math.min(anchor, focus),
+    end: Math.max(anchor, focus),
+  };
 }
 
 export function getTotalTextLength(root) {
@@ -696,6 +826,14 @@ export function setCaretAtCharOffset(root, targetOffset, preventScroll = false) 
   root.focus(preventScroll ? { preventScroll: true } : undefined);
   const sel = window.getSelection();
   const range = document.createRange();
+  const fastPt = resolveGiantPointByOffset(root, Math.max(0, targetOffset));
+  if (fastPt) {
+    range.setStart(fastPt.node, fastPt.offset);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
   let remaining = Math.max(0, targetOffset);
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   let lastText = null;
@@ -725,10 +863,85 @@ export function setCaretAtCharOffset(root, targetOffset, preventScroll = false) 
   sel.addRange(range);
 }
 
+function mapCleanOffsetToDom(val, cleanTarget) {
+  if (!val.includes("\u200B")) return Math.min(cleanTarget, val.length);
+  let seen = 0;
+  for (let i = 0; i < val.length; i++) {
+    if (seen === cleanTarget) return i;
+    if (val[i] !== "\u200B") seen += 1;
+  }
+  return val.length;
+}
+
+export function setSelectionByCharOffsets(root, anchorOffset, focusOffset, preventScroll = false) {
+  if (!root) return;
+  const aTarget = Math.max(0, Number(anchorOffset) || 0);
+  const fTarget = Math.max(0, Number(focusOffset) || 0);
+  if (aTarget === fTarget) {
+    setCaretAtCharOffset(root, fTarget, preventScroll);
+    return;
+  }
+  root.focus(preventScroll ? { preventScroll: true } : undefined);
+  const sel = window.getSelection();
+  if (!sel) return;
+
+  const findPoint = (target) => {
+    const fastPt = resolveGiantPointByOffset(root, target);
+    if (fastPt) return fastPt;
+    let remaining = Math.max(0, target);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    let lastText = null;
+    let node = walker.nextNode();
+    while (node) {
+      const val = node.nodeValue || "";
+      const cleanLen = cleanTextLength(val);
+      lastText = node;
+      if (remaining <= cleanLen) {
+        return { node, offset: mapCleanOffsetToDom(val, remaining) };
+      }
+      remaining -= cleanLen;
+      node = walker.nextNode();
+    }
+    if (lastText) {
+      return { node: lastText, offset: (lastText.nodeValue || "").length };
+    }
+    return null;
+  };
+
+  const aPt = findPoint(aTarget);
+  const fPt = findPoint(fTarget);
+  if (!aPt || !fPt) {
+    setCaretAtCharOffset(root, fTarget, preventScroll);
+    return;
+  }
+  if (typeof sel.setBaseAndExtent === "function") {
+    sel.setBaseAndExtent(aPt.node, aPt.offset, fPt.node, fPt.offset);
+    return;
+  }
+  const range = document.createRange();
+  const isForward = aTarget <= fTarget;
+  const startPt = isForward ? aPt : fPt;
+  const endPt = isForward ? fPt : aPt;
+  range.setStart(startPt.node, startPt.offset);
+  range.setEnd(endPt.node, endPt.offset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 export function createRangeAtCharOffsets(root, startOffset, endOffset = startOffset) {
   if (!root || typeof document === "undefined") return null;
   const targetStart = Math.max(0, startOffset);
   const targetEnd = Math.max(targetStart, endOffset);
+  const fastStart = resolveGiantPointByOffset(root, targetStart);
+  if (fastStart) {
+    const fastEnd = targetEnd === targetStart ? fastStart : resolveGiantPointByOffset(root, targetEnd);
+    if (fastEnd) {
+      const range = document.createRange();
+      range.setStart(fastStart.node, fastStart.offset);
+      range.setEnd(fastEnd.node, fastEnd.offset);
+      return range;
+    }
+  }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
   let remainingStart = targetStart;
   let remainingEnd = targetEnd;
@@ -738,16 +951,6 @@ export function createRangeAtCharOffsets(root, startOffset, endOffset = startOff
   let endNodeOff = 0;
   let lastText = null;
   let node = walker.nextNode();
-
-  const mapCleanOffsetToDom = (val, cleanTarget) => {
-    if (!val.includes("\u200B")) return Math.min(cleanTarget, val.length);
-    let seen = 0;
-    for (let i = 0; i < val.length; i++) {
-      if (seen === cleanTarget) return i;
-      if (val[i] !== "\u200B") seen += 1;
-    }
-    return val.length;
-  };
 
   while (node) {
     const val = node.nodeValue || "";
@@ -794,16 +997,52 @@ export function scrollRangeIntoContainer(scrollEl, range, align = "center") {
   ) {
     return false;
   }
-  const sr = scrollEl.getBoundingClientRect();
-  const rr = range.getBoundingClientRect();
-  if (sr.height <= 0 || rr.height <= 0) return false;
-  if (rr.top >= sr.top + 8 && rr.bottom <= sr.bottom - 8) return false;
-  const desiredTop =
-    align === "start"
-      ? sr.top + 24
-      : sr.top + Math.max(24, (sr.height - rr.height) / 2);
-  scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + (rr.top - desiredTop));
-  return true;
+  let scrolled = false;
+  for (let pass = 0; pass < 3; pass++) {
+    const sr = scrollEl.getBoundingClientRect();
+    if (sr.height <= 0) return scrolled;
+    const rawScaleY = scrollEl.clientHeight > 0 ? sr.height / scrollEl.clientHeight : 1;
+    const scaleY = Number.isFinite(rawScaleY) && rawScaleY > 0.05 ? rawScaleY : 1;
+    let rr = range.getBoundingClientRect();
+    if (rr.height <= 0 && typeof range.getClientRects === "function") {
+      const rects = range.getClientRects();
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i] && rects[i].height > 0) {
+          rr = rects[i];
+          break;
+        }
+      }
+    }
+    if (rr.height <= 0) {
+      const sc = range.startContainer;
+      const baseEl = sc && sc.nodeType === 1 ? sc : sc?.parentElement || null;
+      const fallbackEl =
+        (typeof baseEl?.closest === "function" ? baseEl.closest(".sw-giant-chunk") : null) || baseEl;
+      if (!fallbackEl || typeof fallbackEl.getBoundingClientRect !== "function") return scrolled;
+      const pr = fallbackEl.getBoundingClientRect();
+      if (pr.height <= 0) return scrolled;
+      if (pr.top >= sr.top + 8 && pr.bottom <= sr.bottom - 8) return scrolled;
+      const desiredFallbackTop =
+        align === "start"
+          ? sr.top + 24
+          : sr.top + Math.max(24, (sr.height - pr.height) / 2);
+      const nextFallbackTop = Math.max(0, scrollEl.scrollTop + (pr.top - desiredFallbackTop) / scaleY);
+      if (Math.abs(nextFallbackTop - scrollEl.scrollTop) < 1) return scrolled;
+      scrollEl.scrollTop = nextFallbackTop;
+      scrolled = true;
+      continue;
+    }
+    if (rr.top >= sr.top + 8 && rr.bottom <= sr.bottom - 8) return scrolled;
+    const desiredTop =
+      align === "start"
+        ? sr.top + 24
+        : sr.top + Math.max(24, (sr.height - rr.height) / 2);
+    const nextTop = Math.max(0, scrollEl.scrollTop + (rr.top - desiredTop) / scaleY);
+    if (Math.abs(nextTop - scrollEl.scrollTop) < 1) return scrolled;
+    scrollEl.scrollTop = nextTop;
+    scrolled = true;
+  }
+  return scrolled;
 }
 
 function nodePathFromRoot(root, node) {

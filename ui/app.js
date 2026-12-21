@@ -217,7 +217,13 @@ function showToast(message, isError = false) {
   }, 2600);
 }
 
+let lastSaveStatusKey = null;
 function setSaveStatus(mode) {
+  const nextKey = state.currentFile ? mode : "__empty__";
+  if (nextKey === lastSaveStatusKey && state.syncStatusTimer === null && mode !== "synced") {
+    return;
+  }
+  lastSaveStatusKey = nextKey;
   clearTimeout(state.syncStatusTimer);
   state.syncStatusTimer = null;
   el.saveStatus.classList.remove("unsaved", "synced", "conflict");
@@ -240,6 +246,7 @@ function setSaveStatus(mode) {
     state.syncStatusTimer = setTimeout(() => {
       state.syncStatusTimer = null;
       if (state.currentFile && !state.isDirty && !state.externalConflict) {
+        lastSaveStatusKey = null;
         setSaveStatus("saved");
       }
     }, 2400);
@@ -1640,6 +1647,7 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
 
 async function openNote(relPath) {
   if (!relPath || state.activatingVault) return;
+  editor._cancelPendingCaretReveal();
   await runGuardedNavigation({
     navTracker,
     saveCoordinator,

@@ -16,6 +16,7 @@
 import {
   buildPageLookup,
   domToInlineMarkdown,
+  GIANT_CHUNK_CHARS,
   inlineMarkdownToHtml,
   isValidColorName,
   tryAutoFormatInline,
@@ -40,9 +41,13 @@ import {
   editableSelectionCoversAll,
   extractClipboardImage,
   extractInlineMdBeforeAndAfterCaret,
+  gcBitAdd,
+  gcBitFindIndex,
+  gcBitPrefixSum,
   genAnchorBlockId,
   genBlockId,
   getCaretOffsetInText,
+  getSelectionCharOffsets,
   getSubtreeIndices,
   getTotalTextLength,
   insertPastedInlineMarkdown,
@@ -53,6 +58,7 @@ import {
   scrollRangeIntoContainer,
   setCaretAtCharOffset,
   setCaretAtEdge,
+  setSelectionByCharOffsets,
 } from "./editor/helpers.js";
 import { editorSelectionMethods } from "./editor/selection.js";
 import { editorSlashMethods } from "./editor/slash.js";
@@ -397,6 +403,7 @@ export class BlockEditor {
     this.blocks = [];
     this._indexById = new Map();
     this._dirtyDomIds = new Set();
+    this._dirtyGiantIds = new Set();
     this._isComposing = false;
     this._composingBlockId = null;
     this.docGen = 0;
@@ -453,6 +460,9 @@ export class BlockEditor {
     this._pendingReveal = null;
     this._virtCancelReveal = null;
     this._virtRevealRaf = null;
+    this._caretRevealRaf = null;
+    this._caretRevealSeq = 0;
+    this._caretRevealCleanup = null;
 
     this.formatPopoverEl = document.createElement("div");
     this.formatPopoverEl.className = "popover format-dropdown-popover";
@@ -1090,6 +1100,140 @@ export class BlockEditor {
       cancelAnimationFrame(this._virtRevealRaf);
       this._virtRevealRaf = null;
     }
+    this._cancelPendingCaretReveal();
+  }
+
+  _cancelPendingCaretReveal() {
+    this._caretRevealSeq = (this._caretRevealSeq || 0) + 1;
+    if (this._caretRevealRaf !== null && this._caretRevealRaf !== undefined) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this._caretRevealRaf);
+      }
+      this._caretRevealRaf = null;
+    }
+    if (this._caretRevealCleanup) {
+      const cleanup = this._caretRevealCleanup;
+      this._caretRevealCleanup = null;
+      cleanup();
+    }
+  }
+
+  _getFocusEndpointRange(editable) {
+    if (!editable || typeof window === "undefined" || typeof document === "undefined") return null;
+    const sel = window.getSelection?.();
+    if (!sel || sel.rangeCount === 0) return null;
+    const baseRange = sel.getRangeAt(0);
+    const focusNode = sel.focusNode || baseRange?.endContainer;
+    const focusOffset = sel.focusNode ? sel.focusOffset : baseRange?.endOffset;
+    if (!focusNode || typeof focusOffset !== "number" || !editable.contains(focusNode)) return null;
+    try {
+      const r = document.createRange();
+      r.setStart(focusNode, focusOffset);
+      r.collapse(true);
+      return r;
+    } catch {
+      return null;
+    }
+  }
+
+  _revealRestoredSelectionEndpoint(editable, blockId) {
+    this._cancelPendingCaretReveal();
+    const scrollEl = this._getVirtScrollEl();
+    if (!editable || !scrollEl || typeof scrollEl.getBoundingClientRect !== "function") {
+      return false;
+    }
+
+    const measureFocusRect = (r) => {
+      let rr = r.getBoundingClientRect();
+      if (rr.height <= 0 && typeof r.getClientRects === "function") {
+        const rects = r.getClientRects();
+        for (let i = 0; i < rects.length; i++) {
+          if (rects[i] && rects[i].height > 0) {
+            rr = rects[i];
+            break;
+          }
+        }
+      }
+      return rr;
+    };
+    const isVisibleInScroll = (sr, rr) =>
+      Boolean(sr && sr.height > 0 && rr && rr.height > 0 && rr.top >= sr.top - 1 && rr.bottom <= sr.bottom + 1);
+
+    if (typeof requestAnimationFrame !== "function") {
+      const focusRange = this._getFocusEndpointRange(editable);
+      if (!focusRange || typeof focusRange.getBoundingClientRect !== "function") return false;
+      const sr = scrollEl.getBoundingClientRect();
+      if (!sr || sr.height <= 0) return false;
+      const rr = measureFocusRect(focusRange);
+      if (isVisibleInScroll(sr, rr)) return false;
+      return scrollRangeIntoContainer(scrollEl, focusRange, "center");
+    }
+
+    const seq = this._caretRevealSeq;
+    const docGen = this.docGen;
+    const docRev = this._docRevision;
+    let expectedScrollTop = scrollEl.scrollTop || 0;
+    let remainingFrames = 2;
+
+    const onUserScrollIntent = () => {
+      this._cancelPendingCaretReveal();
+    };
+    if (typeof scrollEl.addEventListener === "function") {
+      scrollEl.addEventListener("wheel", onUserScrollIntent, { passive: true });
+      scrollEl.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+      scrollEl.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+      this._caretRevealCleanup = () => {
+        scrollEl.removeEventListener?.("wheel", onUserScrollIntent);
+        scrollEl.removeEventListener?.("pointerdown", onUserScrollIntent);
+        scrollEl.removeEventListener?.("touchstart", onUserScrollIntent);
+      };
+    }
+
+    const settle = () => {
+      if (this._caretRevealSeq !== seq) return;
+      this._caretRevealRaf = null;
+      if (
+        docGen !== this.docGen ||
+        docRev !== this._docRevision ||
+        editable.isConnected === false ||
+        (this._lastFocusedBlockId && blockId && this._lastFocusedBlockId !== blockId) ||
+        Math.abs((scrollEl.scrollTop || 0) - expectedScrollTop) > 2
+      ) {
+        this._cancelPendingCaretReveal();
+        return;
+      }
+      const r = this._getFocusEndpointRange(editable);
+      if (!r || typeof r.getBoundingClientRect !== "function") {
+        this._cancelPendingCaretReveal();
+        return;
+      }
+      const sr = scrollEl.getBoundingClientRect();
+      if (!sr || sr.height <= 0) {
+        this._cancelPendingCaretReveal();
+        return;
+      }
+      const rr = measureFocusRect(r);
+      if (isVisibleInScroll(sr, rr)) {
+        this._cancelPendingCaretReveal();
+        return;
+      }
+      scrollRangeIntoContainer(scrollEl, r, "center");
+      expectedScrollTop = scrollEl.scrollTop || 0;
+      remainingFrames -= 1;
+      if (remainingFrames > 0) {
+        const rAfter = this._getFocusEndpointRange(editable);
+        const rrAfter = rAfter && typeof rAfter.getBoundingClientRect === "function" ? measureFocusRect(rAfter) : null;
+        if (isVisibleInScroll(sr, rrAfter)) {
+          this._cancelPendingCaretReveal();
+          return;
+        }
+        this._caretRevealRaf = requestAnimationFrame(settle);
+      } else {
+        this._cancelPendingCaretReveal();
+      }
+    };
+    this._caretRevealRaf = requestAnimationFrame(settle);
+    return true;
   }
 
   _getVirtContainerWidth() {
@@ -1421,6 +1565,7 @@ export class BlockEditor {
   loadDocument(blocks, collapsedIndices = []) {
     this.cancelPendingRender();
     this.disposeVirtualizer();
+    this._dirtyGiantIds?.clear();
     this._measuredHeights?.clear();
     this.revokeAllRemoteImageUrls();
     this.docGen += 1;
@@ -1566,6 +1711,7 @@ export class BlockEditor {
     const removed = trackUndo ? cloneBlocks(this.blocks) : null;
     const sel0 = trackUndo ? this.captureSelState() : null;
     this.disposeVirtualizer();
+    this._dirtyGiantIds?.clear();
     this._measuredHeights?.clear();
 
     const prevFm = this.blocks.find((b) => b.type === "frontmatter");
@@ -1742,6 +1888,7 @@ export class BlockEditor {
   }
 
   getBlocksReadOnly() {
+    if (this._dirtyGiantIds?.size > 0) this._flushAllDirtyGiantChunks();
     return this.blocks;
   }
 
@@ -1927,12 +2074,24 @@ export class BlockEditor {
     const row = active && this.containerEl?.contains?.(active) ? active.closest?.(".block-row") : null;
     const blockId = row?.dataset?.id || this._lastFocusedBlockId || null;
     let offset = null;
+    let anchorOffset = null;
+    let focusOffset = null;
     if (row && active?.classList?.contains("block-editable")) {
-      offset = getCaretOffsetInText(active);
+      const selOff = getSelectionCharOffsets(active);
+      if (selOff) {
+        offset = selOff.focus;
+        if (selOff.anchor !== selOff.focus) {
+          anchorOffset = selOff.anchor;
+          focusOffset = selOff.focus;
+        }
+      } else {
+        offset = getCaretOffsetInText(active);
+      }
     }
     return {
       blockId,
       offset,
+      ...(anchorOffset !== null && focusOffset !== null ? { anchorOffset, focusOffset } : {}),
       selectedIds: this.selectedBlockIds?.size ? Array.from(this.selectedBlockIds) : null,
     };
   }
@@ -2292,30 +2451,133 @@ export class BlockEditor {
             }
           }
         } else {
-          const nextVal = this.applyTextDiff(block[op.field] ?? "", op, isUndo);
-          block[op.field] = nextVal;
-          if (row) {
-            if (op.field === "content") {
-              const ed = row.querySelector?.(".block-editable");
-              if (ed) {
-                this._renderEditableHtml(ed, nextVal);
-                hydrateMathElements(ed);
-                const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
-                if (targetSel?.blockId === op.id && typeof targetSel.offset === "number") {
-                  setCaretAtCharOffset(ed, targetSel.offset);
+          if (row && op.field === "content") {
+            const ed = row.querySelector?.(".block-editable");
+            if (ed) {
+              const gc = ed._swGiantChunks;
+              const removed = isUndo ? (op.inserted ?? "") : (op.removed ?? "");
+              const inserted = isUndo ? (op.removed ?? "") : (op.inserted ?? "");
+              if (
+                gc &&
+                ed.classList?.contains("is-giant-block") &&
+                gc.bit &&
+                ed.childNodes?.length === gc.chunks.length &&
+                gc.totalLen - removed.length + inserted.length > GIANT_BLOCK_CHAR_THRESHOLD &&
+                inserted.length <= GIANT_CHUNK_CHARS &&
+                !/[\r\n*_`~=$[\]<>&\\]/.test(inserted)
+              ) {
+                const { index: cIdx, chunkStart } = gcBitFindIndex(gc.bit, gc.chunks.length, op.start);
+                const chunkEl = gc.chunks[cIdx];
+                const oldChunk = gc.texts[cIdx];
+                const localStart = op.start - chunkStart;
+                const localEnd = localStart + removed.length;
+                if (
+                  chunkEl &&
+                  chunkEl.parentNode === ed &&
+                  chunkEl.classList?.contains("sw-giant-chunk") &&
+                  chunkEl.children?.length === 0 &&
+                  chunkEl.childNodes?.length === 1 &&
+                  chunkEl.firstChild?.nodeType === 3 &&
+                  localStart >= 0 &&
+                  localEnd <= oldChunk.length &&
+                  oldChunk.slice(localStart, localEnd) === removed &&
+                  chunkEl.firstChild.nodeValue === oldChunk
+                ) {
+                  const newChunk =
+                    oldChunk.slice(0, localStart) + inserted + oldChunk.slice(localEnd);
+                  if (newChunk.length > 0 && newChunk.length <= GIANT_CHUNK_CHARS * 2) {
+                    const delta = newChunk.length - oldChunk.length;
+                    chunkEl.firstChild.nodeValue = newChunk;
+                    gcBitAdd(gc.bit, cIdx, delta);
+                    gc.texts[cIdx] = newChunk;
+                    chunkEl._swCleanLen = newChunk.length;
+                    gc.totalLen += delta;
+                    this._markGiantChunkDirty(ed, block, op.id);
+                    const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
+                    if (targetSel?.blockId === op.id && typeof targetSel.offset === "number") {
+                      this._lastFocusedBlockId = op.id;
+                      if (
+                        typeof targetSel.anchorOffset === "number" &&
+                        typeof targetSel.focusOffset === "number" &&
+                        targetSel.anchorOffset !== targetSel.focusOffset
+                      ) {
+                        setSelectionByCharOffsets(ed, targetSel.anchorOffset, targetSel.focusOffset, true);
+                      } else {
+                        setCaretAtCharOffset(ed, targetSel.offset, true);
+                      }
+                      this._revealRestoredSelectionEndpoint(ed, op.id);
+                    }
+                    this.onDirty("auto", {
+                      blockId: op.id,
+                      structural: false,
+                      headingChanged: block.type === "heading",
+                    });
+                    this.scheduleFormatBarSync();
+                    return;
+                  }
                 }
+              }
+              if (gc?.dirty) this._flushGiantChunkContent(ed, block);
+              const flushedNextVal = this.applyTextDiff(block[op.field] ?? "", op, isUndo);
+              block[op.field] = flushedNextVal;
+              this._renderEditableHtml(ed, flushedNextVal);
+              hydrateMathElements(ed);
+              const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
+              if (targetSel?.blockId === op.id && typeof targetSel.offset === "number") {
+                this._lastFocusedBlockId = op.id;
+                if (
+                  typeof targetSel.anchorOffset === "number" &&
+                  typeof targetSel.focusOffset === "number" &&
+                  targetSel.anchorOffset !== targetSel.focusOffset
+                ) {
+                  setSelectionByCharOffsets(ed, targetSel.anchorOffset, targetSel.focusOffset, true);
+                } else {
+                  setCaretAtCharOffset(ed, targetSel.offset, true);
+                }
+                this._revealRestoredSelectionEndpoint(ed, op.id);
+              }
+            } else {
+              if (this._dirtyGiantIds?.has(op.id)) this._flushAllDirtyGiantChunks();
+              const nextVal = this.applyTextDiff(block[op.field] ?? "", op, isUndo);
+              block[op.field] = nextVal;
+              const ta = row.querySelector?.(".code-textarea, .math-textarea");
+              if (ta && ta.value !== nextVal) ta.value = nextVal;
+            }
+          } else {
+            if (op.field === "content" && this._dirtyGiantIds?.has(op.id)) {
+              this._flushAllDirtyGiantChunks();
+            }
+            const nextVal = this.applyTextDiff(block[op.field] ?? "", op, isUndo);
+            block[op.field] = nextVal;
+            if (row) {
+              if (op.field === "alt") {
+                const cap = row.querySelector?.(".image-caption-input");
+                const img = row.querySelector?.(".block-image");
+                if (cap) cap.value = nextVal;
+                if (img) img.alt = nextVal;
               } else {
-                const ta = row.querySelector?.(".code-textarea, .math-textarea");
+                const ta = row.querySelector?.(".raw-markdown-textarea, .fm-raw-textarea");
                 if (ta && ta.value !== nextVal) ta.value = nextVal;
               }
-            } else if (op.field === "alt") {
-              const cap = row.querySelector?.(".image-caption-input");
-              const img = row.querySelector?.(".block-image");
-              if (cap) cap.value = nextVal;
-              if (img) img.alt = nextVal;
-            } else {
-              const ta = row.querySelector?.(".raw-markdown-textarea, .fm-raw-textarea");
-              if (ta && ta.value !== nextVal) ta.value = nextVal;
+            } else if (op.field === "content") {
+              const targetSel = isUndo ? tx.beforeSel : tx.afterSel;
+              if (targetSel?.blockId === op.id) {
+                const mode = typeof targetSel.offset === "number" ? "offset" : "end";
+                const off = typeof targetSel.offset === "number" ? targetSel.offset : null;
+                this.focusBlock(op.id, mode, off);
+                const mountedRow = this._getMountedRow?.(op.id);
+                const selEd = mountedRow?.querySelector?.(".block-editable");
+                if (selEd) {
+                  if (
+                    typeof targetSel.anchorOffset === "number" &&
+                    typeof targetSel.focusOffset === "number" &&
+                    targetSel.anchorOffset !== targetSel.focusOffset
+                  ) {
+                    setSelectionByCharOffsets(selEd, targetSel.anchorOffset, targetSel.focusOffset, true);
+                  }
+                  this._revealRestoredSelectionEndpoint(selEd, op.id);
+                }
+              }
             }
           }
         }
@@ -2329,6 +2591,7 @@ export class BlockEditor {
       }
     }
 
+    if (this._dirtyGiantIds?.size > 0) this._flushAllDirtyGiantChunks();
     const beforeImgs = [];
     const afterImgs = [];
     let collapseTouched = false;
@@ -2462,6 +2725,24 @@ export class BlockEditor {
       targetSel?.blockId && this.indexOfBlockId(targetSel.blockId) !== -1 ? targetSel.blockId : focusId;
     const caretMode = typeof targetSel?.offset === "number" ? "offset" : "end";
     this.render(resolvedFocusId, caretMode, typeof targetSel?.offset === "number" ? targetSel.offset : null);
+    if (
+      typeof targetSel?.anchorOffset === "number" &&
+      typeof targetSel?.focusOffset === "number" &&
+      targetSel.anchorOffset !== targetSel.focusOffset
+    ) {
+      const selRow = this._getMountedRow?.(resolvedFocusId);
+      const selEd = selRow?.querySelector?.(".block-editable");
+      if (selEd) {
+        setSelectionByCharOffsets(selEd, targetSel.anchorOffset, targetSel.focusOffset, true);
+        this._revealRestoredSelectionEndpoint(selEd, resolvedFocusId);
+      }
+    } else if (resolvedFocusId && typeof targetSel?.offset === "number") {
+      const selRow = this._getMountedRow?.(resolvedFocusId);
+      const selEd = selRow?.querySelector?.(".block-editable");
+      if (selEd) {
+        this._revealRestoredSelectionEndpoint(selEd, resolvedFocusId);
+      }
+    }
     if (targetSel?.selectedIds) this.syncSelectedClasses();
     this.onDirty();
     if (collapseTouched) this.onCollapseChange(this.getCollapsedIndices());
@@ -2470,7 +2751,8 @@ export class BlockEditor {
 
   undo() {
     if (!this.undoStack.length) return false;
-    this.syncAllEditableFromDom();
+    this._cancelPendingCaretReveal();
+    this.syncAllEditableFromDom({ allowDirtyGiant: true });
     const tx = this.undoStack.pop();
     this._docRevision += 1;
     this.redoStack.push(tx);
@@ -2481,7 +2763,8 @@ export class BlockEditor {
 
   redo() {
     if (!this.redoStack.length) return false;
-    this.syncAllEditableFromDom();
+    this._cancelPendingCaretReveal();
+    this.syncAllEditableFromDom({ allowDirtyGiant: true });
     const tx = this.redoStack.pop();
     this._docRevision += 1;
     this.undoStack.push(tx);
@@ -2511,13 +2794,27 @@ export class BlockEditor {
     if (blockId) this._dirtyDomIds.add(blockId);
   }
 
-  syncMountedRowFromDom(row) {
+  syncMountedRowFromDom(row, { allowDirtyGiant = false } = {}) {
     const id = row?.dataset?.id;
     const idx = this.indexOfBlockId(id);
     if (idx === -1) return;
     const b = this.blocks[idx];
     const ed = row.querySelector(".block-editable");
     if (ed) {
+      const gc = ed._swGiantChunks;
+      if (
+        gc &&
+        ed.classList?.contains("is-giant-block") &&
+        ed.childNodes?.length === gc.chunks.length &&
+        !this._dirtyDomIds.has(id)
+      ) {
+        if (gc.dirty) {
+          if (allowDirtyGiant) return;
+          this._flushGiantChunkContent(ed, b);
+          return;
+        }
+        if (gc.content === b.content) return;
+      }
       b.content = domToInlineMarkdown(ed);
       return;
     }
@@ -2561,19 +2858,22 @@ export class BlockEditor {
     b.content = domToInlineMarkdown(editableEl);
   }
 
-  syncAllEditableFromDom() {
+  syncAllEditableFromDom(opts = null) {
     if (this.containerEl.dataset.docGen !== String(this.docGen)) return;
     const active = typeof document !== "undefined" ? document.activeElement : null;
     if (active && this.containerEl.contains?.(active)) {
       const activeRow = active.closest?.(".block-row");
-      if (activeRow) this.syncMountedRowFromDom(activeRow);
+      if (activeRow) this.syncMountedRowFromDom(activeRow, opts || undefined);
     }
     if (this._dirtyDomIds.size > 0) {
       for (const id of this._dirtyDomIds) {
         const row = this._getMountedRow(id);
-        if (row) this.syncMountedRowFromDom(row);
+        if (row) this.syncMountedRowFromDom(row, opts || undefined);
       }
       this._dirtyDomIds.clear();
+    }
+    if (!opts?.allowDirtyGiant && this._dirtyGiantIds?.size > 0) {
+      this._flushAllDirtyGiantChunks();
     }
   }
 
@@ -2806,6 +3106,7 @@ export class BlockEditor {
 
   render(focusBlockId = null, caretMode = "end", charOffset = null) {
     this.cancelPendingRender();
+    this._cancelPendingCaretReveal();
     this.rebuildIndexMap();
     this.closeTableMenu();
     const lookup = this.getPageLookup();
@@ -3526,7 +3827,12 @@ export class BlockEditor {
       }
     });
 
+    let pendingGiantEdit = null;
+    let pendingBeforeSel = null;
     editable.addEventListener("paste", async (e) => {
+      pendingGiantEdit = null;
+      pendingBeforeSel = null;
+      if (editable._swGiantChunks?.dirty) this._flushGiantChunkContent(editable);
       const imgFile = extractClipboardImage(e.clipboardData);
       if (imgFile) {
         e.preventDefault();
@@ -3821,6 +4127,10 @@ export class BlockEditor {
     let composeSession = null;
     let suppressNextCompositionInput = false;
     editable.addEventListener("compositionstart", () => {
+      if (this._caretRevealRaf !== null || this._caretRevealCleanup) this._cancelPendingCaretReveal();
+      pendingGiantEdit = null;
+      pendingBeforeSel = null;
+      if (editable._swGiantChunks?.dirty) this._flushGiantChunkContent(editable);
       localComposing = true;
       this._isComposing = true;
       this._composingBlockId = blockId;
@@ -3915,6 +4225,7 @@ export class BlockEditor {
     });
 
     editable.addEventListener("input", (e) => {
+      if (this._caretRevealRaf !== null || this._caretRevealCleanup) this._cancelPendingCaretReveal();
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
 
@@ -3926,26 +4237,299 @@ export class BlockEditor {
       ) {
         return;
       }
-      const prevContent = block.content ?? "";
-      const sel0 = this.captureSelState();
       const nonCoalesce = forceNonCoalesceNextInput;
       forceNonCoalesceNextInput = false;
+      const preEdit = pendingGiantEdit;
+      pendingGiantEdit = null;
+      const preBeforeSel = pendingBeforeSel;
+      pendingBeforeSel = null;
+
+      // Strict single-chunk fast path for giant blocks:
+      // only runs when pre-edit beforeinput proved the entire edit stays inside one chunk.
+      const gc = editable._swGiantChunks;
+      if (
+        preEdit &&
+        gc &&
+        preEdit.gcRef === gc &&
+        (gc.dirty || gc.content === (block.content ?? "")) &&
+        (this._docRevision || 0) === preEdit.docRev &&
+        editable.classList.contains("is-giant-block") &&
+        editable.childNodes.length === gc.chunks.length &&
+        !this.slashState?.active &&
+        (!e?.inputType || e.inputType === preEdit.inputType)
+      ) {
+        const cIdx = preEdit.cIdx;
+        const chunkEl = preEdit.chunkEl;
+        const sel = window.getSelection();
+        if (
+          sel &&
+          sel.rangeCount > 0 &&
+          sel.isCollapsed &&
+          gc.chunks[cIdx] === chunkEl &&
+          chunkEl.parentNode === editable &&
+          chunkEl.classList?.contains("sw-giant-chunk") &&
+          chunkEl.children.length === 0
+        ) {
+          const range = sel.getRangeAt(0);
+          let postChunk = range.startContainer;
+          while (postChunk && postChunk.parentNode !== editable) {
+            postChunk = postChunk.parentNode;
+          }
+          const fastNodeTextLen = (el) =>
+            el.childNodes.length === 1 && el.firstChild?.nodeType === 3
+              ? el.firstChild.length
+              : (el.textContent || "").length;
+          const prevNeighborOk =
+            cIdx === 0 ||
+            fastNodeTextLen(gc.chunks[cIdx - 1]) === gc.texts[cIdx - 1].length;
+          const nextNeighborOk =
+            cIdx + 1 >= gc.chunks.length ||
+            fastNodeTextLen(gc.chunks[cIdx + 1]) === gc.texts[cIdx + 1].length;
+          if (postChunk === chunkEl && prevNeighborOk && nextNeighborOk) {
+            const rawChunk =
+              chunkEl.childNodes.length === 1 && chunkEl.firstChild?.nodeType === 3
+                ? (chunkEl.firstChild.nodeValue || "")
+                : (chunkEl.textContent || "");
+            const newChunkText = rawChunk.includes("\u200B")
+              ? rawChunk.replace(/\u200B/g, "")
+              : rawChunk;
+            const oldChunkText = gc.texts[cIdx];
+            const firstChar =
+              cIdx === 0 && block.type === "paragraph" && newChunkText.length > 0
+                ? newChunkText.charCodeAt(0)
+                : 0;
+            const isBlockTriggerChar =
+              firstChar === 35 ||
+              firstChar === 96 ||
+              firstChar === 45 ||
+              firstChar === 42 ||
+              firstChar === 43 ||
+              firstChar === 95 ||
+              firstChar === 91 ||
+              (firstChar >= 48 && firstChar <= 57) ||
+              firstChar === 62 ||
+              firstChar === 47;
+            if (
+              newChunkText !== oldChunkText &&
+              !isBlockTriggerChar &&
+              !newChunkText.includes("\n") &&
+              !newChunkText.includes("\r") &&
+              newChunkText.length <= GIANT_CHUNK_CHARS * 2 &&
+              Math.abs(newChunkText.length - oldChunkText.length) <= 64
+            ) {
+              if (tryAutoFormatInline(editable)) {
+                this._invalidateGiantChunkState(editable);
+              } else {
+                let localDiff = null;
+                if (preEdit.inputType === "insertText") {
+                  const expectedLen =
+                    oldChunkText.length -
+                    (preEdit.endOff - preEdit.startOff) +
+                    preEdit.insertStr.length;
+                  if (
+                    newChunkText.length === expectedLen &&
+                    newChunkText.startsWith(preEdit.insertStr, preEdit.startOff) &&
+                    oldChunkText.slice(0, preEdit.startOff) ===
+                      newChunkText.slice(0, preEdit.startOff) &&
+                    oldChunkText.slice(preEdit.endOff) ===
+                      newChunkText.slice(preEdit.startOff + preEdit.insertStr.length)
+                  ) {
+                    localDiff = {
+                      start: preEdit.startOff,
+                      removed: oldChunkText.slice(preEdit.startOff, preEdit.endOff),
+                      inserted: preEdit.insertStr,
+                    };
+                  }
+                } else if (
+                  preEdit.inputType === "deleteContentForward" ||
+                  preEdit.inputType === "deleteContentBackward"
+                ) {
+                  if (preEdit.endOff > preEdit.startOff) {
+                    const removedLen = preEdit.endOff - preEdit.startOff;
+                    if (
+                      newChunkText.length === oldChunkText.length - removedLen &&
+                      oldChunkText.slice(0, preEdit.startOff) ===
+                        newChunkText.slice(0, preEdit.startOff) &&
+                      oldChunkText.slice(preEdit.endOff) ===
+                        newChunkText.slice(preEdit.startOff)
+                    ) {
+                      localDiff = {
+                        start: preEdit.startOff,
+                        removed: oldChunkText.slice(preEdit.startOff, preEdit.endOff),
+                        inserted: "",
+                      };
+                    }
+                  } else {
+                    const removedLen = oldChunkText.length - newChunkText.length;
+                    if (removedLen > 0 && removedLen <= 64) {
+                      if (
+                        preEdit.inputType === "deleteContentForward" &&
+                        preEdit.startOff + removedLen <= oldChunkText.length &&
+                        oldChunkText.slice(0, preEdit.startOff) ===
+                          newChunkText.slice(0, preEdit.startOff) &&
+                        oldChunkText.slice(preEdit.startOff + removedLen) ===
+                          newChunkText.slice(preEdit.startOff)
+                      ) {
+                        localDiff = {
+                          start: preEdit.startOff,
+                          removed: oldChunkText.slice(
+                            preEdit.startOff,
+                            preEdit.startOff + removedLen
+                          ),
+                          inserted: "",
+                        };
+                      } else if (
+                        preEdit.inputType === "deleteContentBackward" &&
+                        preEdit.endOff >= removedLen &&
+                        oldChunkText.slice(0, preEdit.endOff - removedLen) ===
+                          newChunkText.slice(0, preEdit.endOff - removedLen) &&
+                        oldChunkText.slice(preEdit.endOff) ===
+                          newChunkText.slice(preEdit.endOff - removedLen)
+                      ) {
+                        localDiff = {
+                          start: preEdit.endOff - removedLen,
+                          removed: oldChunkText.slice(
+                            preEdit.endOff - removedLen,
+                            preEdit.endOff
+                          ),
+                          inserted: "",
+                        };
+                      }
+                    }
+                  }
+                }
+                if (!localDiff) {
+                  localDiff = this.diffTextRange(oldChunkText, newChunkText);
+                }
+                if (localDiff) {
+                  const chunkStart = gcBitPrefixSum(gc.bit, cIdx);
+                  const globalStart = chunkStart + localDiff.start;
+                  let postLocalOff = 0;
+                  if (
+                    range.startContainer.nodeType === Node.TEXT_NODE &&
+                    range.startContainer.parentNode === chunkEl &&
+                    chunkEl.childNodes.length === 1
+                  ) {
+                    const postVal = range.startContainer.nodeValue || "";
+                    postLocalOff = postVal.includes("\u200B")
+                      ? postVal.slice(0, range.startOffset).replace(/\u200B/g, "").length
+                      : range.startOffset;
+                  } else {
+                    const localPost = document.createRange();
+                    localPost.selectNodeContents(chunkEl);
+                    localPost.setEnd(range.startContainer, range.startOffset);
+                    const postStr = localPost.toString();
+                    postLocalOff = postStr.includes("\u200B")
+                      ? postStr.replace(/\u200B/g, "").length
+                      : postStr.length;
+                  }
+                  const delta = newChunkText.length - oldChunkText.length;
+                  gcBitAdd(gc.bit, cIdx, delta);
+                  gc.texts[cIdx] = newChunkText;
+                  chunkEl._swCleanLen = newChunkText.length;
+                  gc.totalLen += delta;
+                  this._markGiantChunkDirty(editable, block, blockId);
+                  if (gc.totalLen <= GIANT_BLOCK_CHAR_THRESHOLD) {
+                    this._flushGiantChunkContent(editable, block);
+                    this._syncGiantBlockClass(editable, block.content);
+                    this._invalidateGiantChunkState(editable);
+                  }
+                  const beforeSel = {
+                    blockId,
+                    offset: preEdit.preChunkStart + preEdit.focusOff,
+                    ...(preEdit.anchorOff !== preEdit.focusOff
+                      ? {
+                          anchorOffset: preEdit.preChunkStart + preEdit.anchorOff,
+                          focusOffset: preEdit.preChunkStart + preEdit.focusOff,
+                        }
+                      : {}),
+                    selectedIds: null,
+                  };
+                  const afterSel = {
+                    blockId,
+                    offset: chunkStart + postLocalOff,
+                    selectedIds: null,
+                  };
+                  this.recordUndoTransaction(
+                    [
+                      {
+                        kind: "text",
+                        id: blockId,
+                        field: "content",
+                        start: globalStart,
+                        removed: localDiff.removed,
+                        inserted: localDiff.inserted,
+                      },
+                    ],
+                    beforeSel,
+                    afterSel,
+                    {
+                      coalesceKey: !nonCoalesce
+                        ? `${blockId}:content:${this._typingGroupSeq}`
+                        : null,
+                    }
+                  );
+                  if (this.linkAutocomplete.active || newChunkText.includes("@@")) {
+                    this.linkAutocomplete.inspectCaret(editable);
+                  }
+                  this.onDirty("auto", {
+                    blockId,
+                    structural: false,
+                    headingChanged: block.type === "heading",
+                  });
+                  return;
+                }
+                this._invalidateGiantChunkState(editable);
+              }
+            } else {
+              this._invalidateGiantChunkState(editable);
+            }
+          } else {
+            this._invalidateGiantChunkState(editable);
+          }
+        } else {
+          this._invalidateGiantChunkState(editable);
+        }
+      } else if (gc) {
+        this._invalidateGiantChunkState(editable);
+      }
+
+      const prevContent = block.content ?? "";
+
+      const sel0 =
+        preBeforeSel ||
+        (preEdit
+          ? {
+              blockId,
+              offset: preEdit.preChunkStart + preEdit.focusOff,
+              ...(preEdit.anchorOff !== preEdit.focusOff
+                ? {
+                    anchorOffset: preEdit.preChunkStart + preEdit.anchorOff,
+                    focusOffset: preEdit.preChunkStart + preEdit.focusOff,
+                  }
+                : {}),
+              selectedIds: null,
+            }
+          : this.captureSelState());
       const rawMd = domToInlineMarkdown(editable);
 
       if (block.type === "paragraph") {
+        const c0 = rawMd.length > 0 ? rawMd.charCodeAt(0) : 0;
         // Heading trigger: # .. ##### (with trailing space or nbsp)
-        const hMatch = rawMd.match(/^(#{1,5})[\u00A0 ]([\s\S]*)$/);
-        if (hMatch) {
-          this.withBlockUndo(block.id, () => {
-            this.blocks[idx] = { id: block.id, type: "heading", level: hMatch[1].length, content: hMatch[2] };
-          }, { beforeSel: sel0 });
-          this.render(block.id, "start");
-          this.onDirty();
-          return;
+        if (c0 === 35) {
+          const hMatch = rawMd.match(/^(#{1,5})[\u00A0 ]([\s\S]*)$/);
+          if (hMatch) {
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "heading", level: hMatch[1].length, content: hMatch[2] };
+            }, { beforeSel: sel0 });
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
         }
 
         // Code block trigger: ``` immediately (empty or engulfing trailing text), or ```lang + space
-        if (rawMd.startsWith("```")) {
+        if (c0 === 96 && rawMd.startsWith("```")) {
           const afterFence = rawMd.slice(3);
           const langSpaceMatch = afterFence.match(/^([a-zA-Z0-9_+-]+)[\u00A0 ]$/);
           const explicitLang = langSpaceMatch ? normalizeCodeLangAlias(langSpaceMatch[1]) : "";
@@ -3980,7 +4564,7 @@ export class BlockEditor {
         }
 
         // Divider trigger: --- / *** / ___ + space
-        if (/^(?:---|[*]{3}|___)[\u00A0 ]$/.test(rawMd)) {
+        if ((c0 === 45 || c0 === 42 || c0 === 95) && /^(?:---|[*]{3}|___)[\u00A0 ]$/.test(rawMd)) {
           let focusId = block.id;
           this.withSpliceUndo(idx, 1, () => {
             this.blocks[idx] = { id: block.id, type: "divider" };
@@ -3998,56 +4582,64 @@ export class BlockEditor {
         }
 
         // To-do checklist trigger: - [ ] , - [x] , [] + space
-        const todoMatch = rawMd.match(/^(?:[-*+][\u00A0 ]*\[([ xX])\]|\[\])[\u00A0 ]([\s\S]*)$/);
-        if (todoMatch) {
-          this.withBlockUndo(block.id, () => {
-            this.blocks[idx] = {
-              id: block.id,
-              type: "todo",
-              checked: /[xX]/.test(todoMatch[1] || ""),
-              content: todoMatch[2] || "",
-            };
-          }, { beforeSel: sel0 });
-          this.render(block.id, "start");
-          this.onDirty();
-          return;
+        if (c0 === 45 || c0 === 42 || c0 === 43 || c0 === 91) {
+          const todoMatch = rawMd.match(/^(?:[-*+][\u00A0 ]*\[([ xX])\]|\[\])[\u00A0 ]([\s\S]*)$/);
+          if (todoMatch) {
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = {
+                id: block.id,
+                type: "todo",
+                checked: /[xX]/.test(todoMatch[1] || ""),
+                content: todoMatch[2] || "",
+              };
+            }, { beforeSel: sel0 });
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
         }
 
         // Bullet list trigger: - , * , + + space
-        const bulletMatch = rawMd.match(/^([-*+])[\u00A0 ]([\s\S]*)$/);
-        if (bulletMatch) {
-          this.withBlockUndo(block.id, () => {
-            this.blocks[idx] = { id: block.id, type: "bullet_list", content: bulletMatch[2] || "" };
-          }, { beforeSel: sel0 });
-          this.render(block.id, "start");
-          this.onDirty();
-          return;
+        if (c0 === 45 || c0 === 42 || c0 === 43) {
+          const bulletMatch = rawMd.match(/^([-*+])[\u00A0 ]([\s\S]*)$/);
+          if (bulletMatch) {
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "bullet_list", content: bulletMatch[2] || "" };
+            }, { beforeSel: sel0 });
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
         }
 
         // Numbered list trigger: 1. + space
-        const numMatch = rawMd.match(/^(\d+)\.[\u00A0 ]([\s\S]*)$/);
-        if (numMatch) {
-          this.withBlockUndo(block.id, () => {
-            this.blocks[idx] = { id: block.id, type: "numbered_list", content: numMatch[2] || "" };
-          }, { beforeSel: sel0 });
-          this.render(block.id, "start");
-          this.onDirty();
-          return;
+        if (c0 >= 48 && c0 <= 57) {
+          const numMatch = rawMd.match(/^(\d+)\.[\u00A0 ]([\s\S]*)$/);
+          if (numMatch) {
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "numbered_list", content: numMatch[2] || "" };
+            }, { beforeSel: sel0 });
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
         }
 
         // Quote trigger: > + space
-        const quoteMatch = rawMd.match(/^>[\u00A0 ]([\s\S]*)$/);
-        if (quoteMatch) {
-          this.withBlockUndo(block.id, () => {
-            this.blocks[idx] = { id: block.id, type: "quote", content: quoteMatch[1] || "" };
-          }, { beforeSel: sel0 });
-          this.render(block.id, "start");
-          this.onDirty();
-          return;
+        if (c0 === 62) {
+          const quoteMatch = rawMd.match(/^>[\u00A0 ]([\s\S]*)$/);
+          if (quoteMatch) {
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "quote", content: quoteMatch[1] || "" };
+            }, { beforeSel: sel0 });
+            this.render(block.id, "start");
+            this.onDirty();
+            return;
+          }
         }
 
         // Slash menu trigger: /...
-        const slashMatch = rawMd.match(/^\/([^\n]*)$/);
+        const slashMatch = c0 === 47 ? rawMd.match(/^\/([^\n]*)$/) : null;
         if (slashMatch) {
           this.openSlashMenu(block.id, editable, slashMatch[1]);
         } else if (this.slashState.active && this.slashState.blockId === blockId) {
@@ -4055,15 +4647,17 @@ export class BlockEditor {
         }
       }
 
-      tryAutoFormatInline(editable);
-      const nextContent = domToInlineMarkdown(editable);
+      const didAutoFormat = tryAutoFormatInline(editable);
+      const nextContent = didAutoFormat ? domToInlineMarkdown(editable) : rawMd;
       this.blocks[idx].content = nextContent;
       this._syncGiantBlockClass(editable, nextContent);
       this.recordTextUndo(blockId, "content", prevContent, nextContent, {
         coalesce: !nonCoalesce,
         beforeSel: sel0,
       });
-      this.linkAutocomplete.inspectCaret(editable);
+      if (this.linkAutocomplete.active || nextContent.includes("@@")) {
+        this.linkAutocomplete.inspectCaret(editable);
+      }
       this.onDirty("auto", {
         blockId,
         structural: false,
@@ -4072,11 +4666,14 @@ export class BlockEditor {
     });
 
     editable.addEventListener("focus", () => {
-      editable.spellcheck = true;
-      editable.setAttribute("spellcheck", "true");
+      const enableSpell = !editable.classList.contains("is-giant-block");
+      editable.spellcheck = enableSpell;
+      editable.setAttribute("spellcheck", String(enableSpell));
     });
 
     editable.addEventListener("blur", () => {
+      pendingGiantEdit = null;
+      pendingBeforeSel = null;
       this.resetTypingUndoGroup();
       const wasComposing = localComposing;
       const prevSession = composeSession;
@@ -4102,6 +4699,21 @@ export class BlockEditor {
         hydrateMathElements(editable);
         return;
       }
+      const gcBlur = editable._swGiantChunks;
+      if (gcBlur?.dirty) {
+        this._flushGiantChunkContent(editable, cur);
+      }
+      if (
+        gcBlur &&
+        !gcBlur.dirty &&
+        gcBlur.content === cur.content &&
+        cur.content.length > GIANT_BLOCK_CHAR_THRESHOLD &&
+        editable.classList.contains("is-giant-block") &&
+        editable.childNodes.length === gcBlur.chunks.length &&
+        !this._dirtyDomIds.has(blockId)
+      ) {
+        return;
+      }
       const rawMd = domToInlineMarkdown(editable);
       const unchangedGiant =
         rawMd === cur.content &&
@@ -4116,6 +4728,9 @@ export class BlockEditor {
     });
 
     editable.addEventListener("beforeinput", (e) => {
+      if (this._caretRevealRaf !== null || this._caretRevealCleanup) this._cancelPendingCaretReveal();
+      pendingGiantEdit = null;
+      pendingBeforeSel = null;
       if (e.isComposing || localComposing) return;
       const inputType = String(e.inputType || "");
       if (this.hasBlockSelection() && inputType.startsWith("delete")) {
@@ -4146,21 +4761,131 @@ export class BlockEditor {
               : "";
       const isInlinePaste = inputType === "insertFromPaste" || inputType === "insertFromDrop";
       const ov = this.getOversizedEditableEditInfo(editable, block, { insertStr, isInlinePaste });
-      if (!ov) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this._runOversizedEditableSelectionEdit(idx, blockId, ov, {
-        isCut: inputType === "deleteByCut",
-        action:
-          inputType === "deleteByCut"
-            ? "cut_text"
-            : inputType.startsWith("delete")
-              ? "delete_text"
-              : "replace_text",
-      });
+      if (ov) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._runOversizedEditableSelectionEdit(idx, blockId, ov, {
+          isCut: inputType === "deleteByCut",
+          action:
+            inputType === "deleteByCut"
+              ? "cut_text"
+              : inputType.startsWith("delete")
+                ? "delete_text"
+                : "replace_text",
+        });
+        return;
+      }
+
+      // Prove pre-edit target range is strictly contained within one pure giant chunk.
+      const gc = editable._swGiantChunks;
+      if (
+        gc &&
+        (gc.dirty || gc.content === String(block.content ?? "")) &&
+        editable.classList.contains("is-giant-block") &&
+        editable.childNodes.length === gc.chunks.length &&
+        !this.slashState?.active &&
+        (inputType === "insertText" ||
+          inputType === "deleteContentBackward" ||
+          inputType === "deleteContentForward")
+      ) {
+        const directChunkOf = (node) => {
+          let cur = node;
+          while (cur && cur.parentNode !== editable) cur = cur.parentNode;
+          return cur;
+        };
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount === 1) {
+          const selRange = sel.getRangeAt(0);
+          const startChunk = directChunkOf(selRange.startContainer);
+          const endChunk = directChunkOf(selRange.endContainer);
+          const cIdx = startChunk?._swChunkIdx;
+          if (
+            startChunk &&
+            startChunk === endChunk &&
+            typeof cIdx === "number" &&
+            gc.chunks[cIdx] === startChunk &&
+            startChunk.classList?.contains("sw-giant-chunk") &&
+            startChunk.children.length === 0 &&
+            startChunk.childNodes.length === 1 &&
+            selRange.startContainer.nodeType === Node.TEXT_NODE &&
+            selRange.endContainer.nodeType === Node.TEXT_NODE &&
+            selRange.startContainer.parentNode === startChunk &&
+            selRange.endContainer.parentNode === startChunk
+          ) {
+            let targetsOk = true;
+            if (typeof e.getTargetRanges === "function") {
+              const trs = e.getTargetRanges();
+              if (!trs || trs.length !== 1) {
+                targetsOk = false;
+              } else {
+                const tr = trs[0];
+                if (
+                  directChunkOf(tr.startContainer) !== startChunk ||
+                  directChunkOf(tr.endContainer) !== startChunk
+                ) {
+                  targetsOk = false;
+                }
+              }
+            }
+            const sOff = selRange.startOffset;
+            const eOff = selRange.endOffset;
+            const chunkLen = gc.texts[cIdx].length;
+            const nodeLen = selRange.startContainer.nodeValue?.length ?? 0;
+            const maxEnd = Math.min(chunkLen, nodeLen);
+            let boundsOk = targetsOk;
+            if (boundsOk && inputType === "deleteContentBackward" && sOff === eOff && sOff <= 0) {
+              boundsOk = false;
+            }
+            if (boundsOk && inputType === "deleteContentForward" && sOff === eOff && eOff >= maxEnd) {
+              boundsOk = false;
+            }
+            if (
+              boundsOk &&
+              inputType === "insertText" &&
+              (insertStr.length === 0 ||
+                insertStr.length > 64 ||
+                insertStr.includes("\n") ||
+                insertStr.includes("\r"))
+            ) {
+              boundsOk = false;
+            }
+            if (boundsOk) {
+              const textNode = selRange.startContainer;
+              const rawVal = textNode.nodeValue || "";
+              const hasZwsp = rawVal.includes("\u200B");
+              const toLocalClean = (domOff) =>
+                hasZwsp ? rawVal.slice(0, domOff).replace(/\u200B/g, "").length : domOff;
+              const rawAnchorOff =
+                sel.anchorNode === textNode ? sel.anchorOffset : selRange.startOffset;
+              const rawFocusOff =
+                sel.focusNode === textNode ? sel.focusOffset : selRange.endOffset;
+              pendingGiantEdit = {
+                inputType,
+                cIdx,
+                chunkEl: startChunk,
+                gcRef: gc,
+                preChunkStart: gcBitPrefixSum(gc.bit, cIdx),
+                docRev: this._docRevision || 0,
+                startOff: toLocalClean(sOff),
+                endOff: toLocalClean(eOff),
+                anchorOff: toLocalClean(rawAnchorOff),
+                focusOff: toLocalClean(rawFocusOff),
+                insertStr,
+              };
+            }
+          }
+        }
+      }
+      if (!pendingGiantEdit) {
+        if (gc?.dirty) this._flushGiantChunkContent(editable, block);
+        pendingBeforeSel = this.captureSelState();
+      }
     });
 
     editable.addEventListener("cut", (e) => {
+      pendingGiantEdit = null;
+      pendingBeforeSel = null;
+      if (editable._swGiantChunks?.dirty) this._flushGiantChunkContent(editable);
       if (this.hasBlockSelection()) {
         e.preventDefault();
         e.stopPropagation();
@@ -4204,6 +4929,7 @@ export class BlockEditor {
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a") {
         e.preventDefault();
+        if (editable._swGiantChunks?.dirty) this._flushGiantChunkContent(editable);
         const repeat =
           this._selectAllBlockId === blockId && Date.now() - (this._selectAllAt || 0) < 1500;
         if (repeat || editableSelectionCoversAll(editable)) {
@@ -5456,11 +6182,146 @@ export class BlockEditor {
     );
   }
 
+  _markGiantChunkDirty(editable, block, blockId = null) {
+    const gc = editable?._swGiantChunks;
+    if (!gc) return;
+    const id = block?.id || blockId || editable.closest?.(".block-row")?.dataset?.id || null;
+    if (id) this._dirtyGiantIds?.add(id);
+    if (gc.dirty) return;
+    gc.dirty = true;
+    const targetBlock = block || (id ? this.blocks[this.indexOfBlockId(id)] : null);
+    if (!targetBlock) return;
+    const self = this;
+    Object.defineProperty(targetBlock, "content", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const joined = gc.dirty ? gc.texts.join("") : gc.content;
+        gc.content = joined;
+        gc.dirty = false;
+        if (id) self._dirtyGiantIds?.delete(id);
+        Object.defineProperty(targetBlock, "content", {
+          value: joined,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        return joined;
+      },
+      set(val) {
+        gc.dirty = false;
+        if (id) self._dirtyGiantIds?.delete(id);
+        Object.defineProperty(targetBlock, "content", {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
+  }
+
+  _flushGiantChunkContent(editable, block = null) {
+    const gc = editable?._swGiantChunks;
+    if (!gc?.dirty) return false;
+    const row = editable.closest?.(".block-row");
+    const id = block?.id || row?.dataset?.id || null;
+    const targetBlock =
+      block || (id ? this.blocks[this.indexOfBlockId(id)] : null);
+    const joined = gc.texts.join("");
+    gc.content = joined;
+    gc.dirty = false;
+    if (id) this._dirtyGiantIds?.delete(id);
+    if (targetBlock) {
+      Object.defineProperty(targetBlock, "content", {
+        value: joined,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return true;
+  }
+
+  _flushAllDirtyGiantChunks() {
+    if (!this._dirtyGiantIds || this._dirtyGiantIds.size === 0) return;
+    for (const id of Array.from(this._dirtyGiantIds)) {
+      const row = this._getMountedRow?.(id);
+      const ed = row?.querySelector?.(".block-editable");
+      if (ed?._swGiantChunks?.dirty) {
+        this._flushGiantChunkContent(ed);
+      } else {
+        this._dirtyGiantIds.delete(id);
+      }
+    }
+  }
+
+  _invalidateGiantChunkState(editable) {
+    if (!editable) return;
+    const gc = editable._swGiantChunks;
+    if (gc?.dirty) {
+      this._flushGiantChunkContent(editable);
+    }
+    if (gc?.chunks) {
+      for (let i = 0; i < gc.chunks.length; i++) {
+        delete gc.chunks[i]._swCleanLen;
+        delete gc.chunks[i]._swChunkIdx;
+      }
+    }
+    editable._swGiantChunks = null;
+  }
+
+  _initGiantChunkState(editable, content, chunkGiantRuns) {
+    if (!editable) return;
+    this._invalidateGiantChunkState(editable);
+    if (!chunkGiantRuns || typeof content !== "string" || !editable.childNodes) return;
+    const nodes = editable.childNodes;
+    if (!nodes.length) return;
+    const chunks = [];
+    const texts = [];
+    let totalLen = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const ch = nodes[i];
+      if (
+        !ch ||
+        ch.nodeType !== 1 ||
+        !ch.classList?.contains("sw-giant-chunk") ||
+        (ch.children && ch.children.length > 0)
+      ) {
+        for (let j = 0; j < chunks.length; j++) {
+          delete chunks[j]._swCleanLen;
+          delete chunks[j]._swChunkIdx;
+        }
+        return;
+      }
+      const raw = ch.textContent || "";
+      const clean = raw.includes("\u200B") ? raw.replace(/\u200B/g, "") : raw;
+      ch._swChunkIdx = i;
+      ch._swCleanLen = clean.length;
+      chunks.push(ch);
+      texts.push(clean);
+      totalLen += clean.length;
+    }
+    if (totalLen !== content.length) {
+      for (let j = 0; j < chunks.length; j++) {
+        delete chunks[j]._swCleanLen;
+        delete chunks[j]._swChunkIdx;
+      }
+      return;
+    }
+    const bit = new Int32Array(chunks.length + 1);
+    for (let i = 0; i < texts.length; i++) {
+      gcBitAdd(bit, i, texts[i].length);
+    }
+    editable._swGiantChunks = { chunks, texts, bit, totalLen, content, dirty: false };
+  }
+
   _renderEditableHtml(editable, content, pageLookup = this.getPageLookup()) {
     this._syncGiantBlockClass(editable, content);
     const chunkGiantRuns =
       typeof content === "string" && content.length > GIANT_BLOCK_CHAR_THRESHOLD;
     editable.innerHTML = inlineMarkdownToHtml(content, pageLookup, { chunkGiantRuns });
+    this._initGiantChunkState(editable, content, chunkGiantRuns);
   }
 
   async writeClipboardTextChecked(text) {
@@ -5475,9 +6336,13 @@ export class BlockEditor {
     block,
     { insertStr = "", isInlinePaste = false, precomputedSnap = null } = {}
   ) {
-    if (!block || typeof block.content !== "string") return null;
+    if (!block) return null;
+    const gc = editable?._swGiantChunks;
+    if (!gc && typeof block.content !== "string") return null;
     const insLen = String(insertStr ?? "").length;
-    if (160 + (block.content.length + insLen) * 2 <= MAX_HISTORY_BYTES) return null;
+    const approxLen = gc ? gc.totalLen : block.content.length;
+    if (160 + (approxLen + insLen) * 2 <= MAX_HISTORY_BYTES) return null;
+    if (gc?.dirty) this._flushGiantChunkContent(editable, block);
     const snap =
       precomputedSnap ||
       captureEditableSelectionSnapshot(editable, block, {
