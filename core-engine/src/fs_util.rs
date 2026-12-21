@@ -71,6 +71,56 @@ fn format_stage_io_error(
 }
 
 #[cfg(windows)]
+fn encode_windows_wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let raw_units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw_units.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows path contains interior NUL character",
+        ));
+    }
+
+    // Win32 MoveFileExW enforces MAX_PATH (260) unless prefixed with `\\?\`.
+    let candidate =
+        if raw_units.len() >= 240 && !path.as_os_str().to_string_lossy().starts_with(r"\\?\") {
+            if let Ok(abs) = std::path::absolute(path) {
+                let abs_s = abs.to_string_lossy();
+                if let Some(unc_tail) = abs_s.strip_prefix(r"\\") {
+                    if !unc_tail.starts_with(r"?\") && !unc_tail.starts_with(r".\") {
+                        PathBuf::from(format!(r"\\?\UNC\{unc_tail}"))
+                    } else {
+                        abs
+                    }
+                } else {
+                    PathBuf::from(format!(r"\\?\{abs_s}"))
+                }
+            } else {
+                path.to_path_buf()
+            }
+        } else {
+            path.to_path_buf()
+        };
+
+    let mut wide: Vec<u16> = candidate.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows path contains interior NUL character",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+#[cfg(windows)]
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+#[cfg(windows)]
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+#[cfg(windows)]
 fn windows_file_identity(path: &Path) -> std::io::Result<(u32, u32, u32)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -237,6 +287,20 @@ thread_local! {
     static INJECT_DIR_SYNC_WARNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INJECT_CLEANUP_WARNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INJECT_UNSUPPORTED_HARDLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_POST_PUBLISH_FLUSH_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_injected_post_publish_flush_error<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECT_POST_PUBLISH_FLUSH_ERROR.with(|flag| flag.set(false));
+        }
+    }
+    INJECT_POST_PUBLISH_FLUSH_ERROR.with(|flag| flag.set(true));
+    let _reset = Reset;
+    f()
 }
 
 #[cfg(test)]
@@ -297,17 +361,68 @@ pub(crate) fn create_exclusive_sibling_temp_from_seq(
             parent.join(tmp_name)
         };
 
-        let file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_err = Some(err);
-                continue;
+        let file = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                if durable {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                        .open(&tmp_path)
+                    {
+                        Ok(f) => f,
+                        Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87)) => {
+                            match fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&tmp_path)
+                            {
+                                Ok(f) => f,
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)
+                    {
+                        Ok(f) => f,
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }
-            Err(err) => return Err(err),
+            #[cfg(not(windows))]
+            {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         };
 
         // Arm cleanup only after `create_new(true)` proves we own this temp file.
@@ -343,7 +458,9 @@ pub(crate) fn create_exclusive_sibling_temp_from_seq(
 
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), String> {
     #[cfg(test)]
-    if INJECT_DIR_SYNC_WARNING.with(|flag| flag.get()) {
+    if INJECT_DIR_SYNC_WARNING.with(|flag| flag.get())
+        || INJECT_POST_PUBLISH_FLUSH_ERROR.with(|flag| flag.get())
+    {
         return Err("Directory sync failed (injected)".to_string());
     }
 
@@ -425,28 +542,8 @@ pub fn rename_with_transient_retry(from: &Path, to: &Path) -> std::io::Result<()
     unreachable!()
 }
 
-pub(crate) fn publish_staged_temp_durable(
-    guard: &mut OwnedTempGuard,
-    dest: &Path,
-    durable: bool,
-) -> std::io::Result<DurablePublishOutcome> {
-    rename_with_transient_retry(&guard.path, dest)?;
-    guard.armed = false;
-    let dir_sync_warning = if durable {
-        sync_parent_dir(dest).err()
-    } else {
-        None
-    };
-    Ok(DurablePublishOutcome {
-        dir_sync_warning,
-        cleanup_warning: None,
-    })
-}
-
 #[cfg(windows)]
-fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), ExclusiveCreateError> {
-    use std::os::windows::ffi::OsStrExt;
-
+fn move_file_ex_w(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(
@@ -456,24 +553,269 @@ fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), Exclusive
         ) -> i32;
     }
 
-    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `from_w` and `to_w` are nul-terminated UTF-16 buffers valid for the
-    // duration of this synchronous Win32 call; `dwFlags = 0` forbids replacement or copy fallback.
-    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
+    let from_w = encode_windows_wide_path(from)?;
+    let to_w = encode_windows_wide_path(to)?;
+    // SAFETY: `from_w` and `to_w` are validated NUL-terminated UTF-16 buffers valid for the
+    // duration of this synchronous Win32 `MoveFileExW` call.
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), flags) };
     if ok != 0 {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(80 | 183) => Err(ExclusiveCreateError::AlreadyExists),
-        Some(1 | 17 | 50) => Err(ExclusiveCreateError::UnsupportedPublication(err)),
-        _ => Err(ExclusiveCreateError::Io(err)),
+}
+
+#[cfg(windows)]
+fn native_rename_replace_durable_once(from: &Path, to: &Path) -> std::io::Result<Option<String>> {
+    match move_file_ex_w(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) {
+        Ok(()) => Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87)) => {
+            move_file_ex_w(from, to, MOVEFILE_REPLACE_EXISTING)?;
+            Ok(Some(
+                "Atomic replace write-through unsupported on filesystem; published without write-through"
+                    .to_string(),
+            ))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn rename_replace_durable_with_transient_retry(
+    from: &Path,
+    to: &Path,
+) -> std::io::Result<Option<String>> {
+    let started = Instant::now();
+    for (idx, delay_ms) in TRANSIENT_RETRY_BACKOFFS_MS
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .enumerate()
+    {
+        match native_rename_replace_durable_once(from, to) {
+            Ok(warn) => return Ok(warn),
+            Err(err)
+                if is_transient_windows_fs_error(&err)
+                    && idx < TRANSIENT_RETRY_BACKOFFS_MS.len()
+                    && !is_permanent_readonly(to) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => {
+                return Err(format_stage_io_error("rename", to, idx + 1, started, &err));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) enum PreAttemptCheck<E> {
+    Ok,
+    RetryTransient(std::io::Error),
+    Abort(E),
+}
+
+pub(crate) enum CheckedPublishError<E> {
+    Check(E),
+    Io(std::io::Error),
+}
+
+pub(crate) fn is_transient_fs_error(err: &std::io::Error) -> bool {
+    is_transient_windows_fs_error(err)
+}
+
+pub(crate) fn publish_staged_temp_durable_checked<E, C>(
+    guard: &mut OwnedTempGuard,
+    dest: &Path,
+    durable: bool,
+    mut pre_attempt_check: C,
+    mut on_transient_retry: Option<&mut dyn FnMut(usize)>,
+) -> Result<DurablePublishOutcome, CheckedPublishError<E>>
+where
+    C: FnMut() -> PreAttemptCheck<E>,
+{
+    let started = Instant::now();
+    for (idx, delay_ms) in TRANSIENT_RETRY_BACKOFFS_MS
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .enumerate()
+    {
+        // Re-verify expected destination revision before the initial publish attempt
+        // and again after every transient backoff so a competing external write or
+        // deletion during retry is never overwritten. Note: for writers outside the
+        // Skillweaver vault lock, a narrow OS-level TOCTOU window still remains
+        // between this check and the final Win32 `MoveFileExW` / POSIX `rename` call.
+        match pre_attempt_check() {
+            PreAttemptCheck::Ok => {}
+            PreAttemptCheck::Abort(check_err) => {
+                return Err(CheckedPublishError::Check(check_err));
+            }
+            PreAttemptCheck::RetryTransient(err) => {
+                if idx < TRANSIENT_RETRY_BACKOFFS_MS.len() && !is_permanent_readonly(dest) {
+                    if let Some(hook) = on_transient_retry.as_deref_mut() {
+                        hook(idx);
+                    }
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+                return Err(CheckedPublishError::Io(format_stage_io_error(
+                    "check",
+                    dest,
+                    idx + 1,
+                    started,
+                    &err,
+                )));
+            }
+        }
+
+        let rename_res: std::io::Result<Option<String>> = if durable {
+            #[cfg(windows)]
+            {
+                native_rename_replace_durable_once(&guard.path, dest)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(&guard.path, dest).map(|()| None)
+            }
+        } else {
+            fs::rename(&guard.path, dest).map(|()| None)
+        };
+
+        match rename_res {
+            Ok(wt_warning) => {
+                guard.armed = false;
+                let mut warnings = Vec::new();
+                if let Some(w) = wt_warning {
+                    warnings.push(w);
+                }
+                if durable {
+                    if let Err(w) = sync_parent_dir(dest) {
+                        warnings.push(w);
+                    }
+                }
+                let dir_sync_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+                return Ok(DurablePublishOutcome {
+                    dir_sync_warning,
+                    cleanup_warning: None,
+                });
+            }
+            Err(err)
+                if is_transient_windows_fs_error(&err)
+                    && idx < TRANSIENT_RETRY_BACKOFFS_MS.len()
+                    && !is_permanent_readonly(dest) =>
+            {
+                if let Some(hook) = on_transient_retry.as_deref_mut() {
+                    hook(idx);
+                }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => {
+                return Err(CheckedPublishError::Io(format_stage_io_error(
+                    "rename",
+                    dest,
+                    idx + 1,
+                    started,
+                    &err,
+                )));
+            }
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn write_atomic_durable_checked<E, C>(
+    path: &Path,
+    bytes: &[u8],
+    pre_attempt_check: C,
+    on_transient_retry: Option<&mut dyn FnMut(usize)>,
+) -> Result<DurablePublishOutcome, CheckedPublishError<E>>
+where
+    C: FnMut() -> PreAttemptCheck<E>,
+{
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent).map_err(CheckedPublishError::Io)?;
+    }
+
+    let mut guard =
+        create_exclusive_sibling_temp(parent, bytes, true).map_err(CheckedPublishError::Io)?;
+    publish_staged_temp_durable_checked(
+        &mut guard,
+        path,
+        true,
+        pre_attempt_check,
+        on_transient_retry,
+    )
+}
+
+pub(crate) fn publish_staged_temp_durable(
+    guard: &mut OwnedTempGuard,
+    dest: &Path,
+    durable: bool,
+) -> std::io::Result<DurablePublishOutcome> {
+    let mut warnings = Vec::new();
+    if durable {
+        #[cfg(windows)]
+        {
+            if let Some(w) = rename_replace_durable_with_transient_retry(&guard.path, dest)? {
+                warnings.push(w);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            rename_with_transient_retry(&guard.path, dest)?;
+        }
+    } else {
+        rename_with_transient_retry(&guard.path, dest)?;
+    }
+    guard.armed = false;
+    if durable {
+        if let Err(w) = sync_parent_dir(dest) {
+            warnings.push(w);
+        }
+    }
+    let dir_sync_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+    Ok(DurablePublishOutcome {
+        dir_sync_warning,
+        cleanup_warning: None,
+    })
+}
+
+#[cfg(windows)]
+fn native_rename_no_replace_once(
+    from: &Path,
+    to: &Path,
+) -> Result<Option<String>, ExclusiveCreateError> {
+    let map_err = |err: std::io::Error| match err.raw_os_error() {
+        Some(80 | 183) => ExclusiveCreateError::AlreadyExists,
+        Some(1 | 17 | 50) => ExclusiveCreateError::UnsupportedPublication(err),
+        _ => ExclusiveCreateError::Io(err),
+    };
+
+    match move_file_ex_w(from, to, MOVEFILE_WRITE_THROUGH) {
+        Ok(()) => Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87)) => {
+            match move_file_ex_w(from, to, 0) {
+                Ok(()) => Ok(Some(
+                    "Atomic no-replace write-through unsupported on filesystem; published without write-through"
+                        .to_string(),
+                )),
+                Err(fallback_err) => Err(map_err(fallback_err)),
+            }
+        }
+        Err(err) => Err(map_err(err)),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), ExclusiveCreateError> {
+fn native_rename_no_replace_once(
+    from: &Path,
+    to: &Path,
+) -> Result<Option<String>, ExclusiveCreateError> {
     use std::ffi::{c_char, CString};
     use std::os::unix::ffi::OsStrExt;
 
@@ -507,7 +849,7 @@ fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), Exclusive
         )
     };
     if rc == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
@@ -518,7 +860,10 @@ fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), Exclusive
 }
 
 #[cfg(target_os = "macos")]
-fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), ExclusiveCreateError> {
+fn native_rename_no_replace_once(
+    from: &Path,
+    to: &Path,
+) -> Result<Option<String>, ExclusiveCreateError> {
     use std::ffi::{c_char, CString};
     use std::os::unix::ffi::OsStrExt;
 
@@ -537,7 +882,7 @@ fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), Exclusive
     // SAFETY: `c_from` and `c_to` are valid nul-terminated C strings passed synchronously to `renamex_np`.
     let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_EXCL) };
     if rc == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
@@ -548,7 +893,10 @@ fn native_rename_no_replace_once(from: &Path, to: &Path) -> Result<(), Exclusive
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn native_rename_no_replace_once(_from: &Path, _to: &Path) -> Result<(), ExclusiveCreateError> {
+fn native_rename_no_replace_once(
+    _from: &Path,
+    _to: &Path,
+) -> Result<Option<String>, ExclusiveCreateError> {
     Err(ExclusiveCreateError::UnsupportedPublication(
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -590,8 +938,11 @@ pub fn rename_no_replace(
     let mut attempt = 0usize;
     loop {
         match native_rename_no_replace_once(from, to) {
-            Ok(()) => {
+            Ok(wt_warning) => {
                 let mut sync_warnings = Vec::new();
+                if let Some(w) = wt_warning {
+                    sync_warnings.push(w);
+                }
                 if let Err(w) = sync_parent_dir(to) {
                     sync_warnings.push(w);
                 }
@@ -641,7 +992,10 @@ pub fn rename_no_replace(
 
 /// Safely performs a case-only rename where `from` and `to` resolve to the same physical
 /// filesystem object, refusing to overwrite if `to` becomes a different object across retries.
-pub fn rename_case_only_safe(from: &Path, to: &Path) -> Result<(), ExclusiveCreateError> {
+pub fn rename_case_only_safe(
+    from: &Path,
+    to: &Path,
+) -> Result<DurablePublishOutcome, ExclusiveCreateError> {
     let started = Instant::now();
     for (idx, delay_ms) in TRANSIENT_RETRY_BACKOFFS_MS
         .iter()
@@ -654,17 +1008,39 @@ pub fn rename_case_only_safe(from: &Path, to: &Path) -> Result<(), ExclusiveCrea
             Ok(false) => return Err(ExclusiveCreateError::AlreadyExists),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if from.symlink_metadata().is_ok() && to.symlink_metadata().is_err() {
-                    return rename_no_replace(from, to).map(|_| ());
+                    return rename_no_replace(from, to);
                 }
                 return Err(ExclusiveCreateError::Io(err));
             }
             Err(err) => return Err(ExclusiveCreateError::Io(err)),
         }
 
-        match fs::rename(from, to) {
-            Ok(()) => {
-                let _ = sync_parent_dir(to);
-                return Ok(());
+        let rename_res: std::io::Result<Option<String>> = {
+            #[cfg(windows)]
+            {
+                native_rename_replace_durable_once(from, to)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(from, to).map(|()| None)
+            }
+        };
+
+        match rename_res {
+            Ok(wt_warning) => {
+                let mut sync_warnings = Vec::new();
+                if let Some(w) = wt_warning {
+                    sync_warnings.push(w);
+                }
+                if let Err(w) = sync_parent_dir(to) {
+                    sync_warnings.push(w);
+                }
+                let dir_sync_warning =
+                    (!sync_warnings.is_empty()).then(|| sync_warnings.join("; "));
+                return Ok(DurablePublishOutcome {
+                    dir_sync_warning,
+                    cleanup_warning: None,
+                });
             }
             Err(err)
                 if is_transient_windows_fs_error(&err)
@@ -748,6 +1124,33 @@ pub fn write_atomic_durable_detailed(
 /// before rename so notes and sidecars are crash-safe.
 pub fn write_atomic_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_durable_detailed(path, bytes).map(|_| ())
+}
+
+/// Stages `bytes` into an exclusive, synced sibling temporary file and atomically
+/// replaces `path`, invoking `on_stage` before (`"before_publish"`) and after
+/// (`"after_publish"`) publication for crash testing.
+#[doc(hidden)]
+pub fn write_atomic_durable_with_stage_hook<F>(
+    path: &Path,
+    bytes: &[u8],
+    mut on_stage: F,
+) -> std::io::Result<DurablePublishOutcome>
+where
+    F: FnMut(&str),
+{
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut guard = create_exclusive_sibling_temp(parent, bytes, true)?;
+    on_stage("before_publish");
+    let outcome = publish_staged_temp_durable(&mut guard, path, true)?;
+    on_stage("after_publish");
+    Ok(outcome)
 }
 
 /// Stages `bytes` into an exclusive, synced sibling temporary file and atomically
@@ -1167,6 +1570,30 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         reset.set_readonly(false);
         let _ = fs::set_permissions(&ro, reset);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_wide_path_rejects_interior_nul_and_injects_post_publish_flush_warning() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let bad_os = OsString::from_wide(&[b'C' as u16, b':' as u16, 0, b'a' as u16]);
+        let bad_path = PathBuf::from(bad_os);
+        let err = encode_windows_wide_path(&bad_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let dir = unique_test_dir("post_pub_flush");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.md");
+        fs::write(&target, b"initial").unwrap();
+        let outcome = with_injected_post_publish_flush_error(|| {
+            write_atomic_durable_detailed(&target, b"committed after warn").unwrap()
+        });
+        assert!(outcome.dir_sync_warning.is_some());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "committed after warn");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -353,7 +353,7 @@ export const editorTableMethods = {
         this.cleanupTableColResize(false);
         return;
       }
-      this.pushUndoSnapshot();
+      drag.beforeSnap = this.cloneBlockById(drag.blockId);
       drag.snapshotTaken = true;
       drag.started = true;
       drag.wrapEl.classList.add("has-col-widths");
@@ -392,10 +392,12 @@ export const editorTableMethods = {
     const drag = this.tableColResize;
     if (!drag) return;
     if (drag.started) {
-      const block = this.blocks.find((b) => b.id === drag.blockId);
+      const ci = this.indexOfBlockId(drag.blockId);
+      const block = ci !== -1 ? this.blocks[ci] : null;
       if (block && block.type === "table") {
         block.col_widths = drag.currentWidths.slice();
       }
+      this.recordBlockSnapshotDiff(drag.beforeSnap, drag.blockId);
       this.cleanupTableColResize(false);
       this.onDirty();
     } else {
@@ -487,19 +489,22 @@ export const editorTableMethods = {
     measurer.remove();
 
     const idealWidth = Math.max(84, Math.min(480, Math.ceil(maxWidth) + 6));
-    this.pushUndoSnapshot();
-    widths[colIdx] = idealWidth;
-    block.col_widths = widths;
+    this.withBlockUndo(blockId, () => {
+      widths[colIdx] = idealWidth;
+      block.col_widths = widths;
+    });
     this.render(blockId, { row: 0, col: colIdx, atEnd: true });
     this.onDirty();
   },
 
   resetTableColumnWidths(blockId) {
     this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
+    const ci = this.indexOfBlockId(blockId);
+    const block = ci !== -1 ? this.blocks[ci] : null;
     if (!block || block.type !== "table" || !block.col_widths?.length) return;
-    this.pushUndoSnapshot();
-    block.col_widths = [];
+    this.withBlockUndo(blockId, () => {
+      block.col_widths = [];
+    });
     this.render(blockId, { row: 0, col: 0, atEnd: false });
     this.onDirty();
   },
@@ -615,7 +620,7 @@ export const editorTableMethods = {
     if (desiredCols === curCols && desiredRows === curRows) return;
 
     if (!drag.snapshotTaken) {
-      this.pushUndoSnapshot();
+      drag.beforeSnap = this.cloneBlockById(drag.blockId);
       drag.snapshotTaken = true;
     }
 
@@ -645,10 +650,12 @@ export const editorTableMethods = {
   handleTableResizeUp() {
     const drag = this.tableResizeDrag;
     if (!drag) return;
-    const { started, blockId, mode } = drag;
+    const { started, blockId, mode, beforeSnap } = drag;
     this.cleanupTableResizeDrag();
 
-    if (!started) {
+    if (started && beforeSnap) {
+      this.recordBlockSnapshotDiff(beforeSnap, blockId);
+    } else if (!started) {
       if (mode === "col") this.addTableColumn(blockId);
       else if (mode === "row") this.addTableRow(blockId);
       else if (mode === "both") this.addTableRowAndColumn(blockId);
@@ -671,14 +678,20 @@ export const editorTableMethods = {
     this.tableResizeDrag = null;
   },
 
-  addTableColumn(blockId, insertColIdx = null) {
+  _getNormTable(blockId) {
     this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
+    const block = this.blocks[this.indexOfBlockId(blockId)];
+    if (!block || block.type !== "table") return null;
     const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
     block.rows = norm.rows;
     block.alignments = norm.alignments;
     block.col_widths = norm.col_widths;
+    return block;
+  },
+
+  addTableColumn(blockId, insertColIdx = null) {
+    const block = this._getNormTable(blockId);
+    if (!block) return;
 
     const colCount = block.rows[0].length;
     if (colCount >= 20) return;
@@ -687,26 +700,22 @@ export const editorTableMethods = {
         ? colCount
         : Math.max(0, Math.min(colCount, Number(insertColIdx)));
 
-    this.pushUndoSnapshot();
-    block.alignments.splice(at, 0, "");
-    if (block.col_widths.length > 0) {
-      block.col_widths.splice(at, 0, TABLE_DEFAULT_COL_WIDTH);
-    }
-    for (const row of block.rows) {
-      row.splice(at, 0, "");
-    }
+    this.withBlockUndo(blockId, () => {
+      block.alignments.splice(at, 0, "");
+      if (block.col_widths.length > 0) {
+        block.col_widths.splice(at, 0, TABLE_DEFAULT_COL_WIDTH);
+      }
+      for (const row of block.rows) {
+        row.splice(at, 0, "");
+      }
+    });
     this.render(blockId, { row: 0, col: at, atEnd: false });
     this.onDirty();
   },
 
   addTableRow(blockId, insertRowIdx = null) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
 
     const colCount = block.rows[0].length;
     if (block.rows.length >= 60) return;
@@ -715,36 +724,33 @@ export const editorTableMethods = {
         ? block.rows.length
         : Math.max(1, Math.min(block.rows.length, Number(insertRowIdx)));
 
-    this.pushUndoSnapshot();
-    block.rows.splice(at, 0, Array(colCount).fill(""));
+    this.withBlockUndo(blockId, () => {
+      block.rows.splice(at, 0, Array(colCount).fill(""));
+    });
     this.render(blockId, { row: at, col: 0, atEnd: false });
     this.onDirty();
   },
 
   addTableRowAndColumn(blockId) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
 
     if (block.rows[0].length >= 20 && block.rows.length >= 60) return;
 
-    this.pushUndoSnapshot();
-    if (block.rows[0].length < 20) {
-      block.alignments.push("");
-      if (block.col_widths.length > 0) {
-        block.col_widths.push(TABLE_DEFAULT_COL_WIDTH);
+    this.withBlockUndo(blockId, () => {
+      if (block.rows[0].length < 20) {
+        block.alignments.push("");
+        if (block.col_widths.length > 0) {
+          block.col_widths.push(TABLE_DEFAULT_COL_WIDTH);
+        }
+        for (const row of block.rows) {
+          row.push("");
+        }
       }
-      for (const row of block.rows) {
-        row.push("");
+      if (block.rows.length < 60) {
+        block.rows.push(Array(block.rows[0].length).fill(""));
       }
-    }
-    if (block.rows.length < 60) {
-      block.rows.push(Array(block.rows[0].length).fill(""));
-    }
+    });
     const newRow = block.rows.length - 1;
     const newCol = block.rows[0].length - 1;
     this.render(blockId, { row: newRow, col: newCol, atEnd: false });
@@ -752,183 +758,148 @@ export const editorTableMethods = {
   },
 
   duplicateTableColumn(blockId, colIdx) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     if (block.rows[0].length >= 20 || colIdx < 0 || colIdx >= block.rows[0].length) return;
 
-    this.pushUndoSnapshot();
-    block.alignments.splice(colIdx + 1, 0, block.alignments[colIdx] || "");
-    if (block.col_widths.length > 0) {
-      block.col_widths.splice(colIdx + 1, 0, block.col_widths[colIdx] || TABLE_DEFAULT_COL_WIDTH);
-    }
-    for (const row of block.rows) {
-      row.splice(colIdx + 1, 0, row[colIdx] || "");
-    }
+    this.withBlockUndo(blockId, () => {
+      block.alignments.splice(colIdx + 1, 0, block.alignments[colIdx] || "");
+      if (block.col_widths.length > 0) {
+        block.col_widths.splice(colIdx + 1, 0, block.col_widths[colIdx] || TABLE_DEFAULT_COL_WIDTH);
+      }
+      for (const row of block.rows) {
+        row.splice(colIdx + 1, 0, row[colIdx] || "");
+      }
+    });
     this.render(blockId, { row: 0, col: colIdx + 1, atEnd: false });
     this.onDirty();
   },
 
   deleteTableColumn(blockId, colIdx) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     if (block.rows[0].length <= 1 || colIdx < 0 || colIdx >= block.rows[0].length) return;
 
-    this.pushUndoSnapshot();
-    block.alignments.splice(colIdx, 1);
-    if (block.col_widths.length > 0) {
-      block.col_widths.splice(colIdx, 1);
-    }
-    for (const row of block.rows) {
-      row.splice(colIdx, 1);
-    }
+    this.withBlockUndo(blockId, () => {
+      block.alignments.splice(colIdx, 1);
+      if (block.col_widths.length > 0) {
+        block.col_widths.splice(colIdx, 1);
+      }
+      for (const row of block.rows) {
+        row.splice(colIdx, 1);
+      }
+    });
     const nextCol = Math.max(0, Math.min(colIdx, block.rows[0].length - 1));
     this.render(blockId, { row: 0, col: nextCol, atEnd: false });
     this.onDirty();
   },
 
   moveTableColumn(blockId, colIdx, delta) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     const colCount = block.rows[0]?.length || 0;
     const nextIdx = colIdx + delta;
     if (colIdx < 0 || colIdx >= colCount || nextIdx < 0 || nextIdx >= colCount) return;
 
-    this.pushUndoSnapshot();
-    const [movedAlign] = block.alignments.splice(colIdx, 1);
-    block.alignments.splice(nextIdx, 0, movedAlign);
-    if (block.col_widths.length > 0) {
-      const [movedWidth] = block.col_widths.splice(colIdx, 1);
-      block.col_widths.splice(nextIdx, 0, movedWidth);
-    }
-    for (const row of block.rows) {
-      const [movedCell] = row.splice(colIdx, 1);
-      row.splice(nextIdx, 0, movedCell);
-    }
+    this.withBlockUndo(blockId, () => {
+      const [movedAlign] = block.alignments.splice(colIdx, 1);
+      block.alignments.splice(nextIdx, 0, movedAlign);
+      if (block.col_widths.length > 0) {
+        const [movedWidth] = block.col_widths.splice(colIdx, 1);
+        block.col_widths.splice(nextIdx, 0, movedWidth);
+      }
+      for (const row of block.rows) {
+        const [movedCell] = row.splice(colIdx, 1);
+        row.splice(nextIdx, 0, movedCell);
+      }
+    });
     this.render(blockId, { row: 0, col: nextIdx, atEnd: false });
     this.onDirty();
   },
 
   clearTableColumn(blockId, colIdx) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     const colCount = block.rows[0]?.length || 0;
     if (colIdx < 0 || colIdx >= colCount) return;
     if (!block.rows.some((row) => String(row[colIdx] || "") !== "")) return;
 
-    this.pushUndoSnapshot();
-    for (const row of block.rows) {
-      row[colIdx] = "";
-    }
+    this.withBlockUndo(blockId, () => {
+      for (const row of block.rows) {
+        row[colIdx] = "";
+      }
+    });
     this.render(blockId, { row: 0, col: colIdx, atEnd: false });
     this.onDirty();
   },
 
   setTableColumnAlignment(blockId, colIdx, align) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     if (colIdx < 0 || colIdx >= block.alignments.length) return;
 
-    this.pushUndoSnapshot();
-    block.alignments[colIdx] = align;
+    this.withBlockUndo(blockId, () => {
+      block.alignments[colIdx] = align;
+    });
     this.render(blockId, { row: 0, col: colIdx, atEnd: true });
     this.onDirty();
   },
 
   duplicateTableRow(blockId, rowIdx) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     if (block.rows.length >= 60 || rowIdx < 0 || rowIdx >= block.rows.length) return;
 
-    this.pushUndoSnapshot();
-    const copy = block.rows[rowIdx].slice();
-    block.rows.splice(rowIdx + 1, 0, copy);
+    this.withBlockUndo(blockId, () => {
+      const copy = block.rows[rowIdx].slice();
+      block.rows.splice(rowIdx + 1, 0, copy);
+    });
     this.render(blockId, { row: rowIdx + 1, col: 0, atEnd: false });
     this.onDirty();
   },
 
   moveTableRow(blockId, rowIdx, delta) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     const nextIdx = rowIdx + delta;
     if (rowIdx < 1 || nextIdx < 1 || nextIdx >= block.rows.length) return;
 
-    this.pushUndoSnapshot();
-    const [moved] = block.rows.splice(rowIdx, 1);
-    block.rows.splice(nextIdx, 0, moved);
+    this.withBlockUndo(blockId, () => {
+      const [moved] = block.rows.splice(rowIdx, 1);
+      block.rows.splice(nextIdx, 0, moved);
+    });
     this.render(blockId, { row: nextIdx, col: 0, atEnd: false });
     this.onDirty();
   },
 
   deleteTableRow(blockId, rowIdx) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     if (rowIdx < 0 || rowIdx >= block.rows.length) return;
 
-    this.pushUndoSnapshot();
-    if (rowIdx === 0) {
-      block.rows[0] = block.rows[0].map(() => "");
-      this.render(blockId, { row: 0, col: 0, atEnd: false });
-    } else {
-      block.rows.splice(rowIdx, 1);
-      const nextRow = Math.max(0, Math.min(rowIdx, block.rows.length - 1));
-      this.render(blockId, { row: nextRow, col: 0, atEnd: false });
-    }
+    let nextFocusRow = rowIdx;
+    this.withBlockUndo(blockId, () => {
+      if (rowIdx === 0) {
+        block.rows[0] = block.rows[0].map(() => "");
+        nextFocusRow = 0;
+      } else {
+        block.rows.splice(rowIdx, 1);
+        nextFocusRow = Math.max(0, Math.min(rowIdx, block.rows.length - 1));
+      }
+    });
+    this.render(blockId, { row: nextFocusRow, col: 0, atEnd: false });
     this.onDirty();
   },
 
   clearTableRow(blockId, rowIdx) {
-    this.syncAllEditableFromDom();
-    const block = this.blocks.find((b) => b.id === blockId);
-    if (!block || block.type !== "table") return;
-    const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
+    const block = this._getNormTable(blockId);
+    if (!block) return;
     if (rowIdx < 0 || rowIdx >= block.rows.length) return;
     if (!block.rows[rowIdx].some((cell) => String(cell || "") !== "")) return;
 
-    this.pushUndoSnapshot();
-    block.rows[rowIdx] = block.rows[rowIdx].map(() => "");
+    this.withBlockUndo(blockId, () => {
+      block.rows[rowIdx] = block.rows[rowIdx].map(() => "");
+    });
     this.render(blockId, { row: rowIdx, col: 0, atEnd: false });
     this.onDirty();
   },
@@ -1280,40 +1251,77 @@ export const editorTableMethods = {
       const plain = e.clipboardData?.getData("text/plain") || "";
       if (!plain) return;
 
-      const b = this.blocks.find((x) => x.id === blockId);
+      const bi = this.indexOfBlockId(blockId);
+      const b = bi !== -1 ? this.blocks[bi] : null;
       const isTableEmpty =
         b &&
         b.type === "table" &&
         b.rows.every((r) => r.every((c) => String(c || "").trim() === ""));
       const parsedTable = isTableEmpty ? tryParseMarkdownTable(plain.trim()) : null;
       if (parsedTable) {
-        this.pushUndoSnapshot();
-        const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
-        b.rows = norm.rows;
-        b.alignments = norm.alignments;
+        this.withBlockUndo(blockId, () => {
+          const norm = normalizeTableData(parsedTable.rows, parsedTable.alignments);
+          b.rows = norm.rows;
+          b.alignments = norm.alignments;
+        });
         this.render(blockId, { row: 0, col: 0, atEnd: false });
         this.onDirty();
         return;
       }
 
-      this.pushUndoSnapshot();
       insertPastedInlineMarkdown(cellEl, plain, this.getPageLookup());
+      cellEl.dataset.nonCoalesce = "1";
       cellEl.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    cellEl.addEventListener("input", () => {
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+    let tableComposing = false;
+    let tableComposeBefore = null;
+    cellEl.addEventListener("compositionstart", () => {
+      tableComposing = true;
+      this._isComposing = true;
+      this._composingBlockId = blockId;
+      this.resetTypingUndoGroup();
+      const idx = this.indexOfBlockId(blockId);
+      const r = Number(cellEl.dataset.row);
+      const c = Number(cellEl.dataset.col);
+      tableComposeBefore = idx !== -1 ? this.blocks[idx]?.rows?.[r]?.[c] ?? "" : "";
+    });
+    cellEl.addEventListener("compositionend", () => {
+      tableComposing = false;
+      this._isComposing = false;
+      this._composingBlockId = null;
+      const idx = this.indexOfBlockId(blockId);
+      if (idx === -1) return;
+      const r = Number(cellEl.dataset.row);
+      const c = Number(cellEl.dataset.col);
+      const prevCell = tableComposeBefore !== null ? tableComposeBefore : this.blocks[idx]?.rows?.[r]?.[c] ?? "";
+      tableComposeBefore = null;
+      this.syncEditableElToBlock(cellEl, idx);
+      const nextCell = this.blocks[idx]?.rows?.[r]?.[c] ?? "";
+      this.recordTableCellUndo(blockId, r, c, prevCell, nextCell, { coalesce: false });
+      this.onDirty("auto", { blockId, structural: false, headingChanged: false });
+    });
+
+    cellEl.addEventListener("input", (e) => {
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
 
-      if (undoArmed) {
-        this.pushUndoSnapshot();
-        undoArmed = false;
+      if (e?.isComposing || tableComposing) {
+        this.syncEditableElToBlock(cellEl, idx);
+        return;
       }
 
+      const r = Number(cellEl.dataset.row);
+      const c = Number(cellEl.dataset.col);
+      const prevCell = this.blocks[idx]?.rows?.[r]?.[c] ?? "";
+      const nonCoalesce = cellEl.dataset.nonCoalesce === "1";
+      delete cellEl.dataset.nonCoalesce;
       tryAutoFormatInline(cellEl);
       this.syncEditableElToBlock(cellEl, idx);
+      const nextCell = this.blocks[idx]?.rows?.[r]?.[c] ?? "";
+      this.recordTableCellUndo(blockId, r, c, prevCell, nextCell, { coalesce: !nonCoalesce });
       this.linkAutocomplete.inspectCaret(cellEl);
-      this.onDirty();
+      this.onDirty("auto", { blockId, structural: false, headingChanged: false });
     });
 
     cellEl.addEventListener("focus", () => {
@@ -1322,11 +1330,17 @@ export const editorTableMethods = {
     });
 
     cellEl.addEventListener("blur", () => {
-      undoArmed = true;
+      this.resetTypingUndoGroup();
+      tableComposing = false;
+      tableComposeBefore = null;
+      if (this._composingBlockId === blockId) {
+        this._isComposing = false;
+        this._composingBlockId = null;
+      }
       cellEl.spellcheck = false;
       cellEl.setAttribute("spellcheck", "false");
       if (this.isRendering || !cellEl.isConnected) return;
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1 || this.blocks[idx]?.type !== "table") return;
       const rawMd = domToInlineMarkdown(cellEl);
       this.syncEditableElToBlock(cellEl, idx);
@@ -1335,9 +1349,10 @@ export const editorTableMethods = {
     });
 
     cellEl.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || tableComposing) return;
       if (this.linkAutocomplete.handleKeyDown(e)) return;
 
-      const idx = this.blocks.findIndex((b) => b.id === blockId);
+      const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
       if (!block || block.type !== "table") return;
@@ -1429,9 +1444,10 @@ export const editorTableMethods = {
             range.startContainer.previousSibling?.classList?.contains("page-link")
           ) {
             e.preventDefault();
-            this.pushUndoSnapshot();
-            range.startContainer.previousSibling.remove();
-            this.syncEditableElToBlock(cellEl, idx);
+            this.withBlockUndo(blockId, () => {
+              range.startContainer.previousSibling.remove();
+              this.syncEditableElToBlock(cellEl, idx);
+            });
             this.onDirty();
             return;
           }
@@ -1439,9 +1455,10 @@ export const editorTableMethods = {
             const prevChild = cellEl.childNodes[range.startOffset - 1];
             if (prevChild?.classList?.contains("page-link")) {
               e.preventDefault();
-              this.pushUndoSnapshot();
-              prevChild.remove();
-              this.syncEditableElToBlock(cellEl, idx);
+              this.withBlockUndo(blockId, () => {
+                prevChild.remove();
+                this.syncEditableElToBlock(cellEl, idx);
+              });
               this.onDirty();
               return;
             }
@@ -1456,8 +1473,9 @@ export const editorTableMethods = {
           );
           if (allEmpty) {
             e.preventDefault();
-            this.pushUndoSnapshot();
-            this.blocks[idx] = { id: block.id, type: "paragraph", content: "" };
+            this.withBlockUndo(block.id, () => {
+              this.blocks[idx] = { id: block.id, type: "paragraph", content: "" };
+            });
             this.render(block.id, "start");
             this.onDirty();
             return;

@@ -52,19 +52,21 @@ function isAssetsDir(node, assetsDir = "_assets") {
  * Custom lightweight modal dialog (replaces native prompt/confirm in WebView2).
  */
 export class ModalDialog {
-  constructor(backdropEl, titleEl, descEl, fieldEl, cancelBtn, confirmBtn) {
+  constructor(backdropEl, titleEl, descEl, fieldEl, cancelBtn, confirmBtn, altBtn = null) {
     this.backdropEl = backdropEl;
     this.titleEl = titleEl;
     this.descEl = descEl;
     this.fieldEl = fieldEl;
     this.cancelBtn = cancelBtn;
     this.confirmBtn = confirmBtn;
+    this.altBtn = altBtn;
     this.panelEl = this.backdropEl?.querySelector?.(".modal-panel") || null;
     this.resolver = null;
     this._prevFocus = null;
     this._suspendedBackdrops = [];
 
     this.cancelBtn.addEventListener("click", () => this.finish(null));
+    this.altBtn?.addEventListener("click", () => this.finish("alt"));
     this.confirmBtn.addEventListener("click", () => this.submit());
     this.backdropEl.addEventListener("mousedown", (e) => {
       if (e.target === this.backdropEl) this.finish(null);
@@ -200,13 +202,14 @@ export class ModalDialog {
       this.fieldEl.placeholder = placeholder;
       this.confirmBtn.textContent = confirmLabel;
       this.confirmBtn.style.background = "";
+      if (this.altBtn) this.altBtn.hidden = true;
       this.backdropEl.hidden = false;
       this.fieldEl.focus();
       this.fieldEl.select();
     });
   }
 
-  confirm({ title, description = "", confirmLabel = "Delete", danger = false }) {
+  confirm({ title, description = "", confirmLabel = "Delete", altLabel = "", danger = false }) {
     if (this.resolver) this.finish(null);
     return new Promise((resolve) => {
       this._prevFocus =
@@ -223,6 +226,14 @@ export class ModalDialog {
         this.panelEl?.removeAttribute("aria-describedby");
       }
       this.fieldEl.hidden = true;
+      if (this.altBtn) {
+        if (altLabel) {
+          this.altBtn.textContent = altLabel;
+          this.altBtn.hidden = false;
+        } else {
+          this.altBtn.hidden = true;
+        }
+      }
       this.confirmBtn.textContent = confirmLabel;
       this.confirmBtn.style.background = danger ? "var(--danger)" : "";
       this.backdropEl.hidden = false;

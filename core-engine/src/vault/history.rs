@@ -56,7 +56,7 @@ const RECORD_META_LEN: usize = 36;
 const RECORD_CHECKSUM_LEN: usize = 8;
 const MIN_RECORD_BODY_LEN: usize = RECORD_META_LEN + RECORD_CHECKSUM_LEN;
 
-pub const MAX_SNAPSHOTS_PER_NOTE: usize = 60;
+pub const MAX_SNAPSHOTS_PER_NOTE: usize = 10;
 pub const MAX_BYTES_PER_NOTE: u64 = 4 * 1024 * 1024;
 pub const MAX_VAULT_HISTORY_BYTES: u64 = 250 * 1024 * 1024;
 pub const MAX_RECORD_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -113,6 +113,10 @@ impl HistoryTrigger {
             self,
             Self::ManualSave | Self::PreAiEdit | Self::PreRestore | Self::PreDelete
         )
+    }
+
+    pub fn is_coalesce_trigger(self) -> bool {
+        matches!(self, Self::AutoSave | Self::McpWrite)
     }
 
     pub fn from_wire(raw: Option<&str>) -> (Self, HistoryRequirement) {
@@ -2796,7 +2800,7 @@ fn try_fast_coalesced_hit(
     limits: HistoryRetentionLimits,
     next_disk_hash: Option<&str>,
 ) -> Option<CaptureOutcome> {
-    if trigger != HistoryTrigger::AutoSave {
+    if !trigger.is_coalesce_trigger() {
         return None;
     }
     let history_dir = history_dir_for_root(canon_root);
@@ -2821,7 +2825,7 @@ fn try_fast_coalesced_hit(
         let case_sensitive = mem.case_sensitive?;
         let key = path_lookup_key(rel_path, case_sensitive);
         let entry = mem.coalesce.get(&key)?;
-        if entry.last_trigger == HistoryTrigger::AutoSave
+        if entry.last_trigger == trigger
             && entry.last_saved_hash == previous_hash
             && now_ms.saturating_sub(entry.window_start_ms) < limits.coalesce_window_ms
         {
@@ -2971,11 +2975,11 @@ pub fn capture_pre_write_locked(
     };
 
     // Check on-disk coalescing window when fast cache was cold (e.g. after app restart or MCP write).
-    if trigger == HistoryTrigger::AutoSave {
+    if trigger.is_coalesce_trigger() {
         let mut baseline_usable = false;
         let win_info_opt = {
             let e = &index.entries[entry_idx];
-            if e.last_trigger == Some(HistoryTrigger::AutoSave)
+            if e.last_trigger == Some(trigger)
                 && e.last_content_hash.as_deref() == Some(prev_hash_hex.as_str())
                 && e.snapshot_count > 0
                 && e.pack_bytes > SWHST_HEADER_LEN as u64
@@ -3142,7 +3146,7 @@ pub fn capture_pre_write_locked(
         RestoreFullPack(Option<Vec<u8>>),
     }
 
-    let (window_start, window_rec_id) = if trigger == HistoryTrigger::AutoSave {
+    let (window_start, window_rec_id) = if trigger.is_coalesce_trigger() {
         (Some(now_ms), Some(record_id))
     } else {
         (None, None)
@@ -3216,11 +3220,41 @@ pub fn capture_pre_write_locked(
             seek_offset, frame, ..
         } => {
             let write_res = (|| -> Result<(), String> {
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&pack_file)
-                    .map_err(|e| format!("Failed to open history pack for append: {e}"))?;
+                let mut file = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+                        match OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                            .open(&pack_file)
+                        {
+                            Ok(f) => f,
+                            Err(err) if matches!(err.raw_os_error(), Some(1 | 50 | 87)) => {
+                                OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&pack_file)
+                                    .map_err(|e| {
+                                        format!("Failed to open history pack for append: {e}")
+                                    })?
+                            }
+                            Err(e) => {
+                                return Err(format!("Failed to open history pack for append: {e}"));
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&pack_file)
+                            .map_err(|e| format!("Failed to open history pack for append: {e}"))?
+                    }
+                };
                 use std::io::Seek;
                 file.seek(std::io::SeekFrom::Start(seek_offset))
                     .map_err(|e| format!("Failed to seek history pack: {e}"))?;
@@ -4215,7 +4249,11 @@ pub fn purge_vault_history(root: &Path) -> Result<PurgeHistoryOutcome, String> {
         for item in entries.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().to_string();
-            if name.ends_with(".swhst") || name.contains(".swtmp-") || name == JOURNAL_FILE_NAME {
+            if name.ends_with(".swhst")
+                || name.contains(".swtmp-")
+                || name == JOURNAL_FILE_NAME
+                || name == PRUNE_TXN_FILE_NAME
+            {
                 let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 match fs::remove_file(&path) {
                     Ok(()) => {

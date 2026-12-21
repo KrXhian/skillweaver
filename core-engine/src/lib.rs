@@ -334,7 +334,7 @@ pub fn run() {
     {
         let builder = tauri::Builder::default()
             .setup(|app| {
-                let saved = prefs::load_prefs();
+                let saved = prefs::load_prefs_and_migrate();
                 if let Some(win) = app.get_webview_window("main") {
                     let bg = if saved.theme.eq_ignore_ascii_case("light") {
                         tauri::window::Color(255, 255, 255, 255)
@@ -342,9 +342,7 @@ pub fn run() {
                         tauri::window::Color(25, 25, 25, 255)
                     };
                     let _ = win.set_background_color(Some(bg));
-                    if saved.zoom_percent != prefs::ZOOM_DEFAULT_PERCENT {
-                        let _ = win.set_zoom((saved.zoom_percent as f64) / 100.0);
-                    }
+                    let _ = win.set_zoom(prefs::effective_zoom_factor(saved.zoom_percent));
                 }
 
                 let prewarm_handle = std::thread::spawn(commands::prepare_startup_data);
@@ -429,6 +427,7 @@ pub fn run() {
                 commands::assets::trash_unused_asset,
                 commands::assets::restore_trashed_asset,
                 commands::assets::read_image_data_url,
+                commands::assets::fetch_remote_image,
                 commands::terminal::terminal_start,
                 commands::terminal::terminal_run,
                 commands::terminal::terminal_interrupt,

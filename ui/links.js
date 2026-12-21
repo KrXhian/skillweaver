@@ -138,6 +138,7 @@ export class LinkAutocomplete {
   }
 
   close() {
+    if (!this.active && !this.context && this.popoverEl.hidden) return;
     this.active = false;
     this.context = null;
     this.items = [];
@@ -163,8 +164,12 @@ export class LinkAutocomplete {
     }
 
     const textNode = range.startContainer;
+    const rawVal = textNode.nodeValue || "";
+    if (!this.active && !rawVal.includes("@@")) {
+      return;
+    }
     const offset = range.startOffset;
-    const before = (textNode.nodeValue || "").slice(0, offset);
+    const before = rawVal.slice(0, offset);
     const match = before.match(/(@@([^\n@]*))$/);
 
     if (!match) {

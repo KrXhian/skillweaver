@@ -15,7 +15,6 @@
 //! Vault-local durable block anchor sidecars under `.skillweaver/blocks/`.
 
 use super::paths::normalize_rel_path;
-use crate::fs_util::write_atomic_durable;
 use crate::markdown::{self, Block};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -302,8 +301,11 @@ pub fn sync_note_block_sidecar(
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("Failed to serialize block sidecar: {e}"))?;
-    write_atomic_durable(&sidecar_path, &bytes)
+    let outcome = crate::fs_util::write_atomic_durable_detailed(&sidecar_path, &bytes)
         .map_err(|e| format!("Failed to write block sidecar: {e}"))?;
+    if let Some(w) = outcome.combined_warning() {
+        return Err(format!("Block sidecar saved with durability warning: {w}"));
+    }
     Ok(())
 }
 
@@ -415,7 +417,9 @@ pub fn migrate_sidecar_on_rename(root: &Path, old_rel: &str, new_rel: &str) {
         anchor.updated_at = now;
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(&sidecar) {
-        if write_atomic_durable(&new_path, &bytes).is_ok() && old_path != new_path {
+        if crate::fs_util::write_atomic_durable_detailed(&new_path, &bytes).is_ok()
+            && old_path != new_path
+        {
             let _ = fs::remove_file(&old_path);
         }
     }

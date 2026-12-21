@@ -71,7 +71,7 @@ fn open_folder_internal(
 
 /// Pre-loads prefs, vault snapshot, and initial note on a background thread during startup.
 pub fn prepare_startup_data() -> PrewarmedStartup {
-    let mut ui_prefs = prefs::load_prefs();
+    let mut ui_prefs = prefs::load_prefs_and_migrate();
     let Some(folder_str) = ui_prefs.last_folder.clone() else {
         return PrewarmedStartup {
             prefs: ui_prefs,
@@ -247,6 +247,7 @@ pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(
         prefs.last_folder = prefs::load_prefs().last_folder;
     }
     prefs.zoom_percent = prefs::sanitize_zoom_percent(prefs.zoom_percent);
+    prefs.zoom_schema_version = prefs::ZOOM_SCHEMA_VERSION;
 
     prefs::save_prefs(&prefs)
 }
@@ -254,7 +255,7 @@ pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(
 #[tauri::command]
 pub fn set_window_zoom(webview: tauri::WebviewWindow, zoom_percent: u32) -> Result<u32, String> {
     let clamped = prefs::sanitize_zoom_percent(zoom_percent);
-    let factor = (clamped as f64) / 100.0;
+    let factor = prefs::effective_zoom_factor(clamped);
     webview
         .set_zoom(factor)
         .map_err(|e| format!("Failed to set window zoom: {e}"))?;

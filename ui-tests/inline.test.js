@@ -21,7 +21,7 @@ import {
   renderInlineFormattedText,
   stripEditFences,
 } from "../ui/ai/edits.js";
-import { domToInlineMarkdown, inlineMarkdownToHtml } from "../ui/inline.js";
+import { GIANT_CHUNK_CHARS, domToInlineMarkdown, inlineMarkdownToHtml } from "../ui/inline.js";
 
 // Minimal DOM Node globals for testing domToInlineMarkdown in pure Node ESM
 globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
@@ -218,4 +218,58 @@ test("parseEditOps, extractEditFences, and stripEditFences normalize action/cont
   const bareFences = extractEditFences(bareArrayReply);
   assert.equal(bareFences.length, 1);
   assert.equal(stripEditFences(bareArrayReply), "Apply this change:");
+});
+
+test("inlineMarkdownToHtml preserves formatting and escaping and fast-paths 1M plain text", () => {
+  const lookup = { has: (t) => t === "Existing" };
+  assert.equal(inlineMarkdownToHtml("**bold** *italic* ~~strike~~", lookup), "<strong>bold</strong> <em>italic</em> <del>strike</del>");
+  assert.equal(inlineMarkdownToHtml("`code` ==hi==", lookup), '<code class="inline-code" spellcheck="false">code</code> <mark class="inline-highlight">hi</mark>');
+  assert.equal(inlineMarkdownToHtml("[[Existing]]", lookup), '<span class="page-link" contenteditable="false" spellcheck="false" data-target="Existing">Existing</span>');
+  assert.equal(inlineMarkdownToHtml('<span data-color="red">x</span>', lookup), '<span class="sw-inline-color sw-color-red" data-color="red">x</span>');
+  assert.equal(inlineMarkdownToHtml('<>&"', lookup), "&lt;&gt;&amp;&quot;");
+
+  const plainMillion = "C".repeat(1000000);
+  const t0 = performance.now();
+  const out = inlineMarkdownToHtml(plainMillion, lookup);
+  const dt = performance.now() - t0;
+  assert.equal(out.length, 1000000);
+  assert.ok(dt < 50, `expected <50ms for 1M plain chars, got ${dt.toFixed(1)}ms`);
+});
+
+test("inlineMarkdownToHtml chunkGiantRuns splits long runs, keeps surrogates and <br> safe, and round-trips", () => {
+  const plainGiant = "X".repeat(GIANT_CHUNK_CHARS * 2 + 500);
+  const plainHtml = inlineMarkdownToHtml(plainGiant, null, { chunkGiantRuns: true });
+  const plainChunks = plainHtml.match(/<span class="sw-giant-chunk">/g) || [];
+  assert.equal(plainChunks.length, 3);
+  assert.equal(plainHtml.replace(/<\/?span[^>]*>/g, ""), plainGiant);
+
+  // Surrogate pair right across the GIANT_CHUNK_CHARS boundary must not split.
+  const withEmoji = "A".repeat(GIANT_CHUNK_CHARS - 1) + "😀" + "B".repeat(200);
+  const emojiHtml = inlineMarkdownToHtml(withEmoji, null, { chunkGiantRuns: true });
+  const m = emojiHtml.match(/<span class="sw-giant-chunk">([^<]+)<\/span><span class="sw-giant-chunk">([^<]+)<\/span>/);
+  assert.ok(m, "expected two chunk spans for emoji boundary text");
+  assert.ok(m[1].endsWith("😀"), "emoji must stay intact inside first chunk");
+  assert.equal(m[2], "B".repeat(200));
+
+  // Newlines stay outside .sw-giant-chunk, and formatted bold/code giant runs chunk cleanly.
+  const mixed = "Y".repeat(GIANT_CHUNK_CHARS + 100) + "\n**" + "Z".repeat(GIANT_CHUNK_CHARS + 50) + "** `" + "C".repeat(GIANT_CHUNK_CHARS + 20) + "`";
+  const mixedHtml = inlineMarkdownToHtml(mixed, null, { chunkGiantRuns: true });
+  assert.ok(mixedHtml.includes("</span><br><strong><span class=\"sw-giant-chunk\">"));
+  assert.ok(mixedHtml.includes('<code class="inline-code" spellcheck="false"><span class="sw-giant-chunk">'));
+
+  // domToInlineMarkdown transparently unwraps .sw-giant-chunk spans without adding newlines or chars.
+  const domChunked = makeEl("div", {
+    children: [
+      makeEl("span", { classList: ["sw-giant-chunk"], children: [makeText("hello ")] }),
+      makeEl("span", { classList: ["sw-giant-chunk"], children: [makeText("world")] }),
+      makeEl("br"),
+      makeEl("strong", {
+        children: [
+          makeEl("span", { classList: ["sw-giant-chunk"], children: [makeText("bold ")] }),
+          makeEl("span", { classList: ["sw-giant-chunk"], children: [makeText("end")] }),
+        ],
+      }),
+    ],
+  });
+  assert.equal(domToInlineMarkdown(domChunked), "hello world\n**bold end**");
 });

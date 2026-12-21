@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.6.3 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.6.4 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.6.3: opt-in local version history, mandatory AI rollback checkpoints, left-edge outline minimap, targeted equation card rendering, opt-in AI web search with SSRF-safe fetch_url, and compact WebGL2 graph rendering."
+    content="Every shipped Skillweaver capability through v1.6.4: virtualized 1M-character editor, patch-based undo, remote image consent, retry-safe Windows durability, 10-snapshot local version history, MCP burst recovery, and compact WebGL2 graph rendering."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -100,9 +100,9 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.3.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.4.
       </p>
-      <div class="hero-meta">Latest: v1.6.3 (2026-12-14) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.3">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.6.4 (2026-12-21) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.4">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
@@ -222,7 +222,7 @@
           <ul>
             <li>Rejects traversal (<code>..</code>), drive letters, UNC paths, alternate data streams, Windows reserved device names (<code>CON</code>-<code>LPT9</code>), trailing dots/spaces, and symlinks or NTFS junctions across all 10 MCP tools.</li>
             <li>Verifies opened read handles via Win32 <code>GetFinalPathNameByHandleW</code>.</li>
-            <li>Strict WebView2 CSP (<code>default-src 'self'; script-src 'self'</code>) with HTML-escaped rendering across notes, AI output, and terminal ANSI output.</li>
+            <li>Strict WebView2 CSP (<code>default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:</code>) with per-row remote image consent, SSRF-safe native fetching, and HTML-escaped rendering across notes, AI output, and terminal ANSI output.</li>
             <li>CI enforces <code>cargo fmt</code>, <code>cargo clippy -D warnings</code>, <code>--locked</code> tests, <code>cargo audit</code>, SHA-256 sums, and GitHub build provenance.</li>
           </ul>
         </article>
@@ -236,6 +236,24 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-6-4">
+          <div class="release-meta">
+            <span class="release-ver">v1.6.4</span>
+            <span class="release-date">2026-12-21</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.4">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Virtualized 1M-character editor, patch-based undo, remote image consent, retry-safe Windows durability, 10-snapshot history with MCP burst recovery, and rebased 100% UI scale</h3>
+            <ul>
+              <li><strong>Large-Document Editor &amp; Bounded Raw Mode (<code>ui/editor.js</code>, <code>ui/editor/virtualizer.js</code>, <code>ui/editor/find.js</code>, <code>ui/editor/selection.js</code>, <code>ui/app/raw-window.js</code>, <code>ui/app/oversized-delete.js</code>):</strong> Added O(1) incremental metrics, IME composition guards, reversible patch and compact structural undo (<code>split</code>, <code>merge</code>, <code>move</code>, <code>block_meta</code>; <code>8,120</code> bytes for 50 distant edits on 10,000 blocks), race-safe oversized delete/replace/Enter/paste confirmation with combined undo-budget accounting, immutable selection snapshots, and optional atomic backup copy, checked clipboard cuts, giant-block chunked wrapped rendering (<code>&gt; 100k</code> chars), Fenwick-tree viewport virtualization above <code>150</code> blocks (<code>90,004</code> bytes, fixed drag-selection geometry and pre-reflow anchoring, reducing active peak private working set by <code>85.7%</code> while typing and <code>79.8%</code> while scrolling on a 10,000-block note vs v1.6.3), model-level <code>Ctrl+F</code>, and gap-free bounded raw-Markdown windowing with preflight confirmation, managed-undo protection, and full-text copy/cut/find/undo.</li>
+              <li><strong>Remote Image Privacy &amp; Tightened CSP (<code>core-engine/tauri.conf.json</code>, <code>vault/remote_image.rs</code>, <code>ui/editor/cards.js</code>, <code>ui/mermaid.js</code>):</strong> Tightened <code>img-src</code> to <code>'self' data: blob:</code>, gated remote HTTPS images behind per-row one-time <strong>Load once</strong> consent routed through SSRF-hardened native <code>fetch_remote_image</code>, sanitized external Mermaid source and SVG refs, and removed all 6 first-party inline <code>style</code> attributes.</li>
+              <li><strong>Windows Durability, Retry Conflict Protection &amp; 10-Snapshot History (<code>core-engine/src/fs_util.rs</code>, <code>vault/notes.rs</code>, <code>vault/history.rs</code>):</strong> Added <code>FILE_FLAG_WRITE_THROUGH</code> / <code>MoveFileExW(..., MOVEFILE_WRITE_THROUGH)</code>, retry-time hash re-verification protecting competing external edits during Windows lock backoff, lowered <code>MAX_SNAPSHOTS_PER_NOTE</code> from <code>60</code> to <code>10</code> with lazy pruning, and added 3-minute <code>McpWrite</code> burst coalescing preserving exact pre-agent revisions.</li>
+              <li><strong>UI Scale, MCP Docs &amp; Perf Gate (<code>prefs.rs</code>, <code>docs/</code>, <code>scripts/check-perf-regression.ps1</code>):</strong> Rebased the old <code>90%</code> look to logical <code>100%</code> with one-time migration, masked the footer logo canvas, aligned MCP docs/tests (8 read-only / 10 write-enabled tools), added rAF-deferred offscreen Undo/Redo caret reveal with CSS zoom scaling (<code>0.5x</code>/<code>1x</code>/<code>2x</code>) and note-switch cancellation, added a strict automated 10k-note + history perf regression gate, audited all 14 <code>unsafe</code> blocks, and built at <code>6.80 MiB</code> (<code>7,129,088</code> bytes; <code>253</code> Rust + <code>162</code> frontend tests passing across <code>29</code> files).</li>
+              <li><strong>Download:</strong> <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.4/skillweaver-windows-x64.exe">Windows x64</a>, <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.4/skillweaver-windows-arm64.exe">Windows ARM64</a>, and <a href="https://github.com/KrXhian/skillweaver/releases/download/v1.6.4/SHA256SUMS.txt">SHA256SUMS.txt</a> on the <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.4">v1.6.4 release</a>.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-6-3">
           <div class="release-meta">
             <span class="release-ver">v1.6.3</span>

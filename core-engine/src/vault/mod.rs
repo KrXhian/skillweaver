@@ -28,6 +28,7 @@ mod neighborhood;
 mod notes;
 mod paths;
 mod paths_graph;
+mod remote_image;
 mod search;
 mod search_index;
 mod tree;
@@ -70,16 +71,17 @@ pub use history::{
     vault_lock_path_for_root, CaptureOutcome, DeletedNoteHistoryItem, ExternalReloadOutcome,
     HistoryRequirement, HistoryRetentionLimits, HistorySnapshotContent, HistoryTrigger,
     HistoryVersionMeta, NoteHistoryList, NoteHistoryStatus, PendingJournalOp, PurgeHistoryOutcome,
-    RestoreHistoryOutcome, VaultHistoryConfig, HISTORY_SUBDIR,
+    RestoreHistoryOutcome, VaultHistoryConfig, HISTORY_SUBDIR, MAX_SNAPSHOTS_PER_NOTE,
 };
 pub use links::{find_backlinks, resolve_link};
 pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
 pub use notes::{
-    append_to_note_with_history, content_hash, create_folder, create_note,
-    create_note_with_content, create_note_with_content_locked, delete_entry,
-    delete_entry_with_options, hash_note_streaming, read_note, read_note_mtime_ms, rename_entry,
-    rename_entry_tracked, write_note, write_note_detailed, write_note_with_history,
-    AppendNoteOutcome, CheckedWriteOutcome, CreatedNoteOutcome, WriteNoteOutcome,
+    append_to_note_with_history, append_to_note_with_history_with_retry_hook, content_hash,
+    create_folder, create_note, create_note_with_content, create_note_with_content_locked,
+    delete_entry, delete_entry_with_options, hash_note_streaming, read_note, read_note_mtime_ms,
+    rename_entry, rename_entry_tracked, write_note, write_note_detailed, write_note_with_history,
+    write_note_with_history_with_retry_hook, AppendNoteOutcome, CheckedWriteOutcome,
+    CreatedNoteOutcome, WriteNoteOutcome,
 };
 pub(crate) use paths::is_ignored_name;
 pub use paths::{
@@ -87,6 +89,7 @@ pub use paths::{
     read_git_branch, resolve_vault_path,
 };
 pub use paths_graph::find_graph_paths;
+pub use remote_image::{fetch_remote_image, validate_raster_image, RemoteImagePayload};
 pub use search::{
     get_note_outline, list_notes_paginated, resolve_block_reference, search_vault,
     search_vault_with_options,

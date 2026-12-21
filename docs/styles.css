@@ -566,6 +566,13 @@ footer.site-footer {
   height: 20px;
   object-fit: contain;
   display: block;
+  /* Mask the PNG's white canvas, keeping the four toes outside the ring. */
+  mask-image:
+    radial-gradient(36% 36%, black 95%, transparent),
+    radial-gradient(1.8% 3% at 48% 14%, black 75%, transparent),
+    radial-gradient(1.8% 3.5% at 57.5% 14%, black 75%, transparent),
+    radial-gradient(2.5% 2.5% at 25% 74.5%, black 70%, transparent),
+    radial-gradient(2% 3% at 54% 87%, black 75%, transparent);
 }
 
 footer.site-footer a {

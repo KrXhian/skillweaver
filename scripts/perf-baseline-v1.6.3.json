@@ -1,0 +1,42 @@
+{
+  "baseline_version": "v1.6.3",
+  "baseline_commit": "542507975faed009fda5256459ce8959ec585d41",
+  "environment": {
+    "os": "Windows 10/11 Pro 26H2",
+    "cpu": "Intel Core Ultra 7 165H",
+    "profile": "release --locked",
+    "runs": 3
+  },
+  "metrics": {
+    "cold_graph_ms": {
+      "baseline_median_ms": 601.39,
+      "max_ms": 950.0,
+      "description": "Cold 10,000-note graph build including disk walk and Leiden/PageRank"
+    },
+    "warm_graph_ms": {
+      "baseline_median_ms": 206.93,
+      "max_ms": 340.0,
+      "description": "Warm 10,000-note graph rebuild from in-process cache"
+    },
+    "warm_restart_swidx_ms": {
+      "baseline_median_ms": 241.88,
+      "max_ms": 400.0,
+      "description": "Reload 10,000-note index from on-disk .swidx cache after clearing in-process caches"
+    },
+    "incremental_1edit_ms": {
+      "baseline_median_ms": 230.03,
+      "max_ms": 380.0,
+      "description": "Single-note incremental update on 10,000-note vault"
+    },
+    "warm_search_ms": {
+      "baseline_median_ms": 403.16,
+      "max_ms": 650.0,
+      "description": "Warm full-text BM25 search initialization/query on 10,000-note vault"
+    },
+    "history_combined_ms": {
+      "baseline_median_ms": 0.185,
+      "max_ms": 0.500,
+      "description": "Isolated history_bench_autosave_overhead_timing_gate combined median lock + capture overhead"
+    }
+  }
+}

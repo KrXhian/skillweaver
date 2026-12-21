@@ -590,7 +590,11 @@ export function createVaultOpsHandlers(ctx) {
       if (currentVaultRoot() !== targetVaultRoot) return;
       if (isAsset) {
         ctx.assets.invalidateAssetEntry(node.name, node.rel_path);
-      } else if (node.is_dir && node.name.toLowerCase() === "assets") {
+      } else if (
+        node.is_dir &&
+        (node.name.toLowerCase() === "assets" ||
+          node.name.toLowerCase() === String(ctx.state.vault?.assets_dir || "_assets").toLowerCase())
+      ) {
         ctx.assets.imageCacheClear();
         ctx.assets.closeAssetPreview();
       }
@@ -606,7 +610,8 @@ export function createVaultOpsHandlers(ctx) {
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
-        if (ctx.el?.rawTextarea) ctx.el.rawTextarea.value = "";
+        if (ctx.rawEditor) ctx.rawEditor.setValue("");
+        else if (ctx.el?.rawTextarea) ctx.el.rawTextarea.value = "";
       }
 
       if (
