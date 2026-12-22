@@ -22,7 +22,7 @@ function skillTokenCount(skill) {
 }
 
 /**
- * Collapsible Skill Bank drawer inside the AI Assistant panel.
+ * Collapsible Skill Bank drawer inside the Frobbly panel.
  * Supports listing/filtering, pinning skills to a conversation, creating/editing SKILL.md files,
  * inserting `@skill` mentions, and harvesting skills from the current chat.
  */
@@ -278,7 +278,7 @@ export class AiSkillsDrawer {
       <div class="ai-skills-top">
         <div class="ai-skills-top-btns">
           <button id="ai-btn-new-skill" class="ai-new-chat-btn ai-new-skill-btn" type="button">+ New Skill</button>
-          <button id="ai-btn-harvest-skill" class="secondary-btn ai-harvest-btn" type="button" title="Ask AI to extract a reusable skill from this conversation">✦ Harvest</button>
+          <button id="ai-btn-harvest-skill" class="secondary-btn ai-harvest-btn" type="button" title="Ask Frobbly to extract a reusable skill from this conversation">✦ Harvest</button>
         </div>
         <input id="ai-skills-search" class="ai-history-search" type="search" placeholder="Search skills..." value="${escapeHtml(this.filter)}" autocomplete="off" />
       </div>

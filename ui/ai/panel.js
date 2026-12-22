@@ -20,6 +20,7 @@ import {
   STATIC_SYSTEM_PROMPT,
   buildContextPayload,
   buildOutgoingHistory,
+  formatRuntimeProviderInfo,
   getContextBudgets,
 } from "./context.js";
 import {
@@ -726,6 +727,7 @@ export class AiPanel {
         ctx: currentCtx,
         userPrompt: prompt,
         provider: this.prefs?.provider,
+        model: this.prefs?.model,
         includeCurrentPage: this.includeCurrentPage,
         searchFolder: this.searchFolder,
         useVaultTools,
@@ -739,7 +741,7 @@ export class AiPanel {
     } catch (err) {
       ctxPayload = {
         systemPrompt: STATIC_SYSTEM_PROMPT,
-        stableContext: "",
+        stableContext: formatRuntimeProviderInfo(this.prefs?.provider, this.prefs?.model),
         dynamicContext: "",
         budgets: getContextBudgets(this.prefs?.provider),
       };
@@ -1033,8 +1035,8 @@ export class AiPanel {
       this.turnRail.render([]);
       this.messagesEl.innerHTML = `
         <div class="ai-empty">
-          <p><strong>Ask anything</strong> about this page or your whole markdown folder.</p>
-          <p class="ai-empty-hint">Click <code>⋮⋮</code> on any block → <strong>Ask AI</strong>, type <code>@skill</code>, <code>@@page</code>, or pin skills below.</p>
+          <p><strong>Ask Frobbly</strong> anything about this page or your whole markdown folder.</p>
+          <p class="ai-empty-hint">Click <code>⋮⋮</code> on any block -> <strong>Ask Frobbly</strong>, type <code>@skill</code>, <code>@@page</code>, or pin skills below.</p>
         </div>
       `;
       return;

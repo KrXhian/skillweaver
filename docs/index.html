@@ -6,7 +6,7 @@
   <title>Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
   <meta
     name="description"
-    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 10.29 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, and a built-in MCP server."
+    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 11.75 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, and a built-in MCP server."
   />
   <meta
     name="keywords"
@@ -64,7 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
-        "softwareVersion": "1.6.4",
+        "softwareVersion": "1.6.5",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -73,7 +73,7 @@
         "downloadUrl": "https://skillweaver.ai/download/",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
-        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 10.29 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
+        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 11.75 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
         "author": {
           "@type": "Organization",
           "name": "Frobbly Foundation (maintained by KrXhian)"
@@ -139,9 +139,17 @@
           <a href="#mcp">AI &amp; MCP</a>
           <a href="#security">Security</a>
           <a href="./releases/">Releases</a>
-          <a href="./download/">Download</a>
-          <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
         </nav>
+        <a
+          class="btn-icon"
+          href="https://github.com/KrXhian/skillweaver"
+          aria-label="GitHub repository"
+          title="GitHub"
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+        </a>
         <button
           type="button"
           id="theme-toggle"
@@ -158,6 +166,7 @@
             <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
           </svg>
         </button>
+        <a class="nav-download-btn" href="./download/">Download</a>
         <button
           type="button"
           id="nav-menu-toggle"
@@ -182,57 +191,52 @@
     <section class="hero">
       <h1>Plain-folder Markdown editor with a Rust graph engine and MCP server.</h1>
       <p class="hero-lead">
-        A single <code>6.80 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
+        A single <code>6.83 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
       </p>
       <div class="hero-actions">
         <div class="cta-row">
           <a class="btn-primary" href="./download/">Download Windows .exe</a>
+          <a class="btn-secondary" href="./demo/">Try Live Demo</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.6.4 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+        <div class="hero-meta">v1.6.5 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
       </div>
 
-      <figure class="shot-frame shot-hero">
-        <button
-          type="button"
-          class="shot-trigger"
-          data-zoom-src="./assets/shot-workspace.webp"
-          data-zoom-caption="Three-pane workspace: folder explorer, structured block editor with [[wikilinks]] &amp; ^block-id anchors, and live side-docked link-authority graph"
-        >
-          <img
-            src="./assets/shot-workspace.webp"
-            alt="Skillweaver three-pane workspace showing folder explorer on the left, structured block editor with wikilink chips and lazy block anchors in the center, and side-docked citation-weighted graph showing PR 6.3%"
-            width="1440"
-            height="840"
-          />
-        </button>
-        <figcaption class="shot-caption">
-          <span>Three-pane workspace: folder explorer, structured block editor with <code>[[wikilinks]]</code> &amp; <code>^block-id</code> anchors, and live side-docked citation graph.</span>
-          <span class="shot-zoom-hint">Click to zoom</span>
+      <figure class="shot-frame shot-hero demo-frame">
+        <iframe
+          class="demo-iframe"
+          src="./demo/?embed=1"
+          title="Skillweaver v1.6.5 interactive web demo"
+          loading="eager"
+          allow="clipboard-read; clipboard-write"
+        ></iframe>
+        <figcaption class="shot-caption demo-caption">
+          <span><strong>Live browser preview (1:1 v1.6.5 UI):</strong> Edit blocks, drag table rows/columns, switch Morning/Afternoon/Night, click the frog, press <code>Ctrl+G</code> for Graph, or <code>Ctrl+J</code> for Frobbly.</span>
+          <a class="demo-open-link" href="./demo/">Open fullscreen demo &rarr;</a>
         </figcaption>
       </figure>
     </section>
 
     <section class="strip" aria-label="Measured 10,000-note and 20,000-note benchmarks and runtime highlights">
       <div class="strip-item">
-        <strong>0.73 ms</strong>
+        <strong>0.74 ms</strong>
         <span>Citation-authority PageRank across 10,000 notes and 49,975 links</span>
       </div>
       <div class="strip-item">
-        <strong>3.23 ms</strong>
-        <span>10k .swftx v2 BM25 search load (9.96 ms watcher-active query)</span>
+        <strong>4.42 ms</strong>
+        <span>10k .swftx v2 BM25 search load (10.64 ms watcher-active query)</span>
       </div>
       <div class="strip-item">
-        <strong>10.29 ms</strong>
+        <strong>11.75 ms</strong>
         <span>Deterministic Leiden community clustering across 10,000 notes</span>
       </div>
       <div class="strip-item">
-        <strong>6.80 MiB</strong>
+        <strong>6.83 MiB</strong>
         <span>Single Windows binary: Rust, WebView2, WebGL2 graph, and <code>--mcp</code></span>
       </div>
     </section>
 
-    <section id="graph" class="spotlight">
+    <section id="graph" class="spotlight spotlight-split">
       <div class="spotlight-copy">
         <h2>Citation-weighted graph and Leiden topic clusters</h2>
         <p>
@@ -243,84 +247,50 @@
           <li><strong>Binary disk caches:</strong> Stores note metadata and search state in <code>.swidx</code> and <code>.swftx</code> caches on disk, while cooling drops idle graph physics to 0% CPU.</li>
           <li><strong>Authority and skill markers:</strong> Computes relative <code>PR</code> scores, breaks label collisions, and plots <code>@skill</code> nodes directly on the canvas.</li>
         </ul>
-        <div class="code-card">
-          <div class="code-card-head">
-            <span>v1.6.2 &middot; bench_10k_vault_disk_and_cache (--release --locked)</span>
-            <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
-          </div>
-          <pre id="bench-code" class="code-box"># cargo test --manifest-path core-engine/Cargo.toml --release --locked -- --ignored bench_10k_vault_disk_and_cache --nocapture
-pagerank_only_ms        =   0.73 ms  # 10,000 nodes / 49,975 edges
-leiden_only_ms          =  10.29 ms  # weighted multi-level Leiden topics
-cold_graph_ms           = 575.13 ms  # full parallel scan &amp; parse
-warm_restart_swidx_ms   = 328.41 ms  # .swidx binary disk cache reload
-warm_graph_ms           = 249.60 ms  # OnceLock DerivedVaultIndex
-incremental_1edit_ms    = 319.22 ms  # 1-edit incremental graph rebuild
-list_paginated_ms       = 187.82 ms  # paginated degree summaries
-neighborhood_2hop_ms    = 237.99 ms  # depth=2, max_tokens=2000
-warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)</pre>
-        </div>
       </div>
-
-      <figure class="shot-frame">
-        <button
-          type="button"
-          class="shot-trigger"
-          data-zoom-src="./assets/shot-graph.webp"
-          data-zoom-caption="Fullscreen citation-weighted graph with @docs-reviewer skill node, reciprocal emerald edges, and folder color legend"
-        >
-          <img
-            src="./assets/shot-graph.webp"
-            alt="Skillweaver fullscreen knowledge graph highlighting reciprocal citation-weighted emerald arrows, folder color legend, and @docs-reviewer skill node"
-            width="1440"
-            height="840"
-            loading="lazy"
-            decoding="async"
-          />
-        </button>
-        <figcaption class="shot-caption">
-          <span>Fullscreen canvas (<code>Ctrl+Shift+G</code>): strength-coded arrows, 1-hop fading, and folder color legend.</span>
-          <span class="shot-zoom-hint">Click to zoom</span>
-        </figcaption>
-      </figure>
+      <div class="code-card">
+        <div class="code-card-head">
+          <span>v1.6.5 &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
+          <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
+        </div>
+        <pre id="bench-code" class="code-box"># powershell -ExecutionPolicy Bypass -File scripts/check-perf-regression.ps1 -RunBenchmarks
+pagerank_only_ms        =   0.74 ms  # 10,000 nodes / 49,975 edges
+leiden_only_ms          =  11.75 ms  # weighted multi-level Leiden topics
+cold_graph_ms           = 601.32 ms  # full parallel scan &amp; parse
+warm_restart_swidx_ms   = 324.29 ms  # .swidx binary disk cache reload
+warm_graph_ms           = 263.00 ms  # OnceLock DerivedVaultIndex
+incremental_1edit_ms    = 331.29 ms  # 1-edit incremental graph rebuild
+list_paginated_ms       = 250.45 ms  # paginated degree summaries
+neighborhood_2hop_ms    = 267.09 ms  # depth=2, max_tokens=2000
+warm_swftx_v2_load_ms   =   4.42 ms  # .swftx v2 BM25 load (4.11 ms delta)
+history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)</pre>
+      </div>
     </section>
 
-    <section id="blocks" class="spotlight spotlight-flip">
-      <figure class="shot-frame">
-        <button
-          type="button"
-          class="shot-trigger"
-          data-zoom-src="./assets/shot-blocks.webp"
-          data-zoom-caption="Draggable block handle (+ and 6-dot menu) with Ask AI, Color, Copy link to block, Duplicate, Turn Into, and resizable GFM tables"
-        >
-          <img
-            src="./assets/shot-blocks.webp"
-            alt="Skillweaver block editor showing the draggable handle menu with Ask AI, Color, Copy link to block, Duplicate, Turn Into actions, and a resizable GitHub Flavored Markdown table"
-            width="1440"
-            height="840"
-            loading="lazy"
-            decoding="async"
-          />
-        </button>
-        <figcaption class="shot-caption">
-          <span>Block handle menu &amp; resizable GFM tables; press <code>Ctrl+Shift+M</code> anytime to edit raw <code>.md</code>.</span>
-          <span class="shot-zoom-hint">Click to zoom</span>
-        </figcaption>
-      </figure>
-
+    <section id="blocks" class="spotlight spotlight-full">
       <div class="spotlight-copy">
         <h2>Structured block editor over plain Markdown files</h2>
         <p>
           Notes remain standard <code>.md</code> files on disk, paired with virtualized folder navigation, left-edge outline minimap navigation, opt-in local version history (<code>Alt+H</code>), Default/Wide page width modes, lazy <code>^block-id</code> anchors, and indexed <code>_assets/</code> subfolders.
         </p>
-        <ul>
-          <li><strong>Classified, indexed assets:</strong> Saves pasted and dropped media under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (configurable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</li>
-          <li><strong>Lazy block anchors:</strong> Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only when linked; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</li>
-          <li><strong>Vault-wide link rewrites:</strong> Renaming or moving a note updates incoming <code>[[wikilinks]]</code> and block anchors across the folder.</li>
-        </ul>
+      </div>
+      <div class="spotlight-cards">
+        <article class="spotlight-card">
+          <h3>Classified, indexed assets</h3>
+          <p>Saves pasted and dropped media under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (configurable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</p>
+        </article>
+        <article class="spotlight-card">
+          <h3>Lazy block anchors</h3>
+          <p>Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only when linked; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</p>
+        </article>
+        <article class="spotlight-card">
+          <h3>Vault-wide link rewrites</h3>
+          <p>Renaming or moving a note updates incoming <code>[[wikilinks]]</code> and block anchors across the folder.</p>
+        </article>
       </div>
     </section>
 
-    <section id="mcp" class="spotlight">
+    <section id="mcp" class="spotlight spotlight-split">
       <div class="spotlight-copy">
         <h2>BYOK AI sidebar and read-only-default <code>--mcp</code></h2>
         <p>
@@ -331,12 +301,13 @@ warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)
           <li><strong>Token-budgeted traversal:</strong> Inspect vaults using <code>search_vault</code> (<code>target_ref</code>), <code>get_note_outline</code>, <code>graph_neighborhood</code> (<code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs and includes Leiden <code>communities</code>.</li>
           <li><strong>Read-only default MCP server:</strong> External agents start read-only; pass <code>--allow-writes</code> to enable atomic note creates and <code>expected_hash</code>-checked appends with live conflict detection in open buffers.</li>
         </ul>
-        <div class="code-card">
-          <div class="code-card-head">
-            <span>mcpServers config (read-only by default)</span>
-            <button type="button" class="copy-btn" data-copy-target="mcp-code">Copy</button>
-          </div>
-          <pre id="mcp-code" class="code-box">{
+      </div>
+      <div class="code-card">
+        <div class="code-card-head">
+          <span>mcpServers config (read-only by default)</span>
+          <button type="button" class="copy-btn" data-copy-target="mcp-code">Copy</button>
+        </div>
+        <pre id="mcp-code" class="code-box">{
   "mcpServers": {
     "skillweaver": {
       "command": "C:\\path\\to\\skillweaver.exe",
@@ -344,30 +315,7 @@ warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)
     }
   }
 }</pre>
-        </div>
       </div>
-
-      <figure class="shot-frame">
-        <button
-          type="button"
-          class="shot-trigger"
-          data-zoom-src="./assets/shot-ai.webp"
-          data-zoom-caption="AI Assistant pane showing synced Google Gemini key model switcher and Page, Search Folder, and + Skills context chips"
-        >
-          <img
-            src="./assets/shot-ai.webp"
-            alt="Skillweaver AI Assistant sidebar displaying a synced Google Gemini key switcher alongside Page, Search Folder, and Skills context chips"
-            width="1440"
-            height="840"
-            loading="lazy"
-            decoding="async"
-          />
-        </button>
-        <figcaption class="shot-caption">
-          <span>Built-in AI sidebar: live-synced model switcher, DPAPI key profiles, and scoped context chips.</span>
-          <span class="shot-zoom-hint">Click to zoom</span>
-        </figcaption>
-      </figure>
     </section>
 
     <section id="security" class="two-col">
@@ -391,7 +339,7 @@ warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)
 
     <section class="cta-band">
       <div>
-        <h2>Download v1.6.4 or build from source</h2>
+        <h2>Download v1.6.5 or build from source</h2>
         <p>Portable Windows x64 and ARM64 binaries, Apache-2.0 licensed, over your own local Markdown folder.</p>
       </div>
       <div class="cta-row">
@@ -403,7 +351,7 @@ warm_swftx_v2_load_ms   =   3.23 ms  # .swftx v2 BM25 index load (3.83 ms delta)
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.6.4 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.6.5 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>

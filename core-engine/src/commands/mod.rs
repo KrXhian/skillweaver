@@ -39,7 +39,7 @@ use std::thread::JoinHandle;
 use tauri::{AppHandle, Manager, State};
 
 #[cfg(not(test))]
-pub use vault::prepare_startup_data;
+pub use vault::prepare_startup_data_with_prefs;
 
 /// Pre-computed startup snapshot & initial note prepared asynchronously while WebView2 initializes.
 pub struct PrewarmedStartup {

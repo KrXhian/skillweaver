@@ -742,7 +742,7 @@ export const editorSelectionMethods = {
       const count = this.selectedBlockIds.size;
       const multiActions = [
         {
-          label: `Ask AI (${count} blocks)`,
+          label: `Ask Frobbly (${count} blocks)`,
           shortcut: "Ctrl+J",
           run: () => this.onAskAiBlocks?.(this.getSelectedBlocksForAi()),
         },
@@ -846,7 +846,7 @@ export const editorSelectionMethods = {
     const curListIndent = Math.max(0, Number(block.indent) || 0);
     const actions = [
       {
-        label: "Ask AI",
+        label: "Ask Frobbly",
         shortcut: "Ctrl+J",
         run: () => this.onAskAiBlock?.(cloneBlock(this.blocks[idx])),
       },

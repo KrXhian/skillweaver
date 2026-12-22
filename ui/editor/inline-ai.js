@@ -15,6 +15,7 @@
 import { escapeHtml } from "../inline.js";
 import { hydrateMathElements } from "../math.js";
 import { handleMermaidBlockClick, hydrateMermaidElements } from "../mermaid.js";
+import { formatRuntimeProviderInfo } from "../ai/context.js";
 import { renderAssistantMarkdown } from "../ai/edits.js";
 import { PROVIDER_PRESETS, getActiveProfile, syncActiveProfileFields } from "../ai/models.js";
 
@@ -44,7 +45,7 @@ export function buildInlineAiRequest({
   currentFile = "",
 }) {
   const systemPrompt = [
-    "You are Skillweaver Inline AI.",
+    "You are Frobbly Inline AI for Skillweaver.",
     "Output ONLY clean Markdown ready to insert or replace directly in the user's note.",
     "Do NOT include conversational preamble, sign-offs, surrounding outer quotes, or ```skillweaver-edits JSON wrappers.",
     "Preserve [[wikilinks]], inline formatting, and LaTeX math ($...$ / $$...$$) where appropriate.",
@@ -128,11 +129,11 @@ export class InlineAiController {
     this.popoverEl.className = "popover inline-ai-popover";
     this.popoverEl.hidden = true;
     this.popoverEl.setAttribute("role", "dialog");
-    this.popoverEl.setAttribute("aria-label", "Inline AI");
+    this.popoverEl.setAttribute("aria-label", "Inline Frobbly");
     this.popoverEl.innerHTML = `
       <div class="inline-ai-head">
-        <span class="inline-ai-badge">AI</span>
-        <input class="inline-ai-input" type="text" placeholder="Ask AI to write or edit..." autocomplete="off" />
+        <span class="inline-ai-badge">Frobbly</span>
+        <input class="inline-ai-input" type="text" placeholder="Ask Frobbly to write or edit..." autocomplete="off" />
         <span class="inline-ai-model-chip" hidden></span>
         <button class="inline-ai-send-btn" type="button" title="Run (Enter)">Run</button>
         <button class="inline-ai-stop-btn" type="button" hidden>Stop</button>
@@ -279,7 +280,7 @@ export class InlineAiController {
         this.schedulePreviewRender();
       } else if (payload.kind === "error") {
         this.cancelPreviewRaf();
-        this.errorText = payload.text || "Inline AI request failed";
+        this.errorText = payload.text || "Frobbly request failed";
         this.finishStreaming();
       } else if (payload.kind === "done") {
         this.cancelPreviewRaf();
@@ -305,6 +306,7 @@ export class InlineAiController {
         const hasKey = !preset.needsKey || Boolean(active.api_key?.trim());
         const hasModel = Boolean(active.model?.trim());
         this.ready = Boolean((profiles.length || hasKey) && hasKey && hasModel);
+        this.activeProvider = active.provider || "";
         this.activeModelLabel = hasModel ? active.model.trim() : "";
         this.prefsLoaded = true;
         this.syncHeaderState();
@@ -362,8 +364,8 @@ export class InlineAiController {
     this.inputEl.value = "";
     this.inputEl.placeholder =
       session.mode === "create"
-        ? "Ask AI to write anything..."
-        : "Ask AI how to edit this selection...";
+        ? "Ask Frobbly to write anything..."
+        : "Ask Frobbly how to edit this selection...";
 
     this.syncHeaderState();
     this.renderPresets();
@@ -515,7 +517,7 @@ export class InlineAiController {
         request: {
           request_id: reqId,
           system_prompt: systemPrompt,
-          stable_context: null,
+          stable_context: formatRuntimeProviderInfo(this.activeProvider, this.activeModelLabel) || null,
           messages: [{ role: "user", content: userMessage }],
           enable_vault_tools: false,
           context_paths: [],

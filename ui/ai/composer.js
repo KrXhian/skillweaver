@@ -142,7 +142,7 @@ export const aiComposerMethods = {
       this.inputEl.dataset.placeholder =
         count > 0
           ? `Ask about these ${count} highlighted block${count === 1 ? "" : "s"}...`
-          : "Ask AI, @skill, or @@page...";
+          : "Ask Frobbly, @skill, or @@page...";
     }
     this.renderChips();
   },

@@ -13,35 +13,54 @@
 // limitations under the License.
 
 
-export const FOLDER_PALETTE_DARK = [
-  "#34d399", // Emerald
-  "#38bdf8", // Sky
-  "#fbbf24", // Amber
-  "#f472b6", // Rose
-  "#818cf8", // Indigo
-  "#fb923c", // Orange
-  "#2dd4bf", // Teal
-  "#a78bfa", // Violet
-  "#a3e635", // Lime
-  "#22d3ee", // Cyan
-  "#fb7185", // Coral
-  "#facc15", // Gold
+export const FOLDER_PALETTE_MORNING = [
+  "#2474a6", // Pond Blue
+  "#5ea34f", // Lily Leaf
+  "#e06187", // Lotus Pink
+  "#d9a429", // Sun Gold
+  "#3d8fa3", // Shallow Teal
+  "#7b6bb8", // Iris
+  "#d97742", // Terracotta
+  "#2f8f78", // Reed Green
+  "#b85c8f", // Dusk Rose
+  "#4c7ecf", // Sky
+  "#8fa33a", // Moss
+  "#c9646b", // Coral
 ];
 
-export const FOLDER_PALETTE_LIGHT = [
-  "#059669", // Emerald
-  "#0284c7", // Sky
-  "#d97706", // Amber
-  "#db2777", // Rose
-  "#4f46e5", // Indigo
-  "#ea580c", // Orange
-  "#0d9488", // Teal
-  "#7c3aed", // Violet
-  "#65a30d", // Lime
-  "#0891b2", // Cyan
-  "#e11d48", // Coral
-  "#ca8a04", // Gold
+export const FOLDER_PALETTE_AFTERNOON = [
+  "#c95b32", // Sunlit Terracotta
+  "#3d7d8a", // Cool Teal
+  "#639a4b", // Meadow Green
+  "#d99a26", // Apricot Gold
+  "#b8526a", // Lotus Coral
+  "#546e8f", // Slate Blue
+  "#8c7a3e", // Warm Reed
+  "#3d8b7d", // Deep Pond
+  "#c7764b", // Peach Clay
+  "#6d5f94", // Dusk Plum
+  "#4e8f65", // Sage
+  "#b54842", // Brick
 ];
+
+export const FOLDER_PALETTE_NIGHT = [
+  "#68bbe3", // Moonlit Blue
+  "#58b8a4", // Pond Teal
+  "#d9a7c7", // Moon Lotus
+  "#f2cf7e", // Firefly Gold
+  "#7ea8e8", // Starlight
+  "#7dc48d", // Night Moss
+  "#d9918b", // Soft Coral
+  "#a995de", // Twilight Violet
+  "#68c7d4", // Mist Cyan
+  "#e6b67c", // Amber Lantern
+  "#8ca3b8", // Silver Slate
+  "#c98ab0", // Orchid
+];
+
+export const FOLDER_PALETTE_DARK = FOLDER_PALETTE_NIGHT;
+
+export const FOLDER_PALETTE_LIGHT = FOLDER_PALETTE_MORNING;
 
 export function topLevelFolder(folder) {
   const trimmed = String(folder || "").trim();

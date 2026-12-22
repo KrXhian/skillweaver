@@ -14,8 +14,9 @@
 
 
 import {
-  FOLDER_PALETTE_DARK,
-  FOLDER_PALETTE_LIGHT,
+  FOLDER_PALETTE_AFTERNOON,
+  FOLDER_PALETTE_MORNING,
+  FOLDER_PALETTE_NIGHT,
   blendColors,
   colorWithAlpha,
   parseColorRgb,
@@ -28,34 +29,55 @@ import {
  */
 export const graphRenderer2dMethods = {
   getThemeColors() {
-    const themeAttr = document.documentElement.getAttribute("data-theme") || "dark";
-    if (this._cachedThemeKey === themeAttr && this._cachedThemeColors) {
+    const timeAttr = document.documentElement.getAttribute("data-time");
+    const themeAttr = document.documentElement.getAttribute("data-theme") || "light";
+    const timeKey =
+      timeAttr === "morning" || timeAttr === "afternoon" || timeAttr === "night"
+        ? timeAttr
+        : themeAttr === "dark"
+          ? "night"
+          : "morning";
+    if (this._cachedThemeKey === timeKey && this._cachedThemeColors) {
       return this._cachedThemeColors;
     }
     const cs = getComputedStyle(document.documentElement);
-    const isLight = themeAttr === "light";
+    const isLight = timeKey !== "night";
+    const isAfternoon = timeKey === "afternoon";
+    const accent = cs.getPropertyValue("--accent").trim() || (isAfternoon ? "#c95b32" : isLight ? "#2474a6" : "#68bbe3");
+    const folderPalette =
+      timeKey === "afternoon"
+        ? FOLDER_PALETTE_AFTERNOON
+        : timeKey === "night"
+          ? FOLDER_PALETTE_NIGHT
+          : FOLDER_PALETTE_MORNING;
     const colors = {
+      timeKey,
       isLight,
-      accent: cs.getPropertyValue("--accent").trim() || "#5b8def",
-      incomingEdge: isLight ? "#059669" : "#34d399",
-      strongEdge: isLight ? "#059669" : "#34d399",
-      mediumEdge: cs.getPropertyValue("--accent").trim() || "#5b8def",
-      weakEdge: isLight ? "#64748b" : "#94a3b8",
-      skillColor: isLight ? "#7c3aed" : "#a78bfa",
-      ghostColor: isLight ? "#e11d48" : "#f87171",
-      rootColor: isLight ? "#475569" : "#94a3b8",
-      neutralNode: isLight ? "#94a3b8" : "#64748b",
-      mutedIncoming: isLight ? "#475569" : "#94a3b8",
-      textPrimary: cs.getPropertyValue("--text-primary").trim() || "#e7e8ec",
-      textSecondary: cs.getPropertyValue("--text-secondary").trim() || "#a0a6b5",
-      textMuted: cs.getPropertyValue("--text-muted").trim() || "#6c7282",
-      bgCanvas: cs.getPropertyValue("--bg-canvas").trim() || "#191919",
-      edgeBase: isLight ? "rgba(15, 23, 42, 0.22)" : "rgba(255, 255, 255, 0.20)",
-      pillBg: isLight ? "rgba(255, 255, 255, 0.88)" : "rgba(24, 25, 28, 0.80)",
-      pillBorder: isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(255, 255, 255, 0.12)",
-      folderPalette: isLight ? FOLDER_PALETTE_LIGHT : FOLDER_PALETTE_DARK,
+      accent,
+      incomingEdge: isAfternoon ? "#3d7d8a" : isLight ? "#3d754a" : "#58b8a4",
+      strongEdge: cs.getPropertyValue("--sw-graph-edge-active").trim() || accent,
+      mediumEdge: accent,
+      weakEdge: isAfternoon ? "#787066" : isLight ? "#6c8596" : "#8ca3b8",
+      skillColor: isAfternoon ? "#b8526a" : isLight ? "#8459ab" : "#d9a7c7",
+      ghostColor: isAfternoon ? "#c95b32" : isLight ? "#d95f76" : "#f2cf7e",
+      rootColor: isAfternoon ? "#526569" : isLight ? "#415c6d" : "#8ca3b8",
+      neutralNode: isAfternoon ? "#a89f91" : isLight ? "#8ea3b0" : "#5c748c",
+      mutedIncoming: isAfternoon ? "#635b52" : isLight ? "#415c6d" : "#8ca3b8",
+      textPrimary: cs.getPropertyValue("--text-primary").trim() || "#162b38",
+      textSecondary: cs.getPropertyValue("--text-secondary").trim() || "#415c6d",
+      textMuted: cs.getPropertyValue("--text-muted").trim() || "#6c8596",
+      bgCanvas: cs.getPropertyValue("--sw-graph-bg").trim() || cs.getPropertyValue("--bg-canvas").trim() || "#f8fbfd",
+      graphGrid: cs.getPropertyValue("--sw-graph-grid").trim() || (isLight ? "rgba(22, 43, 56, 0.055)" : "rgba(140, 163, 184, 0.075)"),
+      edgeBase: cs.getPropertyValue("--sw-graph-edge").trim() || (isLight ? "rgba(36, 116, 166, 0.24)" : "rgba(104, 187, 227, 0.22)"),
+      pillBg: isAfternoon
+        ? "rgba(255, 253, 249, 0.92)"
+        : isLight
+          ? "rgba(252, 254, 253, 0.92)"
+          : "rgba(30, 42, 59, 0.90)",
+      pillBorder: cs.getPropertyValue("--border-subtle").trim() || (isLight ? "rgba(22, 43, 56, 0.14)" : "rgba(140, 163, 184, 0.22)"),
+      folderPalette,
     };
-    this._cachedThemeKey = themeAttr;
+    this._cachedThemeKey = timeKey;
     this._cachedThemeColors = colors;
     return colors;
   },
@@ -129,40 +151,21 @@ export const graphRenderer2dMethods = {
     const focusNeighbors = focusNode ? this.getUndirectedNeighborIds(focusNode) : null;
     const folderHover = !focusId ? this.hoveredFolderGroup : null;
     const hasActiveRest = Boolean(activeCurrentId && !focusId && !folderHover && !this.clusterMode);
-    const now = performance.now();
-    const pulseBoost =
-      this.activePulseUntil > now
-        ? Math.sin(((this.activePulseUntil - now) / 900) * Math.PI * 3) * 0.5 + 0.5
-        : 0;
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // Subtle radial depth glow in center
-    const glow = ctx.createRadialGradient(
-      this.width / 2,
-      this.height / 2,
-      10,
-      this.width / 2,
-      this.height / 2,
-      Math.max(this.width, this.height) * 0.58
-    );
-    glow.addColorStop(0, colors.isLight ? "rgba(46, 107, 230, 0.035)" : "rgba(91, 141, 239, 0.05)");
-    glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, this.width, this.height);
-
-    // Dot grid
-    const gridSpacing = 38 * this.camera.zoom;
-    if (gridSpacing >= 12) {
+    // Flat dot grid background (zero center radial glow)
+    const gridSpacing = 28 * this.camera.zoom;
+    if (gridSpacing >= 10) {
       const ox =
         ((this.width / 2 + this.camera.x * this.camera.zoom) % gridSpacing + gridSpacing) %
         gridSpacing;
       const oy =
         ((this.height / 2 + this.camera.y * this.camera.zoom) % gridSpacing + gridSpacing) %
         gridSpacing;
-      ctx.fillStyle = colors.isLight ? "rgba(0, 0, 0, 0.05)" : "rgba(255, 255, 255, 0.045)";
+      ctx.fillStyle = colors.graphGrid;
       for (let x = ox; x < this.width; x += gridSpacing) {
         for (let y = oy; y < this.height; y += gridSpacing) {
           ctx.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
@@ -192,7 +195,7 @@ export const graphRenderer2dMethods = {
     if (!useWebGL) {
       this.glRenderer?.clear();
     } else {
-      const edgeVisualKey = `${colors.isLight ? 1 : 0}|${this.clusterMode ? 1 : 0}`;
+      const edgeVisualKey = `${colors.timeKey}|${this.clusterMode ? 1 : 0}`;
       if (edgeVisualKey !== this._lastGlEdgeVisualKey) {
         this._glEdgesDirty = true;
         this._lastGlEdgeVisualKey = edgeVisualKey;
@@ -1052,26 +1055,7 @@ export const graphRenderer2dMethods = {
       ctx.save();
       ctx.globalAlpha = nodeAlpha;
 
-      // Luminous radial aura reserved strictly for Current Open Note
-      if (isCurrent) {
-        const auraR = r + (14 + pulseBoost * 6) / zoomScale;
-        const aura = ctx.createRadialGradient(node.x, node.y, r * 0.4, node.x, node.y, auraR);
-        aura.addColorStop(0, colorWithAlpha(colors.accent, 0.34));
-        aura.addColorStop(0.55, colorWithAlpha(colors.accent, 0.14));
-        aura.addColorStop(1, colorWithAlpha(colors.accent, 0));
-        ctx.fillStyle = aura;
-        ctx.beginPath();
-        ctx.arc(node.x, node.y, auraR, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (!hasActiveRest && (isHovered || isSelected)) {
-        const haloR = r + 7 / zoomScale;
-        ctx.beginPath();
-        ctx.arc(node.x, node.y, haloR, 0, Math.PI * 2);
-        ctx.fillStyle = nodeCol;
-        ctx.globalAlpha = isDimmed ? 0.08 : 0.22;
-        ctx.fill();
-        ctx.globalAlpha = nodeAlpha;
-      }
+      // Flat crisp nodes: zero outer glow or radial aura in all three themes (including Night).
 
       if (!node.exists || node.kind === "ghost") {
         ctx.beginPath();

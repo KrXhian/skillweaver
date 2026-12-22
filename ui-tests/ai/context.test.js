@@ -14,7 +14,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { STATIC_SYSTEM_PROMPT, buildContextPayload, isEditIntentPrompt } from "../../ui/ai/context.js";
+import {
+  STATIC_SYSTEM_PROMPT,
+  buildContextPayload,
+  formatRuntimeProviderInfo,
+  isEditIntentPrompt,
+} from "../../ui/ai/context.js";
 
 test("STATIC_SYSTEM_PROMPT is compact, keeps citation rule, and contains zero em-dashes", () => {
   assert.ok(
@@ -215,4 +220,28 @@ test("useWebSearch injects Vault vs Web routing guidance only when enabled", asy
     invoke,
   });
   assert.ok(webOnly.stableContext.includes("Use web_search and fetch_url"));
+});
+
+test("formatRuntimeProviderInfo and buildContextPayload inject active LLM provider and model", async () => {
+  const line = formatRuntimeProviderInfo("gemini", "gemini-2.5-flash");
+  assert.ok(line.includes("Google Gemini"));
+  assert.ok(line.includes("provider: gemini"));
+  assert.ok(line.includes("model: gemini-2.5-flash"));
+  assert.equal(formatRuntimeProviderInfo("", ""), "");
+
+  const res = await buildContextPayload({
+    ctx: { vaultName: "", currentFile: null, pages: [], blocks: [] },
+    userPrompt: "What model are you?",
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    includeCurrentPage: false,
+    searchFolder: false,
+    useVaultTools: false,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke: async () => null,
+  });
+  assert.equal(res.systemPrompt, STATIC_SYSTEM_PROMPT);
+  assert.ok(res.systemPrompt.length <= 3200);
+  assert.ok(res.stableContext.includes("Active LLM runtime: Google Gemini (provider: gemini, model: gemini-2.5-flash)."));
 });

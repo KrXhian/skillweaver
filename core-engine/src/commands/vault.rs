@@ -71,7 +71,11 @@ fn open_folder_internal(
 
 /// Pre-loads prefs, vault snapshot, and initial note on a background thread during startup.
 pub fn prepare_startup_data() -> PrewarmedStartup {
-    let mut ui_prefs = prefs::load_prefs_and_migrate();
+    prepare_startup_data_with_prefs(prefs::load_prefs_and_migrate())
+}
+
+/// Pre-loads vault snapshot and initial note using already-loaded preferences.
+pub fn prepare_startup_data_with_prefs(mut ui_prefs: UiPrefs) -> PrewarmedStartup {
     let Some(folder_str) = ui_prefs.last_folder.clone() else {
         return PrewarmedStartup {
             prefs: ui_prefs,
@@ -246,6 +250,7 @@ pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(
     if prefs.last_folder.is_none() {
         prefs.last_folder = prefs::load_prefs().last_folder;
     }
+    prefs.theme = prefs::normalize_theme(&prefs.theme).to_string();
     prefs.zoom_percent = prefs::sanitize_zoom_percent(prefs.zoom_percent);
     prefs.zoom_schema_version = prefs::ZOOM_SCHEMA_VERSION;
 
