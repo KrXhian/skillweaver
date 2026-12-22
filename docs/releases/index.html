@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.6.4 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.6.5 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,7 +17,7 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.6.4: virtualized 1M-character editor, patch-based undo, remote image consent, retry-safe Windows durability, 10-snapshot local version history, MCP burst recovery, and compact WebGL2 graph rendering."
+    content="Every shipped Skillweaver capability through v1.6.5: Time-of-Day Pond themes, unified frameless titlebar, Frobbly rebrand with interactive pond frog and Performance mode, table drag-to-reorder, auto-hiding scrollbars, Settings modal, zero-blur startup optimization, and live 1:1 web demo."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
   <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
@@ -57,9 +57,17 @@
           <a href="../#mcp">AI &amp; MCP</a>
           <a href="../#security">Security</a>
           <a href="./" class="is-active" aria-current="page">Releases</a>
-          <a href="../download/">Download</a>
-          <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
         </nav>
+        <a
+          class="btn-icon"
+          href="https://github.com/KrXhian/skillweaver"
+          aria-label="GitHub repository"
+          title="GitHub"
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+        </a>
         <button
           type="button"
           id="theme-toggle"
@@ -76,6 +84,7 @@
             <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
           </svg>
         </button>
+        <a class="nav-download-btn" href="../download/">Download</a>
         <button
           type="button"
           id="nav-menu-toggle"
@@ -100,44 +109,44 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.4.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.5.
       </p>
-      <div class="hero-meta">Latest: v1.6.4 (2026-12-21) &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.4">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.6.5 (2026-12-22) &middot; <a href="../demo/">Live Web Demo</a> &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.5">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
       <div class="section-heading">
         <h2>Measured 10,000-note vault benchmarks</h2>
         <p>
-          Reproducible Windows v1.6.2 release build test (<code>bench_10k_vault_disk_and_cache</code>) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges, packaged into a <code>6.37 MiB</code> single binary.
+          Reproducible Windows v1.6.5 release build test (<code>bench_10k_vault_disk_and_cache</code>, median of 3 runs, 6/6 regression gates passed) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges, packaged into a <code>6.83 MiB</code> single binary. (Optional 20k SimpleWiki notes remain from the earlier historical run.)
         </p>
       </div>
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.73 ms</div>
+          <div class="bench-val">0.74 ms</div>
           <div class="bench-lbl">PageRank Authority Solver</div>
-          <div class="bench-sub">10.29 ms weighted Leiden communities (10k / 49,975 links)</div>
+          <div class="bench-sub">11.75 ms weighted Leiden communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">237.99 ms</div>
+          <div class="bench-val">267.09 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
-          <div class="bench-sub">538.73 ms bidirectional BFS path walk on 20k SimpleWiki</div>
+          <div class="bench-sub">538.73 ms bidirectional BFS path walk on 20k SimpleWiki (historical)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">3.23 ms</div>
+          <div class="bench-val">4.42 ms</div>
           <div class="bench-lbl">10k .swftx v2 Warm Load</div>
-          <div class="bench-sub">3.83 ms 1-edit delta / 9.96 ms watcher-active BM25 search (41.20 ms load on 20k)</div>
+          <div class="bench-sub">4.11 ms 1-edit delta / 10.64 ms watcher-active BM25 search (41.20 ms load on 20k, historical)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">249.60 ms</div>
+          <div class="bench-val">263.00 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">328.41 ms .swidx restart / 319.22 ms 1-edit rebuild</div>
+          <div class="bench-sub">324.29 ms .swidx restart / 331.29 ms 1-edit rebuild</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">575.13 ms</div>
+          <div class="bench-val">601.32 ms</div>
           <div class="bench-lbl">10k Cold Graph Build</div>
-          <div class="bench-sub">295.46 ms cold open / 119.67 ms warm restart on 20,002 SimpleWiki notes</div>
+          <div class="bench-sub">0.263 ms combined autosave history lock + capture (gate &lt; 0.50 ms)</div>
         </div>
       </div>
 
@@ -236,6 +245,24 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-6-5">
+          <div class="release-meta">
+            <span class="release-ver">v1.6.5</span>
+            <span class="release-date">2026-12-22</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.5">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Time-of-Day Pond UI, unified frameless titlebar, Frobbly rebrand, table drag-to-reorder, Performance mode, startup optimization, and 1:1 web demo</h3>
+            <ul>
+              <li><strong>Time-of-Day Pond theme system:</strong> Three handcrafted themes (Morning, Afternoon with sunlit apricot sky and cool teal pond, and Night moonlit dark pond) controlled by the 3-stop pill slider above Settings, plus flat crisp Graph View nodes without outer halos in Night mode.</li>
+              <li><strong>Unified frameless titlebar &amp; Style A canvas:</strong> Merged window controls into the drag header with a subtle drag pill, double-click maximize, <code>F11</code> fullscreen, equal-border rounded canvas when the sidebar is collapsed, History (<code>Alt+H</code>) kept visible on the top bar and in expanded Graph View, Format bar and Wide width switches moved inside <code>&bull;&bull;&bull;</code>, and Settings pinned at the bottom of the sidebar (<code>Ctrl+,</code>) with an About/Version slot for v1.6.6 auto-update.</li>
+              <li><strong>Frobbly assistant &amp; pond frog:</strong> Rebranded the AI sidebar to Frobbly with a blinking bottom-right floating action button, runtime provider/model awareness so it never guesses its backing LLM, and an interactive sidebar pond frog paired with a <strong>Performance mode</strong> toggle in both the Page menu and Settings.</li>
+              <li><strong>Tables &amp; scrollbars:</strong> Added drag-to-reorder for table columns and body rows using the 6-dot pill handle with strict off-table drop cancellation and preserved Undo/Redo, alignments, and custom widths; column alignment shortcuts <code>Ctrl+L</code> / <code>Ctrl+E</code> / <code>Ctrl+R</code> when a column is selected (keeping <code>Ctrl+E</code> for inline code inside cells); and smooth auto-hiding thin overlay scrollbars honoring reduced motion.</li>
+              <li><strong>Startup &amp; web demo:</strong> Replaced blurred first-paint chrome shadows and radial topbar washes with zero-blur layered shadows and lightweight linear highlights, cutting first-paint overhead while keeping the <code>6.83 MiB</code> binary footprint and idle budget intact. Added a 1:1 client-side interactive web demo at <a href="../demo/">skillweaver.ai/demo/</a> synced with the site's Light/Dark toggle.</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-6-4">
           <div class="release-meta">
             <span class="release-ver">v1.6.4</span>

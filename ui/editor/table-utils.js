@@ -193,3 +193,107 @@ export function serializeTableFallbackText(block) {
   const rows = Array.isArray(block?.rows) ? block.rows : [];
   return rows.map((r) => (Array.isArray(r) ? r.join(" | ") : "")).join("\n");
 }
+
+/**
+ * Computes the final target index for a drag reorder given the origin index and insertion gap slot.
+ * Returns null when dropping onto the item's own surrounding slots (no-op).
+ */
+export function computeTableDropTarget(fromIdx, insertSlot, count, minIdx = 0) {
+  if (!Number.isInteger(fromIdx) || !Number.isInteger(insertSlot)) return null;
+  if (fromIdx < minIdx || fromIdx >= count) return null;
+  const clampedSlot = Math.max(minIdx, Math.min(count, insertSlot));
+  if (clampedSlot === fromIdx || clampedSlot === fromIdx + 1) return null;
+  const target = clampedSlot > fromIdx ? clampedSlot - 1 : clampedSlot;
+  return target >= minIdx && target < count && target !== fromIdx ? target : null;
+}
+
+/**
+ * Atomically reorders a table column across all rows, alignments, and custom widths.
+ */
+export function reorderTableColumnData(data, fromCol, toCol) {
+  const norm = normalizeTableData(data?.rows, data?.alignments, data?.col_widths);
+  const colCount = norm.rows[0]?.length || 0;
+  if (
+    fromCol === toCol ||
+    fromCol < 0 ||
+    fromCol >= colCount ||
+    toCol < 0 ||
+    toCol >= colCount
+  ) {
+    return { changed: false, ...norm };
+  }
+  const alignments = norm.alignments.slice();
+  const [movedAlign] = alignments.splice(fromCol, 1);
+  alignments.splice(toCol, 0, movedAlign);
+
+  const col_widths = norm.col_widths.slice();
+  if (col_widths.length === colCount) {
+    const [movedWidth] = col_widths.splice(fromCol, 1);
+    col_widths.splice(toCol, 0, movedWidth);
+  }
+
+  const rows = norm.rows.map((r) => {
+    const copy = r.slice();
+    const [movedCell] = copy.splice(fromCol, 1);
+    copy.splice(toCol, 0, movedCell);
+    return copy;
+  });
+
+  return { changed: true, rows, alignments, col_widths };
+}
+
+/**
+ * Atomically reorders a table body row (row index >= 1). Header row 0 stays strictly pinned.
+ */
+export function reorderTableBodyRowData(data, fromRow, toRow) {
+  const norm = normalizeTableData(data?.rows, data?.alignments, data?.col_widths);
+  const rowCount = norm.rows.length;
+  if (
+    fromRow === toRow ||
+    fromRow < 1 ||
+    fromRow >= rowCount ||
+    toRow < 1 ||
+    toRow >= rowCount
+  ) {
+    return { changed: false, ...norm };
+  }
+  const rows = norm.rows.slice();
+  const [moved] = rows.splice(fromRow, 1);
+  rows.splice(toRow, 0, moved);
+  return { changed: true, rows, alignments: norm.alignments, col_widths: norm.col_widths };
+}
+
+/**
+ * Returns true when a pointer position is inside the table's active drop zone.
+ * Releases outside cancel the reorder instead of committing a stale nearest slot.
+ */
+export function isPointerInsideTableDropZone(
+  clientX,
+  clientY,
+  bounds,
+  dragType = "col",
+  marginPx = 0
+) {
+  if (!bounds) return false;
+  const { left, right, top, bottom } = bounds;
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    !Number.isFinite(left) ||
+    !Number.isFinite(right) ||
+    !Number.isFinite(top) ||
+    !Number.isFinite(bottom) ||
+    right <= left ||
+    bottom <= top
+  ) {
+    return false;
+  }
+  const margin = Number.isFinite(marginPx) && marginPx >= 0 ? marginPx : 0;
+  const topMargin = dragType === "row" ? 0 : margin;
+  return (
+    clientX >= left - margin &&
+    clientX <= right + margin &&
+    clientY >= top - topMargin &&
+    clientY <= bottom + margin
+  );
+}

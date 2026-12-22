@@ -23,6 +23,16 @@ pub const ZOOM_DEFAULT_PERCENT: u32 = 100;
 pub const ZOOM_BASE_SCALE: f64 = 0.90;
 pub const ZOOM_SCHEMA_VERSION: u32 = 1;
 
+/// Normalizes persisted or legacy theme names into the 3 Time-of-Day Pond themes.
+pub fn normalize_theme(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "morning" | "light" => "morning",
+        "afternoon" => "afternoon",
+        "night" | "dark" => "night",
+        _ => "morning",
+    }
+}
+
 /// Clamps a persisted or requested zoom percentage into the supported range.
 pub fn sanitize_zoom_percent(percent: u32) -> u32 {
     if percent == 0 {
@@ -73,7 +83,7 @@ impl Default for UiPrefs {
         Self {
             last_folder: None,
             last_file: None,
-            theme: "dark".to_string(),
+            theme: "morning".to_string(),
             sidebar_width: 240,
             sidebar_collapsed: false,
             terminal_height: 240,
@@ -122,9 +132,7 @@ pub fn load_prefs_from_with_migration(path: &Path) -> (UiPrefs, bool) {
                 .and_then(|n| u32::try_from(n).ok());
 
             if let Ok(mut prefs) = serde_json::from_value::<UiPrefs>(val) {
-                if prefs.theme != "light" && prefs.theme != "dark" {
-                    prefs.theme = "dark".to_string();
-                }
+                prefs.theme = normalize_theme(&prefs.theme).to_string();
                 prefs.sidebar_width = prefs.sidebar_width.clamp(160, 480);
                 prefs.terminal_height = prefs.terminal_height.clamp(120, 600);
                 prefs.ai_panel_width = prefs.ai_panel_width.clamp(260, 560);
@@ -236,7 +244,7 @@ mod tests {
         let prefs = UiPrefs {
             last_folder: Some("C:/vault".to_string()),
             last_file: Some("hero.md".to_string()),
-            theme: "light".to_string(),
+            theme: "afternoon".to_string(),
             sidebar_width: 280,
             sidebar_collapsed: true,
             terminal_height: 300,
@@ -267,7 +275,7 @@ mod tests {
             loaded.last_folder.as_deref(),
             Some(vault_dir.to_string_lossy().as_ref())
         );
-        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.theme, "morning");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -305,7 +313,7 @@ mod tests {
 
         let loaded = load_prefs_from(&prefs_file);
         assert_eq!(loaded.last_folder.as_deref(), Some(r"C:\Users\alice\notes"));
-        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.theme, "morning");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -372,7 +380,7 @@ mod tests {
             fs::write(&p, json).unwrap();
             let loaded = load_prefs_and_migrate_from(&p);
             assert_eq!(loaded.zoom_percent, *expected, "case {idx}");
-            assert_eq!(loaded.theme, "light");
+            assert_eq!(loaded.theme, "morning");
             assert_eq!(loaded.zoom_schema_version, ZOOM_SCHEMA_VERSION);
 
             // Second and third loads must NOT migrate again
@@ -422,6 +430,33 @@ mod tests {
 
         fs::write(&prefs_file, r#"{"theme":"dark","ai_panel_open":true}"#).unwrap();
         assert!(load_prefs_from(&prefs_file).ai_panel_open);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_normalizes_legacy_and_persists_time_of_day() {
+        assert_eq!(normalize_theme("morning"), "morning");
+        assert_eq!(normalize_theme("light"), "morning");
+        assert_eq!(normalize_theme("LIGHT"), "morning");
+        assert_eq!(normalize_theme("afternoon"), "afternoon");
+        assert_eq!(normalize_theme("Afternoon"), "afternoon");
+        assert_eq!(normalize_theme("night"), "night");
+        assert_eq!(normalize_theme("dark"), "night");
+        assert_eq!(normalize_theme("unknown"), "morning");
+        assert_eq!(UiPrefs::default().theme, "morning");
+
+        let dir = temp_dir("theme_tod");
+        let p = dir.join("ui.prefs");
+
+        fs::write(&p, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(load_prefs_from(&p).theme, "night");
+
+        fs::write(&p, r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(load_prefs_from(&p).theme, "morning");
+
+        fs::write(&p, r#"{"theme":"afternoon"}"#).unwrap();
+        assert_eq!(load_prefs_from(&p).theme, "afternoon");
 
         let _ = fs::remove_dir_all(&dir);
     }

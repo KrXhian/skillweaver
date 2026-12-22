@@ -23,6 +23,20 @@
     return "light";
   }
 
+  function syncDemoIframes(theme) {
+    const iframes = document.querySelectorAll("iframe.demo-iframe");
+    iframes.forEach(function (frame) {
+      try {
+        if (frame.contentWindow) {
+          frame.contentWindow.postMessage(
+            { type: "sw-site-theme", theme: theme },
+            window.location.origin
+          );
+        }
+      } catch (_) {}
+    });
+  }
+
   function applyTheme(theme, persist) {
     const normalized = theme === "dark" ? "dark" : "light";
     root.setAttribute("data-theme", normalized);
@@ -39,9 +53,17 @@
         localStorage.setItem(STORAGE_KEY, normalized);
       } catch (_) {}
     }
+    syncDemoIframes(normalized);
   }
 
   applyTheme(resolveInitialTheme(), false);
+
+  document.querySelectorAll("iframe.demo-iframe").forEach(function (frame) {
+    frame.addEventListener("load", function () {
+      const current = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      syncDemoIframes(current);
+    });
+  });
 
   if (mediaQuery && typeof mediaQuery.addEventListener === "function") {
     mediaQuery.addEventListener("change", function (e) {
@@ -205,7 +227,7 @@
   const primaryLabel = document.getElementById("primary-download-label");
   if (primaryBtn && primaryLabel) {
     const ARM64_URL =
-      "https://github.com/KrXhian/skillweaver/releases/download/v1.6.4/skillweaver-windows-arm64.exe";
+      "https://github.com/KrXhian/skillweaver/releases/download/v1.6.5/skillweaver-windows-arm64.exe";
     if (
       navigator.userAgentData &&
       typeof navigator.userAgentData.getHighEntropyValues === "function"

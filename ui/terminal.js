@@ -131,7 +131,7 @@ export class TerminalPanel {
       closeBtn,
       toggleBtn,
     },
-    { invoke, onResizeEnd, onCommandFinished }
+    { invoke, onResizeEnd, onCommandFinished, onOpenChange }
   ) {
     this.panelEl = panelEl;
     this.resizerEl = resizerEl;
@@ -145,6 +145,7 @@ export class TerminalPanel {
     this.invoke = invoke;
     this.onResizeEnd = onResizeEnd;
     this.onCommandFinished = onCommandFinished;
+    this.onOpenChange = onOpenChange || null;
 
     this.openState = false;
     this.started = false;
@@ -259,6 +260,7 @@ export class TerminalPanel {
     this.panelEl.hidden = false;
     this.resizerEl.hidden = false;
     this.toggleBtn?.classList.add("active");
+    this.onOpenChange?.(true);
 
     try {
       const info = await this.invoke("terminal_start");
@@ -282,6 +284,7 @@ export class TerminalPanel {
     this.panelEl.hidden = true;
     this.resizerEl.hidden = true;
     this.toggleBtn?.classList.remove("active");
+    this.onOpenChange?.(false);
   }
 
   toggle() {

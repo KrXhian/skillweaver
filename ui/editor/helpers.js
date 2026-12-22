@@ -346,7 +346,7 @@ export function detectCodeLanguage(source) {
 }
 
 export const SLASH_ITEMS = [
-  { id: "ai", label: "Ask AI", hint: "Write or edit inline with AI (/ai)" },
+  { id: "ai", label: "Ask Frobbly", hint: "Write or edit inline with Frobbly (/ai)" },
   { id: "paragraph", label: "Text", hint: "Plain text block" },
   { id: "h1", label: "Heading 1", hint: "# Collapsible header" },
   { id: "h2", label: "Heading 2", hint: "## Collapsible header" },
