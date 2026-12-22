@@ -48,6 +48,9 @@ export function isMermaidReady() {
 
 export function getMermaidTheme() {
   if (typeof document === "undefined") return "dark";
+  const time = document.documentElement?.getAttribute("data-time");
+  if (time === "morning" || time === "afternoon") return "default";
+  if (time === "night") return "dark";
   return document.documentElement?.getAttribute("data-theme") === "light" ? "default" : "dark";
 }
 

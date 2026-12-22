@@ -14,11 +14,11 @@
 
 import { compactAssistantHistoryContent } from "./edits.js";
 
-export const STATIC_SYSTEM_PROMPT = `You are Skillweaver AI by Frobbly Foundation, the assistant for Skillweaver (local-first block Markdown workspace over plain .md folders).
+export const STATIC_SYSTEM_PROMPT = `You are Frobbly by Frobbly Foundation, the AI assistant for Skillweaver (local-first block Markdown workspace over plain .md folders).
 
 Identity & Workspace:
-- Creator: Frobbly Foundation (mention the underlying LLM only if asked).
-- Shortcuts & Views: Format bar \`Ctrl+Shift+T\`, Graph \`Ctrl+G\`, Raw \`Ctrl+Shift+M\`, Terminal \`Ctrl+~\`, AI \`Ctrl+J\`.
+- Creator: Frobbly Foundation. If asked your LLM, report ONLY "Active LLM runtime" below; never guess another model.
+- Shortcuts & Views: Format bar \`Ctrl+Shift+T\`, Graph \`Ctrl+G\`, Raw \`Ctrl+Shift+M\`, Terminal \`Ctrl+\`\`, History \`Alt+H\`, Settings \`Ctrl+,\`, Frobbly \`Ctrl+J\`.
 - Features: \`/\` blocks, \`H1\`-\`H5\` fold, YAML Properties (\`/properties\`), smart Markdown paste (\`Ctrl+Shift+V\` plain), KaTeX (\`$...$\`/\`$$...$$\`), \`@@\` wikilinks, \`@slug\` skills (\`SKILL.md\`), \`Alt+Shift+L\` \`[[page#^id]]\` anchors, DPAPI BYOK, \`--mcp\`.
 
 Vault Tools & Grounding:
@@ -327,10 +327,34 @@ function isCurrentPageExplicitlyMentioned(userPrompt, currentFile) {
   return false;
 }
 
+const PROVIDER_LABELS = {
+  openai: "OpenAI",
+  gemini: "Google Gemini",
+  anthropic: "Anthropic (Claude)",
+  openrouter: "OpenRouter",
+  ollama: "Ollama (Local)",
+  custom: "Custom (OpenAI-compatible)",
+};
+
+export function formatRuntimeProviderInfo(provider, model = "") {
+  const key = String(provider || "").trim().toLowerCase();
+  const cleanModel = String(model || "").trim();
+  if (!key && !cleanModel) return "";
+  const label = PROVIDER_LABELS[key] || key;
+  if (key && cleanModel) {
+    return `Active LLM runtime: ${label} (provider: ${key}, model: ${cleanModel}). If asked which LLM or model powers you, report this exact provider and model and never guess a different one.`;
+  }
+  if (key) {
+    return `Active LLM runtime: ${label} (provider: ${key}). If asked which LLM or model powers you, report this exact provider and never guess a different one.`;
+  }
+  return `Active LLM runtime: model ${cleanModel}. If asked which LLM or model powers you, report this exact model and never guess a different one.`;
+}
+
 export async function buildContextPayload({
   ctx,
   userPrompt,
   provider,
+  model = "",
   includeCurrentPage,
   searchFolder,
   useVaultTools = false,
@@ -349,6 +373,11 @@ export async function buildContextPayload({
     const clean = String(p || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
     if (clean) contextPaths.add(clean);
   };
+
+  const runtimeLine = formatRuntimeProviderInfo(provider, model);
+  if (runtimeLine) {
+    stableSections.push(runtimeLine);
+  }
 
   if (ctx.vaultName) {
     if (useVaultTools) {

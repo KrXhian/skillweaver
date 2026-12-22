@@ -335,19 +335,21 @@ pub fn run() {
         let builder = tauri::Builder::default()
             .setup(|app| {
                 let saved = prefs::load_prefs_and_migrate();
+                let prewarm_prefs = saved.clone();
+                let prewarm_handle = std::thread::spawn(move || {
+                    commands::prepare_startup_data_with_prefs(prewarm_prefs)
+                });
+                if let Ok(mut guard) = app.state::<AppState>().prewarm_handle.lock() {
+                    *guard = Some(prewarm_handle);
+                }
                 if let Some(win) = app.get_webview_window("main") {
-                    let bg = if saved.theme.eq_ignore_ascii_case("light") {
-                        tauri::window::Color(255, 255, 255, 255)
-                    } else {
-                        tauri::window::Color(25, 25, 25, 255)
+                    let bg = match prefs::normalize_theme(&saved.theme) {
+                        "afternoon" => tauri::window::Color(242, 201, 162, 255),
+                        "night" => tauri::window::Color(17, 27, 43, 255),
+                        _ => tauri::window::Color(126, 174, 192, 255),
                     };
                     let _ = win.set_background_color(Some(bg));
                     let _ = win.set_zoom(prefs::effective_zoom_factor(saved.zoom_percent));
-                }
-
-                let prewarm_handle = std::thread::spawn(commands::prepare_startup_data);
-                if let Ok(mut guard) = app.state::<AppState>().prewarm_handle.lock() {
-                    *guard = Some(prewarm_handle);
                 }
                 #[cfg(windows)]
                 {

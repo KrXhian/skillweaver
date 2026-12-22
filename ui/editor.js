@@ -432,6 +432,7 @@ export class BlockEditor {
     this.pointerDrag = null;
     this.tableResizeDrag = null;
     this.tableColResize = null;
+    this.tableReorderDrag = null;
     this.marquee = null;
     this.suppressNextBottomClick = false;
     this._lastSelectionSig = "";
@@ -496,18 +497,24 @@ export class BlockEditor {
       this.handlePointerMove(e);
       this.handleTableResizeMove(e);
       this.handleTableColResizeMove(e);
+      this.handleTableReorderMove(e);
     });
     window.addEventListener("pointerup", (e) => {
       this.handleMarqueeUp(e);
       this.handlePointerUp(e);
       this.handleTableResizeUp(e);
       this.handleTableColResizeUp(e);
+      this.handleTableReorderUp(e);
     });
     window.addEventListener("pointercancel", () => {
       this.cleanupMarquee();
       this.cleanupPointerDrag();
       this.cleanupTableResizeDrag();
       this.cleanupTableColResize(true);
+      this.cleanupTableReorderDrag();
+    });
+    window.addEventListener("blur", () => {
+      this.cleanupTableReorderDrag();
     });
     window.addEventListener("resize", () => this.updateBlockSelectionBar());
     window.addEventListener("keydown", (e) => {
@@ -523,6 +530,10 @@ export class BlockEditor {
         if (this.tableColResize) {
           e.preventDefault();
           this.cleanupTableColResize(true);
+        }
+        if (this.tableReorderDrag) {
+          e.preventDefault();
+          this.cleanupTableReorderDrag();
         }
         if (!this.tableMenuEl.hidden) {
           e.preventDefault();
@@ -560,21 +571,30 @@ export class BlockEditor {
         }
       }
       if (!this.tableMenuEl.hidden && this.activeTableSelection) {
-        if (
-          (e.ctrlKey || e.metaKey) &&
-          !e.shiftKey &&
-          !e.altKey &&
-          e.key.toLowerCase() === "d"
-        ) {
-          e.preventDefault();
+        const mod = e.ctrlKey || e.metaKey;
+        if (mod && !e.shiftKey && !e.altKey) {
+          const key = e.key.toLowerCase();
           const sel = this.activeTableSelection;
-          this.closeTableMenu();
-          if (sel.type === "col") {
-            this.duplicateTableColumn(sel.blockId, sel.index);
-          } else if (sel.type === "row") {
-            this.duplicateTableRow(sel.blockId, sel.index);
+          if (key === "d") {
+            e.preventDefault();
+            this.closeTableMenu();
+            if (sel.type === "col") {
+              this.duplicateTableColumn(sel.blockId, sel.index);
+            } else if (sel.type === "row") {
+              this.duplicateTableRow(sel.blockId, sel.index);
+            }
+            return;
           }
-          return;
+          if (sel.type === "col") {
+            const alignMap = { l: "left", e: "center", r: "right" };
+            if (Object.prototype.hasOwnProperty.call(alignMap, key)) {
+              e.preventDefault();
+              e.stopPropagation();
+              this.closeTableMenu();
+              this.setTableColumnAlignment(sel.blockId, sel.index, alignMap[key]);
+              return;
+            }
+          }
         }
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           const items = Array.from(
@@ -1606,6 +1626,7 @@ export class BlockEditor {
     this.cleanupPointerDrag();
     this.cleanupTableResizeDrag();
     this.cleanupTableColResize(false);
+    this.cleanupTableReorderDrag();
     this.closeSlashMenu();
     this.closeBlockMenu();
     this.closeTableMenu();
@@ -1626,7 +1647,8 @@ export class BlockEditor {
       this.pointerDrag?.started ||
         this.marquee?.active ||
         this.tableResizeDrag ||
-        this.tableColResize
+        this.tableColResize ||
+        this.tableReorderDrag?.started
     );
   }
 
@@ -1781,6 +1803,7 @@ export class BlockEditor {
     this.cleanupPointerDrag();
     this.cleanupTableResizeDrag();
     this.cleanupTableColResize(false);
+    this.cleanupTableReorderDrag();
     this.closeSlashMenu();
     this.closeBlockMenu();
     this.closeTableMenu();

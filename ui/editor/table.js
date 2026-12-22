@@ -35,8 +35,12 @@ import {
   TABLE_MAX_COL_WIDTH,
   TABLE_MIN_COL_WIDTH,
   TABLE_ROW_DRAG_STEP_PX,
+  computeTableDropTarget,
+  isPointerInsideTableDropZone,
   normalizeTableData,
   redistributeColumnWidth,
+  reorderTableBodyRowData,
+  reorderTableColumnData,
   tryParseMarkdownTable,
 } from "./table-utils.js";
 
@@ -115,18 +119,18 @@ export const editorTableMethods = {
           const colHandle = document.createElement("button");
           colHandle.type = "button";
           colHandle.className = "table-col-handle";
-          colHandle.title = "Column options";
+          colHandle.title = colCount > 1 ? "Click for options · Drag to reorder column" : "Column options";
           colHandle.setAttribute("aria-label", `Column ${c + 1} options`);
           colHandle.innerHTML = TABLE_COL_GRIP_SVG;
-          colHandle.addEventListener("mousedown", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          });
-          colHandle.addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            this.openTableColumnMenu(block.id, c, colHandle);
-          });
+          this.attachTableReorderHandleHandlers(
+            colHandle,
+            "col",
+            block.id,
+            c,
+            table,
+            inner,
+            wrap
+          );
           colHandles[c] = colHandle;
           cell.appendChild(colHandle);
         }
@@ -134,19 +138,36 @@ export const editorTableMethods = {
         if (c === 0) {
           const rowHandle = document.createElement("button");
           rowHandle.type = "button";
-          rowHandle.className = "table-row-handle";
-          rowHandle.title = "Row options";
+          rowHandle.className = r === 0 ? "table-row-handle table-row-handle-header" : "table-row-handle";
+          rowHandle.title =
+            r === 0
+              ? "Header row options (pinned)"
+              : rows.length > 2
+                ? "Click for options · Drag to reorder row"
+                : "Row options";
           rowHandle.setAttribute("aria-label", `Row ${r + 1} options`);
           rowHandle.innerHTML = TABLE_ROW_GRIP_SVG;
-          rowHandle.addEventListener("mousedown", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          });
-          rowHandle.addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            this.openTableRowMenu(block.id, r, rowHandle);
-          });
+          if (r === 0) {
+            rowHandle.addEventListener("mousedown", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            });
+            rowHandle.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              this.openTableRowMenu(block.id, 0, rowHandle);
+            });
+          } else {
+            this.attachTableReorderHandleHandlers(
+              rowHandle,
+              "row",
+              block.id,
+              r,
+              table,
+              inner,
+              wrap
+            );
+          }
           cell.appendChild(rowHandle);
         }
 
@@ -837,12 +858,367 @@ export const editorTableMethods = {
     const block = this._getNormTable(blockId);
     if (!block) return;
     if (colIdx < 0 || colIdx >= block.alignments.length) return;
+    if ((block.alignments[colIdx] || "") === (align || "")) return;
 
     this.withBlockUndo(blockId, () => {
       block.alignments[colIdx] = align;
     });
     this.render(blockId, { row: 0, col: colIdx, atEnd: true });
     this.onDirty();
+  },
+
+  reorderTableColumn(blockId, fromCol, toCol) {
+    const block = this._getNormTable(blockId);
+    if (!block) return;
+    const res = reorderTableColumnData(block, fromCol, toCol);
+    if (!res.changed) return;
+
+    this.withBlockUndo(blockId, () => {
+      block.rows = res.rows;
+      block.alignments = res.alignments;
+      block.col_widths = res.col_widths;
+    });
+    this.render(blockId, { row: 0, col: toCol, atEnd: false });
+    this.onDirty();
+  },
+
+  reorderTableRow(blockId, fromRow, toRow) {
+    const block = this._getNormTable(blockId);
+    if (!block) return;
+    const res = reorderTableBodyRowData(block, fromRow, toRow);
+    if (!res.changed) return;
+
+    this.withBlockUndo(blockId, () => {
+      block.rows = res.rows;
+      block.alignments = res.alignments;
+      block.col_widths = res.col_widths;
+    });
+    this.render(blockId, { row: toRow, col: 0, atEnd: false });
+    this.onDirty();
+  },
+
+  attachTableReorderHandleHandlers(handleEl, type, blockId, index, tableEl, innerEl, wrapEl) {
+    handleEl.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    handleEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeSlashMenu();
+      this.linkAutocomplete.close();
+      this.hideSelectionToolbar();
+      this.cleanupTableReorderDrag();
+
+      try {
+        handleEl.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable
+      }
+
+      const onLostCapture = () => {
+        if (this.tableReorderDrag && this.tableReorderDrag.handleEl === handleEl) {
+          this.cleanupTableReorderDrag();
+        }
+      };
+      handleEl.addEventListener("lostpointercapture", onLostCapture);
+
+      this.tableReorderDrag = {
+        type,
+        blockId,
+        fromIdx: index,
+        startX: e.clientX,
+        startY: e.clientY,
+        started: false,
+        insertSlot: null,
+        handleEl,
+        onLostCapture,
+        tableEl,
+        innerEl,
+        wrapEl,
+        pointerId: e.pointerId,
+        ghostEl: null,
+        indicatorEl: null,
+        originEls: [],
+        wasMenuSame:
+          !this.tableMenuEl.hidden &&
+          this.activeTableSelection?.type === type &&
+          this.activeTableSelection.blockId === blockId &&
+          this.activeTableSelection.index === index,
+      };
+    });
+    // Preserve keyboard activation (Enter/Space emits click with detail === 0)
+    handleEl.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.detail !== 0) return;
+      if (type === "col") this.openTableColumnMenu(blockId, index, handleEl);
+      else this.openTableRowMenu(blockId, index, handleEl);
+    });
+  },
+
+  _createTableReorderGhost(drag) {
+    const ghost = document.createElement("div");
+    ghost.className = `table-drag-ghost ${drag.type === "col" ? "is-col" : "is-row"}`;
+    const tableEl = drag.tableEl;
+    if (drag.type === "col") {
+      const th = tableEl.querySelector(`thead th[data-col="${drag.fromIdx}"]`);
+      const w = th ? Math.max(80, Math.min(260, Math.round(th.getBoundingClientRect().width))) : 140;
+      ghost.style.width = `${w}px`;
+      const cells = Array.from(
+        tableEl.querySelectorAll(`th[data-col="${drag.fromIdx}"], td[data-col="${drag.fromIdx}"]`)
+      ).slice(0, 6);
+      cells.forEach((cell, i) => {
+        const editable = cell.querySelector(".table-cell-editable");
+        const item = document.createElement("div");
+        item.className = i === 0 ? "table-drag-ghost-cell is-header" : "table-drag-ghost-cell";
+        item.textContent = (editable?.textContent || "").trim() || (i === 0 ? `Col ${drag.fromIdx + 1}` : " ");
+        ghost.appendChild(item);
+      });
+    } else {
+      const tr = tableEl.querySelectorAll("tr")[drag.fromIdx];
+      const w = Math.max(160, Math.min(480, Math.round(tableEl.getBoundingClientRect().width)));
+      ghost.style.width = `${w}px`;
+      if (tr) {
+        Array.from(tr.querySelectorAll(".table-cell-editable")).forEach((editable) => {
+          const item = document.createElement("div");
+          item.className = "table-drag-ghost-cell";
+          item.textContent = (editable?.textContent || "").trim() || " ";
+          ghost.appendChild(item);
+        });
+      }
+    }
+    document.body.appendChild(ghost);
+    return ghost;
+  },
+
+  handleTableReorderMove(e) {
+    const drag = this.tableReorderDrag;
+    if (!drag) return;
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.started) {
+      if (Math.hypot(dx, dy) < 5) return;
+      const block = this.blocks.find((b) => b.id === drag.blockId);
+      if (!block || block.type !== "table") {
+        this.cleanupTableReorderDrag();
+        return;
+      }
+      const count = drag.type === "col" ? block.rows[0]?.length || 0 : block.rows.length;
+      if ((drag.type === "col" && count <= 1) || (drag.type === "row" && count <= 2)) {
+        return;
+      }
+      this.closeTableMenu();
+      this.closeBlockMenu();
+      this.syncAllEditableFromDom();
+      drag.started = true;
+      document.body.classList.add("is-reordering-table");
+      drag.handleEl?.classList.add("is-dragging-handle");
+      drag.tableEl?.classList.add("is-table-reordering");
+
+      if (drag.type === "col") {
+        drag.originEls = Array.from(
+          drag.tableEl.querySelectorAll(`th[data-col="${drag.fromIdx}"], td[data-col="${drag.fromIdx}"]`)
+        );
+        drag.originEls.forEach((el) => el.classList.add("table-col-drag-origin"));
+      } else {
+        const tr = drag.tableEl.querySelectorAll("tr")[drag.fromIdx];
+        if (tr) {
+          drag.originEls = [tr];
+          tr.classList.add("table-row-drag-origin");
+        }
+      }
+
+      drag.ghostEl = this._createTableReorderGhost(drag);
+      const indicator = document.createElement("div");
+      indicator.className = `table-drop-indicator ${drag.type === "col" ? "is-col" : "is-row"}`;
+      indicator.hidden = true;
+      document.body.appendChild(indicator);
+      drag.indicatorEl = indicator;
+    }
+
+    if (drag.ghostEl) {
+      const gx = Math.max(8, Math.min(window.innerWidth - 140, e.clientX + 12));
+      const gy = Math.max(8, Math.min(window.innerHeight - 44, e.clientY + 12));
+      drag.ghostEl.style.left = `${gx}px`;
+      drag.ghostEl.style.top = `${gy}px`;
+    }
+
+    const tableRect = drag.tableEl.getBoundingClientRect();
+    const bounds = this._getTableDropBounds(drag, tableRect);
+    const clipLeft = bounds.left;
+    const clipRight = bounds.right;
+    const clipTop = bounds.top;
+    const clipBottom = bounds.bottom;
+    const clampedWidth = Math.max(0, clipRight - clipLeft);
+    const clampedHeight = Math.max(0, clipBottom - clipTop);
+
+    if (!isPointerInsideTableDropZone(e.clientX, e.clientY, bounds, drag.type, 0)) {
+      drag.insertSlot = null;
+      if (drag.indicatorEl) drag.indicatorEl.hidden = true;
+      drag.ghostEl?.classList.add("is-outside");
+      return;
+    }
+    drag.ghostEl?.classList.remove("is-outside");
+
+    if (drag.type === "col") {
+      const ths = Array.from(drag.tableEl.querySelectorAll("thead th"));
+      let bestSlot = 0;
+      let lineX = tableRect.left;
+      for (let i = 0; i < ths.length; i++) {
+        const r = ths[i].getBoundingClientRect();
+        const mid = r.left + r.width / 2;
+        if (e.clientX < mid) {
+          bestSlot = i;
+          lineX = r.left;
+          break;
+        }
+        bestSlot = i + 1;
+        lineX = r.right;
+      }
+      const toIdx = computeTableDropTarget(drag.fromIdx, bestSlot, ths.length, 0);
+      const validLine =
+        toIdx !== null && clampedHeight > 0 && lineX >= clipLeft - 2 && lineX <= clipRight + 2;
+      drag.insertSlot = validLine ? bestSlot : null;
+      if (drag.indicatorEl) {
+        if (!validLine) {
+          drag.indicatorEl.hidden = true;
+        } else {
+          const clampedX = Math.max(clipLeft, Math.min(clipRight, lineX));
+          drag.indicatorEl.hidden = false;
+          drag.indicatorEl.style.left = `${Math.round(clampedX) - 1}px`;
+          drag.indicatorEl.style.top = `${Math.round(clipTop)}px`;
+          drag.indicatorEl.style.height = `${Math.round(clampedHeight)}px`;
+          drag.indicatorEl.style.width = "3px";
+        }
+      }
+    } else {
+      // Body rows only: slot range is 1..allRows.length so header row 0 stays strictly pinned.
+      const allRows = Array.from(drag.tableEl.querySelectorAll("tr"));
+      let bestSlot = 1;
+      let lineY = allRows[1] ? allRows[1].getBoundingClientRect().top : tableRect.bottom;
+      for (let i = 1; i < allRows.length; i++) {
+        const r = allRows[i].getBoundingClientRect();
+        const mid = r.top + r.height / 2;
+        if (e.clientY < mid) {
+          bestSlot = i;
+          lineY = r.top;
+          break;
+        }
+        bestSlot = i + 1;
+        lineY = r.bottom;
+      }
+      const toIdx = computeTableDropTarget(drag.fromIdx, bestSlot, allRows.length, 1);
+      const validLine =
+        toIdx !== null && clampedWidth > 0 && lineY >= clipTop - 2 && lineY <= clipBottom + 2;
+      drag.insertSlot = validLine ? bestSlot : null;
+      if (drag.indicatorEl) {
+        if (!validLine) {
+          drag.indicatorEl.hidden = true;
+        } else {
+          const clampedY = Math.max(clipTop, Math.min(clipBottom, lineY));
+          drag.indicatorEl.hidden = false;
+          drag.indicatorEl.style.left = `${Math.round(clipLeft)}px`;
+          drag.indicatorEl.style.top = `${Math.round(clampedY) - 1}px`;
+          drag.indicatorEl.style.width = `${Math.round(clampedWidth)}px`;
+          drag.indicatorEl.style.height = "3px";
+        }
+      }
+    }
+  },
+
+  _getTableDropBounds(drag, tableRectOverride = null) {
+    const tableRect = tableRectOverride || drag.tableEl.getBoundingClientRect();
+    let left = tableRect.left;
+    let right = tableRect.right;
+    let top = tableRect.top;
+    let bottom = tableRect.bottom;
+    const scrollEl = drag.wrapEl?.querySelector?.(".block-table-scroll") || null;
+    if (scrollEl) {
+      const sr = scrollEl.getBoundingClientRect();
+      left = Math.max(left, sr.left);
+      right = Math.min(right, sr.right);
+      top = Math.max(top, sr.top);
+      bottom = Math.min(bottom, sr.bottom);
+    }
+    const editorScrollEl = drag.wrapEl?.closest?.(".editor-scroll") || null;
+    if (editorScrollEl) {
+      const er = editorScrollEl.getBoundingClientRect();
+      left = Math.max(left, er.left);
+      right = Math.min(right, er.right);
+      top = Math.max(top, er.top);
+      bottom = Math.min(bottom, er.bottom);
+    }
+    return { left, right, top, bottom };
+  },
+
+  handleTableReorderUp(e) {
+    const drag = this.tableReorderDrag;
+    if (!drag) return;
+    const { type, blockId, fromIdx, started, insertSlot, handleEl, tableEl, wasMenuSame } = drag;
+    const count =
+      type === "col"
+        ? tableEl.querySelectorAll("thead th").length
+        : tableEl.querySelectorAll("tr").length;
+    const blockStillExists = this.blocks.some((b) => b.id === blockId && b.type === "table");
+    const pointerInside =
+      e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+        ? isPointerInsideTableDropZone(e.clientX, e.clientY, this._getTableDropBounds(drag), type, 0)
+        : true;
+    const validDrop =
+      started &&
+      insertSlot !== null &&
+      Boolean(tableEl?.isConnected) &&
+      blockStillExists &&
+      pointerInside;
+    this.cleanupTableReorderDrag();
+
+    if (!started) {
+      if (wasMenuSame) {
+        this.closeTableMenu();
+      } else if (type === "col") {
+        this.openTableColumnMenu(blockId, fromIdx, handleEl);
+      } else {
+        this.openTableRowMenu(blockId, fromIdx, handleEl);
+      }
+      return;
+    }
+
+    if (!validDrop) return;
+
+    const toIdx = computeTableDropTarget(fromIdx, insertSlot, count, type === "col" ? 0 : 1);
+    if (toIdx !== null) {
+      if (type === "col") this.reorderTableColumn(blockId, fromIdx, toIdx);
+      else this.reorderTableRow(blockId, fromIdx, toIdx);
+    }
+  },
+
+  cleanupTableReorderDrag() {
+    const drag = this.tableReorderDrag;
+    if (!drag) return;
+    if (drag.handleEl && drag.onLostCapture) {
+      drag.handleEl.removeEventListener("lostpointercapture", drag.onLostCapture);
+    }
+    if (drag.handleEl && drag.pointerId !== undefined) {
+      try {
+        if (drag.handleEl.hasPointerCapture?.(drag.pointerId)) {
+          drag.handleEl.releasePointerCapture(drag.pointerId);
+        }
+      } catch {
+        // Ignore capture release error
+      }
+    }
+    drag.handleEl?.classList.remove("is-dragging-handle");
+    drag.tableEl?.classList.remove("is-table-reordering");
+    drag.originEls?.forEach((el) => {
+      el.classList.remove("table-col-drag-origin", "table-row-drag-origin");
+    });
+    drag.ghostEl?.remove();
+    drag.indicatorEl?.remove();
+    document.body.classList.remove("is-reordering-table");
+    this.tableReorderDrag = null;
   },
 
   duplicateTableRow(blockId, rowIdx) {
@@ -975,19 +1351,19 @@ export const editorTableMethods = {
           {
             value: "left",
             icon: "alignLeft",
-            title: "Align left",
+            title: "Align left (Ctrl+L)",
             run: () => this.setTableColumnAlignment(blockId, colIdx, "left"),
           },
           {
             value: "center",
             icon: "alignCenter",
-            title: "Align center",
+            title: "Align center (Ctrl+E)",
             run: () => this.setTableColumnAlignment(blockId, colIdx, "center"),
           },
           {
             value: "right",
             icon: "alignRight",
-            title: "Align right",
+            title: "Align right (Ctrl+R)",
             run: () => this.setTableColumnAlignment(blockId, colIdx, "right"),
           },
           {
@@ -1017,18 +1393,6 @@ export const editorTableMethods = {
         shortcut: "Ctrl+D",
         run: () => this.duplicateTableColumn(blockId, colIdx),
         disabled: colCount >= 20,
-      },
-      {
-        label: "Move left",
-        icon: "moveLeft",
-        run: () => this.moveTableColumn(blockId, colIdx, -1),
-        disabled: colIdx <= 0,
-      },
-      {
-        label: "Move right",
-        icon: "moveRight",
-        run: () => this.moveTableColumn(blockId, colIdx, 1),
-        disabled: colIdx >= colCount - 1,
       },
       { divider: true },
       {
@@ -1103,23 +1467,6 @@ export const editorTableMethods = {
         disabled: rowCount >= 60,
       }
     );
-    if (rowIdx >= 1) {
-      actions.push(
-        { divider: true },
-        {
-          label: "Move up",
-          icon: "moveUp",
-          run: () => this.moveTableRow(blockId, rowIdx, -1),
-          disabled: rowIdx <= 1,
-        },
-        {
-          label: "Move down",
-          icon: "moveDown",
-          run: () => this.moveTableRow(blockId, rowIdx, 1),
-          disabled: rowIdx >= rowCount - 1,
-        }
-      );
-    }
     actions.push(
       { divider: true },
       {
@@ -1375,7 +1722,11 @@ export const editorTableMethods = {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "e") {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "e") {
+        // When a column is selected, Ctrl+E aligns center instead of toggling inline code.
+        if (!this.tableMenuEl.hidden && this.activeTableSelection?.type === "col") {
+          return;
+        }
         e.preventDefault();
         this.toggleInlineTag("CODE");
         return;

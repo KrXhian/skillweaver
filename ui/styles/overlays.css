@@ -441,9 +441,9 @@
 /* Toast */
 .toast {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
-  z-index: 100;
+  right: 28px;
+  bottom: 84px;
+  z-index: 130;
   padding: 8px 14px;
   border-radius: var(--radius-md);
   background: var(--bg-popover);

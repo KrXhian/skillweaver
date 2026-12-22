@@ -301,7 +301,7 @@ export const graphInspectorMethods = {
         <span class="graph-side-footer-meta">${metaText}</span>
         ${
           node.exists
-            ? '<button type="button" class="graph-side-footer-ai" data-side-ai="1" title="Ask AI about this node (replaces Side Graph with AI Chat)">&#10022; AI</button>'
+            ? '<button type="button" class="graph-side-footer-ai" data-side-ai="1" title="Ask Frobbly about this node (replaces Side Graph with Frobbly)">&#10022; Frobbly</button>'
             : ""
         }
       </div>
@@ -458,10 +458,10 @@ export const graphInspectorMethods = {
 
     const aiActionsHtml = node.exists
       ? `
-        <button type="button" class="graph-inspector-btn is-ai" data-act="ai-node" title="Attach this node to AI composer">&#10022; Ask AI (Node)</button>
+        <button type="button" class="graph-inspector-btn is-ai" data-act="ai-node" title="Attach this node to Frobbly composer">&#10022; Ask Frobbly (Node)</button>
         ${
           existingNeighbors.length > 0
-            ? `<button type="button" class="graph-inspector-btn is-ai" data-act="ai-cluster" title="Attach this node + ${existingNeighbors.length} linked neighbors to AI">&#10022; Ask AI (${existingNeighbors.length + 1})</button>`
+            ? `<button type="button" class="graph-inspector-btn is-ai" data-act="ai-cluster" title="Attach this node + ${existingNeighbors.length} linked neighbors to Frobbly">&#10022; Ask Frobbly (${existingNeighbors.length + 1})</button>`
             : ""
         }
       `

@@ -26,13 +26,23 @@ import { clearMathCache } from "./math.js";
 import { clearMermaidCache, refreshMermaidTheme } from "./mermaid.js";
 import { createAssetHandlers } from "./app/assets.js";
 import { createConflictHandlers } from "./app/conflict.js";
+import { FrobblyFabController, PondFrogController } from "./app/frobbly-fab.js";
 import {
   createCloseGuard,
   createNavigationTracker,
   createSaveCoordinator,
   runGuardedNavigation,
 } from "./app/save-queue.js";
+import { initAutoScrollbars } from "./app/scrollbars.js";
+import { SettingsModal } from "./app/settings.js";
 import { createStatusHandlers } from "./app/status.js";
+import {
+  TimeOfDaySliderController,
+  isLightTheme,
+  normalizeTheme,
+  themeWindowBgColor,
+} from "./app/theme.js";
+import { TitlebarController } from "./app/titlebar.js";
 import { RawEditorController } from "./app/raw-window.js";
 import { createOversizedDeleteGuard, utf8ByteLength } from "./app/oversized-delete.js";
 import { createVaultOpsHandlers } from "./app/vault-ops.js";
@@ -64,6 +74,9 @@ const el = {
   btnRefreshVault: document.getElementById("btn-refresh-vault"),
   btnQuickOpen: document.getElementById("btn-quick-open"),
   btnToggleSidebar: document.getElementById("btn-toggle-sidebar"),
+  btnNavBack: document.getElementById("btn-nav-back"),
+  btnNavForward: document.getElementById("btn-nav-forward"),
+  btnOpenSettings: document.getElementById("btn-open-settings"),
   btnToggleFormatBar: document.getElementById("btn-toggle-format-bar"),
   btnToggleWidth: document.getElementById("btn-toggle-width"),
   btnToggleFold: document.getElementById("btn-toggle-fold"),
@@ -73,6 +86,8 @@ const el = {
   btnToggleTerminal: document.getElementById("btn-toggle-terminal"),
   btnToggleAi: document.getElementById("btn-toggle-ai"),
   btnToggleTheme: document.getElementById("btn-toggle-theme"),
+  frobblyWrap: document.getElementById("frobbly-wrap"),
+  frobblyFrogSvg: document.getElementById("frobbly-frog-svg"),
   btnWelcomeOpen: document.getElementById("btn-welcome-open"),
   btnWelcomeNew: document.getElementById("btn-welcome-new"),
   welcomeSubtitle: document.getElementById("welcome-subtitle"),
@@ -125,6 +140,7 @@ const ZOOM_STEP_PERCENT = 10;
 const ZOOM_DEFAULT_PERCENT = 100;
 const FORMAT_BAR_STORAGE_KEY = "skillweaver.formatBarVisible";
 const EDITOR_WIDTH_STORAGE_KEY = "skillweaver.editorWidthMode";
+const PERFORMANCE_MODE_STORAGE_KEY = "skillweaver.performanceMode";
 
 function loadFormatBarVisible() {
   try {
@@ -142,11 +158,19 @@ function loadEditorWidthMode() {
   }
 }
 
+function loadPerformanceMode() {
+  try {
+    return localStorage.getItem(PERFORMANCE_MODE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 const state = {
   prefs: {
     last_folder: null,
     last_file: null,
-    theme: "dark",
+    theme: "morning",
     sidebar_width: 240,
     sidebar_collapsed: false,
     outline_width: 236,
@@ -163,6 +187,7 @@ const state = {
   rawMode: false,
   formatBarVisible: loadFormatBarVisible(),
   editorWidthMode: loadEditorWidthMode(),
+  performanceMode: loadPerformanceMode(),
   graphDisplayMode: "closed", // "closed" | "side" | "fullscreen"
   activatingVault: false,
   isDirty: false,
@@ -226,22 +251,26 @@ function setSaveStatus(mode) {
   lastSaveStatusKey = nextKey;
   clearTimeout(state.syncStatusTimer);
   state.syncStatusTimer = null;
-  el.saveStatus.classList.remove("unsaved", "synced", "conflict");
+  el.saveStatus.classList.remove("unsaved", "saving", "synced", "conflict");
 
   if (!state.currentFile) {
-    el.saveStatus.textContent = "";
+    el.saveStatus.innerHTML = "";
     return;
   }
+  const setLabel = (text) => {
+    el.saveStatus.innerHTML = `<span class="save-status-dot" aria-hidden="true"></span><span>${escapeHtml(text)}</span>`;
+  };
   if (mode === "unsaved") {
-    el.saveStatus.textContent = "• Unsaved";
+    setLabel("Unsaved");
     el.saveStatus.classList.add("unsaved");
   } else if (mode === "saving") {
-    el.saveStatus.textContent = "Saving...";
+    setLabel("Saving...");
+    el.saveStatus.classList.add("saving");
   } else if (mode === "conflict") {
-    el.saveStatus.textContent = "• Conflict";
+    setLabel("Conflict");
     el.saveStatus.classList.add("conflict");
   } else if (mode === "synced") {
-    el.saveStatus.textContent = "Synced from disk";
+    setLabel("Synced from disk");
     el.saveStatus.classList.add("synced");
     state.syncStatusTimer = setTimeout(() => {
       state.syncStatusTimer = null;
@@ -251,7 +280,7 @@ function setSaveStatus(mode) {
       }
     }, 2400);
   } else {
-    el.saveStatus.textContent = "Saved";
+    setLabel("Saved");
   }
 }
 
@@ -268,15 +297,36 @@ async function persistPrefs() {
   }
 }
 
-function applyTheme(theme) {
-  const normalized = theme === "light" ? "light" : "dark";
+function applyTheme(theme, { syncNativeBg = true } = {}) {
+  const normalized = normalizeTheme(theme);
+  const baseMode = isLightTheme(normalized) ? "light" : "dark";
   state.prefs.theme = normalized;
-  document.documentElement.setAttribute("data-theme", normalized);
+  document.documentElement.setAttribute("data-time", normalized);
+  document.documentElement.setAttribute("data-theme", baseMode);
+  if (typeof todSlider !== "undefined") {
+    todSlider.setTheme(normalized);
+  }
+  if (typeof settingsModal !== "undefined") {
+    settingsModal.syncState();
+  }
+  if (syncNativeBg) {
+    try {
+      const win = window.__TAURI__?.window?.getCurrentWindow?.();
+      if (win && typeof win.setBackgroundColor === "function") {
+        win.setBackgroundColor(themeWindowBgColor(normalized)).catch(() => {});
+      }
+    } catch {
+      // Ignore native background sync errors outside Tauri runtime
+    }
+  }
   refreshMermaidTheme();
-  if (isGraphOpen() && typeof graphView !== "undefined") {
-    graphView.renderLegend();
-    graphView.renderSideFooter();
-    graphView.draw();
+  if (typeof graphView !== "undefined") {
+    graphView._cachedThemeKey = null;
+    if (isGraphOpen()) {
+      graphView.renderLegend();
+      graphView.renderSideFooter();
+      graphView.draw();
+    }
   }
 }
 
@@ -897,6 +947,9 @@ const aiPanel = new AiPanel(
         state.prefs.ai_panel_open = Boolean(isOpen);
         persistPrefs();
       }
+      if (typeof frobblyFab !== "undefined") {
+        frobblyFab.updateVisibility();
+      }
     },
   }
 );
@@ -937,6 +990,9 @@ const terminal = new TerminalPanel(
         handleRefreshVault();
         status.refreshGitBranch();
       }
+    },
+    onOpenChange: () => {
+      syncPageMenuState();
     },
   }
 );
@@ -1352,6 +1408,44 @@ const closeGuard = createCloseGuard({
   onConfirmClose: () => invoke("confirm_window_close"),
 });
 
+function syncPageMenuState() {
+  if (typeof titlebar === "undefined") return;
+  const hasVault = Boolean(state.vault);
+  const hasFile = Boolean(state.currentFile);
+  const showFullGraph = isGraphFullscreen() && hasVault;
+  const showFolder = state.currentFolderView !== null && hasVault && !showFullGraph;
+  titlebar.syncPageMenu({
+    hasFile,
+    rawMode: Boolean(state.rawMode),
+    showFullGraph,
+    showFolder,
+    formatBarVisible: Boolean(state.formatBarVisible),
+    wideWidth: state.editorWidthMode === "wide",
+    performanceMode: Boolean(state.performanceMode),
+    terminalOpen: typeof terminal !== "undefined" && terminal.isOpen(),
+  });
+}
+
+function applyPerformanceMode() {
+  const on = Boolean(state.performanceMode);
+  document.documentElement.classList.toggle("performance-mode", on);
+  if (typeof frobblyFab !== "undefined") frobblyFab.updateVisibility();
+  if (typeof pondFrog !== "undefined") pondFrog.syncMode();
+  syncPageMenuState();
+  if (typeof settingsModal !== "undefined") settingsModal.syncState();
+}
+
+function togglePerformanceMode() {
+  state.performanceMode = !state.performanceMode;
+  try {
+    localStorage.setItem(PERFORMANCE_MODE_STORAGE_KEY, state.performanceMode ? "true" : "false");
+  } catch {
+    // Ignore storage error
+  }
+  applyPerformanceMode();
+  showToast(state.performanceMode ? "Performance mode on" : "Performance mode off");
+}
+
 function applyFormatBarVisibility() {
   const showBar = Boolean(state.formatBarVisible);
   if (el.btnToggleFormatBar) {
@@ -1364,6 +1458,8 @@ function applyFormatBarVisibility() {
     const showFolder = state.currentFolderView !== null && Boolean(state.vault) && !showFullGraph;
     el.editorFormatBar.hidden = !showBar || !hasFile || state.rawMode || showFullGraph || showFolder;
   }
+  syncPageMenuState();
+  if (typeof settingsModal !== "undefined") settingsModal.syncState();
 }
 
 function toggleFormatBar() {
@@ -1384,6 +1480,8 @@ function applyEditorWidthMode() {
     el.btnToggleWidth.setAttribute("aria-pressed", isWide ? "true" : "false");
     el.btnToggleWidth.title = isWide ? "Switch to Default Page Width" : "Switch to Wide Page Width";
   }
+  syncPageMenuState();
+  if (typeof settingsModal !== "undefined") settingsModal.syncState();
 }
 
 function toggleEditorWidthMode() {
@@ -1413,16 +1511,20 @@ function updateViewVisibility() {
   }
   applyEditorWidthMode();
 
-  el.btnToggleFold.hidden = !hasFile || state.rawMode || showFullGraph || showFolder;
-  if (!el.btnToggleFold.hidden) {
-    status.syncFoldButton();
+  if (el.btnToggleFold) {
+    el.btnToggleFold.hidden = !hasFile || state.rawMode || showFullGraph || showFolder;
+    if (!el.btnToggleFold.hidden) {
+      status.syncFoldButton();
+    }
   }
-  el.btnToggleRaw.hidden = !hasFile || showFullGraph || showFolder;
-  el.btnToggleRaw.classList.toggle("active", state.rawMode);
+  if (el.btnToggleRaw) {
+    el.btnToggleRaw.hidden = !hasFile || showFullGraph || showFolder;
+    el.btnToggleRaw.classList.toggle("active", state.rawMode);
+  }
   if (el.btnHistory) {
-    el.btnHistory.hidden = !hasVault || showFullGraph;
+    el.btnHistory.hidden = !hasVault;
   }
-  el.btnToggleGraph.classList.toggle("active", showFullGraph || showSideGraph);
+  el.btnToggleGraph?.classList.toggle("active", showFullGraph || showSideGraph);
 
   const bar = document.getElementById("block-selection-bar");
   if (!hasFile || state.rawMode || showFullGraph || showFolder) {
@@ -1436,8 +1538,8 @@ function updateViewVisibility() {
     editorFind.close(false);
     if (el.graphResizer) el.graphResizer.hidden = true;
     if (el.graphSideHost) el.graphSideHost.hidden = true;
-    if (el.appEl && el.graphView.parentElement !== el.appEl) {
-      el.appEl.appendChild(el.graphView);
+    if (el.workspaceBody && el.graphView.parentElement !== el.workspaceBody) {
+      el.workspaceBody.appendChild(el.graphView);
     }
     el.graphView.hidden = false;
     graphView.setDisplayMode("fullscreen");
@@ -1472,6 +1574,8 @@ function updateViewVisibility() {
     status.renderBreadcrumb(state.currentFolderView, null);
     setSaveStatus("saved");
     status.updateStatusBarMetrics();
+    syncPageMenuState();
+    if (typeof frobblyFab !== "undefined") frobblyFab.updateVisibility();
     return;
   }
 
@@ -1491,6 +1595,8 @@ function updateViewVisibility() {
     status.renderBreadcrumb("", null);
     setSaveStatus("saved");
     status.updateStatusBarMetrics();
+    syncPageMenuState();
+    if (typeof frobblyFab !== "undefined") frobblyFab.updateVisibility();
     return;
   }
 
@@ -1503,6 +1609,60 @@ function updateViewVisibility() {
   const noteFolder = slashIdx === -1 ? "" : state.currentFile.slice(0, slashIdx);
   status.renderBreadcrumb(noteFolder, state.currentFile);
   status.updateStatusBarMetrics();
+  syncPageMenuState();
+  if (typeof frobblyFab !== "undefined") frobblyFab.updateVisibility();
+}
+
+/* Back / Forward note and folder history */
+const navHistory = { stack: [], index: -1, traversing: false };
+
+function syncNavButtons() {
+  if (el.btnNavBack) el.btnNavBack.disabled = navHistory.index <= 0;
+  if (el.btnNavForward) el.btnNavForward.disabled = navHistory.index >= navHistory.stack.length - 1;
+}
+
+function resetNavHistory() {
+  navHistory.stack = [];
+  navHistory.index = -1;
+  syncNavButtons();
+}
+
+function pushNavEntry(kind, path) {
+  if (navHistory.traversing) return;
+  const entry = { kind, path: path || "" };
+  const cur = navHistory.stack[navHistory.index];
+  if (cur && cur.kind === entry.kind && cur.path === entry.path) {
+    syncNavButtons();
+    return;
+  }
+  if (navHistory.index < navHistory.stack.length - 1) {
+    navHistory.stack.splice(navHistory.index + 1);
+  }
+  navHistory.stack.push(entry);
+  if (navHistory.stack.length > 60) {
+    navHistory.stack.shift();
+  }
+  navHistory.index = navHistory.stack.length - 1;
+  syncNavButtons();
+}
+
+async function navigateHistoryStep(delta) {
+  const nextIdx = navHistory.index + delta;
+  if (nextIdx < 0 || nextIdx >= navHistory.stack.length) return;
+  const target = navHistory.stack[nextIdx];
+  navHistory.index = nextIdx;
+  navHistory.traversing = true;
+  syncNavButtons();
+  try {
+    if (target.kind === "folder") {
+      await openFolderView(target.path);
+    } else if (target.path) {
+      await openNote(target.path);
+    }
+  } finally {
+    navHistory.traversing = false;
+    syncNavButtons();
+  }
 }
 
 function applyOpenedNotePayload(payload) {
@@ -1511,6 +1671,7 @@ function applyOpenedNotePayload(payload) {
   state.currentFolderView = null;
   state.currentFile = payload.rel_path;
   state.prefs.last_file = payload.rel_path;
+  pushNavEntry("note", payload.rel_path);
   if (isGraphFullscreen()) {
     state.graphDisplayMode = "side";
   }
@@ -1579,6 +1740,7 @@ async function openFolderView(folderRel = "") {
       state.lastKnownDiskMd = null;
       rawEditor.setValue("");
       state.currentFolderView = overview.folder_rel;
+      pushNavEntry("folder", overview.folder_rel);
 
       folderView.setOverview(overview);
       sidebar.setActiveFolder(overview.folder_rel);
@@ -1712,6 +1874,7 @@ async function handleOpenFolder() {
       try {
         snapshot = await invoke("open_folder", { folderPath });
         navTracker.invalidate();
+        resetNavHistory();
         conflict.clearConflictBanner();
         sidebar.entryClipboard = null;
         assets.imageCacheClear();
@@ -1812,6 +1975,10 @@ async function toggleRawMode() {
 function toggleSidebar() {
   state.prefs.sidebar_collapsed = !state.prefs.sidebar_collapsed;
   sidebar.setCollapsed(state.prefs.sidebar_collapsed);
+  el.appEl?.classList.toggle("sidebar-collapsed", Boolean(state.prefs.sidebar_collapsed));
+  if (!state.prefs.sidebar_collapsed && typeof todSlider !== "undefined") {
+    requestAnimationFrame(() => todSlider.refreshLayout());
+  }
   persistPrefs();
 }
 
@@ -1888,6 +2055,149 @@ function toggleGraphMode() {
 }
 
 initGraphResizer();
+initAutoScrollbars();
+
+const todSlider = new TimeOfDaySliderController(
+  {
+    sliderEl: document.getElementById("tod-slider"),
+    fillEl: document.getElementById("tod-fill"),
+    thumbEl: document.getElementById("tod-thumb"),
+    dotEls: document.querySelectorAll(".tod-dot"),
+    labelEls: document.querySelectorAll(".tod-label"),
+  },
+  {
+    onChange: (nextTheme) => {
+      applyTheme(nextTheme);
+      persistPrefs();
+    },
+  }
+);
+
+const titlebar = new TitlebarController(
+  {
+    titlebarEl: document.getElementById("titlebar"),
+    winMinBtn: document.getElementById("btn-win-min"),
+    winMaxBtn: document.getElementById("btn-win-max"),
+    winCloseBtn: document.getElementById("btn-win-close"),
+    pageMenuBtn: document.getElementById("btn-page-menu"),
+    pageMenuEl: document.getElementById("page-menu"),
+    formatBarSwitch: document.getElementById("menu-toggle-format-bar"),
+    wideWidthSwitch: document.getElementById("menu-toggle-wide-width"),
+    performanceModeSwitch: document.getElementById("menu-toggle-performance-mode"),
+    collapseAllBtn: document.getElementById("menu-collapse-all"),
+    expandAllBtn: document.getElementById("menu-expand-all"),
+    rawModeBtn: document.getElementById("menu-toggle-raw"),
+    terminalBtn: document.getElementById("menu-toggle-terminal"),
+  },
+  {
+    onToggleFormatBar: () => toggleFormatBar(),
+    onToggleWideWidth: () => toggleEditorWidthMode(),
+    onTogglePerformanceMode: () => togglePerformanceMode(),
+    onCollapseAll: () => {
+      if (state.currentFile && !state.rawMode) editor.collapseAll();
+    },
+    onExpandAll: () => {
+      if (state.currentFile && !state.rawMode) editor.expandAll();
+    },
+    onToggleRaw: () => toggleRawMode(),
+    onToggleTerminal: () => terminal.toggle(),
+    onRequestClose: () => closeGuard.requestClose(),
+  }
+);
+
+const frobblyFab = new FrobblyFabController(
+  {
+    wrapEl: el.frobblyWrap,
+    btnEl: el.btnToggleAi,
+    frogSvgEl: el.frobblyFrogSvg,
+  },
+  {
+    onActivate: () => aiPanel.toggle(),
+    shouldHide: () => aiPanel.isOpen() || isGraphOpen(),
+    isPerformanceMode: () => Boolean(state.performanceMode),
+  }
+);
+
+const pondFrog = new PondFrogController(
+  {
+    frogEl: document.getElementById("pond-frog"),
+    bodyEl: document.getElementById("pond-frog-body"),
+    rippleEl: document.getElementById("pond-ripple"),
+    speechEl: document.getElementById("pond-speech"),
+  },
+  {
+    isPerformanceMode: () => Boolean(state.performanceMode),
+  }
+);
+
+const settingsModal = new SettingsModal(
+  {
+    backdropEl: document.getElementById("settings-modal"),
+    closeBtn: document.getElementById("settings-modal-close"),
+    tabEls: document.querySelectorAll("[data-settings-tab]"),
+    panelEls: document.querySelectorAll("[data-settings-panel]"),
+  },
+  {
+    invoke,
+    modal,
+    getState: () => ({
+      theme: state.prefs.theme,
+      formatBarVisible: state.formatBarVisible,
+      wideWidth: state.editorWidthMode === "wide",
+      performanceMode: Boolean(state.performanceMode),
+      zoomPercent: state.prefs.zoom_percent,
+      vaultRoot: state.vault?.root_path || null,
+      currentFile: state.currentFile || null,
+      aiProfiles: aiPanel.prefs?.profiles || [],
+      aiActiveProfileId: aiPanel.prefs?.active_profile_id || "",
+      enableVaultTools: Boolean(aiPanel.enableVaultTools),
+      enableWebSearch: Boolean(aiPanel.enableWebSearch),
+    }),
+    onSelectTheme: (nextTheme) => {
+      applyTheme(nextTheme);
+      persistPrefs();
+    },
+    onToggleFormatBar: () => toggleFormatBar(),
+    onToggleWideWidth: () => toggleEditorWidthMode(),
+    onTogglePerformanceMode: () => togglePerformanceMode(),
+    onStepZoom: (delta) => stepZoom(delta),
+    onResetZoom: () => resetZoom(),
+    onOpenAiSettings: async () => {
+      await aiPanel.open();
+      aiPanel.toggleSettings(true);
+    },
+    onSelectAiProfile: async (profileId) => {
+      try {
+        await aiPanel.ensurePrefsLoaded?.();
+        if (typeof aiPanel.activateProfile === "function") {
+          await aiPanel.activateProfile(profileId);
+        }
+      } catch (err) {
+        showToast(`Failed to switch profile: ${err}`, true);
+      }
+    },
+    onToggleVaultTools: () => {
+      aiPanel.enableVaultTools = !aiPanel.enableVaultTools;
+      try {
+        localStorage.setItem("skillweaver.ai.vaultTools", aiPanel.enableVaultTools ? "1" : "0");
+      } catch {
+        // Ignore storage error
+      }
+      aiPanel.renderChips?.();
+    },
+    onToggleWebSearch: () => {
+      aiPanel.enableWebSearch = !aiPanel.enableWebSearch;
+      try {
+        localStorage.setItem("skillweaver.ai.webSearch", aiPanel.enableWebSearch ? "1" : "0");
+      } catch {
+        // Ignore storage error
+      }
+      aiPanel.renderChips?.();
+    },
+    onOpenHistoryModal: () => historyModal.open(),
+    showToast,
+  }
+);
 
 /* Wire UI Controls */
 el.btnConflictDiff.addEventListener("click", conflict.openConflictDiff);
@@ -1900,20 +2210,27 @@ el.btnNewNote.addEventListener("click", () => vaultOps.promptCreateNote(""));
 el.btnWelcomeNew.addEventListener("click", () => vaultOps.promptCreateNote(""));
 el.btnNewFolder.addEventListener("click", () => vaultOps.promptCreateFolder(""));
 el.btnRefreshVault.addEventListener("click", handleRefreshVault);
-el.btnQuickOpen.addEventListener("click", () => {
+el.btnQuickOpen?.addEventListener("click", () => {
   if (state.vault) quickSwitcher.open();
 });
-el.btnToggleSidebar.addEventListener("click", toggleSidebar);
+el.btnToggleSidebar?.addEventListener("click", toggleSidebar);
+el.btnNavBack?.addEventListener("click", () => navigateHistoryStep(-1));
+el.btnNavForward?.addEventListener("click", () => navigateHistoryStep(1));
+el.btnOpenSettings?.addEventListener("click", async () => {
+  await aiPanel.ensurePrefsLoaded?.().catch(() => {});
+  settingsModal.open();
+});
 el.btnToggleFormatBar?.addEventListener("click", toggleFormatBar);
 el.btnToggleWidth?.addEventListener("click", toggleEditorWidthMode);
-el.btnToggleFold.addEventListener("click", () => editor.toggleCollapseAll());
-el.btnToggleRaw.addEventListener("click", toggleRawMode);
+el.btnToggleFold?.addEventListener("click", () => editor.toggleCollapseAll());
+el.btnToggleRaw?.addEventListener("click", toggleRawMode);
 el.btnHistory?.addEventListener("click", () => historyModal.open());
-el.btnToggleGraph.addEventListener("click", toggleGraphMode);
-el.btnToggleTerminal.addEventListener("click", () => terminal.toggle());
-el.btnToggleAi.addEventListener("click", () => aiPanel.toggle());
-el.btnToggleTheme.addEventListener("click", () => {
-  applyTheme(state.prefs.theme === "dark" ? "light" : "dark");
+el.btnToggleGraph?.addEventListener("click", toggleGraphMode);
+el.btnToggleTerminal?.addEventListener("click", () => terminal.toggle());
+el.btnToggleTheme?.addEventListener("click", () => {
+  const order = ["morning", "afternoon", "night"];
+  const curIdx = order.indexOf(normalizeTheme(state.prefs.theme));
+  applyTheme(order[(curIdx + 1) % order.length]);
   persistPrefs();
 });
 
@@ -2047,6 +2364,38 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  if (e.key === "F11" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    e.preventDefault();
+    if (!e.repeat) {
+      titlebar.toggleFullscreen();
+    }
+    return;
+  }
+
+  if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowLeft") {
+    e.preventDefault();
+    navigateHistoryStep(-1);
+    return;
+  }
+
+  if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowRight") {
+    e.preventDefault();
+    navigateHistoryStep(1);
+    return;
+  }
+
+  if (e.key === "Escape" && titlebar.isPageMenuOpen()) {
+    e.preventDefault();
+    titlebar.closePageMenu();
+    return;
+  }
+
+  if (e.key === "Escape" && settingsModal.isOpen() && !modal.isOpen()) {
+    e.preventDefault();
+    settingsModal.close();
+    return;
+  }
+
   if (e.key === "Escape" && historyModal.isOpen() && !modal.isOpen()) {
     e.preventDefault();
     historyModal.close();
@@ -2152,6 +2501,9 @@ document.addEventListener("keydown", (e) => {
         editorFind.open();
       }
     }
+  } else if (e.key === "," && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    aiPanel.ensurePrefsLoaded?.().catch(() => {}).finally(() => settingsModal.toggle());
   } else if (e.code === "Backquote" || e.key === "`" || e.key === "~") {
     e.preventDefault();
     terminal.toggle();
@@ -2326,6 +2678,9 @@ function handleIndexProgress(payload) {
 }
 
 async function init() {
+  document.documentElement.classList.toggle("performance-mode", Boolean(state.performanceMode));
+  const startupPromise = invoke("get_startup_state");
+
   await tauriListen("app:close-requested", () => {
     closeGuard.requestClose();
   });
@@ -2354,16 +2709,18 @@ async function init() {
   });
 
   try {
-    const startup = await invoke("get_startup_state");
+    const startup = await startupPromise;
     state.prefs = { ...state.prefs, ...(startup.prefs || {}) };
     if (!state.prefs.collapsed_headings) {
       state.prefs.collapsed_headings = {};
     }
     state.prefs.zoom_percent = clampZoomPercent(state.prefs.zoom_percent);
-    applyZoom(state.prefs.zoom_percent, { persist: false, toast: false });
-    applyTheme(state.prefs.theme);
+    // Native zoom and window background color are already applied in Rust setup().
+    applyPerformanceMode();
+    applyTheme(state.prefs.theme, { syncNativeBg: false });
     sidebar.setWidth(state.prefs.sidebar_width);
     sidebar.setCollapsed(state.prefs.sidebar_collapsed);
+    el.appEl?.classList.toggle("sidebar-collapsed", Boolean(state.prefs.sidebar_collapsed));
     docOutline.setWidth(state.prefs.outline_width);
     terminal.setHeight(state.prefs.terminal_height);
     setRightDrawerWidth(state.prefs.ai_panel_width);
@@ -2374,6 +2731,8 @@ async function init() {
   } catch (err) {
     showToast(`Startup failed: ${err}`, true);
     updateViewVisibility();
+  } finally {
+    setTimeout(() => el.appEl?.classList.remove("sw-booting"), 180);
   }
 }
 
