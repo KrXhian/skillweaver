@@ -29,6 +29,31 @@ const SVG_FILE =
 const SVG_NOTE =
   '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"><path d="M3.15 1.6h6.15L13 5.15V14.4H3.15z" fill="currentColor" fill-opacity="0.16"/><path d="M9.2 1.7V5.2H13"/><path d="M5.05 8.05h5.9M5.05 10.25h4.35M5.05 12.45h2.9" stroke-linecap="round"/></svg>';
 
+const SIDEBAR_MENU_ICONS = {
+  folderOpen:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 4.2a1.2 1.2 0 0 1 1.2-1.2h3l1.3 1.4H13a1.2 1.2 0 0 1 1.2 1.2v1.2H1.8z"/><path d="M1.8 6.8h12.4l-1 5.1a1.2 1.2 0 0 1-1.2 1H4a1.2 1.2 0 0 1-1.2-1z"/></svg>',
+  filePlus:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 2h5.8L12.5 5.2V14h-9z"/><path d="M9.2 2v3.2h3.3M8 7.5v4M6 9.5h4"/></svg>',
+  folderPlus:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 3.6h4.1l1.3 1.4h7v7.6H1.8z"/><path d="M8 7.2v3.6M6.2 9h3.6"/></svg>',
+  image:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.6" width="12" height="10.8" rx="1.6"/><circle cx="5.4" cy="6" r="1"/><path d="M2.5 11.4l3.1-3 2.3 2.2 2-2 3.4 2.8"/></svg>',
+  link:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3 3 0 0 0 4.3 0l1.9-1.9a3 3 0 0 0-4.3-4.3L7.6 4.1"/><path d="M9.2 6.8a3 3 0 0 0-4.3 0L3 8.7A3 3 0 0 0 7.3 13l1.1-1.1"/></svg>',
+  copyPath:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 12.6L9.8 3.4"/><path d="M4.2 5.8L2 8l2.2 2.2M11.8 5.8L14 8l-2.2 2.2"/></svg>',
+  cut:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.2" cy="4.4" r="1.9"/><circle cx="4.2" cy="11.6" r="1.9"/><path d="M5.7 5.7L13 12.2M5.7 10.3L13 3.8"/></svg>',
+  copy:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="5.6" width="8" height="8" rx="1.4"/><path d="M10.4 5.6V3.8A1.4 1.4 0 0 0 9 2.4H3.8a1.4 1.4 0 0 0-1.4 1.4V9a1.4 1.4 0 0 0 1.4 1.4h1.8"/></svg>',
+  paste:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.2" width="10" height="10.8" rx="1.5"/><path d="M6 2h4a.8.8 0 0 1 .8.8v1.4H5.2V2.8A.8.8 0 0 1 6 2z"/><path d="M5.6 8h4.8M5.6 10.6h3.2"/></svg>',
+  rename:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.9 2.6l2.5 2.5-7.4 7.4-3.1.6.6-3.1z"/><path d="M9.4 4.1l2.5 2.5"/></svg>',
+  trash:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 4.2h10.8M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4"/><path d="M4.1 4.2l.6 8.8a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.6-8.8"/><path d="M6.8 7v4.2M9.2 7v4.2"/></svg>',
+};
+
 function isImageRelPath(relPath) {
   return IMAGE_ASSET_RE.test(String(relPath || ""));
 }
@@ -209,7 +234,14 @@ export class ModalDialog {
     });
   }
 
-  confirm({ title, description = "", confirmLabel = "Delete", altLabel = "", danger = false }) {
+  confirm({
+    title,
+    description = "",
+    confirmLabel = "Delete",
+    altLabel = "",
+    danger = false,
+    focusCancel = false,
+  }) {
     if (this.resolver) this.finish(null);
     return new Promise((resolve) => {
       this._prevFocus =
@@ -237,7 +269,11 @@ export class ModalDialog {
       this.confirmBtn.textContent = confirmLabel;
       this.confirmBtn.style.background = danger ? "var(--danger)" : "";
       this.backdropEl.hidden = false;
-      this.confirmBtn.focus();
+      if (focusCancel || danger) {
+        this.cancelBtn.focus();
+      } else {
+        this.confirmBtn.focus();
+      }
     });
   }
 }
@@ -458,6 +494,7 @@ export class SidebarController {
       if (!dragging) return;
       const next = Math.min(480, Math.max(160, Math.round(startWidth + (e.clientX - startX))));
       this.sidebarEl.style.width = `${next}px`;
+      this._syncSidebarWidthVar(next);
     });
 
     window.addEventListener("mouseup", () => {
@@ -466,13 +503,20 @@ export class SidebarController {
       this.resizerEl.classList.remove("dragging");
       document.body.style.cursor = "";
       const width = Math.round(this.sidebarEl.getBoundingClientRect().width);
+      this._syncSidebarWidthVar(width);
       this.onResizeEnd(width);
     });
+  }
+
+  _syncSidebarWidthVar(width) {
+    if (typeof document === "undefined") return;
+    document.getElementById("app")?.style?.setProperty?.("--sw-sidebar-width", `${width}px`);
   }
 
   setWidth(width) {
     const clamped = Math.min(480, Math.max(160, Number(width) || 240));
     this.sidebarEl.style.width = `${clamped}px`;
+    this._syncSidebarWidthVar(clamped);
   }
 
   setCollapsed(collapsed) {
@@ -659,13 +703,14 @@ export class SidebarController {
 
   openRootContextMenu(x, y) {
     const items = [
-      { label: "New Note", action: () => this.onNewNote?.("") },
-      { label: "New Folder", action: () => this.onNewFolder?.("") },
+      { label: "New Note", icon: "filePlus", action: () => this.onNewNote?.("") },
+      { label: "New Folder", icon: "folderPlus", action: () => this.onNewFolder?.("") },
     ];
     if (this.entryClipboard) {
       items.push({ divider: true });
       items.push({
         label: "Paste",
+        icon: "paste",
         action: () => this.onPasteEntry?.({ rel_path: "", name: "", is_dir: true }),
       });
     }
@@ -681,29 +726,32 @@ export class SidebarController {
     if (node.is_dir && !inAssets) {
       items.push({
         label: "Open Folder View",
+        icon: "folderOpen",
         action: () => this.onOpenFolder?.(node.rel_path),
       });
-      items.push({ label: "New Note Here", action: () => this.onNewNote(node.rel_path) });
-      items.push({ label: "New Subfolder", action: () => this.onNewFolder(node.rel_path) });
+      items.push({ label: "New Note Here", icon: "filePlus", action: () => this.onNewNote(node.rel_path) });
+      items.push({ label: "New Subfolder", icon: "folderPlus", action: () => this.onNewFolder(node.rel_path) });
       items.push({ divider: true });
     } else if (isImage) {
-      items.push({ label: "Preview Image", action: () => this.onOpenAsset?.(node.rel_path) });
+      items.push({ label: "Preview Image", icon: "image", action: () => this.onOpenAsset?.(node.rel_path) });
       items.push({
         label: "Copy Markdown Link",
+        icon: "link",
         action: () => this.onCopyAssetMarkdown?.(node.rel_path),
       });
       items.push({ divider: true });
     } else if (isAssetFile) {
       items.push({
         label: "Copy Markdown Link",
+        icon: "link",
         action: () => this.onCopyAssetMarkdown?.(node.rel_path),
       });
       items.push({ divider: true });
     }
-    items.push({ divider: true });
-    items.push({ label: "Copy path", action: () => this.onCopyPath?.(node) });
+    items.push({ label: "Copy path", icon: "copyPath", action: () => this.onCopyPath?.(node) });
     items.push({
       label: "Cut",
+      icon: "cut",
       action: () => {
         this.rememberEntry("cut", node);
         this.onClipboardNotice?.("cut", node);
@@ -711,26 +759,44 @@ export class SidebarController {
     });
     items.push({
       label: "Copy",
+      icon: "copy",
       action: () => {
         this.rememberEntry("copy", node);
         this.onClipboardNotice?.("copy", node);
       },
     });
     if (node.is_dir && !inAssets && this.entryClipboard) {
-      items.push({ label: "Paste", action: () => this.onPasteEntry?.(node) });
+      items.push({ label: "Paste", icon: "paste", action: () => this.onPasteEntry?.(node) });
     }
-    items.push({ label: "Rename", action: () => this.onRename(node) });
-    items.push({ label: "Delete", danger: true, action: () => this.onDelete(node) });
+    items.push({ label: "Rename", icon: "rename", action: () => this.onRename(node) });
+    items.push({ label: "Delete", icon: "trash", danger: true, action: () => this.onDelete(node) });
 
     this.renderContextMenu(items, x, y);
   }
 
-  renderContextMenu(items, x, y) {
+  renderContextMenu(rawItems, x, y) {
+    const items = [];
+    for (const item of rawItems) {
+      if (item.divider) {
+        if (!items.length || items[items.length - 1].divider) continue;
+        items.push(item);
+      } else {
+        items.push(item);
+      }
+    }
+    while (items.length && items[items.length - 1].divider) {
+      items.pop();
+    }
+
     this.contextMenuEl.innerHTML = items
       .map((item, idx) => {
         if (item.divider) return `<div class="popover-divider"></div>`;
         const cls = item.danger ? "popover-item danger" : "popover-item";
-        return `<button class="${cls}" data-idx="${idx}" role="menuitem">${escapeHtml(item.label)}</button>`;
+        const svg = SIDEBAR_MENU_ICONS[item.icon] || "";
+        const iconHtml = svg
+          ? `<span class="popover-item-icon" aria-hidden="true">${svg}</span>`
+          : "";
+        return `<button class="${cls}" data-idx="${idx}" role="menuitem"><span class="popover-item-main">${iconHtml}<span class="popover-item-title">${escapeHtml(item.label)}</span></span></button>`;
       })
       .join("");
 

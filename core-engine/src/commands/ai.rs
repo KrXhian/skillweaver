@@ -50,6 +50,16 @@ pub fn ai_cancel_stream(ai_state: State<'_, AiState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+pub fn ai_resolve_tool_approval(
+    ai_state: State<'_, AiState>,
+    approval_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    ai::resolve_tool_approval(&ai_state, &approval_id, approved);
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub fn get_cached_models() -> ModelsCache {
     ai::load_models_cache()

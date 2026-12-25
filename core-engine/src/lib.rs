@@ -15,6 +15,7 @@
 //! Core engine library for the Skillweaver desktop application and MCP server.
 
 pub mod ai;
+pub mod autostart;
 pub mod base64;
 #[cfg_attr(test, allow(dead_code))]
 mod commands;
@@ -24,7 +25,10 @@ pub mod fs_util;
 pub mod markdown;
 pub mod mcp;
 pub mod prefs;
+pub mod recovery;
+pub mod single_instance;
 pub mod terminal;
+pub mod updater;
 pub mod vault;
 pub mod watcher;
 
@@ -228,6 +232,19 @@ mod memory_hint {
                 self.ensure_worker();
             }
         }
+
+        #[cfg_attr(test, allow(dead_code))]
+        pub(crate) fn force_low_now(&self) {
+            self.shared.token_gen.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = self.shared.inner.lock() {
+                guard.focused = false;
+                guard.minimized = true;
+                guard.applied_low = true;
+                guard.pending = None;
+                self.shared.cvar.notify_all();
+            }
+            (self.shared.apply_low)(true);
+        }
     }
 
     impl Drop for MemoryHintController {
@@ -328,13 +345,98 @@ mod memory_hint {
     }
 }
 
+#[cfg(all(windows, not(test)))]
+pub(crate) fn set_webview_visible(app: &tauri::AppHandle, visible: bool) {
+    if let Some(wv_win) = app.get_webview_window("main") {
+        let _ = wv_win.with_webview(move |wv| {
+            // SAFETY: `wv.controller()` returns a valid `ICoreWebView2Controller` on the UI thread.
+            unsafe {
+                let _ = wv.controller().SetIsVisible(visible);
+            }
+        });
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+pub(crate) fn force_memory_hint_low(app: &tauri::AppHandle) {
+    let (ctrl, _) = &*app.state::<(
+        memory_hint::MemoryHintController,
+        std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
+    )>();
+    ctrl.force_low_now();
+}
+
+#[cfg(not(test))]
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .max(1)
+}
+
+#[cfg(not(test))]
+fn restore_main_window(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    set_webview_visible(app, true);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    #[cfg(windows)]
+    {
+        let (ctrl, _) = &*app.state::<(
+            memory_hint::MemoryHintController,
+            std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
+        )>();
+        ctrl.on_focus_changed(true, false);
+    }
+}
+
+#[cfg(not(test))]
+fn request_app_quit(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state.quitting.store(true, Ordering::SeqCst);
+    if state.close_guard_ready.load(Ordering::SeqCst) && !state.allow_close.load(Ordering::SeqCst) {
+        restore_main_window(app);
+        let _ = app.emit("app:close-requested", ());
+    } else {
+        app.exit(0);
+    }
+}
+
+#[cfg(all(not(test), windows))]
+const BASE_BROWSER_ARGS: &str = "--disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_options(false);
+}
+
+pub fn run_with_options(start_in_tray: bool) {
     #[cfg(not(test))]
     {
+        let instance_guard = match single_instance::acquire_or_wake_existing() {
+            single_instance::AcquireOutcome::Primary(guard) => guard,
+            single_instance::AcquireOutcome::SecondarySignaled => return,
+        };
+
         let builder = tauri::Builder::default()
-            .setup(|app| {
-                let saved = prefs::load_prefs_and_migrate();
+            .setup(move |app| {
+                let mut saved = prefs::load_prefs_and_migrate();
+                let (effective_graphics, _fell_back) =
+                    match (prefs::prefs_path(), prefs::gpu_boot_pending_path()) {
+                        (Some(p_path), Some(pending_path)) => {
+                            prefs::resolve_startup_graphics_mode_at(
+                                &p_path,
+                                &pending_path,
+                                &mut saved,
+                            )
+                        }
+                        _ => (prefs::GRAPHICS_MODE_AUTO, false),
+                    };
+
                 let prewarm_prefs = saved.clone();
                 let prewarm_handle = std::thread::spawn(move || {
                     commands::prepare_startup_data_with_prefs(prewarm_prefs)
@@ -342,15 +444,58 @@ pub fn run() {
                 if let Ok(mut guard) = app.state::<AppState>().prewarm_handle.lock() {
                     *guard = Some(prewarm_handle);
                 }
-                if let Some(win) = app.get_webview_window("main") {
-                    let bg = match prefs::normalize_theme(&saved.theme) {
-                        "afternoon" => tauri::window::Color(242, 201, 162, 255),
-                        "night" => tauri::window::Color(17, 27, 43, 255),
-                        _ => tauri::window::Color(126, 174, 192, 255),
-                    };
-                    let _ = win.set_background_color(Some(bg));
-                    let _ = win.set_zoom(prefs::effective_zoom_factor(saved.zoom_percent));
-                }
+
+                let bg = match prefs::normalize_theme(&saved.theme) {
+                    "afternoon" => tauri::window::Color(242, 201, 162, 255),
+                    "night" => tauri::window::Color(17, 27, 43, 255),
+                    _ => tauri::window::Color(126, 174, 192, 255),
+                };
+
+                let build_main_window = |use_low_power: bool| {
+                    let mut win_builder = tauri::WebviewWindowBuilder::new(
+                        app,
+                        "main",
+                        tauri::WebviewUrl::App("index.html".into()),
+                    )
+                    .title("Skillweaver")
+                    .inner_size(1180.0, 780.0)
+                    .min_inner_size(720.0, 480.0)
+                    .resizable(true)
+                    .center()
+                    .decorations(false)
+                    .shadow(true)
+                    .disable_drag_drop_handler()
+                    .visible(!start_in_tray)
+                    .background_color(bg);
+
+                    #[cfg(windows)]
+                    {
+                        let args = if use_low_power {
+                            format!("{BASE_BROWSER_ARGS} --force_low_power_gpu")
+                        } else {
+                            BASE_BROWSER_ARGS.to_string()
+                        };
+                        win_builder = win_builder.additional_browser_args(&args);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = use_low_power;
+                    }
+                    win_builder.build()
+                };
+
+                let use_low_power = effective_graphics == prefs::GRAPHICS_MODE_LOW_POWER;
+                let win = match build_main_window(use_low_power) {
+                    Ok(w) => w,
+                    Err(_err) if use_low_power => {
+                        saved.graphics_mode = prefs::GRAPHICS_MODE_AUTO.to_string();
+                        let _ = prefs::save_prefs(&saved);
+                        prefs::mark_graphics_boot_ok();
+                        build_main_window(false)?
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let _ = win.set_zoom(prefs::ZOOM_BASE_SCALE);
                 #[cfg(windows)]
                 {
                     let (_, slot) = &*app.state::<(
@@ -358,6 +503,74 @@ pub fn run() {
                         std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
                     )>();
                     let _ = slot.set(app.handle().clone());
+                }
+
+                // Build Windows system tray icon for pre-warmed instant reopen.
+                {
+                    use tauri::menu::{Menu, MenuItem};
+                    use tauri::tray::{
+                        MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+                    };
+                    let open_item = MenuItem::with_id(
+                        app,
+                        "tray-open",
+                        "Open Skillweaver",
+                        true,
+                        None::<&str>,
+                    )?;
+                    let quit_item = MenuItem::with_id(
+                        app,
+                        "tray-quit",
+                        "Quit Skillweaver",
+                        true,
+                        None::<&str>,
+                    )?;
+                    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+                    let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                        .menu(&menu)
+                        .tooltip("Skillweaver")
+                        .show_menu_on_left_click(false)
+                        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                            "tray-open" => restore_main_window(app_handle),
+                            "tray-quit" => request_app_quit(app_handle),
+                            _ => {}
+                        })
+                        .on_tray_icon_event(|tray, event| {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = event
+                            {
+                                restore_main_window(tray.app_handle());
+                            }
+                        });
+                    if let Some(icon) = app.default_window_icon() {
+                        tray_builder = tray_builder.icon(icon.clone());
+                    }
+                    let _ = tray_builder.build(app);
+                }
+
+                let wake_handle = app.handle().clone();
+                instance_guard.start_wake_listener(move || {
+                    restore_main_window(&wake_handle);
+                });
+                // Keep the guard alive for the lifetime of the app process.
+                let _ = app.manage(std::sync::Mutex::new(Some(instance_guard)));
+
+                if start_in_tray {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
+                    #[cfg(windows)]
+                    {
+                        set_webview_visible(app.handle(), false);
+                        let (ctrl, _) = &*app.state::<(
+                            memory_hint::MemoryHintController,
+                            std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
+                        )>();
+                        ctrl.force_low_now();
+                    }
                 }
                 Ok(())
             })
@@ -408,8 +621,12 @@ pub fn run() {
             .invoke_handler(tauri::generate_handler![
                 commands::vault::get_startup_state,
                 commands::vault::confirm_window_close,
+                commands::vault::confirm_hide_to_tray,
+                commands::vault::cancel_window_close,
+                commands::vault::ack_window_close_request,
                 commands::vault::pick_folder_path,
                 commands::vault::open_folder,
+                commands::vault::create_default_notes_folder,
                 commands::vault::refresh_vault,
                 commands::notes::open_note,
                 commands::notes::check_note_on_disk,
@@ -421,6 +638,15 @@ pub fn run() {
                 commands::notes::create_folder,
                 commands::notes::rename_entry,
                 commands::notes::delete_entry,
+                commands::notes::list_trashed_entries,
+                commands::notes::read_trashed_entry_preview,
+                commands::notes::restore_trashed_entry,
+                commands::notes::delete_trashed_entry_forever,
+                commands::notes::count_folder_notes,
+                commands::notes::save_recovery_snapshot,
+                commands::notes::save_recovery_draft,
+                commands::notes::clear_recovery_draft,
+                commands::notes::list_recovery_drafts,
                 commands::vault::resolve_link,
                 commands::vault::save_ui_prefs,
                 commands::vault::set_window_zoom,
@@ -439,6 +665,7 @@ pub fn run() {
                 commands::ai::save_ai_prefs,
                 commands::ai::ai_chat_stream,
                 commands::ai::ai_cancel_stream,
+                commands::ai::ai_resolve_tool_approval,
                 commands::ai::ai_list_models,
                 commands::ai::get_cached_models,
                 commands::ai::test_web_search,
@@ -452,6 +679,7 @@ pub fn run() {
                 commands::ai::ai_delete_skill,
                 commands::vault::search_vault,
                 commands::vault::resolve_block_reference,
+                commands::vault::get_note_local_graph,
                 commands::vault::get_vault_graph,
                 commands::vault::get_vault_graph_binary,
                 commands::vault::get_graph_layout_binary,
@@ -475,14 +703,59 @@ pub fn run() {
                 commands::history::history_record_external_reload,
                 commands::history::history_purge_note,
                 commands::history::history_purge_vault,
+                commands::updater::get_launch_at_login,
+                commands::updater::set_launch_at_login,
+                commands::updater::check_for_updates,
             ])
             .on_window_event(|window, event| match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let state = window.app_handle().state::<AppState>();
-                    if state.close_guard_ready.load(Ordering::SeqCst)
-                        && !state.allow_close.load(Ordering::SeqCst)
-                    {
-                        api.prevent_close();
+                    if state.allow_close.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let is_quitting = state.quitting.load(Ordering::SeqCst);
+                    let wants_tray = !is_quitting && prefs::load_prefs().close_to_tray;
+                    if !state.close_guard_ready.load(Ordering::SeqCst) {
+                        if wants_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                            #[cfg(windows)]
+                            {
+                                set_webview_visible(window.app_handle(), false);
+                                force_memory_hint_low(window.app_handle());
+                            }
+                        }
+                        return;
+                    }
+                    // Frozen-UI escape hatch: if a previous close/hide request was never
+                    // acknowledged within 4 seconds, let the user hide or exit anyway.
+                    let now_ms = unix_now_ms();
+                    let pending_ms = state.pending_close_request_ms.load(Ordering::SeqCst);
+                    if pending_ms > 0 && now_ms.saturating_sub(pending_ms) >= 4000 {
+                        state.pending_close_request_ms.store(0, Ordering::SeqCst);
+                        if wants_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                            #[cfg(windows)]
+                            {
+                                set_webview_visible(window.app_handle(), false);
+                                force_memory_hint_low(window.app_handle());
+                            }
+                        } else {
+                            state.allow_close.store(true, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                    api.prevent_close();
+                    let _ = state.pending_close_request_ms.compare_exchange(
+                        0,
+                        now_ms,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    if wants_tray {
+                        let _ = window.app_handle().emit("app:hide-to-tray", ());
+                    } else {
                         let _ = window.app_handle().emit("app:close-requested", ());
                     }
                 }
@@ -516,5 +789,9 @@ pub fn run() {
                     commands::purge_active_vault_trash(app_handle);
                 }
             });
+    }
+    #[cfg(test)]
+    {
+        let _ = start_in_tray;
     }
 }

@@ -1179,6 +1179,13 @@ export function captureEditableSelectionSnapshot(
 
   const coversAll = !range.collapsed && editableSelectionCoversAll(editable);
   const expectedBlockContent = String(block?.content ?? "");
+  const callout = block?.type === "quote" ? parseCalloutContent(expectedBlockContent) : null;
+  const wrapCalloutMd = (domMd) => (callout ? joinCalloutContent(callout, domMd) : domMd);
+  const wrapCalloutBefore = (domBefore) => {
+    if (!callout) return domBefore;
+    if (domBefore) return joinCalloutContent(callout, domBefore);
+    return callout.sep ? callout.prefix : `${callout.leading}${callout.rawTag}\n`;
+  };
   const plainInfo = getPlainOrChunkedSegments(editable);
 
   if (plainInfo) {
@@ -1191,27 +1198,28 @@ export function captureEditableSelectionSnapshot(
     if (typeof startOffset === "number" && typeof endOffset === "number") {
       const safeStart = Math.max(0, Math.min(plainInfo.total, Math.min(startOffset, endOffset)));
       const safeEnd = Math.max(safeStart, Math.min(plainInfo.total, Math.max(startOffset, endOffset)));
-      const liveContent = plainInfo.segments.map((s) => s.text).join("");
+      const liveBodyText = plainInfo.segments.map((s) => s.text).join("");
       const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
-      const beforeMd = liveContent.slice(0, safeStart);
-      const selectedMd = liveContent.slice(safeStart, safeEnd);
-      const afterMd = liveContent.slice(safeEnd);
-      const nextContent = beforeMd + ins.md + afterMd;
+      const beforeBody = liveBodyText.slice(0, safeStart);
+      const selectedMd = liveBodyText.slice(safeStart, safeEnd);
+      const afterMd = liveBodyText.slice(safeEnd);
+      const nextBody = beforeBody + ins.md + afterMd;
       return {
         coversAll,
         expectedBlockContent,
-        liveContent,
-        beforeMd,
+        liveContent: wrapCalloutMd(liveBodyText),
+        beforeMd: wrapCalloutBefore(beforeBody),
         selectedMd,
         afterMd,
-        nextContent,
+        nextContent: wrapCalloutMd(nextBody),
         caretStartOffset: safeStart,
         caretAfterOffset: safeStart + ins.plainLen,
       };
     }
   }
 
-  const liveContent = domToInlineMarkdown(editable);
+  const liveBodyMd = domToInlineMarkdown(editable);
+  const liveContent = wrapCalloutMd(liveBodyMd);
   const caretStartOffset = getCaretOffsetInText(editable);
   if (coversAll) {
     const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
@@ -1219,10 +1227,10 @@ export function captureEditableSelectionSnapshot(
       coversAll: true,
       expectedBlockContent,
       liveContent,
-      beforeMd: "",
-      selectedMd: liveContent,
+      beforeMd: callout ? wrapCalloutBefore("") : "",
+      selectedMd: liveBodyMd,
       afterMd: "",
-      nextContent: ins.md,
+      nextContent: wrapCalloutMd(ins.md),
       caretStartOffset: 0,
       caretAfterOffset: ins.plainLen,
     };
@@ -1288,13 +1296,13 @@ export function captureEditableSelectionSnapshot(
       cloneRange.insertNode(document.createTextNode(isInlinePaste ? ins.md : insertStr));
     }
   }
-  const nextContent = domToInlineMarkdown(clone);
+  const nextContent = wrapCalloutMd(domToInlineMarkdown(clone));
 
   return {
     coversAll: false,
     expectedBlockContent,
     liveContent,
-    beforeMd,
+    beforeMd: wrapCalloutBefore(beforeMd),
     selectedMd,
     afterMd,
     nextContent,
@@ -1388,6 +1396,83 @@ export function stripBlockTriggerPrefix(text, targetType) {
     return s.replace(/^>(?:[\u00A0 ]+|$)/, "");
   }
   return s;
+}
+
+export const CALLOUT_TYPES = [
+  { id: "note", tag: "NOTE", label: "Note" },
+  { id: "tip", tag: "TIP", label: "Tip" },
+  { id: "important", tag: "IMPORTANT", label: "Important" },
+  { id: "warning", tag: "WARNING", label: "Warning" },
+  { id: "caution", tag: "CAUTION", label: "Caution" },
+];
+
+export const CALLOUT_META_BY_ID = Object.fromEntries(CALLOUT_TYPES.map((t) => [t.id, t]));
+
+export const CALLOUT_ICONS = {
+  note: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6M8 5h.01"/></svg>',
+  tip: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 12.2h3.6M6.8 14h2.4"/><path d="M5.4 9.7a4 4 0 1 1 5.2 0c-.5.4-.8 1-.8 1.6v.2H6.2v-.2c0-.6-.3-1.2-.8-1.6z"/></svg>',
+  important: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h10a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 13 12H7.2L4 14.3V12H3a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 3 3z"/><path d="M8 5.8v2.6M8 10h.01"/></svg>',
+  warning: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7.1 2.7a1 1 0 0 1 1.8 0l5.2 9.4A1 1 0 0 1 13.2 13.5H2.8a1 1 0 0 1-.9-1.4z"/><path d="M8 6.4v3M8 11.2h.01"/></svg>',
+  caution: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 2h4.8l3.6 3.6v4.8L10.4 14H5.6L2 10.4V5.6z"/><path d="M8 5.2v3.2M8 10.8h.01"/></svg>',
+};
+
+export const CALLOUT_CHEVRON_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>';
+
+const CALLOUT_TAG_RE = /^([ \t]*)(\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\])([ \t]*\r?\n|[ \t]+|$)([\s\S]*)$/i;
+
+/**
+ * Splits a callout quote block's content into its exact original prefix and body.
+ * Returns null for normal quotes and unknown tags (e.g. [!FOO]).
+ * Invariant: parsed.prefix + parsed.body === content byte-for-byte.
+ */
+export function parseCalloutContent(content) {
+  if (typeof content !== "string") return null;
+  const m = CALLOUT_TAG_RE.exec(content);
+  if (!m) return null;
+  const leading = m[1];
+  const rawTag = m[2];
+  const type = m[3].toLowerCase();
+  const sep = m[4];
+  const body = m[5];
+  return { leading, rawTag, type, sep, body, prefix: leading + rawTag + sep };
+}
+
+export function isCalloutBlock(block) {
+  return Boolean(block && block.type === "quote" && parseCalloutContent(block.content));
+}
+
+/**
+ * Reattaches the callout tag prefix to an edited body string.
+ * Leaves untouched content byte-identical (preserving lowercase tags and separators).
+ */
+export function joinCalloutContent(parsed, nextBody) {
+  const body = String(nextBody ?? "");
+  if (!parsed) return body;
+  if (body === parsed.body) return parsed.prefix + parsed.body;
+  if (body === "") return parsed.leading + parsed.rawTag;
+  if (parsed.sep === "") return `${parsed.leading}${parsed.rawTag}\n${body}`;
+  return `${parsed.leading}${parsed.rawTag}${parsed.sep}${body}`;
+}
+
+export function replaceCalloutType(content, nextType) {
+  const parsed = parseCalloutContent(content);
+  const meta = CALLOUT_META_BY_ID[String(nextType || "").toLowerCase()];
+  if (!parsed || !meta) return content;
+  return `${parsed.leading}[!${meta.tag}]${parsed.sep}${parsed.body}`;
+}
+
+export function stripCalloutPrefix(content) {
+  const parsed = parseCalloutContent(content);
+  return parsed ? parsed.body : String(content ?? "");
+}
+
+export function getCalloutDisplayBody(block) {
+  if (block?.type === "quote") {
+    const parsed = parseCalloutContent(block.content);
+    if (parsed) return parsed.body;
+  }
+  return String(block?.content ?? "");
 }
 
 /**

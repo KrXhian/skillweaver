@@ -18,8 +18,10 @@ import {
   SLASH_ITEMS,
   cloneBlock,
   genBlockId,
+  parseCalloutContent,
   replaceBrOutsideCode,
   stripBlockTriggerPrefix,
+  stripCalloutPrefix,
 } from "./helpers.js";
 import {
   createEmptyTableBlock,
@@ -41,12 +43,19 @@ export function classifyAiEditOps(ops, existingBlocks = []) {
   }
   let validOpCount = 0;
   let hasDelete = false;
+  let hasUnknown = false;
   let replaceCount = 0;
   let totalInsertedBlocks = 0;
   const touchedTargets = new Set();
 
+  const validOps = new Set(["replace", "insert_after", "insert_before", "append", "delete"]);
   for (const op of ops) {
     if (!op || typeof op.op !== "string") continue;
+    if (op._unknown || !validOps.has(op.op)) {
+      validOpCount += 1;
+      hasUnknown = true;
+      continue;
+    }
     if (op.op === "replace" && (op.block || Array.isArray(op.blocks))) {
       const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
       if (list.length === 0) continue;
@@ -58,7 +67,7 @@ export function classifyAiEditOps(ops, existingBlocks = []) {
       validOpCount += 1;
       hasDelete = true;
       if (op.block_id) touchedTargets.add(String(op.block_id));
-    } else if (op.op === "insert_after" || op.op === "append") {
+    } else if (op.op === "insert_after" || op.op === "insert_before" || op.op === "append") {
       const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
       if (list.length > 0) {
         validOpCount += 1;
@@ -71,6 +80,7 @@ export function classifyAiEditOps(ops, existingBlocks = []) {
   const wholeNoteRewrite =
     replaceCount > 0 && (totalExisting <= 1 || touchedTargets.size >= totalExisting);
   const isBulk =
+    hasUnknown ||
     validOpCount > 1 ||
     hasDelete ||
     touchedTargets.size > 1 ||
@@ -356,7 +366,10 @@ export const editorSlashMethods = {
 
   findBlockIndexByAnyId(idOrAnchorId) {
     if (!idOrAnchorId) return -1;
-    const clean = String(idOrAnchorId).trim();
+    let clean = String(idOrAnchorId).trim();
+    if (clean.startsWith("[") && clean.endsWith("]")) {
+      clean = clean.slice(1, -1).trim();
+    }
     const stripped = clean.startsWith("^") ? clean.slice(1) : clean;
     return this.blocks.findIndex((b) => b.id === clean || b.block_id === stripped);
   },
@@ -519,55 +532,152 @@ export const editorSlashMethods = {
     this.syncAllEditableFromDom();
     const blocksBefore = this.blocks.slice();
 
-    const sim = this.blocks.map((b) => ({ id: b.id, block_id: b.block_id || null }));
-    const findSimIdx = (idOrAnchorId) => {
-      if (!idOrAnchorId) return -1;
-      const clean = String(idOrAnchorId).trim();
+    const stripBrackets = (raw) => {
+      let s = String(raw ?? "").trim();
+      if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1).trim();
+      return s;
+    };
+    const compareText = (b) => {
+      if (!b) return "";
+      if (b.type === "frontmatter" || b.type === "raw_markdown") return String(b.raw || "");
+      if (b.type === "table") {
+        return (Array.isArray(b.rows) ? b.rows : []).map((r) => (Array.isArray(r) ? r.join(" | ") : "")).join("\n");
+      }
+      if (b.type === "divider") return "---";
+      if (b.type === "image") return String(b.alt || "");
+      return String(b.content || "");
+    };
+    const resolveIn = (arr, rawId, originalText) => {
+      const clean = stripBrackets(rawId);
       const stripped = clean.startsWith("^") ? clean.slice(1) : clean;
-      return sim.findIndex((b) => b.id === clean || b.block_id === stripped);
+      const byId = clean
+        ? arr.findIndex((b) => b && (b.id === clean || (b.block_id && b.block_id === stripped)))
+        : -1;
+      if (typeof originalText === "string" && originalText.length > 0) {
+        const wt = originalText.trim();
+        if (byId !== -1) {
+          const actual = compareText(arr[byId]);
+          if (actual === originalText || (wt && actual.trim() === wt)) {
+            return { idx: byId };
+          }
+        }
+        const exact = [];
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i] && compareText(arr[i]) === originalText) exact.push(i);
+        }
+        if (exact.length === 1) return { idx: exact[0] };
+        if (exact.length > 1) return { idx: -1, reason: `target "${rawId || originalText}" is ambiguous (${exact.length} matches)` };
+        if (wt) {
+          const trimmed = [];
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i] && compareText(arr[i]).trim() === wt) trimmed.push(i);
+          }
+          if (trimmed.length === 1) return { idx: trimmed[0] };
+          if (trimmed.length > 1) return { idx: -1, reason: `target "${rawId || wt}" is ambiguous (${trimmed.length} matches)` };
+        }
+        return { idx: -1, reason: `line "${wt}" was not found at ${rawId || "(no id)"}` };
+      }
+      if (byId === -1) return { idx: -1, reason: String(rawId || "(missing id)") };
+      return { idx: byId };
     };
 
+    const allowedOps = new Set(["replace", "insert_after", "insert_before", "append", "delete"]);
+    const sim = this.blocks.map((b) => ({ ...b }));
+    const simAfterCounts = new Map();
     const missingIds = [];
+    const invalidOps = [];
     let validOpCount = 0;
+    const resolvedTargets = [];
 
-    for (const op of ops) {
-      if (!op || typeof op.op !== "string") continue;
-      if (op.op === "replace" && op.block && typeof op.block === "object") {
-        const idx = findSimIdx(op.block_id);
-        if (idx === -1) {
-          missingIds.push(String(op.block_id || "(missing id)"));
+    for (let oi = 0; oi < ops.length; oi++) {
+      const op = ops[oi];
+      if (!op || typeof op.op !== "string") {
+        invalidOps.push("(missing op)");
+        resolvedTargets.push(null);
+        continue;
+      }
+      if (op._unknown || !allowedOps.has(op.op)) {
+        invalidOps.push(op.op);
+        resolvedTargets.push(null);
+        continue;
+      }
+      const origText =
+        typeof op.original_text === "string"
+          ? op.original_text
+          : typeof op.expected_text === "string"
+            ? op.expected_text
+            : undefined;
+      if (op.op === "replace") {
+        const list = Array.isArray(op.blocks) ? op.blocks : op.block && typeof op.block === "object" ? [op.block] : [];
+        if (!list.length) {
+          invalidOps.push("replace (missing block)");
+          resolvedTargets.push(null);
+          continue;
+        }
+        const r = resolveIn(sim, op.block_id, origText);
+        if (r.idx === -1) {
+          missingIds.push(r.reason);
+          resolvedTargets.push(null);
         } else {
+          resolvedTargets.push({ anchorId: sim[r.idx].id });
+          const placeholders = list.map((b, k) => ({ id: k === 0 ? sim[r.idx].id : null, type: b?.type || "paragraph", content: "" }));
+          sim.splice(r.idx, 1, ...placeholders);
           validOpCount += 1;
         }
-      } else if (op.op === "insert_after") {
+      } else if (op.op === "insert_after" || op.op === "insert_before") {
         const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
-        if (!list.length) continue;
-        const idx = findSimIdx(op.block_id);
-        if (idx === -1) {
-          missingIds.push(String(op.block_id || "(missing id)"));
+        if (!list.length) {
+          resolvedTargets.push(null);
+          continue;
+        }
+        const r = resolveIn(sim, op.block_id, origText);
+        if (r.idx === -1) {
+          missingIds.push(r.reason);
+          resolvedTargets.push(null);
         } else {
-          const placeholders = list.map(() => ({ id: null, block_id: null }));
-          sim.splice(idx + 1, 0, ...placeholders);
+          const anchorId = sim[r.idx].id;
+          const prevOffset = op.op === "insert_after" ? simAfterCounts.get(anchorId) || 0 : 0;
+          const insertPos = op.op === "insert_after" ? r.idx + 1 + prevOffset : r.idx;
+          const placeholders = list.map(() => ({ id: null, type: "paragraph", content: "" }));
+          sim.splice(insertPos, 0, ...placeholders);
+          if (op.op === "insert_after") {
+            simAfterCounts.set(anchorId, prevOffset + list.length);
+          }
+          resolvedTargets.push({ anchorId });
           validOpCount += 1;
         }
       } else if (op.op === "append") {
         const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
-        if (!list.length) continue;
-        for (let i = 0; i < list.length; i++) {
-          sim.push({ id: null, block_id: null });
+        if (!list.length) {
+          resolvedTargets.push(null);
+          continue;
         }
+        for (let i = 0; i < list.length; i++) {
+          sim.push({ id: null, type: "paragraph", content: "" });
+        }
+        resolvedTargets.push({ append: true });
         validOpCount += 1;
       } else if (op.op === "delete") {
-        const idx = findSimIdx(op.block_id);
-        if (idx === -1) {
-          missingIds.push(String(op.block_id || "(missing id)"));
+        const r = resolveIn(sim, op.block_id, origText);
+        if (r.idx === -1) {
+          missingIds.push(r.reason);
+          resolvedTargets.push(null);
         } else {
-          sim.splice(idx, 1);
+          resolvedTargets.push({ anchorId: sim[r.idx].id });
+          sim.splice(r.idx, 1);
           validOpCount += 1;
         }
       }
     }
 
+    if (invalidOps.length > 0) {
+      return {
+        ok: false,
+        appliedCount: 0,
+        missingIds,
+        error: `Could not apply edits: unsupported action(s) ${invalidOps.join(", ")}. Nothing was changed.`,
+      };
+    }
     if (missingIds.length > 0) {
       return {
         ok: false,
@@ -588,37 +698,42 @@ export const editorSlashMethods = {
     const sel0 = this.captureSelState();
     const patchOps = [];
     const touchedIds = [];
-    for (const op of ops) {
-      if (!op || typeof op.op !== "string") continue;
-      if (op.op === "replace" && op.block && typeof op.block === "object") {
-        const idx = this.findBlockIndexByAnyId(op.block_id);
-        if (idx !== -1) {
-          const prev = this.blocks[idx];
-          let effectiveBlock = op.block;
-          if (op._preserveTargetType || !op.block.type) {
+    const afterCounts = new Map();
+    for (let oi = 0; oi < ops.length; oi++) {
+      const op = ops[oi];
+      const meta = resolvedTargets[oi];
+      if (!op || !meta) continue;
+      if (op.op === "replace") {
+        const idx = this.blocks.findIndex((b) => b.id === meta.anchorId);
+        if (idx === -1) continue;
+        const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
+        if (!list.length) continue;
+        const prev = this.blocks[idx];
+        const buildReplaced = (raw, preserveMeta) => {
+          let effectiveBlock = raw;
+          if (preserveMeta && (op._preserveTargetType || !raw.type)) {
             effectiveBlock = {
-              ...op.block,
+              ...raw,
               type: prev.type,
-              ...(prev.type === "heading" && op.block.level === undefined
-                ? { level: prev.level }
-                : {}),
-              ...(prev.type === "todo" && op.block.checked === undefined
-                ? { checked: prev.checked }
-                : {}),
-              ...(prev.type === "code" && op.block.language === undefined
-                ? { language: prev.language }
-                : {}),
-              ...(prev.type === "numbered_list" && op.block.start === undefined && prev.start
+              ...(prev.type === "heading" && raw.level === undefined ? { level: prev.level } : {}),
+              ...(prev.type === "todo" && raw.checked === undefined ? { checked: prev.checked } : {}),
+              ...(prev.type === "code" && raw.language === undefined ? { language: prev.language } : {}),
+              ...(prev.type === "numbered_list" && raw.start === undefined && prev.start
                 ? { start: prev.start }
                 : {}),
             };
           }
-          const nextBlock = this.normalizeAiBlockPayload(effectiveBlock, prev.id, prev.block_id, {
-            color: prev.color,
-            bg: prev.bg,
-            indent: prev.indent,
-            outdent: prev.outdent,
-          });
+          return this.normalizeAiBlockPayload(
+            effectiveBlock,
+            preserveMeta ? prev.id : null,
+            preserveMeta ? prev.block_id : null,
+            preserveMeta
+              ? { color: prev.color, bg: prev.bg, indent: prev.indent, outdent: prev.outdent }
+              : null
+          );
+        };
+        if (list.length === 1) {
+          const nextBlock = buildReplaced(list[0], true);
           patchOps.push({
             kind: "block",
             id: prev.id,
@@ -627,22 +742,36 @@ export const editorSlashMethods = {
           });
           this.blocks[idx] = nextBlock;
           touchedIds.push(prev.id);
-        }
-      } else if (op.op === "insert_after") {
-        const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
-        if (!list.length) continue;
-        const idx = this.findBlockIndexByAnyId(op.block_id);
-        if (idx !== -1) {
-          const created = list.map((b) => this.normalizeAiBlockPayload(b));
-          this.blocks.splice(idx + 1, 0, ...created);
+        } else {
+          const created = list.map((b, k) => buildReplaced(b, k === 0));
+          this.blocks.splice(idx, 1, ...created);
           patchOps.push({
             kind: "splice",
-            index: idx + 1,
-            removed: [],
+            index: idx,
+            removed: [cloneBlock(prev)],
             inserted: created.map((b) => cloneBlock(b)),
           });
           created.forEach((b) => touchedIds.push(b.id));
         }
+      } else if (op.op === "insert_after" || op.op === "insert_before") {
+        const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
+        if (!list.length) continue;
+        const idx = this.blocks.findIndex((b) => b.id === meta.anchorId);
+        if (idx === -1) continue;
+        const prevOffset = op.op === "insert_after" ? afterCounts.get(meta.anchorId) || 0 : 0;
+        const insertPos = op.op === "insert_after" ? idx + 1 + prevOffset : idx;
+        const created = list.map((b) => this.normalizeAiBlockPayload(b));
+        this.blocks.splice(insertPos, 0, ...created);
+        if (op.op === "insert_after") {
+          afterCounts.set(meta.anchorId, prevOffset + created.length);
+        }
+        patchOps.push({
+          kind: "splice",
+          index: insertPos,
+          removed: [],
+          inserted: created.map((b) => cloneBlock(b)),
+        });
+        created.forEach((b) => touchedIds.push(b.id));
       } else if (op.op === "append") {
         const list = Array.isArray(op.blocks) ? op.blocks : op.block ? [op.block] : [];
         if (!list.length) continue;
@@ -657,18 +786,17 @@ export const editorSlashMethods = {
         });
         created.forEach((b) => touchedIds.push(b.id));
       } else if (op.op === "delete") {
-        const idx = this.findBlockIndexByAnyId(op.block_id);
-        if (idx !== -1) {
-          const rem = this.blocks[idx];
-          if (this.collapsedIds.has(rem.id)) {
-            this.collapsedIds.delete(rem.id);
-            patchOps.push({ kind: "collapse", added: [], removed: [rem.id] });
-          }
-          this.collapsedFrontmatterIds.delete(rem.id);
-          this.rawFrontmatterIds.delete(rem.id);
-          this.blocks.splice(idx, 1);
-          patchOps.push({ kind: "splice", index: idx, removed: [cloneBlock(rem)], inserted: [] });
+        const idx = this.blocks.findIndex((b) => b.id === meta.anchorId);
+        if (idx === -1) continue;
+        const rem = this.blocks[idx];
+        if (this.collapsedIds.has(rem.id)) {
+          this.collapsedIds.delete(rem.id);
+          patchOps.push({ kind: "collapse", added: [], removed: [rem.id] });
         }
+        this.collapsedFrontmatterIds.delete(rem.id);
+        this.rawFrontmatterIds.delete(rem.id);
+        this.blocks.splice(idx, 1);
+        patchOps.push({ kind: "splice", index: idx, removed: [cloneBlock(rem)], inserted: [] });
       }
     }
 
@@ -719,18 +847,41 @@ export const editorSlashMethods = {
     const old = this.blocks[idx];
     if (!old) return;
     if (type === "table" && old.type === "table") return;
-    this.withBlockUndo(old.id, () => {
-      this.collapsedIds.delete(old.id);
-      const styleBase = {};
-      if (isValidColorName(old.color)) styleBase.color = old.color;
-      if (isValidColorName(old.bg)) styleBase.bg = old.bg;
-      if (old.block_id) styleBase.block_id = old.block_id;
+    if (type === "divider") {
       const rawFallback =
         old.type === "table"
           ? serializeTableFallbackText(old)
           : old.type === "frontmatter" || old.type === "raw_markdown"
             ? old.raw || ""
             : old.content || "";
+      const fallbackText =
+        old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
+      const hasContent =
+        old.type === "table" || old.type === "image" || fallbackText.trim().length > 0;
+      if (hasContent) {
+        const dividerBlock = { id: genBlockId(), type: "divider" };
+        this.withSpliceUndo(idx + 1, 0, () => {
+          this.blocks.splice(idx + 1, 0, dividerBlock);
+        });
+        this.render(old.id, "end");
+        this.onDirty();
+        return;
+      }
+    }
+    this.withBlockUndo(old.id, () => {
+      this.collapsedIds.delete(old.id);
+      const styleBase = {};
+      if (isValidColorName(old.color)) styleBase.color = old.color;
+      if (isValidColorName(old.bg)) styleBase.bg = old.bg;
+      if (old.block_id) styleBase.block_id = old.block_id;
+      const rawBase =
+        old.type === "table"
+          ? serializeTableFallbackText(old)
+          : old.type === "frontmatter" || old.type === "raw_markdown"
+            ? old.raw || ""
+            : old.content || "";
+      const rawFallback =
+        old.type === "quote" && type !== "callout" ? stripCalloutPrefix(rawBase) : rawBase;
       const fallbackText =
         old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
       if (type === "paragraph") {
@@ -754,10 +905,11 @@ export const editorSlashMethods = {
             : {};
         this.blocks[idx] = { id: old.id, ...styleBase, ...keepIndent, type, content: fallbackText };
       } else if (type === "callout") {
-        const hasTag = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test(fallbackText.trimStart());
-        const calloutContent = hasTag
+        const calloutContent = parseCalloutContent(fallbackText)
           ? fallbackText
-          : `[!NOTE]\n${fallbackText || ""}`.trimEnd();
+          : fallbackText
+            ? `[!NOTE]\n${fallbackText}`
+            : "[!NOTE]";
         this.blocks[idx] = { id: old.id, ...styleBase, type: "quote", content: calloutContent };
       } else if (type === "todo") {
         const keepIndent = (Number(old.indent) || 0) > 0 ? { indent: Number(old.indent) } : {};
@@ -816,6 +968,139 @@ export const editorSlashMethods = {
       }
     });
     this.render(old.id, type === "table" ? { row: 0, col: 0, atEnd: false } : "end");
+    this.onDirty();
+  },
+
+  turnBlocksInto(blockIds, type, level = 1) {
+    this.syncAllEditableFromDom();
+    const idSet = new Set((blockIds || []).filter(Boolean));
+    const indices = [];
+    for (let i = 0; i < this.blocks.length; i++) {
+      if (idSet.has(this.blocks[i].id)) indices.push(i);
+    }
+    if (!indices.length) return;
+    if (indices.length === 1) {
+      this.turnBlockInto(indices[0], type, level);
+      return;
+    }
+
+    const sel0 = this.captureSelState();
+    const patchOps = [];
+    const nextSelectedIds = [];
+    const targetLevel = Math.min(5, Math.max(1, Number(level) || 1));
+
+    // Iterate from last to first so divider insertions do not shift earlier indices.
+    for (let k = indices.length - 1; k >= 0; k--) {
+      const idx = indices[k];
+      const old = this.blocks[idx];
+      if (!old) continue;
+      if (old.type === "frontmatter" || old.type === "image") {
+        nextSelectedIds.push(old.id);
+        continue;
+      }
+      if (type === "table" && old.type === "table") {
+        nextSelectedIds.push(old.id);
+        continue;
+      }
+
+      const rawBase =
+        old.type === "table"
+          ? serializeTableFallbackText(old)
+          : old.type === "raw_markdown"
+            ? old.raw || ""
+            : old.content || "";
+      const rawFallback =
+        old.type === "quote" && type !== "callout" ? stripCalloutPrefix(rawBase) : rawBase;
+      const fallbackText =
+        old.type === "paragraph" ? stripBlockTriggerPrefix(rawFallback, type) : rawFallback;
+
+      if (type === "divider") {
+        const hasContent = old.type === "table" || fallbackText.trim().length > 0;
+        if (hasContent) {
+          const dividerBlock = { id: genBlockId(), type: "divider" };
+          this.blocks.splice(idx + 1, 0, dividerBlock);
+          patchOps.push({
+            kind: "splice",
+            index: idx + 1,
+            removed: [],
+            inserted: [cloneBlock(dividerBlock)],
+          });
+          nextSelectedIds.push(old.id);
+          continue;
+        }
+      }
+
+      const styleBase = {};
+      if (isValidColorName(old.color)) styleBase.color = old.color;
+      if (isValidColorName(old.bg)) styleBase.bg = old.bg;
+      if (old.block_id) styleBase.block_id = old.block_id;
+      if (this.collapsedIds.has(old.id)) {
+        this.collapsedIds.delete(old.id);
+        patchOps.push({ kind: "collapse", added: [], removed: [old.id] });
+      }
+
+      let nextBlock = old;
+      if (type === "paragraph") {
+        nextBlock = { id: old.id, ...styleBase, type: "paragraph", content: fallbackText };
+      } else if (type === "heading") {
+        nextBlock = { id: old.id, ...styleBase, type: "heading", level: targetLevel, content: fallbackText };
+      } else if (type === "bullet_list" || type === "numbered_list" || type === "quote") {
+        const keepIndent =
+          (type === "bullet_list" || type === "numbered_list") && (Number(old.indent) || 0) > 0
+            ? { indent: Number(old.indent) }
+            : {};
+        nextBlock = { id: old.id, ...styleBase, ...keepIndent, type, content: fallbackText };
+      } else if (type === "todo") {
+        const keepIndent = (Number(old.indent) || 0) > 0 ? { indent: Number(old.indent) } : {};
+        nextBlock = {
+          id: old.id,
+          ...styleBase,
+          ...keepIndent,
+          type: "todo",
+          checked: Boolean(old.checked),
+          content: fallbackText,
+        };
+      } else if (type === "divider") {
+        nextBlock = { id: old.id, ...styleBase, type: "divider" };
+      } else if (type === "code") {
+        nextBlock = { id: old.id, ...styleBase, type: "code", language: old.language || "", content: fallbackText };
+      } else if (type === "math") {
+        nextBlock = {
+          id: old.id,
+          ...styleBase,
+          type: "math",
+          content: fallbackText.replace(/^\$\$\s*|\s*\$\$$/g, ""),
+        };
+      } else if (type === "table") {
+        const parsed = tryParseMarkdownTable(fallbackText.trim());
+        if (parsed) {
+          const norm = normalizeTableData(parsed.rows, parsed.alignments);
+          nextBlock = { id: old.id, ...styleBase, type: "table", ...norm };
+        } else {
+          const tbl = createEmptyTableBlock(old.id, 3, 2);
+          if (fallbackText.trim()) tbl.rows[0][0] = fallbackText.trim();
+          nextBlock = { ...tbl, ...styleBase };
+        }
+      }
+
+      if (nextBlock !== old) {
+        patchOps.push({
+          kind: "block",
+          id: old.id,
+          before: cloneBlock(old),
+          after: cloneBlock(nextBlock),
+        });
+        this.blocks[idx] = nextBlock;
+      }
+      nextSelectedIds.push(old.id);
+    }
+
+    if (patchOps.length === 0) return;
+    this.rebuildIndexMap();
+    this.recordUndoTransaction(patchOps, sel0, this.captureSelState());
+    this.selectedBlockIds = new Set(nextSelectedIds);
+    this.render(null);
+    this.syncSelectedClasses();
     this.onDirty();
   },
 };

@@ -23,8 +23,10 @@
 }
 
 .document-sheet {
+  width: 100%;
   max-width: 860px;
   margin: 0 auto;
+  zoom: var(--sw-note-zoom, 1);
 }
 
 .editor-stage.wide-surface .editor-scroll {
@@ -92,7 +94,7 @@
   align-items: flex-start;
   position: relative;
   border-radius: var(--radius-sm);
-  padding: 2px 0;
+  padding: 1px 0;
   padding-left: calc(var(--block-depth, 0) * 26px + var(--block-indent, 0) * 28px);
   scroll-margin-top: 24px;
 }
@@ -145,22 +147,26 @@
 
 .block-row.block-selected.block-heading:not(.block-selected-first) {
   margin-top: 0;
-  padding-top: 24px;
+  padding-top: 25px;
 }
 
 .block-row.block-selected.block-heading-1:not(.block-selected-first) {
   margin-top: 0;
-  padding-top: 30px;
+  padding-top: 31px;
+}
+
+.block-row.block-selected.block-heading + .block-row.block-selected.block-heading {
+  padding-top: 9px;
 }
 
 .block-row.block-selected.block-heading:not(.block-selected-last) {
   margin-bottom: 0;
-  padding-bottom: 4px;
+  padding-bottom: 3px;
 }
 
 .block-row.block-selected.block-heading-1:not(.block-selected-last) {
   margin-bottom: 0;
-  padding-bottom: 6px;
+  padding-bottom: 3px;
 }
 
 .block-row.block-selected > .block-main {
@@ -276,6 +282,10 @@ body.is-dragging-block * {
   opacity: 1;
 }
 
+.blocks-container:has(.block-row:hover) .block-row:focus-within:not(:hover) .block-gutter {
+  opacity: 0;
+}
+
 .gutter-btn {
   width: 20px;
   height: 22px;
@@ -311,13 +321,21 @@ body.is-dragging-block * {
 
 /* Heading Blocks + Collapse Chevron */
 .block-row.block-heading {
-  margin-top: 22px;
+  margin-top: 24px;
   margin-bottom: 2px;
 }
 
 .block-row.block-heading-1 {
-  margin-top: 28px;
-  margin-bottom: 4px;
+  margin-top: 30px;
+  margin-bottom: 2px;
+}
+
+.block-row.block-heading + .block-row.block-heading {
+  margin-top: 8px;
+}
+
+.block-row.block-heading .block-editable {
+  padding-bottom: 2px;
 }
 
 .heading-toggle {
@@ -365,8 +383,8 @@ body.is-dragging-block * {
   outline: none;
   word-break: break-word;
   white-space: pre-wrap;
-  line-height: 1.68;
-  padding: 3px 4px;
+  line-height: 1.58;
+  padding: 2px 4px;
   border-radius: var(--radius-sm);
 }
 
@@ -487,7 +505,7 @@ body.is-dragging-block * {
 .block-row.block-todo + .block-row.block-bullet-list,
 .block-row.block-todo + .block-row.block-numbered-list,
 .block-row.block-todo + .block-row.block-todo {
-  margin-top: -3px;
+  margin-top: -1px;
 }
 
 .block-list-marker {
@@ -630,12 +648,143 @@ html[data-theme="dark"] .inline-code {
   color: var(--text-secondary);
 }
 
-.block-row.block-callout > .block-main {
-  border-left: 3px solid var(--accent);
-  background: var(--accent-bg);
-  border-radius: var(--radius-sm);
-  padding: 6px 10px;
+.block-row.block-callout {
+  --sw-callout-accent: var(--sw-text-blue);
+  --sw-callout-bg: var(--sw-bg-blue);
 }
+
+.block-row.block-callout[data-callout="note"] {
+  --sw-callout-accent: var(--sw-text-blue);
+  --sw-callout-bg: var(--sw-bg-blue);
+}
+
+.block-row.block-callout[data-callout="tip"] {
+  --sw-callout-accent: var(--sw-text-green);
+  --sw-callout-bg: var(--sw-bg-green);
+}
+
+.block-row.block-callout[data-callout="important"] {
+  --sw-callout-accent: var(--sw-text-purple);
+  --sw-callout-bg: var(--sw-bg-purple);
+}
+
+.block-row.block-callout[data-callout="warning"] {
+  --sw-callout-accent: var(--sw-text-orange);
+  --sw-callout-bg: var(--sw-bg-orange);
+}
+
+.block-row.block-callout[data-callout="caution"] {
+  --sw-callout-accent: var(--sw-text-red);
+  --sw-callout-bg: var(--sw-bg-red);
+}
+
+.block-row.block-callout > .block-main {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  border-left: 3px solid var(--sw-callout-accent);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px 8px 12px;
+  color: var(--text-primary);
+}
+
+.block-row.block-callout:not([data-bg]) > .block-main {
+  background: var(--sw-callout-bg);
+}
+
+.block-row.block-callout[data-color] > .block-main {
+  border-left-color: currentColor;
+  color: inherit;
+}
+
+.block-row.block-callout .block-editable {
+  min-height: 24px;
+  width: 100%;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.callout-header {
+  display: flex;
+  align-items: center;
+  margin-left: -2px;
+  user-select: none;
+}
+
+.callout-type-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--sw-callout-accent);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.block-row.block-callout[data-color] .callout-type-btn {
+  color: currentColor;
+}
+
+.callout-type-btn:hover,
+.callout-type-btn[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+
+.callout-type-btn:focus-visible {
+  outline: 2px solid var(--sw-callout-accent);
+  outline-offset: 1px;
+}
+
+.callout-type-icon,
+.callout-menu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.callout-type-icon svg,
+.callout-menu-icon svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.callout-type-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  opacity: 0.72;
+}
+
+.callout-type-chevron svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+.popover.callout-type-menu {
+  min-width: 164px;
+  z-index: 80;
+}
+
+.callout-menu-icon[data-callout="note"] { color: var(--sw-text-blue); }
+.callout-menu-icon[data-callout="tip"] { color: var(--sw-text-green); }
+.callout-menu-icon[data-callout="important"] { color: var(--sw-text-purple); }
+.callout-menu-icon[data-callout="warning"] { color: var(--sw-text-orange); }
+.callout-menu-icon[data-callout="caution"] { color: var(--sw-text-red); }
 
 .block-raw-card {
   flex: 1;
@@ -1959,6 +2108,7 @@ body.is-reordering-table * {
   line-height: 1.6;
   outline: none;
   resize: none;
+  zoom: var(--sw-note-zoom, 1);
 }
 
 /* Notion-Style Inline Editor AI Popover */

@@ -102,7 +102,7 @@ export const graphRenderer2dMethods = {
   nodeRadius(node, currentFile = null) {
     let base = node._baseRadius;
     if (base === undefined) {
-      const nodeCount = Math.max(1, this.rawNodes.length);
+      const nodeCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
       const prRatio =
         typeof node.pagerank === "number" && node.pagerank > 0 ? node.pagerank * nodeCount : 1;
       const excessPr = Math.max(0, prRatio - 1);
@@ -175,20 +175,38 @@ export const graphRenderer2dMethods = {
 
     if (this.nodes.length === 0) {
       this.glRenderer?.clear();
-      ctx.fillStyle = colors.textMuted;
-      ctx.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(
-        this._loadInFlight
-          ? "Building knowledge graph..."
-          : this.rawNodes.length === 0
-            ? "Open a folder with Markdown notes to view the graph."
-            : "No nodes match the current graph filter.",
-        this.width / 2,
-        this.height / 2
-      );
+      this.renderEmptyOverlay?.();
+      if (!this.emptyOverlayEl || this.emptyOverlayEl.hidden) {
+        ctx.fillStyle = colors.textMuted;
+        ctx.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(
+          this._loadInFlight
+            ? "Building knowledge graph..."
+            : this.rawNodes.length === 0
+              ? "Open a folder with Markdown notes to view the graph."
+              : "No notes match the current filter.",
+          this.width / 2,
+          this.height / 2
+        );
+      }
       ctx.restore();
       return;
+    }
+    if (this.emptyOverlayEl) this.emptyOverlayEl.hidden = true;
+
+    if (this.edgeCount === 0 && !this._loadInFlight) {
+      ctx.save();
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.fillStyle = colors.textMuted;
+      ctx.font = "12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(
+        "Your notes are not linked yet. Type @@ in a note to link to another one.",
+        this.width / 2,
+        Math.max(48, this.height - 64)
+      );
+      ctx.restore();
     }
 
     const useWebGL = Boolean(this.nodes.length > 1500 && this.ensureGlRenderer()?.supported);
@@ -1207,7 +1225,7 @@ export const graphRenderer2dMethods = {
         labelCandidates.push(n);
       }
     } else {
-      const nodeCount = Math.max(1, this.rawNodes.length);
+      const nodeCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
       labelCandidates = visibleNodes
         .filter((node) => {
           const isPriority =

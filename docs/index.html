@@ -6,7 +6,7 @@
   <title>Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
   <meta
     name="description"
-    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 11.75 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, and a built-in MCP server."
+    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 14.04 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, and a built-in MCP server."
   />
   <meta
     name="keywords"
@@ -64,7 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
-        "softwareVersion": "1.6.5",
+        "softwareVersion": "1.6.6",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -73,7 +73,7 @@
         "downloadUrl": "https://skillweaver.ai/download/",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
-        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 11.75 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
+        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 14.04 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
         "author": {
           "@type": "Organization",
           "name": "Frobbly Foundation (maintained by KrXhian)"
@@ -191,7 +191,7 @@
     <section class="hero">
       <h1>Plain-folder Markdown editor with a Rust graph engine and MCP server.</h1>
       <p class="hero-lead">
-        A single <code>6.83 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
+        A single <code>6.97 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
       </p>
       <div class="hero-actions">
         <div class="cta-row">
@@ -199,19 +199,19 @@
           <a class="btn-secondary" href="./demo/">Try Live Demo</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.6.5 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+        <div class="hero-meta">v1.6.6 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
       </div>
 
       <figure class="shot-frame shot-hero demo-frame">
         <iframe
           class="demo-iframe"
-          src="./demo/?embed=1"
-          title="Skillweaver v1.6.5 interactive web demo"
+          src="./demo/app.html?embed=1"
+          title="Skillweaver v1.6.6 interactive web demo"
           loading="eager"
           allow="clipboard-read; clipboard-write"
         ></iframe>
         <figcaption class="shot-caption demo-caption">
-          <span><strong>Live browser preview (1:1 v1.6.5 UI):</strong> Edit blocks, drag table rows/columns, switch Morning/Afternoon/Night, click the frog, press <code>Ctrl+G</code> for Graph, or <code>Ctrl+J</code> for Frobbly.</span>
+          <span><strong>Live browser preview (1:1 v1.6.6 UI):</strong> Edit blocks, drag table rows/columns, switch Morning/Afternoon/Night, click the frog, press <code>Ctrl+G</code> for Graph, or <code>Ctrl+J</code> for Frobbly.</span>
           <a class="demo-open-link" href="./demo/">Open fullscreen demo &rarr;</a>
         </figcaption>
       </figure>
@@ -219,19 +219,19 @@
 
     <section class="strip" aria-label="Measured 10,000-note and 20,000-note benchmarks and runtime highlights">
       <div class="strip-item">
-        <strong>0.74 ms</strong>
+        <strong>0.48 ms</strong>
         <span>Citation-authority PageRank across 10,000 notes and 49,975 links</span>
       </div>
       <div class="strip-item">
-        <strong>4.42 ms</strong>
-        <span>10k .swftx v2 BM25 search load (10.64 ms watcher-active query)</span>
+        <strong>3.37 ms</strong>
+        <span>10k .swftx v2 BM25 search load (7.49 ms watcher-active query)</span>
       </div>
       <div class="strip-item">
-        <strong>11.75 ms</strong>
+        <strong>14.04 ms</strong>
         <span>Deterministic Leiden community clustering across 10,000 notes</span>
       </div>
       <div class="strip-item">
-        <strong>6.83 MiB</strong>
+        <strong>6.97 MiB</strong>
         <span>Single Windows binary: Rust, WebView2, WebGL2 graph, and <code>--mcp</code></span>
       </div>
     </section>
@@ -250,20 +250,20 @@
       </div>
       <div class="code-card">
         <div class="code-card-head">
-          <span>v1.6.5 &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
+          <span>v1.6.6 &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
           <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
         </div>
         <pre id="bench-code" class="code-box"># powershell -ExecutionPolicy Bypass -File scripts/check-perf-regression.ps1 -RunBenchmarks
-pagerank_only_ms        =   0.74 ms  # 10,000 nodes / 49,975 edges
-leiden_only_ms          =  11.75 ms  # weighted multi-level Leiden topics
-cold_graph_ms           = 601.32 ms  # full parallel scan &amp; parse
-warm_restart_swidx_ms   = 324.29 ms  # .swidx binary disk cache reload
-warm_graph_ms           = 263.00 ms  # OnceLock DerivedVaultIndex
-incremental_1edit_ms    = 331.29 ms  # 1-edit incremental graph rebuild
-list_paginated_ms       = 250.45 ms  # paginated degree summaries
-neighborhood_2hop_ms    = 267.09 ms  # depth=2, max_tokens=2000
-warm_swftx_v2_load_ms   =   4.42 ms  # .swftx v2 BM25 load (4.11 ms delta)
-history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)</pre>
+pagerank_only_ms        =   0.48 ms  # 10,000 nodes / 49,975 edges
+leiden_only_ms          =  14.04 ms  # weighted multi-level Leiden topics
+cold_graph_ms           = 587.67 ms  # full parallel scan &amp; parse
+warm_restart_swidx_ms   = 256.57 ms  # .swidx binary disk cache reload
+warm_graph_ms           = 202.85 ms  # OnceLock DerivedVaultIndex
+incremental_1edit_ms    = 274.85 ms  # 1-edit incremental graph rebuild
+list_paginated_ms       = 155.72 ms  # paginated degree summaries
+neighborhood_2hop_ms    = 195.71 ms  # depth=2, max_tokens=2000
+warm_swftx_v2_load_ms   =   3.37 ms  # .swftx v2 BM25 load (4.87 ms delta)
+history_combined_ms     =   0.126 ms # autosave lock + capture (gate &lt; 0.50)</pre>
       </div>
     </section>
 
@@ -339,7 +339,7 @@ history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)<
 
     <section class="cta-band">
       <div>
-        <h2>Download v1.6.5 or build from source</h2>
+        <h2>Download v1.6.6 or build from source</h2>
         <p>Portable Windows x64 and ARM64 binaries, Apache-2.0 licensed, over your own local Markdown folder.</p>
       </div>
       <div class="cta-row">
@@ -351,7 +351,7 @@ history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)<
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.6.5 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.6.6 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>

@@ -137,11 +137,18 @@ fn sanitize_schema_for_gemini(schema: &Value) -> Value {
     }
 }
 
-/// Combines active read-only Vault Tools and/or opt-in Web Search tools based on request toggles.
-pub fn active_tool_definitions(include_vault_tools: bool, include_web_search: bool) -> Vec<Value> {
+/// Combines active read-only Vault Tools, opt-in Web Search tools, and in-app open-note tools.
+pub fn active_tool_definitions_with_open_note(
+    include_vault_tools: bool,
+    include_web_search: bool,
+    include_open_note: bool,
+) -> Vec<Value> {
     let mut defs = Vec::new();
     if include_vault_tools {
         defs.extend(read_only_tool_definitions());
+    }
+    if include_open_note {
+        defs.extend(super::open_note_tools::open_note_tool_definitions());
     }
     if include_web_search {
         defs.extend(web_search_tool_definitions());
@@ -150,69 +157,108 @@ pub fn active_tool_definitions(include_vault_tools: bool, include_web_search: bo
 }
 
 /// Builds Google Gemini `tools: [{ functionDeclarations }]` payload for enabled tools.
+pub fn build_gemini_tools_with_open_note(
+    include_vault_tools: bool,
+    include_web_search: bool,
+    include_open_note: bool,
+) -> Value {
+    let declarations: Vec<Value> = active_tool_definitions_with_open_note(
+        include_vault_tools,
+        include_web_search,
+        include_open_note,
+    )
+    .into_iter()
+    .map(|def| {
+        let name = def.get("name").cloned().unwrap_or(Value::Null);
+        let description = def.get("description").cloned().unwrap_or(Value::Null);
+        let parameters = def
+            .get("inputSchema")
+            .map(sanitize_schema_for_gemini)
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        json!({
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+        })
+    })
+    .collect();
+    json!([{ "functionDeclarations": declarations }])
+}
+
+/// Builds Google Gemini `tools: [{ functionDeclarations }]` payload for enabled tools.
 pub fn build_gemini_tools(include_vault_tools: bool, include_web_search: bool) -> Value {
-    let declarations: Vec<Value> = active_tool_definitions(include_vault_tools, include_web_search)
-        .into_iter()
-        .map(|def| {
-            let name = def.get("name").cloned().unwrap_or(Value::Null);
-            let description = def.get("description").cloned().unwrap_or(Value::Null);
-            let parameters = def
-                .get("inputSchema")
-                .map(sanitize_schema_for_gemini)
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            json!({
+    build_gemini_tools_with_open_note(include_vault_tools, include_web_search, false)
+}
+
+/// Builds OpenAI / OpenRouter / Ollama / Custom `tools` array for enabled tools.
+pub fn build_openai_tools_with_open_note(
+    include_vault_tools: bool,
+    include_web_search: bool,
+    include_open_note: bool,
+) -> Value {
+    let tools: Vec<Value> = active_tool_definitions_with_open_note(
+        include_vault_tools,
+        include_web_search,
+        include_open_note,
+    )
+    .into_iter()
+    .map(|def| {
+        let name = def.get("name").cloned().unwrap_or(Value::Null);
+        let description = def.get("description").cloned().unwrap_or(Value::Null);
+        let parameters = def
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        json!({
+            "type": "function",
+            "function": {
                 "name": name,
                 "description": description,
                 "parameters": parameters,
-            })
+            }
         })
-        .collect();
-    json!([{ "functionDeclarations": declarations }])
+    })
+    .collect();
+    Value::Array(tools)
 }
 
 /// Builds OpenAI / OpenRouter / Ollama / Custom `tools` array for enabled tools.
 pub fn build_openai_tools(include_vault_tools: bool, include_web_search: bool) -> Value {
-    let tools: Vec<Value> = active_tool_definitions(include_vault_tools, include_web_search)
-        .into_iter()
-        .map(|def| {
-            let name = def.get("name").cloned().unwrap_or(Value::Null);
-            let description = def.get("description").cloned().unwrap_or(Value::Null);
-            let parameters = def
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            json!({
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": parameters,
-                }
-            })
+    build_openai_tools_with_open_note(include_vault_tools, include_web_search, false)
+}
+
+/// Builds Anthropic Claude `tools` array for enabled tools.
+pub fn build_anthropic_tools_with_open_note(
+    include_vault_tools: bool,
+    include_web_search: bool,
+    include_open_note: bool,
+) -> Value {
+    let tools: Vec<Value> = active_tool_definitions_with_open_note(
+        include_vault_tools,
+        include_web_search,
+        include_open_note,
+    )
+    .into_iter()
+    .map(|def| {
+        let name = def.get("name").cloned().unwrap_or(Value::Null);
+        let description = def.get("description").cloned().unwrap_or(Value::Null);
+        let input_schema = def
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        json!({
+            "name": name,
+            "description": description,
+            "input_schema": input_schema,
         })
-        .collect();
+    })
+    .collect();
     Value::Array(tools)
 }
 
 /// Builds Anthropic Claude `tools` array for enabled tools.
 pub fn build_anthropic_tools(include_vault_tools: bool, include_web_search: bool) -> Value {
-    let tools: Vec<Value> = active_tool_definitions(include_vault_tools, include_web_search)
-        .into_iter()
-        .map(|def| {
-            let name = def.get("name").cloned().unwrap_or(Value::Null);
-            let description = def.get("description").cloned().unwrap_or(Value::Null);
-            let input_schema = def
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            json!({
-                "name": name,
-                "description": description,
-                "input_schema": input_schema,
-            })
-        })
-        .collect();
-    Value::Array(tools)
+    build_anthropic_tools_with_open_note(include_vault_tools, include_web_search, false)
 }
 
 /// Mutable provider conversation state carried across tool-calling rounds.
@@ -232,7 +278,17 @@ impl ProviderConversation {
         include_vault_tools: bool,
         include_web_search: bool,
     ) -> Result<Self, String> {
-        let has_any_tools = include_vault_tools || include_web_search;
+        Self::new_with_open_note(prefs, req, include_vault_tools, include_web_search, false)
+    }
+
+    pub fn new_with_open_note(
+        prefs: &AiPrefs,
+        req: &AiChatRequest,
+        include_vault_tools: bool,
+        include_web_search: bool,
+        include_open_note: bool,
+    ) -> Result<Self, String> {
+        let has_any_tools = include_vault_tools || include_web_search || include_open_note;
         let provider = prefs.provider.trim().to_ascii_lowercase();
         let model = prefs.model.trim();
         if model.is_empty() {
@@ -288,7 +344,11 @@ impl ProviderConversation {
                     body["system_instruction"] = json!({ "parts": system_parts });
                 }
                 if has_any_tools {
-                    body["tools"] = build_gemini_tools(include_vault_tools, include_web_search);
+                    body["tools"] = build_gemini_tools_with_open_note(
+                        include_vault_tools,
+                        include_web_search,
+                        include_open_note,
+                    );
                 }
                 Ok(Self {
                     provider,
@@ -336,7 +396,11 @@ impl ProviderConversation {
                     body["system"] = Value::Array(system_blocks);
                 }
                 if has_any_tools {
-                    body["tools"] = build_anthropic_tools(include_vault_tools, include_web_search);
+                    body["tools"] = build_anthropic_tools_with_open_note(
+                        include_vault_tools,
+                        include_web_search,
+                        include_open_note,
+                    );
                 }
                 Ok(Self {
                     provider,
@@ -381,7 +445,11 @@ impl ProviderConversation {
                     "messages": messages,
                 });
                 if has_any_tools {
-                    body["tools"] = build_openai_tools(include_vault_tools, include_web_search);
+                    body["tools"] = build_openai_tools_with_open_note(
+                        include_vault_tools,
+                        include_web_search,
+                        include_open_note,
+                    );
                 }
 
                 let mut headers =

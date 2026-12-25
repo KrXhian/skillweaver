@@ -29,6 +29,8 @@ export function createSaveCoordinator({
   onSaved,
   onSaveError,
   autosaveDelayMs = 900,
+  retryDelaysMs = [1000, 2000, 5000, 10000, 30000],
+  onRetryStateChange = null,
   scheduleTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (id) => clearTimeout(id),
 }) {
@@ -37,6 +39,10 @@ export function createSaveCoordinator({
   let editRev = 0;
   let savedRev = 0;
   let saveTimer = null;
+  let retryTimer = null;
+  let retryAttempt = 0;
+  let lastSaveError = null;
+  let failureNotified = false;
   let inFlightPromise = null;
   let pendingForce = false;
   let pendingTrigger = "auto";
@@ -98,12 +104,31 @@ export function createSaveCoordinator({
     }
   }
 
+  function clearRetryTimer() {
+    if (retryTimer !== null) {
+      clearTimer(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function clearRetryState() {
+    clearRetryTimer();
+    const wasFailed = failureNotified || retryAttempt > 0 || lastSaveError !== null;
+    retryAttempt = 0;
+    lastSaveError = null;
+    failureNotified = false;
+    if (wasFailed) {
+      onRetryStateChange?.({ failed: false, retrying: false, attempt: 0, error: null });
+    }
+  }
+
   function syncActiveIdentity() {
     const target = getActiveTarget?.() || {};
     const nextVault = target.vaultPath || "";
     const nextRel = target.relPath || null;
     if (!matchesTarget(nextVault, nextRel)) {
       clearAutosaveTimer();
+      clearRetryState();
       activeVaultPath = nextVault;
       activeRelPath = nextRel;
       editRev = 0;
@@ -124,6 +149,7 @@ export function createSaveCoordinator({
 
   function resetForNote(vaultPath, relPath) {
     clearAutosaveTimer();
+    clearRetryState();
     activeVaultPath = vaultPath || "";
     activeRelPath = relPath || null;
     editRev = 0;
@@ -148,9 +174,11 @@ export function createSaveCoordinator({
     if (!markDirty(trigger, opts)) return;
     if (isBlockedByConflict?.()) {
       clearAutosaveTimer();
+      clearRetryState();
       setSaveStatus?.("conflict");
       return;
     }
+    clearRetryTimer();
     setSaveStatus?.("unsaved");
     clearAutosaveTimer();
     saveTimer = scheduleTimer(() => {
@@ -199,6 +227,7 @@ export function createSaveCoordinator({
         if (res?.conflict) {
           if (stillSameNote) {
             // Preserve the uncommitted trigger & mandatory rollback guarantee across conflict resolution.
+            clearRetryState();
             pendingTrigger = mergeSaveTrigger(pendingTrigger, submittedTrigger);
             if (submittedRequiresRollback) {
               pendingRequiresRollback = true;
@@ -210,6 +239,7 @@ export function createSaveCoordinator({
         }
 
         if (stillSameNote) {
+          clearRetryState();
           savedRev = Math.max(savedRev, submittedRev);
           const hasNewerEdits = editRev > savedRev;
           setDirtyFlag?.(hasNewerEdits);
@@ -240,8 +270,44 @@ export function createSaveCoordinator({
             pendingRequiresRollback = true;
           }
           setDirtyFlag?.(editRev > savedRev);
-          setSaveStatus?.(isBlockedByConflict?.() ? "conflict" : "unsaved");
-          onSaveError?.({ vaultPath: vaultToSave, relPath: fileToSave, err });
+          if (isBlockedByConflict?.()) {
+            clearRetryState();
+            setSaveStatus?.("conflict");
+          } else {
+            const isFirstFailure = !failureNotified;
+            failureNotified = true;
+            lastSaveError = err;
+            setSaveStatus?.("failed");
+            onSaveError?.({
+              vaultPath: vaultToSave,
+              relPath: fileToSave,
+              err,
+              attempt: retryAttempt,
+              isFirstFailure,
+            });
+            clearRetryTimer();
+            const delay =
+              retryDelaysMs[Math.min(retryAttempt, retryDelaysMs.length - 1)] || 30000;
+            retryAttempt += 1;
+            retryTimer = scheduleTimer(() => {
+              retryTimer = null;
+              if (
+                !matchesTarget(vaultToSave, fileToSave) ||
+                isBlockedByConflict?.() ||
+                editRev <= savedRev
+              ) {
+                return;
+              }
+              flushSave({ force: false });
+            }, delay);
+            onRetryStateChange?.({
+              failed: true,
+              retrying: true,
+              attempt: retryAttempt,
+              nextDelayMs: delay,
+              error: err,
+            });
+          }
         }
         return false;
       }
@@ -264,6 +330,7 @@ export function createSaveCoordinator({
     requireRollback = false,
   } = {}) {
     clearAutosaveTimer();
+    clearRetryTimer();
     if (force) {
       pendingForce = true;
     }
@@ -321,14 +388,22 @@ export function createSaveCoordinator({
     }
   }
 
+  function retryNow() {
+    clearRetryTimer();
+    return flushSave({ force: false });
+  }
+
   return {
     resetForNote,
     markDirty,
     scheduleAutoSave,
     flushSave,
+    retryNow,
     clearAutosaveTimer,
+    clearRetryTimer,
     isDirty,
     hasInFlight,
+    hasPendingRetry: () => retryTimer !== null,
     getRevisions: () => ({ editRev, savedRev }),
   };
 }
@@ -434,8 +509,9 @@ export function createNavigationTracker(getVaultPath) {
 }
 
 /**
- * Coordinates desktop window close & page unload so in-flight saves and newer
- * edit revisions flush cleanly before exiting (blocking close on save failure).
+ * Coordinates desktop window close, hide-to-tray and page unload so in-flight saves and
+ * newer edit revisions flush cleanly first. Rust only asks; the window closes or hides
+ * only after this guard confirms. A blocked request tells Rust to forget the request.
  */
 export function createCloseGuard({
   saveCoordinator,
@@ -444,29 +520,45 @@ export function createCloseGuard({
   onCloseBlocked,
   onFlushPrefs,
   onConfirmClose,
+  onConfirmHideToTray,
+  onCancelClose,
+  onAckCloseRequest,
 }) {
   let closingAllowed = false;
   let closePromise = null;
 
-  async function requestClose() {
-    if (closePromise) return closePromise;
-    closePromise = (async () => {
-      onFlushPrefs?.();
-      if (hasConflict?.()) {
-        onConflictBlocked?.();
+  async function runTransition({ isQuit }) {
+    try {
+      onAckCloseRequest?.();
+    } catch {
+      // Acknowledgement is best effort
+    }
+    onFlushPrefs?.();
+    const cancel = async () => {
+      try {
+        await onCancelClose?.();
+      } catch {
+        // Rust resets its own flags on timeout
+      }
+    };
+    if (hasConflict?.()) {
+      onConflictBlocked?.();
+      await cancel();
+      return false;
+    }
+    while (saveCoordinator.isDirty() || saveCoordinator.hasInFlight()) {
+      const ok = await saveCoordinator.flushSave({ drainNewer: true });
+      if (!ok || hasConflict?.()) {
+        if (hasConflict?.()) {
+          onConflictBlocked?.();
+        } else {
+          onCloseBlocked?.();
+        }
+        await cancel();
         return false;
       }
-      while (saveCoordinator.isDirty() || saveCoordinator.hasInFlight()) {
-        const ok = await saveCoordinator.flushSave({ drainNewer: true });
-        if (!ok || hasConflict?.()) {
-          if (hasConflict?.()) {
-            onConflictBlocked?.();
-          } else {
-            onCloseBlocked?.();
-          }
-          return false;
-        }
-      }
+    }
+    if (isQuit) {
       closingAllowed = true;
       try {
         await onConfirmClose?.();
@@ -474,9 +566,23 @@ export function createCloseGuard({
       } catch (err) {
         closingAllowed = false;
         onCloseBlocked?.(err);
+        await cancel();
         return false;
       }
-    })().finally(() => {
+    }
+    try {
+      await onConfirmHideToTray?.();
+      return true;
+    } catch (err) {
+      onCloseBlocked?.(err);
+      await cancel();
+      return false;
+    }
+  }
+
+  function request(isQuit) {
+    if (closePromise) return closePromise;
+    closePromise = runTransition({ isQuit }).finally(() => {
       closePromise = null;
     });
     return closePromise;
@@ -501,7 +607,8 @@ export function createCloseGuard({
   }
 
   return {
-    requestClose,
+    requestClose: () => request(true),
+    requestHideToTray: () => request(false),
     handleBeforeUnload,
     isClosingAllowed: () => closingAllowed,
   };

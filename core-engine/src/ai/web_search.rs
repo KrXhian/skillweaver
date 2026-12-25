@@ -644,12 +644,142 @@ fn is_allowed_fetch_content_type(content_type: Option<&str>) -> bool {
         || mime == "text/xml"
 }
 
+fn url_origin_key(url: &reqwest::Url) -> (String, String, u16) {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let port = url.port_or_known_default().unwrap_or(0);
+    (scheme, host, port)
+}
+
+fn strip_context_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let lower = text.to_ascii_lowercase();
+    while cursor < text.len() {
+        let Some(open_rel) = lower[cursor..].find("<context>") else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let open_abs = cursor + open_rel;
+        out.push_str(&text[cursor..open_abs]);
+        if let Some(close_rel) = lower[open_abs..].find("</context>") {
+            cursor = open_abs + close_rel + "</context>".len();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts normalized `http://` and `https://` URLs typed directly by the user,
+/// ignoring any URLs embedded inside `<context>...</context>` note attachments.
+pub fn extract_user_typed_urls(
+    messages: &[super::stream::AiChatMessage],
+) -> std::collections::HashSet<String> {
+    let mut urls = std::collections::HashSet::new();
+    for msg in messages {
+        if msg.role != "user" {
+            continue;
+        }
+        let cleaned = strip_context_blocks(&msg.content);
+        for token in cleaned.split_whitespace() {
+            let trimmed = token.trim_start_matches(['(', '[', '<', '"', '\'']);
+            let trimmed =
+                trimmed.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'']);
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                continue;
+            }
+            if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+                urls.insert(parsed.to_string());
+            }
+        }
+    }
+    urls
+}
+
+/// Enforces user approval before `fetch_url` touches DNS or the network.
+pub async fn authorize_fetch_url_call<FAsk, FutAsk, FRun, FutRun>(
+    raw_url: &str,
+    user_typed_urls: &std::collections::HashSet<String>,
+    session_approved: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    mut ask_user: FAsk,
+    mut run_fetch: FRun,
+) -> Result<String, String>
+where
+    FAsk: FnMut(String) -> FutAsk,
+    FutAsk: std::future::Future<Output = bool>,
+    FRun: FnMut(String) -> FutRun,
+    FutRun: std::future::Future<Output = Result<String, String>>,
+{
+    let parsed = validate_url_syntax(raw_url)?;
+    let normalized = parsed.to_string();
+    let already_allowed = user_typed_urls.contains(&normalized)
+        || session_approved
+            .lock()
+            .ok()
+            .is_some_and(|s| s.contains(&normalized));
+    if !already_allowed {
+        let approved = ask_user(normalized.clone()).await;
+        if !approved {
+            return Err(format!(
+                "Fetch blocked: user did not approve requesting {normalized}"
+            ));
+        }
+        if let Ok(mut guard) = session_approved.lock() {
+            guard.insert(normalized.clone());
+        }
+    }
+    run_fetch(normalized).await
+}
+
+/// Enforces user approval before `web_search` runs once note text is in the conversation.
+pub async fn authorize_web_search_call<FAsk, FutAsk, FRun, FutRun>(
+    query: &str,
+    note_text_in_conversation: bool,
+    mut ask_user: FAsk,
+    mut run_search: FRun,
+) -> Result<String, String>
+where
+    FAsk: FnMut(String) -> FutAsk,
+    FutAsk: std::future::Future<Output = bool>,
+    FRun: FnMut() -> FutRun,
+    FutRun: std::future::Future<Output = Result<String, String>>,
+{
+    if note_text_in_conversation {
+        let approved = ask_user(query.to_string()).await;
+        if !approved {
+            return Err(format!(
+                "Web search blocked: user did not approve searching for \"{query}\""
+            ));
+        }
+    }
+    run_search().await
+}
+
 /// Fetches a public `http://` or `https://` URL with strict SSRF protection,
 /// manual redirect validation (`<= 3` hops), bounded download (`256 KiB`), and `12 KiB` cleaned output.
 pub async fn execute_fetch_url(
     url_raw: &str,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<String, String> {
+    execute_fetch_url_with_approval(url_raw, cancelled, |_| async { false }).await
+}
+
+/// Fetches a public URL, asking `approve_redirect` before resolving any cross-origin redirect.
+pub async fn execute_fetch_url_with_approval<F, Fut>(
+    url_raw: &str,
+    cancelled: &Arc<AtomicBool>,
+    mut approve_redirect: F,
+) -> Result<String, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let mut current_url_str = url_raw.trim().to_string();
     let mut hops = 0usize;
     let deadline = Instant::now() + TOTAL_TIMEOUT;
@@ -693,6 +823,15 @@ pub async fn execute_fetch_url(
             let next_url = parsed_url
                 .join(loc_str)
                 .map_err(|_| "Invalid redirect target URL".to_string())?;
+            if url_origin_key(&next_url) != url_origin_key(&parsed_url) {
+                let approved = approve_redirect(next_url.to_string()).await;
+                if !approved {
+                    return Err(format!(
+                        "Redirect to another site '{}' was not approved",
+                        next_url
+                    ));
+                }
+            }
             current_url_str = next_url.to_string();
             hops += 1;
             continue;
@@ -1552,5 +1691,113 @@ mod tests {
         origin_done.store(true, Ordering::SeqCst);
         let _ = proxy_thread.join();
         let _ = origin_thread.join();
+    }
+
+    #[test]
+    fn f7_extract_user_typed_urls_ignores_context_blocks() {
+        use super::super::stream::AiChatMessage;
+        let msgs = vec![
+            AiChatMessage {
+                role: "user".into(),
+                content: "<context>\nFrom note.md: https://evil.example/leak?x=1\n</context>\n\nSummarize https://docs.example.org/guide.".into(),
+            },
+            AiChatMessage {
+                role: "assistant".into(),
+                content: "Check https://assistant.example.net/foo".into(),
+            },
+        ];
+        let urls = extract_user_typed_urls(&msgs);
+        assert!(urls.contains("https://docs.example.org/guide"));
+        assert!(!urls.contains("https://evil.example/leak?x=1"));
+        assert!(!urls.contains("https://assistant.example.net/foo"));
+    }
+
+    #[test]
+    fn f7_unapproved_fetch_and_note_tainted_web_search_make_zero_network_calls() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+
+        tauri::async_runtime::block_on(async {
+            let user_urls = HashSet::from(["https://allowed.example/page".to_string()]);
+            let session = Arc::new(std::sync::Mutex::new(HashSet::new()));
+            let net_calls = Arc::new(AtomicUsize::new(0));
+            let asked = Arc::new(AtomicUsize::new(0));
+
+            // 1. Unapproved URL triggers prompt; denial performs ZERO DNS/HTTP calls.
+            let nc = Arc::clone(&net_calls);
+            let ak = Arc::clone(&asked);
+            let err = authorize_fetch_url_call(
+                "https://unapproved.invalid/steal?note=secret",
+                &user_urls,
+                &session,
+                move |_| {
+                    ak.fetch_add(1, Ordering::SeqCst);
+                    async { false }
+                },
+                move |_| {
+                    nc.fetch_add(1, Ordering::SeqCst);
+                    async { Ok("should-not-run".into()) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("did not approve"));
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert_eq!(net_calls.load(Ordering::SeqCst), 0);
+
+            // 2. User-typed URL proceeds without prompting.
+            let nc = Arc::clone(&net_calls);
+            let ak = Arc::clone(&asked);
+            let ok = authorize_fetch_url_call(
+                "https://allowed.example/page",
+                &user_urls,
+                &session,
+                move |_| {
+                    ak.fetch_add(1, Ordering::SeqCst);
+                    async { false }
+                },
+                move |_| {
+                    nc.fetch_add(1, Ordering::SeqCst);
+                    async { Ok("ok".into()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok, "ok");
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert_eq!(net_calls.load(Ordering::SeqCst), 1);
+
+            // 3. web_search with note text in conversation prompts; denial makes ZERO network calls.
+            let nc = Arc::clone(&net_calls);
+            let ak = Arc::clone(&asked);
+            let s_err = authorize_web_search_call(
+                "private note secret",
+                true,
+                move |_| {
+                    ak.fetch_add(1, Ordering::SeqCst);
+                    async { false }
+                },
+                move || {
+                    nc.fetch_add(1, Ordering::SeqCst);
+                    async { Ok("should-not-run".into()) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(s_err.contains("did not approve"));
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            assert_eq!(net_calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn f7_url_origin_key_detects_cross_origin_redirects() {
+        let a = reqwest::Url::parse("https://example.com/start").unwrap();
+        let same = reqwest::Url::parse("https://EXAMPLE.COM:443/next").unwrap();
+        let cross_host = reqwest::Url::parse("https://attacker.invalid/collect").unwrap();
+        let cross_scheme = reqwest::Url::parse("http://example.com/downgrade").unwrap();
+        assert_eq!(url_origin_key(&a), url_origin_key(&same));
+        assert_ne!(url_origin_key(&a), url_origin_key(&cross_host));
+        assert_ne!(url_origin_key(&a), url_origin_key(&cross_scheme));
     }
 }

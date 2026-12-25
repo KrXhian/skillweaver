@@ -16,6 +16,7 @@
 
 mod links;
 mod parser;
+mod patch;
 mod serializer;
 mod table;
 mod types;
@@ -23,6 +24,7 @@ mod types;
 pub use links::{extract_link_targets, extract_links, extract_snippet, rewrite_wikilinks};
 pub use parser::parse_markdown;
 pub(crate) use parser::strip_trailing_block_id;
+pub use patch::patch_markdown;
 pub use serializer::serialize_markdown;
 pub use types::{BasenameMatch, Block, ExtractedLink, RewriteResult};
 

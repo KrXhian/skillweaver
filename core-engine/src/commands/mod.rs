@@ -26,6 +26,8 @@ pub(crate) mod notes;
 #[cfg(not(test))]
 pub(crate) mod terminal;
 #[cfg(not(test))]
+pub(crate) mod updater;
+#[cfg(not(test))]
 pub(crate) mod vault;
 
 use crate::markdown::{self, Block};
@@ -33,7 +35,7 @@ use crate::prefs::UiPrefs;
 use crate::vault::{self as vault_mod, BacklinkEntry, FileTreeNode, VaultScan, VaultSnapshot};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use tauri::{AppHandle, Manager, State};
@@ -55,6 +57,8 @@ pub struct AppState {
     pub prewarm_handle: Mutex<Option<JoinHandle<PrewarmedStartup>>>,
     pub allow_close: AtomicBool,
     pub close_guard_ready: AtomicBool,
+    pub quitting: AtomicBool,
+    pub pending_close_request_ms: AtomicU64,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +149,8 @@ pub struct DeleteResult {
     pub vault: VaultSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

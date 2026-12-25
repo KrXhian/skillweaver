@@ -30,6 +30,9 @@ export class GraphView {
     this.glCanvasEl = elements.glCanvasEl || null;
     this.canvasEl = elements.canvasEl;
     this.filterInputEl = elements.filterInputEl;
+    this.scopeLocalBtn = elements.scopeLocalBtn || null;
+    this.scopeWholeBtn = elements.scopeWholeBtn || null;
+    this.emptyOverlayEl = elements.emptyOverlayEl || null;
     this.localToggleBtn = elements.localToggleBtn;
     this.clusterToggleBtn = elements.clusterToggleBtn;
     this.orphansToggleBtn = elements.orphansToggleBtn;
@@ -70,9 +73,14 @@ export class GraphView {
     this.sideFiltersOpen = false;
     this.activePulseUntil = 0;
 
-    this.localMode = false;
+    this.localMode = true;
     this.clusterMode = false;
     this.localCenterId = null;
+    this.vaultNodeCount = 0;
+    this.localTruncated = false;
+    this.localTotalNeighbors = 0;
+    this.localShownNeighbors = 0;
+    this._loadSeq = 0;
     this.showOrphans = true;
     this.showGhosts = true;
     this._userToggledGhosts = false;
@@ -185,6 +193,14 @@ export class GraphView {
       this.rebuildActiveGraph(false);
     });
 
+    this.scopeLocalBtn?.addEventListener("click", () => {
+      this.setGraphScope("local");
+    });
+
+    this.scopeWholeBtn?.addEventListener("click", () => {
+      this.setGraphScope("whole");
+    });
+
     this.localToggleBtn?.addEventListener("click", () => {
       this.toggleLocalMode();
     });
@@ -271,11 +287,33 @@ export class GraphView {
     window.addEventListener("blur", () => {
       this.spacePressed = false;
     });
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          this.stopSimulation();
+        } else if (this.isOpen && (this.energy >= 0.015 || this.cameraAnim || this.activePulseUntil > performance.now())) {
+          this.wakeSimulation(this.energy);
+        } else if (this.isOpen) {
+          this.scheduleDraw();
+        }
+      });
+    }
   }
 
   syncControlStates() {
     this.localToggleBtn?.classList.toggle("active", this.localMode);
     this.sideLocalToggleBtn?.classList.toggle("active", this.localMode);
+    if (this.scopeLocalBtn) {
+      this.scopeLocalBtn.classList.toggle("active", this.localMode);
+      this.scopeLocalBtn.setAttribute("aria-pressed", String(this.localMode));
+    }
+    if (this.scopeWholeBtn) {
+      this.scopeWholeBtn.classList.toggle("active", !this.localMode);
+      this.scopeWholeBtn.setAttribute("aria-pressed", String(!this.localMode));
+    }
+    if (this.orphansToggleBtn) {
+      this.orphansToggleBtn.hidden = this.localMode;
+    }
     this.clusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.sideClusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.orphansToggleBtn?.classList.toggle("active", this.showOrphans);
@@ -316,7 +354,8 @@ export class GraphView {
     this.localMode = false;
     this.clusterMode = false;
     this.communityAnchors.clear();
-    this.localCenterId = null;
+    this.localMode = true;
+    this.localCenterId = this.getCurrentFile() || null;
     this.showOrphans = true;
     if (!this._userToggledGhosts) {
       this.showGhosts = true;
@@ -460,8 +499,8 @@ export class GraphView {
     this.folderIndexMap.clear();
     this.communityLabelMap.clear();
     this.communityAnchors.clear();
-    if (this.statsEl) this.statsEl.textContent = "0 nodes · 0 links";
-    if (this.sideStatsEl) this.sideStatsEl.textContent = "0 nodes · 0 links";
+    if (this.statsEl) this.statsEl.textContent = "0 notes · 0 links";
+    if (this.sideStatsEl) this.sideStatsEl.textContent = "0 notes · 0 links";
   }
 
   findNodeById(id) {
@@ -595,29 +634,90 @@ export class GraphView {
     }
   }
 
+  setGraphScope(mode, { keepFilter = false } = {}) {
+    const wantLocal = mode === "local";
+    if (this.localMode === wantLocal && this.rawNodes.length > 0 && !wantLocal) {
+      this.syncControlStates();
+      return;
+    }
+    const prevFilter = keepFilter ? this.filterText : "";
+    this.localMode = wantLocal;
+    if (wantLocal) {
+      this.localCenterId = this.getCurrentFile() || null;
+      // Free whole-vault graph buffers immediately when returning to This note.
+      this.glRenderer?.dispose();
+      this.glRenderer = null;
+      this.rawNodes = [];
+      this.rawEdges = [];
+      this.rawEdgeTriples = new Int32Array(0);
+      this._rawPositions = new Float32Array(0);
+      this.rawIdxByNormId.clear();
+      this.clearDisplayEdges();
+      this.nodes = [];
+      this.nodesByPriority = [];
+      this.nodeMap.clear();
+      this.loadedGeneration = null;
+      this.hasBuiltGraph = false;
+      this._hasFramedView = false;
+    } else {
+      this.localCenterId = null;
+      this.localTruncated = false;
+      this.localTotalNeighbors = 0;
+      this.localShownNeighbors = 0;
+    }
+    if (keepFilter) {
+      this.filterText = prevFilter;
+      if (this.filterInputEl) this.filterInputEl.value = prevFilter;
+    }
+    this.syncControlStates();
+    if (this.isOpen) {
+      this.loadAndRender(true);
+    }
+  }
+
+  renderEmptyOverlay() {
+    if (!this.emptyOverlayEl) return;
+    if (this._loadInFlight) {
+      this.emptyOverlayEl.hidden = true;
+      return;
+    }
+    if (this.localMode && !this.localCenterId && !this.getCurrentFile()) {
+      this.emptyOverlayEl.innerHTML = `<div>Open a note to see its links</div><button type="button" class="primary-btn" data-graph-action="whole">Show whole vault</button>`;
+      this.emptyOverlayEl.hidden = false;
+      this.emptyOverlayEl.querySelector('[data-graph-action="whole"]')?.addEventListener("click", () => {
+        this.setGraphScope("whole");
+      });
+      return;
+    }
+    if (this.localMode && this.filterText && this.nodes.length === 0) {
+      this.emptyOverlayEl.innerHTML = `<div>No matches in this note's links.</div><button type="button" class="primary-btn" data-graph-action="search-whole">Search whole vault</button>`;
+      this.emptyOverlayEl.hidden = false;
+      this.emptyOverlayEl.querySelector('[data-graph-action="search-whole"]')?.addEventListener("click", () => {
+        this.setGraphScope("whole", { keepFilter: true });
+      });
+      return;
+    }
+    this.emptyOverlayEl.hidden = true;
+    this.emptyOverlayEl.innerHTML = "";
+  }
+
   toggleLocalMode(explicitCenterId = null) {
     if (explicitCenterId) {
       if (this.localMode && this.localCenterId === explicitCenterId) {
-        this.localMode = false;
-        this.localCenterId = null;
+        this.setGraphScope("whole");
       } else {
         this.localMode = true;
         this.localCenterId = explicitCenterId;
+        this.syncControlStates();
+        if (this.isOpen) this.loadAndRender(true);
       }
-      this.syncControlStates();
-      this.rebuildActiveGraph(true);
       return;
     }
-
-    const center = this.selectedNodeId || this.getCurrentFile();
-    if (!this.localMode && !center) {
-      this.onToast("Select a node or open a note first to inspect its 1-hop subgraph", false);
-      return;
+    if (this.localMode) {
+      this.setGraphScope("whole");
+    } else {
+      this.setGraphScope("local");
     }
-    this.localMode = !this.localMode;
-    this.localCenterId = this.localMode ? center : null;
-    this.syncControlStates();
-    this.rebuildActiveGraph(true);
   }
 
   toggleClusterMode() {
@@ -748,6 +848,8 @@ export class GraphView {
       this.stopSimulation();
       this.cancelIdleWarmup();
       this.scheduleClosedGraphRelease();
+      this.localMode = true;
+      this.localCenterId = null;
       this.draggedNode = null;
       this.isPanning = false;
       this.panButton = -1;
@@ -795,13 +897,100 @@ export class GraphView {
 
   async loadAndRender(resetPositions = false, { background = false } = {}) {
     if (!background && !this.isOpen) return;
+    if (background && this.localMode) return;
     if (!background) {
       this._interactiveLoadWanted = true;
       if (resetPositions) this._interactiveResetWanted = true;
     }
 
+    const seq = ++this._loadSeq;
+    if (this.localMode) {
+      const center = this.localCenterId || this.getCurrentFile();
+      this.localCenterId = center || null;
+      if (!center) {
+        this.rawNodes = [];
+        this.rawEdges = [];
+        this.rawEdgeTriples = new Int32Array(0);
+        this.rawIdxByNormId.clear();
+        this.nodes = [];
+        this.nodesByPriority = [];
+        this.edgeCount = 0;
+        this.localTruncated = false;
+        this.localTotalNeighbors = 0;
+        this.localShownNeighbors = 0;
+        this.hasBuiltGraph = false;
+        this._loadInFlight = null;
+        this.syncControlStates();
+        if (this.statsEl) this.statsEl.textContent = "0 notes · 0 links";
+        if (this.sideStatsEl) this.sideStatsEl.textContent = "0 notes · 0 links";
+        this.renderEmptyOverlay();
+        this.scheduleDraw();
+        return;
+      }
+
+      const localPromise = this.invoke("get_note_local_graph", {
+        relPath: center,
+        maxNeighbors: 150,
+      });
+      this._loadInFlight = localPromise;
+      try {
+        const data = await localPromise;
+        if (seq !== this._loadSeq) return;
+        this.loadedGeneration =
+          typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
+        this.rawNodes = Array.isArray(data?.nodes) ? data.nodes : [];
+        this.vaultNodeCount = Number(data?.total_vault_nodes) || this.rawNodes.length;
+        this.localTruncated = Boolean(data?.truncated);
+        this.localTotalNeighbors = Number(data?.total_neighbor_count) || 0;
+        this.localShownNeighbors = Number(data?.shown_neighbor_count) || 0;
+        this.omittedGhostCount = 0;
+        this.rawIdxByNormId = new Map();
+        for (let i = 0; i < this.rawNodes.length; i++) {
+          this.rawIdxByNormId.set(normalizeNodeId(this.rawNodes[i].id), i);
+        }
+        this.rawEdgeTriples = Array.isArray(data?.edge_triples)
+          ? Int32Array.from(data.edge_triples)
+          : data?.edge_triples instanceof Int32Array
+            ? data.edge_triples
+            : new Int32Array(0);
+        this.rawEdges = [];
+        this._rawPositions = new Float32Array(0);
+        this.communities = Array.isArray(data?.communities) ? data.communities : [];
+        this.communityLabelMap = new Map(
+          this.communities.map((c) => [c.id, c.label || `Topic ${c.id + 1}`])
+        );
+        const uniqueTopFolders = Array.from(
+          new Set(
+            this.rawNodes
+              .filter((n) => n.exists && n.kind !== "skill" && topLevelFolder(n.folder))
+              .map((n) => topLevelFolder(n.folder))
+          )
+        ).sort((a, b) => a.localeCompare(b));
+        this.folderIndexMap = new Map(uniqueTopFolders.map((f, idx) => [f, idx]));
+        this.syncControlStates();
+        this.rebuildActiveGraph(resetPositions || !this.hasBuiltGraph, { deferWarmup: false });
+        this.renderEmptyOverlay();
+      } catch (err) {
+        if (seq === this._loadSeq) {
+          this.onToast(`Failed to load note graph: ${err}`, true);
+        }
+      } finally {
+        if (this._loadInFlight === localPromise) {
+          this._loadInFlight = null;
+          this._interactiveLoadWanted = false;
+          this._interactiveResetWanted = false;
+          if (this.isOpen && this.nodes.length === 0) {
+            this.renderEmptyOverlay();
+            this.scheduleDraw();
+          }
+        }
+      }
+      return;
+    }
+
     if (this._loadInFlight) {
       await this._loadInFlight;
+      if (seq !== this._loadSeq) return;
       if (this.isOpen && this.hasBuiltGraph && !this._hasFramedView && this.nodes.length > 0) {
         this.resizeCanvas();
         this.fitToView(false);
@@ -827,6 +1016,7 @@ export class GraphView {
 
     try {
       const data = await reqPromise;
+      if (seq !== this._loadSeq) return;
       const effectiveBackground =
         background && !this._interactiveLoadWanted && !this.isOpen;
       const effectiveReset = resetPositions || this._interactiveResetWanted;
@@ -844,6 +1034,10 @@ export class GraphView {
       this.loadedGeneration =
         typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
       this.rawNodes = data?.nodes || [];
+      this.vaultNodeCount = this.rawNodes.length;
+      this.localTruncated = false;
+      this.localTotalNeighbors = 0;
+      this.localShownNeighbors = 0;
       this.omittedGhostCount = Number(data?.omitted_ghost_count) || 0;
       this.rawIdxByNormId = new Map();
       let ghostCount = 0;
@@ -929,9 +1123,11 @@ export class GraphView {
   }
 
   handleActiveFileChanged(relPath) {
-    if (this.localMode && relPath) {
-      this.localCenterId = relPath;
-      this.rebuildActiveGraph(false);
+    if (this.localMode) {
+      this.localCenterId = relPath || null;
+      if (this.isOpen) {
+        this.loadAndRender(true);
+      }
       return;
     }
     if (this.displayMode === "fullscreen" && relPath) {
@@ -1030,10 +1226,10 @@ export class GraphView {
   }
 
   scheduleDraw() {
-    if (!this.isOpen || this.rafId || this._drawRaf) return;
+    if (!this.isOpen || (typeof document !== "undefined" && document.hidden) || this.rafId || this._drawRaf) return;
     this._drawRaf = requestAnimationFrame(() => {
       this._drawRaf = null;
-      if (this.isOpen && !this.rafId) {
+      if (this.isOpen && !(typeof document !== "undefined" && document.hidden) && !this.rafId) {
         this.draw();
       }
     });
@@ -1041,7 +1237,7 @@ export class GraphView {
 
   wakeSimulation(energy = 0.6) {
     this.energy = Math.max(this.energy, energy);
-    if (!this.rafId && this.isOpen) {
+    if (!this.rafId && this.isOpen && !(typeof document !== "undefined" && document.hidden)) {
       this.tick();
     }
   }
@@ -1087,7 +1283,7 @@ export class GraphView {
   }
 
   tick() {
-    if (!this.isOpen) {
+    if (!this.isOpen || (typeof document !== "undefined" && document.hidden)) {
       this.rafId = null;
       return;
     }

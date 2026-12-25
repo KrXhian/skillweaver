@@ -31,6 +31,8 @@ import {
   createInlineColorSpan,
   genBlockId,
   getColorDisplayLabel,
+  isCalloutBlock,
+  stripCalloutPrefix,
   updateInlineColorSpanAttrs,
 } from "./helpers.js";
 import { serializeTableFallbackText } from "./table-utils.js";
@@ -1027,11 +1029,14 @@ export const editorFormatBarMethods = {
     if (!this.formatPopoverEl || !this.fmtMoreBtn) return;
     const active = this.getActiveOrFallbackBlock();
     const b = active?.block;
-    const isCallout =
-      b?.type === "quote" && /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test((b.content || "").trimStart());
+    const isCallout = isCalloutBlock(b);
     const isQuote = b?.type === "quote" && !isCallout;
 
     const options = [
+      { type: "inline_code", label: "Inline Code", hint: "Ctrl+E", inlineTag: "CODE", active: false },
+      { type: "inline_math", label: "Inline Math", hint: "$...$", inlineAction: "math", active: false },
+      { type: "code", label: "Code Block", hint: "```", active: b?.type === "code" },
+      { type: "math", label: "Math Block", hint: "$$", active: b?.type === "math" },
       { type: "quote", label: "Quote", hint: ">", active: isQuote },
       { type: "callout", label: "Callout", hint: "> [!NOTE]", active: isCallout },
       { type: "divider", label: "Divider", hint: "---", active: b?.type === "divider" },
@@ -1066,7 +1071,13 @@ export const editorFormatBarMethods = {
         const opt = options[Number(btn.dataset.moreIdx)];
         this.closeFormatPopover();
         if (!opt) return;
-        this.toggleBlockComponent(opt.type);
+        if (opt.inlineTag) {
+          this.toggleInlineTag(opt.inlineTag);
+        } else if (opt.inlineAction === "math") {
+          this.insertInlineMathAtSelection?.();
+        } else {
+          this.toggleBlockComponent(opt.type);
+        }
       });
     });
   },
@@ -1108,7 +1119,12 @@ export const editorFormatBarMethods = {
             if (isValidColorName(old.color)) styleBase.color = old.color;
             if (isValidColorName(old.bg)) styleBase.bg = old.bg;
             if (old.block_id) styleBase.block_id = old.block_id;
-            const text = old.type === "table" ? serializeTableFallbackText(old) : old.content || "";
+            const text =
+              old.type === "table"
+                ? serializeTableFallbackText(old)
+                : old.type === "quote"
+                  ? stripCalloutPrefix(old.content || "")
+                  : old.content || "";
             this.blocks[idx] =
               type === "heading"
                 ? { id: old.id, ...styleBase, type: "heading", level, content: text }
@@ -1197,10 +1213,7 @@ export const editorFormatBarMethods = {
     if (block.type === "image" && type !== "math" && type !== "code") return;
 
     if (type === "callout") {
-      const isCallout =
-        block.type === "quote" &&
-        /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i.test((block.content || "").trimStart());
-      this.turnBlockInto(idx, isCallout ? "paragraph" : "callout");
+      this.turnBlockInto(idx, isCalloutBlock(block) ? "paragraph" : "callout");
       return;
     }
     if (block.type === type) {

@@ -1228,12 +1228,16 @@ pub fn delete_entry_with_options(
             }
         }
 
-        if let Err(err) = fs::remove_dir_all(&full) {
-            if journal_armed {
-                clear_journal_op_locked(&canon_root);
+        let trashed_meta = match super::trash::move_to_trash_locked(&canon_root, &norm, &full) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if journal_armed {
+                    clear_journal_op_locked(&canon_root);
+                }
+                return Err(format!("Failed to delete folder {norm}: {err}"));
             }
-            return Err(format!("Failed to delete folder {norm}: {err}"));
-        }
+        };
+        let trash_id = Some(trashed_meta.id);
 
         if journal_armed {
             if let Err(err) = commit_delete_locked(&canon_root, &removed_md_rels) {
@@ -1245,6 +1249,7 @@ pub fn delete_entry_with_options(
 
         super::blocks::delete_sidecars_for_folder(&canon_root, &removed_md_rels);
         invalidate_vault_cache(&canon_root);
+        Ok(DeleteOutcome { warnings, trash_id })
     } else {
         let was_md = is_markdown_file(&full);
         if was_md {
@@ -1308,12 +1313,15 @@ pub fn delete_entry_with_options(
                 }
             }
 
-            if let Err(err) = fs::remove_file(&full) {
-                if journal_armed {
-                    clear_journal_op_locked(&canon_root);
+            let trashed_meta = match super::trash::move_to_trash_locked(&canon_root, &norm, &full) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if journal_armed {
+                        clear_journal_op_locked(&canon_root);
+                    }
+                    return Err(format!("Failed to delete file {norm}: {err}"));
                 }
-                return Err(format!("Failed to delete file {norm}: {err}"));
-            }
+            };
             if journal_armed {
                 if let Err(err) = commit_delete_locked(&canon_root, &rels) {
                     warnings.push(format!(
@@ -1323,12 +1331,20 @@ pub fn delete_entry_with_options(
             }
             super::blocks::delete_sidecar_for_note(&canon_root, &norm);
             invalidate_vault_structure_and_entry(&canon_root, &norm);
+            Ok(DeleteOutcome {
+                warnings,
+                trash_id: Some(trashed_meta.id),
+            })
         } else {
-            fs::remove_file(&full).map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
+            let trashed_meta = super::trash::move_to_trash_locked(&canon_root, &norm, &full)
+                .map_err(|e| format!("Failed to delete file {norm}: {e}"))?;
             invalidate_asset_index(&canon_root);
+            Ok(DeleteOutcome {
+                warnings,
+                trash_id: Some(trashed_meta.id),
+            })
         }
     }
-    Ok(DeleteOutcome { warnings })
 }
 
 #[cfg(test)]

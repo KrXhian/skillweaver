@@ -552,6 +552,21 @@ export class AiPanel {
           });
         }
         this.scheduleStreamRender(msg.id);
+      } else if (payload.kind === "edit_proposal") {
+        if (!Array.isArray(msg.toolEditProposals)) msg.toolEditProposals = [];
+        const parsedOps = parseEditOps(payload.text || "");
+        msg.toolEditProposals.push({ rawJson: payload.text || "", ops: parsedOps });
+        this.scheduleStreamRender(msg.id);
+      } else if (payload.kind === "approval_request") {
+        if (!Array.isArray(msg.pendingApprovals)) msg.pendingApprovals = [];
+        msg.pendingApprovals.push({
+          id: payload.approval_id || "",
+          toolName: payload.tool_name || "fetch_url",
+          target: payload.approval_target || "",
+          reason: payload.text || "Allow web request?",
+          status: "pending",
+        });
+        this.scheduleStreamRender(msg.id);
       } else if (payload.kind === "error") {
         this.cancelPendingStreamRender();
         msg.error = payload.text || "Request failed";
@@ -755,6 +770,26 @@ export class AiPanel {
     });
 
     try {
+      const openNotePayload =
+        currentCtx.currentFile && Array.isArray(currentCtx.blocks)
+          ? {
+              rel_path: currentCtx.currentFile,
+              blocks: currentCtx.blocks.map((b) => ({
+                id: b.id,
+                block_id: b.block_id || null,
+                type: b.type || "paragraph",
+                content: typeof b.content === "string" ? b.content : null,
+                raw: typeof b.raw === "string" ? b.raw : null,
+                level: typeof b.level === "number" ? b.level : null,
+                checked: typeof b.checked === "boolean" ? b.checked : null,
+                language: typeof b.language === "string" ? b.language : null,
+                rows: Array.isArray(b.rows) ? b.rows : null,
+                alignments: Array.isArray(b.alignments) ? b.alignments : null,
+                src: typeof b.src === "string" ? b.src : null,
+                alt: typeof b.alt === "string" ? b.alt : null,
+              })),
+            }
+          : null;
       await this.invoke("ai_chat_stream", {
         request: {
           request_id: reqId,
@@ -764,6 +799,7 @@ export class AiPanel {
           enable_vault_tools: useVaultTools,
           enable_web_search: useWebSearch,
           context_paths: Array.isArray(ctxPayload.contextPaths) ? ctxPayload.contextPaths : [],
+          open_note: openNotePayload,
         },
       });
     } catch (err) {
@@ -825,6 +861,19 @@ export class AiPanel {
   }
 
   async handleMessagesClick(e) {
+    const approvalBtn = e.target.closest("[data-approval-decision]");
+    if (approvalBtn) {
+      const approvalId = approvalBtn.dataset.approvalId || "";
+      const approved = approvalBtn.dataset.approvalDecision === "allow";
+      const msg = this.messages.find((m) => m.id === approvalBtn.dataset.approvalMsg);
+      const item = msg?.pendingApprovals?.find((a) => a.id === approvalId);
+      if (item && item.status === "pending") {
+        item.status = approved ? "allowed" : "denied";
+        this.renderMessages(false);
+        this.invoke("ai_resolve_tool_approval", { approvalId, approved }).catch(() => {});
+      }
+      return;
+    }
     const continueBtn = e.target.closest("[data-stream-continue]");
     if (continueBtn) {
       await this.continueFromCutoff();
@@ -919,13 +968,13 @@ export class AiPanel {
 
     const acceptBtn = e.target.closest(".ai-accept-btn[data-prop]");
     if (acceptBtn) {
-      await this.handleProposalAction(acceptBtn.dataset.msg, Number(acceptBtn.dataset.prop), true);
+      await this.handleProposalAction(acceptBtn.dataset.msg, acceptBtn.dataset.prop, true);
       return;
     }
 
     const rejectBtn = e.target.closest(".ai-reject-btn[data-prop]");
     if (rejectBtn) {
-      await this.handleProposalAction(rejectBtn.dataset.msg, Number(rejectBtn.dataset.prop), false);
+      await this.handleProposalAction(rejectBtn.dataset.msg, rejectBtn.dataset.prop, false);
       return;
     }
 
@@ -1285,32 +1334,44 @@ export class AiPanel {
     this.inputEl?.focus();
   }
 
-  async handleProposalAction(msgId, propIdx, accepted) {
+  async handleProposalAction(msgId, propKey, accepted) {
     if (this._applyingProposal) return;
     const msg = this.messages.find((m) => m.id === msgId);
     if (!msg) return;
 
     if (!accepted) {
-      msg.proposalStates[propIdx] = "rejected";
+      msg.proposalStates[propKey] = "rejected";
       this.renderMessages();
       this.persistActiveChat();
       return;
     }
 
-    const fences = extractEditFences(msg.content);
-    const targetFence = fences[propIdx];
-    if (!targetFence) return;
-
-    const ops = parseEditOps(targetFence.rawJson);
+    let ops = null;
+    if (typeof propKey === "string" && propKey.startsWith("t")) {
+      const tIdx = Number(propKey.slice(1));
+      const tp = msg.toolEditProposals?.[tIdx];
+      ops = Array.isArray(tp?.ops) ? tp.ops : tp?.rawJson ? parseEditOps(tp.rawJson) : null;
+    } else {
+      const fences = extractEditFences(msg.content);
+      const targetFence = fences[Number(propKey)];
+      if (!targetFence) return;
+      ops = parseEditOps(targetFence.rawJson);
+    }
     if (!ops) return;
 
     this._applyingProposal = true;
     try {
       const result = await this.onApplyEdits?.(ops, msg.sourceFile || null);
       if (result === true || result?.ok === true) {
-        msg.proposalStates[propIdx] = "accepted";
+        msg.proposalStates[propKey] = "accepted";
         this.renderMessages();
         this.persistActiveChat();
+      } else if (result?.error && !msg._editRetrySent && !this.isStreaming) {
+        msg._editRetrySent = true;
+        this.onToast?.(`${result.error} Asking Frobbly to fix it once...`, true);
+        await this.send(
+          `The proposed edits could not be applied: ${result.error} Please call read_open_note again and resubmit a corrected propose_edits call.`
+        );
       }
     } finally {
       this._applyingProposal = false;

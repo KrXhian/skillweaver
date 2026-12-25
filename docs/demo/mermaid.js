@@ -34,7 +34,7 @@ let renderSeq = 0;
 let renderQueue = Promise.resolve();
 
 export function isMermaidLanguage(lang) {
-  const clean = String(lang || "").trim().toLowerCase();
+  const clean = String(lang || "").trim().split(/\s+/)[0].toLowerCase();
   return clean === "mermaid" || clean === "mmd";
 }
 

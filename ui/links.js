@@ -387,20 +387,65 @@ export class LinkAutocomplete {
   }
 }
 
+function escapeRegex(s) {
+  return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function highlightExcerptHtml(excerpt, query) {
+  const cleanLine = String(excerpt || "").replace(/\s+/g, " ").trim();
+  if (!cleanLine) return "";
+  const terms = Array.from(
+    new Set(
+      String(query || "")
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t.length >= 2)
+    )
+  ).sort((a, b) => b.length - a.length);
+  if (!terms.length) return escapeHtml(cleanLine);
+  const re = new RegExp(`(${terms.map(escapeRegex).join("|")})`, "ig");
+  const parts = cleanLine.split(re);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part)))
+    .join("");
+}
+
+function titleFromRelPath(relPath) {
+  const base = String(relPath || "").replace(/\\/g, "/").split("/").pop() || "";
+  return base.replace(/\.md$/i, "") || relPath;
+}
+
+function folderFromRelPath(relPath) {
+  const norm = String(relPath || "").replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  return idx === -1 ? "" : norm.slice(0, idx);
+}
+
 /**
- * Ctrl+P quick switcher modal.
+ * Ctrl+K / Ctrl+P quick search modal (note names + full-text search inside notes).
  */
 export class QuickSwitcher {
-  constructor(backdropEl, inputEl, listEl, { getPages, searchPagesRemote = null, onSelect }) {
+  constructor(
+    backdropEl,
+    inputEl,
+    listEl,
+    { getPages, searchPagesRemote = null, searchContentRemote = null, onSelect }
+  ) {
     this.backdropEl = backdropEl;
     this.inputEl = inputEl;
     this.listEl = listEl;
     this.getPages = getPages;
     this.searchPagesRemote = searchPagesRemote;
+    this.searchContentRemote = searchContentRemote;
     this.onSelect = onSelect;
     this.selectedIndex = 0;
+    this.nameMatches = [];
+    this.contentMatches = [];
     this.filtered = [];
+    this._contentPending = false;
+    this._contentTimer = null;
     this._searchSeq = 0;
+    this._contentSeq = 0;
 
     this.backdropEl.addEventListener("mousedown", (e) => {
       if (e.target === this.backdropEl) this.close();
@@ -428,8 +473,13 @@ export class QuickSwitcher {
         e.preventDefault();
         const chosen = this.filtered[this.selectedIndex];
         if (chosen) {
+          const query = this.inputEl.value.trim();
           this.close();
-          this.onSelect(chosen.rel_path);
+          this.onSelect(chosen.rel_path, {
+            query,
+            isContentMatch: chosen.kind === "content",
+            excerpt: chosen.excerpt || "",
+          });
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
@@ -441,12 +491,21 @@ export class QuickSwitcher {
   open() {
     this.inputEl.value = "";
     this.selectedIndex = 0;
+    this.nameMatches = [];
+    this.contentMatches = [];
+    this._contentPending = false;
     this.backdropEl.hidden = false;
     this.updateList();
     this.inputEl.focus();
   }
 
   close() {
+    if (this._contentTimer) {
+      clearTimeout(this._contentTimer);
+      this._contentTimer = null;
+    }
+    this._contentSeq += 1;
+    this._contentPending = false;
     this.backdropEl.hidden = true;
   }
 
@@ -454,53 +513,146 @@ export class QuickSwitcher {
     return !this.backdropEl.hidden;
   }
 
+  _rebuildFiltered({ preserveSelectedKey = null } = {}) {
+    const nameItems = (this.nameMatches || []).map((page) => ({
+      kind: "name",
+      rel_path: page.rel_path,
+      title: page.title || titleFromRelPath(page.rel_path),
+      folder: page.folder || folderFromRelPath(page.rel_path),
+    }));
+    const seen = new Set(nameItems.map((item) => item.rel_path));
+    const contentItems = (this.contentMatches || [])
+      .filter((hit) => hit && hit.rel_path && !seen.has(hit.rel_path))
+      .map((hit) => ({
+        kind: "content",
+        rel_path: hit.rel_path,
+        title: titleFromRelPath(hit.rel_path),
+        folder: folderFromRelPath(hit.rel_path),
+        excerpt: String(hit.excerpt || ""),
+      }));
+    this.filtered = [...nameItems, ...contentItems];
+
+    if (preserveSelectedKey) {
+      const nextIdx = this.filtered.findIndex((item) => item.rel_path === preserveSelectedKey);
+      if (nextIdx !== -1) {
+        this.selectedIndex = nextIdx;
+      } else if (this.selectedIndex >= this.filtered.length) {
+        this.selectedIndex = Math.max(0, this.filtered.length - 1);
+      }
+    } else if (this.selectedIndex >= this.filtered.length) {
+      this.selectedIndex = Math.max(0, this.filtered.length - 1);
+    }
+  }
+
+  _scheduleContentSearch(query) {
+    if (this._contentTimer) {
+      clearTimeout(this._contentTimer);
+      this._contentTimer = null;
+    }
+    const seq = ++this._contentSeq;
+    const trimmed = String(query || "").trim();
+    this.contentMatches = [];
+    if (!trimmed || !this.searchContentRemote) {
+      this._contentPending = false;
+      return;
+    }
+    this._contentPending = true;
+    this._contentTimer = setTimeout(() => {
+      this._contentTimer = null;
+      if (seq !== this._contentSeq || !this.isOpen()) return;
+      Promise.resolve(this.searchContentRemote(trimmed))
+        .then((hits) => {
+          if (seq !== this._contentSeq || !this.isOpen()) return;
+          const prevKey = this.filtered[this.selectedIndex]?.rel_path || null;
+          this.contentMatches = Array.isArray(hits) ? hits : [];
+          this._contentPending = false;
+          this._rebuildFiltered({ preserveSelectedKey: prevKey });
+          this.renderList();
+        })
+        .catch(() => {
+          if (seq !== this._contentSeq || !this.isOpen()) return;
+          this._contentPending = false;
+          this.renderList();
+        });
+    }, 100);
+  }
+
   updateList() {
     const pages = this.getPages();
     const query = this.inputEl.value;
+    const trimmed = query.trim();
+    this.contentMatches = [];
+    this._scheduleContentSearch(trimmed);
+
     if ((!pages || pages.length === 0) && this.searchPagesRemote) {
       const seq = ++this._searchSeq;
       Promise.resolve(this.searchPagesRemote(query))
         .then((remotePages) => {
           if (seq !== this._searchSeq || !this.isOpen()) return;
-          this.filtered = Array.isArray(remotePages) ? remotePages : [];
+          this.nameMatches = Array.isArray(remotePages) ? remotePages : [];
           this.selectedIndex = 0;
+          this._rebuildFiltered();
           this.renderList();
         })
         .catch(() => {});
       return;
     }
-    this.filtered = filterPages(pages, query);
+    this.nameMatches = filterPages(pages, query);
+    this._rebuildFiltered();
     this.renderList();
   }
 
   renderList() {
     if (!this.filtered.length) {
-      this.listEl.innerHTML = `<div class="popover-section-label">No matching notes</div>`;
+      if (this._contentPending) {
+        this.listEl.innerHTML = `<div class="popover-section-label">Searching inside notes...</div>`;
+      } else {
+        this.listEl.innerHTML = `<div class="popover-section-label">No matching notes</div>`;
+      }
       return;
     }
 
-    this.listEl.innerHTML = this.filtered
-      .map((page, idx) => {
-        const cls = idx === this.selectedIndex ? " selected" : "";
-        const sub = page.folder || "root";
-        return `
-          <button class="popover-item${cls}" data-idx="${idx}" role="option">
-            <span class="popover-item-main">
-              <span class="popover-item-title">${escapeHtml(page.title)}</span>
+    const query = this.inputEl.value.trim();
+    const parts = [];
+    let showedContentHeading = false;
+    this.filtered.forEach((item, idx) => {
+      if (item.kind === "content" && !showedContentHeading) {
+        showedContentHeading = true;
+        if (idx > 0) parts.push(`<div class="popover-divider"></div>`);
+        parts.push(`<div class="popover-section-label">Matches inside notes</div>`);
+      }
+      const cls = idx === this.selectedIndex ? " selected" : "";
+      const subHtml = item.folder
+        ? `<span class="popover-item-sub">${escapeHtml(item.folder)}</span>`
+        : "";
+      const excerptHtml =
+        item.kind === "content" && item.excerpt
+          ? `<div class="quick-switcher-excerpt">${highlightExcerptHtml(item.excerpt, query)}</div>`
+          : "";
+      parts.push(`
+          <button class="popover-item${item.kind === "content" ? " is-content-match" : ""}${cls}" data-idx="${idx}" role="option">
+            <span class="popover-item-main quick-switcher-item-main">
+              <span class="popover-item-title">${escapeHtml(item.title)}</span>
+              ${excerptHtml}
             </span>
-            <span class="popover-item-sub">${escapeHtml(sub)}</span>
+            ${subHtml}
           </button>
-        `;
-      })
-      .join("");
+        `);
+    });
+    this.listEl.innerHTML = parts.join("");
 
     this.listEl.querySelectorAll(".popover-item").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.idx);
         const chosen = this.filtered[idx];
         if (chosen) {
+          const currentQuery = this.inputEl.value.trim();
           this.close();
-          this.onSelect(chosen.rel_path);
+          this.onSelect(chosen.rel_path, {
+            query: currentQuery,
+            isContentMatch: chosen.kind === "content",
+            excerpt: chosen.excerpt || "",
+          });
         }
       });
     });

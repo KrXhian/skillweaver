@@ -31,6 +31,7 @@ mod paths_graph;
 mod remote_image;
 mod search;
 mod search_index;
+mod trash;
 mod tree;
 mod types;
 
@@ -55,9 +56,9 @@ pub use cache::{
     set_vault_watcher_active,
 };
 pub use graph::{
-    build_capped_vault_graph, build_compact_vault_graph_if_changed, build_vault_graph,
-    build_vault_graph_if_changed, cap_vault_graph, encode_compact_vault_graph_binary,
-    encode_graph_layout_binary,
+    build_capped_vault_graph, build_compact_vault_graph_if_changed, build_note_local_graph,
+    build_vault_graph, build_vault_graph_if_changed, cap_vault_graph,
+    encode_compact_vault_graph_binary, encode_graph_layout_binary,
 };
 pub use history::{
     acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
@@ -94,6 +95,11 @@ pub use search::{
     get_note_outline, list_notes_paginated, resolve_block_reference, search_vault,
     search_vault_with_options,
 };
+pub use trash::{
+    count_notes_in_folder, delete_trashed_entry_forever, list_trashed_entries,
+    read_trashed_entry_preview, restore_trashed_entry, RestoreTrashOutcome, TrashedEntryMeta,
+    TRASH_ENTRIES_SUBDIR, TRASH_SUBDIR,
+};
 pub use tree::{
     build_tree, list_dir_children, list_pages, pick_initial_file, search_pages_quick,
     snapshot_vault, snapshot_vault_with_known,
@@ -101,10 +107,10 @@ pub use tree::{
 pub use types::{
     AssetKind, BacklinkEntry, CappedVaultGraph, CompactVersionedVaultGraph, DeleteOutcome,
     FileTreeNode, GraphCommunitySummary, GraphEdge, GraphNeighborhood, GraphNode, LinkAnchorRef,
-    NeighborhoodCenter, NeighborhoodNode, NoteListPage, NoteOutline, NoteSummary, OutlineAnchor,
-    OutlineHeading, PageEntry, RenameOutcome, ResolvedBlockRef, RewrittenNote, SavedPastedImage,
-    SearchVaultOptions, VaultGraph, VaultIndexProgress, VaultScan, VaultSearchHit, VaultSnapshot,
-    VersionedVaultGraph,
+    LocalNoteGraph, NeighborhoodCenter, NeighborhoodNode, NoteListPage, NoteOutline, NoteSummary,
+    OutlineAnchor, OutlineHeading, PageEntry, RenameOutcome, ResolvedBlockRef, RewrittenNote,
+    SavedPastedImage, SearchVaultOptions, VaultGraph, VaultIndexProgress, VaultScan,
+    VaultSearchHit, VaultSnapshot, VersionedVaultGraph,
 };
 
 #[cfg(test)]

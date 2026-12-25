@@ -118,13 +118,14 @@ fn asset_trash_restore_respects_other_notes_and_purge_preserves_dot_skillweaver(
     assert!(!trash_unused_asset(&root, Some("hero.md"), &saved_shared.markdown_src).unwrap());
     assert!(root.join(&saved_shared.markdown_src).is_file());
 
-    // Unreferenced asset moves into .skillweaver/.trash/_assets/images/ and vanishes from tree
+    // Unreferenced asset moves into .skillweaver/.trash/_session_assets/_assets/images/ and vanishes from tree
     assert!(trash_unused_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
     assert!(!root.join(&saved_unused.markdown_src).exists());
     let trash_rel = &saved_unused.markdown_src;
     assert!(root
         .join(".skillweaver")
         .join(".trash")
+        .join("_session_assets")
         .join(trash_rel)
         .is_file());
     let tree_after_trash = build_tree(&root).unwrap();
@@ -148,6 +149,7 @@ fn asset_trash_restore_respects_other_notes_and_purge_preserves_dot_skillweaver(
     assert!(!root
         .join(".skillweaver")
         .join(".trash")
+        .join("_session_assets")
         .join(trash_rel)
         .exists());
     let tree_after_restore = build_tree(&root).unwrap();
@@ -161,10 +163,14 @@ fn asset_trash_restore_respects_other_notes_and_purge_preserves_dot_skillweaver(
         .unwrap();
     assert_eq!(assets_after_restore.children.len(), 2);
 
-    // Trash again, then purge: removes .skillweaver/.trash/ while keeping frontmatter.yml
+    // Trash again, then purge: removes .skillweaver/.trash/_session_assets/ while keeping frontmatter.yml
     assert!(trash_unused_asset(&root, Some("hero.md"), &saved_unused.markdown_src).unwrap());
     purge_asset_trash(&root);
-    assert!(!root.join(".skillweaver").join(".trash").exists());
+    assert!(!root
+        .join(".skillweaver")
+        .join(".trash")
+        .join("_session_assets")
+        .exists());
     assert!(root.join(".skillweaver").join("frontmatter.yml").is_file());
 
     let _ = fs::remove_dir_all(&root);
@@ -225,7 +231,7 @@ fn classified_assets_config_override_and_legacy_assets_fallback_work() {
     );
     assert!(trash_unused_asset(&root, Some("hero.md"), "assets/legacy-diagram.png").unwrap());
     assert!(root
-        .join(".skillweaver/.trash/assets/legacy-diagram.png")
+        .join(".skillweaver/.trash/_session_assets/assets/legacy-diagram.png")
         .is_file());
     assert!(restore_trashed_asset(&root, Some("hero.md"), "assets/legacy-diagram.png").unwrap());
     assert!(root.join("assets/legacy-diagram.png").is_file());

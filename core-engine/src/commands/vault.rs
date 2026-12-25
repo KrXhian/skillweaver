@@ -15,8 +15,8 @@
 use super::{active_root, build_note_payload, AppState, PrewarmedStartup, StartupPayload};
 use crate::prefs::{self, UiPrefs};
 use crate::vault::{
-    self, BacklinkEntry, CompactVersionedVaultGraph, ResolvedBlockRef, VaultSearchHit,
-    VaultSnapshot,
+    self, BacklinkEntry, CompactVersionedVaultGraph, LocalNoteGraph, ResolvedBlockRef,
+    VaultSearchHit, VaultSnapshot,
 };
 use crate::watcher::VaultWatcherState;
 use std::path::{Path, PathBuf};
@@ -131,6 +131,7 @@ pub fn get_startup_state(
     watcher: State<'_, VaultWatcherState>,
 ) -> Result<StartupPayload, String> {
     state.close_guard_ready.store(true, Ordering::SeqCst);
+    prefs::mark_graphics_boot_ok();
     let handle_opt = state.prewarm_handle.lock().ok().and_then(|mut g| g.take());
     let prewarmed = match handle_opt {
         Some(handle) => handle.join().unwrap_or_else(|_| prepare_startup_data()),
@@ -195,10 +196,48 @@ pub fn confirm_window_close(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.pending_close_request_ms.store(0, Ordering::SeqCst);
     state.allow_close.store(true, Ordering::SeqCst);
     window
         .close()
         .map_err(|e| format!("Failed to close window: {e}"))
+}
+
+#[tauri::command]
+pub fn confirm_hide_to_tray(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.quitting.store(false, Ordering::SeqCst);
+    state.pending_close_request_ms.store(0, Ordering::SeqCst);
+    window
+        .hide()
+        .map_err(|e| format!("Failed to hide window: {e}"))?;
+    #[cfg(windows)]
+    {
+        crate::set_webview_visible(&app, false);
+        crate::force_memory_hint_low(&app);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &app;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_window_close(state: State<'_, AppState>) -> Result<(), String> {
+    state.quitting.store(false, Ordering::SeqCst);
+    state.allow_close.store(false, Ordering::SeqCst);
+    state.pending_close_request_ms.store(0, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ack_window_close_request(state: State<'_, AppState>) -> Result<(), String> {
+    state.pending_close_request_ms.store(0, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -209,6 +248,42 @@ pub fn open_folder(
     folder_path: String,
 ) -> Result<VaultSnapshot, String> {
     open_folder_internal(&app, &state, &watcher, Path::new(&folder_path), None)
+}
+
+/// Creates a fresh local notes folder outside OneDrive/Documents, adds an empty
+/// `Untitled.md`, opens it, and returns the snapshot so newcomers reach a blank
+/// note in one click without overwriting or reusing an existing folder.
+#[tauri::command(async)]
+pub fn create_default_notes_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+) -> Result<VaultSnapshot, String> {
+    let home =
+        dirs::home_dir().ok_or_else(|| "Could not determine your home folder".to_string())?;
+    let mut candidate = home.join("Skillweaver Notes");
+    let mut suffix = 2u32;
+    while candidate.exists() {
+        let is_empty = std::fs::read_dir(&candidate)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if candidate.is_dir() && is_empty {
+            break;
+        }
+        candidate = home.join(format!("Skillweaver Notes {suffix}"));
+        suffix += 1;
+        if suffix > 1000 {
+            return Err("Could not pick a fresh notes folder name".to_string());
+        }
+    }
+    std::fs::create_dir_all(&candidate)
+        .map_err(|e| format!("Failed to create notes folder: {e}"))?;
+    let starter = candidate.join("Untitled.md");
+    if !starter.exists() {
+        crate::fs_util::write_atomic(&starter, b"")
+            .map_err(|e| format!("Failed to create starter note: {e}"))?;
+    }
+    open_folder_internal(&app, &state, &watcher, &candidate, Some("Untitled.md"))
 }
 
 #[tauri::command(async)]
@@ -253,6 +328,7 @@ pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(
     prefs.theme = prefs::normalize_theme(&prefs.theme).to_string();
     prefs.zoom_percent = prefs::sanitize_zoom_percent(prefs.zoom_percent);
     prefs.zoom_schema_version = prefs::ZOOM_SCHEMA_VERSION;
+    prefs.graphics_mode = prefs::normalize_graphics_mode(&prefs.graphics_mode).to_string();
 
     prefs::save_prefs(&prefs)
 }
@@ -260,9 +336,9 @@ pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(
 #[tauri::command]
 pub fn set_window_zoom(webview: tauri::WebviewWindow, zoom_percent: u32) -> Result<u32, String> {
     let clamped = prefs::sanitize_zoom_percent(zoom_percent);
-    let factor = prefs::effective_zoom_factor(clamped);
+    // Keep the WebView pinned at the 100% baseline scale; zoom is scoped to notes & terminal in CSS.
     webview
-        .set_zoom(factor)
+        .set_zoom(prefs::ZOOM_BASE_SCALE)
         .map_err(|e| format!("Failed to set window zoom: {e}"))?;
     Ok(clamped)
 }
@@ -291,6 +367,16 @@ pub fn resolve_block_reference(
 ) -> Result<Option<ResolvedBlockRef>, String> {
     let root = active_root(&state)?;
     vault::resolve_block_reference(&root, current_rel.as_deref(), &target_ref)
+}
+
+#[tauri::command(async)]
+pub fn get_note_local_graph(
+    state: State<'_, AppState>,
+    rel_path: String,
+    max_neighbors: Option<usize>,
+) -> Result<LocalNoteGraph, String> {
+    let root = active_root(&state)?;
+    vault::build_note_local_graph(&root, &rel_path, max_neighbors.unwrap_or(150))
 }
 
 #[tauri::command(async)]

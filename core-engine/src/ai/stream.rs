@@ -14,9 +14,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter};
@@ -47,6 +48,8 @@ pub struct AiChatRequest {
     pub enable_web_search: bool,
     #[serde(default)]
     pub context_paths: Vec<String>,
+    #[serde(default)]
+    pub open_note: Option<super::open_note_tools::OpenNoteSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +75,10 @@ pub struct AiStreamEvent {
     pub output_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_target: Option<String>,
 }
 
 impl AiStreamEvent {
@@ -89,6 +96,8 @@ impl AiStreamEvent {
             duration_ms: None,
             output_preview: None,
             evidence_paths: None,
+            approval_id: None,
+            approval_target: None,
         }
     }
 
@@ -110,6 +119,8 @@ impl AiStreamEvent {
             duration_ms: None,
             output_preview: None,
             evidence_paths,
+            approval_id: None,
+            approval_target: None,
         }
     }
 
@@ -127,6 +138,8 @@ impl AiStreamEvent {
             duration_ms: None,
             output_preview: None,
             evidence_paths: None,
+            approval_id: None,
+            approval_target: None,
         }
     }
 
@@ -149,6 +162,8 @@ impl AiStreamEvent {
             duration_ms: None,
             output_preview: None,
             evidence_paths: None,
+            approval_id: None,
+            approval_target: None,
         }
     }
 
@@ -177,6 +192,52 @@ impl AiStreamEvent {
             duration_ms: Some(duration_ms),
             output_preview,
             evidence_paths: None,
+            approval_id: None,
+            approval_target: None,
+        }
+    }
+
+    pub fn approval_request(
+        request_id: impl Into<String>,
+        approval_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        target: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            kind: "approval_request".to_string(),
+            text: reason.into(),
+            finish_reason: None,
+            tool_call_id: None,
+            tool_name: Some(tool_name.into()),
+            tool_args: None,
+            tool_ok: None,
+            tool_status: None,
+            duration_ms: None,
+            output_preview: None,
+            evidence_paths: None,
+            approval_id: Some(approval_id.into()),
+            approval_target: Some(target.into()),
+        }
+    }
+
+    pub fn edit_proposal(request_id: impl Into<String>, ops_json: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            kind: "edit_proposal".to_string(),
+            text: ops_json.into(),
+            finish_reason: None,
+            tool_call_id: None,
+            tool_name: Some("propose_edits".to_string()),
+            tool_args: None,
+            tool_ok: None,
+            tool_status: None,
+            duration_ms: None,
+            output_preview: None,
+            evidence_paths: None,
+            approval_id: None,
+            approval_target: None,
         }
     }
 }
@@ -187,11 +248,92 @@ struct ActiveStream {
     cancelled: Arc<AtomicBool>,
 }
 
+type ApprovalMap = Arc<Mutex<HashMap<String, mpsc::Sender<bool>>>>;
+
 /// Holds the active streaming task handle so an in-flight AI request can be cancelled cleanly.
 #[derive(Default)]
 pub struct AiState {
     active: Arc<Mutex<Option<ActiveStream>>>,
     next_id: AtomicU64,
+    pending_approvals: ApprovalMap,
+    next_approval_id: Arc<AtomicU64>,
+}
+
+/// Resolves a pending user approval prompt for `fetch_url` or `web_search`.
+pub fn resolve_tool_approval(ai_state: &AiState, approval_id: &str, approved: bool) -> bool {
+    let sender = ai_state
+        .pending_approvals
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(approval_id));
+    if let Some(tx) = sender {
+        tx.send(approved).is_ok()
+    } else {
+        false
+    }
+}
+
+fn request_has_note_context(req: &AiChatRequest) -> bool {
+    if !req.context_paths.is_empty() {
+        return true;
+    }
+    if req
+        .stable_context
+        .as_deref()
+        .is_some_and(|s| s.contains("Current open note ("))
+    {
+        return true;
+    }
+    req.messages
+        .iter()
+        .any(|m| m.role == "user" && m.content.contains("<context>"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_user_for_web_approval(
+    app: &AppHandle,
+    request_id: &str,
+    pending_approvals: &ApprovalMap,
+    next_approval_id: &Arc<AtomicU64>,
+    cancelled: &Arc<AtomicBool>,
+    tool_name: &str,
+    target: &str,
+    reason: &str,
+) -> bool {
+    if cancelled.load(Ordering::SeqCst) {
+        return false;
+    }
+    let approval_id = format!(
+        "ap-{}",
+        next_approval_id.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    let (tx, rx) = mpsc::channel::<bool>();
+    if let Ok(mut map) = pending_approvals.lock() {
+        map.insert(approval_id.clone(), tx);
+    } else {
+        return false;
+    }
+    let _ = app.emit(
+        "ai-stream",
+        AiStreamEvent::approval_request(request_id, &approval_id, tool_name, target, reason),
+    );
+    let cancelled_bg = Arc::clone(cancelled);
+    let decision = tauri::async_runtime::spawn_blocking(move || loop {
+        if cancelled_bg.load(Ordering::SeqCst) {
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(val) => return val,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if let Ok(mut map) = pending_approvals.lock() {
+        map.remove(&approval_id);
+    }
+    decision
 }
 
 impl Drop for AiState {
@@ -725,12 +867,25 @@ pub fn start_chat_stream(
     let api_key = prefs.api_key.clone();
     let vault_tools_enabled = req.enable_vault_tools && vault_root.is_some();
     let web_search_enabled = req.enable_web_search;
-    let any_tools_enabled = vault_tools_enabled || web_search_enabled;
-    let mut conversation =
-        ProviderConversation::new(&prefs, req, vault_tools_enabled, web_search_enabled)?;
+    let open_note_snapshot = req.open_note.clone().map(Arc::new);
+    let open_note_tools_enabled = req.enable_vault_tools && open_note_snapshot.is_some();
+    let any_tools_enabled = vault_tools_enabled || web_search_enabled || open_note_tools_enabled;
+    let mut conversation = ProviderConversation::new_with_open_note(
+        &prefs,
+        req,
+        vault_tools_enabled,
+        web_search_enabled,
+        open_note_tools_enabled,
+    )?;
+    let propose_edits_error_count = Arc::new(AtomicU64::new(0));
     let provider = prefs.provider.clone();
     let request_id = req.request_id.clone();
     let initial_context_paths = req.context_paths.clone();
+    let user_typed_urls = Arc::new(super::web_search::extract_user_typed_urls(&req.messages));
+    let session_approved_urls = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let note_text_in_conversation = Arc::new(AtomicBool::new(request_has_note_context(req)));
+    let pending_approvals_for_task = Arc::clone(&ai_state.pending_approvals);
+    let next_approval_id_for_task = Arc::clone(&ai_state.next_approval_id);
 
     let client = build_streaming_http_client(Duration::from_secs(20), Duration::from_secs(120))?;
 
@@ -783,7 +938,54 @@ pub fn start_chat_stream(
                 let root = vault_root.clone();
                 let prefs_for_tools = prefs.clone();
                 let cancelled_for_tools = Arc::clone(&cancelled_task);
+                let app_for_tools = app.clone();
+                let req_id_for_tools = request_id.clone();
+                let user_urls = Arc::clone(&user_typed_urls);
+                let session_approved = Arc::clone(&session_approved_urls);
+                let note_in_conv = Arc::clone(&note_text_in_conversation);
+                let approvals_map = Arc::clone(&pending_approvals_for_task);
+                let approval_seq = Arc::clone(&next_approval_id_for_task);
+                let open_note_snap = open_note_snapshot.clone();
+                let edits_err_cnt = Arc::clone(&propose_edits_error_count);
                 async move {
+                    if tool_name == "read_open_note" {
+                        let started = Instant::now();
+                        let Some(ref snap) = open_note_snap else {
+                            return (Err("No open note snapshot is available.".to_string()), 0);
+                        };
+                        let res = super::open_note_tools::execute_read_open_note(snap, &tool_args);
+                        if res.is_ok() {
+                            note_in_conv.store(true, Ordering::SeqCst);
+                        }
+                        return (res, started.elapsed().as_millis() as u64);
+                    }
+                    if tool_name == "propose_edits" {
+                        let started = Instant::now();
+                        let Some(ref snap) = open_note_snap else {
+                            return (Err("No open note is currently open.".to_string()), 0);
+                        };
+                        match super::open_note_tools::validate_propose_edits(snap, &tool_args) {
+                            Ok(ops_json) => {
+                                let _ = app_for_tools.emit(
+                                    "ai-stream",
+                                    AiStreamEvent::edit_proposal(&req_id_for_tools, ops_json),
+                                );
+                                return (
+                                    Ok("Edit proposal sent to user for review. Nothing has been modified yet; wait for the user to click Accept.".to_string()),
+                                    started.elapsed().as_millis() as u64,
+                                );
+                            }
+                            Err(err) => {
+                                let n = edits_err_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                                let msg = if n >= 2 {
+                                    format!("{err}\n[Retry limit reached: do not call propose_edits again for this turn. Explain the problem to the user.]")
+                                } else {
+                                    format!("{err}\n[You may fix the edit arguments and call propose_edits once more.]")
+                                };
+                                return (Err(msg), started.elapsed().as_millis() as u64);
+                            }
+                        }
+                    }
                     if tool_name == "web_search" {
                         if !web_search_enabled {
                             return (
@@ -791,11 +993,44 @@ pub fn start_chat_stream(
                                 0,
                             );
                         }
+                        let query = tool_args
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
                         let started = Instant::now();
-                        let res = super::web_search::execute_web_search(
-                            &prefs_for_tools,
-                            &tool_args,
-                            &cancelled_for_tools,
+                        let has_note = note_in_conv.load(Ordering::SeqCst);
+                        let res = super::web_search::authorize_web_search_call(
+                            &query,
+                            has_note,
+                            |q| {
+                                let app_c = app_for_tools.clone();
+                                let rid_c = req_id_for_tools.clone();
+                                let map_c = Arc::clone(&approvals_map);
+                                let seq_c = Arc::clone(&approval_seq);
+                                let can_c = Arc::clone(&cancelled_for_tools);
+                                async move {
+                                    ask_user_for_web_approval(
+                                        &app_c,
+                                        &rid_c,
+                                        &map_c,
+                                        &seq_c,
+                                        &can_c,
+                                        "web_search",
+                                        &q,
+                                        "Your notes are in this chat. Allow sending this web search query?",
+                                    )
+                                    .await
+                                }
+                            },
+                            || {
+                                super::web_search::execute_web_search(
+                                    &prefs_for_tools,
+                                    &tool_args,
+                                    &cancelled_for_tools,
+                                )
+                            },
                         )
                         .await;
                         return (res, started.elapsed().as_millis() as u64);
@@ -819,8 +1054,82 @@ pub fn start_chat_stream(
                             );
                         };
                         let started = Instant::now();
-                        let res =
-                            super::web_search::execute_fetch_url(url, &cancelled_for_tools).await;
+                        let res = super::web_search::authorize_fetch_url_call(
+                            url,
+                            &user_urls,
+                            &session_approved,
+                            |target_url| {
+                                let app_c = app_for_tools.clone();
+                                let rid_c = req_id_for_tools.clone();
+                                let map_c = Arc::clone(&approvals_map);
+                                let seq_c = Arc::clone(&approval_seq);
+                                let can_c = Arc::clone(&cancelled_for_tools);
+                                async move {
+                                    ask_user_for_web_approval(
+                                        &app_c,
+                                        &rid_c,
+                                        &map_c,
+                                        &seq_c,
+                                        &can_c,
+                                        "fetch_url",
+                                        &target_url,
+                                        "Allow Frobbly to open this web address?",
+                                    )
+                                    .await
+                                }
+                            },
+                            |approved_url| {
+                                let app_r = app_for_tools.clone();
+                                let rid_r = req_id_for_tools.clone();
+                                let map_r = Arc::clone(&approvals_map);
+                                let seq_r = Arc::clone(&approval_seq);
+                                let can_r = Arc::clone(&cancelled_for_tools);
+                                let can_r_cb = Arc::clone(&can_r);
+                                let sess_r = Arc::clone(&session_approved);
+                                async move {
+                                    super::web_search::execute_fetch_url_with_approval(
+                                        &approved_url,
+                                        &can_r,
+                                        move |redir_url| {
+                                            let app_c = app_r.clone();
+                                            let rid_c = rid_r.clone();
+                                            let map_c = Arc::clone(&map_r);
+                                            let seq_c = Arc::clone(&seq_r);
+                                            let can_c = Arc::clone(&can_r_cb);
+                                            let sess_c = Arc::clone(&sess_r);
+                                            async move {
+                                                if sess_c
+                                                    .lock()
+                                                    .ok()
+                                                    .is_some_and(|s| s.contains(&redir_url))
+                                                {
+                                                    return true;
+                                                }
+                                                let ok = ask_user_for_web_approval(
+                                                    &app_c,
+                                                    &rid_c,
+                                                    &map_c,
+                                                    &seq_c,
+                                                    &can_c,
+                                                    "fetch_url",
+                                                    &redir_url,
+                                                    "This link redirects to another site. Allow opening it?",
+                                                )
+                                                .await;
+                                                if ok {
+                                                    if let Ok(mut s) = sess_c.lock() {
+                                                        s.insert(redir_url);
+                                                    }
+                                                }
+                                                ok
+                                            }
+                                        },
+                                    )
+                                    .await
+                                }
+                            },
+                        )
+                        .await;
                         return (res, started.elapsed().as_millis() as u64);
                     }
                     if !vault_tools_enabled {
@@ -839,7 +1148,12 @@ pub fn start_chat_stream(
                     .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
                     match outcome {
-                        Ok(res) => (res, duration_ms),
+                        Ok(res) => {
+                            if res.is_ok() {
+                                note_in_conv.store(true, Ordering::SeqCst);
+                            }
+                            (res, duration_ms)
+                        }
                         Err(e) => (Err(format!("Tool worker panicked: {e}")), duration_ms),
                     }
                 }
@@ -880,6 +1194,11 @@ pub fn cancel_stream(ai_state: &AiState) {
             stream.handle.abort();
         }
     }
+    if let Ok(mut map) = ai_state.pending_approvals.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(false);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -899,6 +1218,7 @@ mod tests {
             enable_vault_tools: false,
             enable_web_search: false,
             context_paths: Vec::new(),
+            open_note: None,
         };
 
         // OpenAI
@@ -1004,6 +1324,7 @@ mod tests {
             enable_vault_tools: false,
             enable_web_search: false,
             context_paths: Vec::new(),
+            open_note: None,
         };
 
         // Anthropic: 2 ephemeral cache blocks, 8192 max_tokens for modern model, coalesced roles

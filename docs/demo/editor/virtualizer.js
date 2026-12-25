@@ -14,7 +14,7 @@
 
 export const VIRTUALIZE_THRESHOLD = 150;
 export const HEIGHT_SCALE = 16;
-export const DEFAULT_ROW_HEIGHT = 40;
+export const DEFAULT_ROW_HEIGHT = 34;
 export const OVERSCAN_PX = 600;
 const INT32_PROMOTE_LIMIT = 1500000000;
 
@@ -47,7 +47,7 @@ export function estimateBlockHeight(block, containerWidth = 760) {
       const len = block.content?.length || 0;
       if (len <= charsPerLine) return DEFAULT_ROW_HEIGHT;
       const lines = Math.ceil(len / charsPerLine);
-      return DEFAULT_ROW_HEIGHT + Math.min(30, lines - 1) * 24;
+      return DEFAULT_ROW_HEIGHT + Math.min(30, lines - 1) * 23;
     }
   }
 }

@@ -38,6 +38,8 @@ export function stripMarkdownForOutline(text) {
     .trim();
 }
 
+const MAX_MINIMAP_TICKS = 42;
+
 /**
  * Extracts visible outline headings synced with Skillweaver's heading fold hierarchy.
  */
@@ -139,6 +141,12 @@ export class DocOutline {
     this.bindOutlineListHandlers(this.panelEl, { closePopoverOnJump: false });
 
     this.toggleBtn?.addEventListener("click", () => this.toggle());
+    this.ticksEl?.addEventListener("mouseenter", () => {
+      this._ticksHovered = true;
+    });
+    this.ticksEl?.addEventListener("mouseleave", () => {
+      this._ticksHovered = false;
+    });
     this.minimapEl?.addEventListener("mouseenter", () => this.openPopover());
     this.minimapEl?.addEventListener("mouseleave", () => this.scheduleClosePopover());
     this.minimapEl?.addEventListener("focusin", () => this.openPopover());
@@ -400,16 +408,45 @@ export class DocOutline {
     this.syncVisibility();
 
     if (this.ticksEl) {
-      this.ticksEl.innerHTML = this.visibleEntries
-        .map((h) => {
-          const isActive = h.id === this.activeHeadingId;
-          return `<button type="button" class="doc-outline-tick${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
-            h.id
-          )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
-            h.text
-          )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
-        })
-        .join("");
+      this._sampledBuckets = null;
+      const total = this.visibleEntries.length;
+      if (total > MAX_MINIMAP_TICKS) {
+        const buckets = [];
+        for (let b = 0; b < MAX_MINIMAP_TICKS; b++) {
+          const startIdx = Math.floor((b * total) / MAX_MINIMAP_TICKS);
+          const nextStart = Math.floor(((b + 1) * total) / MAX_MINIMAP_TICKS);
+          const endIdx = Math.max(startIdx, nextStart - 1);
+          const sampleIdx =
+            b === MAX_MINIMAP_TICKS - 1
+              ? total - 1
+              : b === 0
+                ? 0
+                : Math.floor((startIdx + endIdx) / 2);
+          buckets.push({ entry: this.visibleEntries[sampleIdx], startIdx, endIdx });
+        }
+        this._sampledBuckets = buckets;
+        this.ticksEl.innerHTML = buckets
+          .map((bucket, bIdx) => {
+            const h = bucket.entry;
+            return `<button type="button" class="doc-outline-tick" data-bucket-idx="${bIdx}" data-outline-id="${escapeHtml(
+              h.id
+            )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
+              h.text
+            )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
+          })
+          .join("");
+      } else {
+        this.ticksEl.innerHTML = this.visibleEntries
+          .map((h) => {
+            const isActive = h.id === this.activeHeadingId;
+            return `<button type="button" class="doc-outline-tick${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
+              h.id
+            )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
+              h.text
+            )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
+          })
+          .join("");
+      }
     }
 
     this._popoverDirty = true;
@@ -497,10 +534,33 @@ export class DocOutline {
   }
 
   syncActiveClasses() {
-    for (const root of [this.panelEl, this.ticksEl, this.popoverEl]) {
+    for (const root of [this.panelEl, this.popoverEl]) {
       root?.querySelectorAll("[data-outline-id]").forEach((row) => {
         row.classList.toggle("active", row.dataset.outlineId === this.activeHeadingId);
       });
+    }
+    if (!this.ticksEl) return;
+    if (Array.isArray(this._sampledBuckets) && this._sampledBuckets.length > 0) {
+      const activeEntryIdx = this.visibleEntries.findIndex((e) => e.id === this.activeHeadingId);
+      let activeBucketIdx = -1;
+      if (activeEntryIdx >= 0) {
+        activeBucketIdx = this._sampledBuckets.findIndex(
+          (b) => activeEntryIdx >= b.startIdx && activeEntryIdx <= b.endIdx
+        );
+      }
+      this.ticksEl.querySelectorAll("[data-bucket-idx]").forEach((tick) => {
+        tick.classList.toggle("active", Number(tick.dataset.bucketIdx) === activeBucketIdx);
+      });
+      return;
+    }
+    let activeTick = null;
+    this.ticksEl.querySelectorAll("[data-outline-id]").forEach((tick) => {
+      const isAct = tick.dataset.outlineId === this.activeHeadingId;
+      tick.classList.toggle("active", isAct);
+      if (isAct) activeTick = tick;
+    });
+    if (activeTick && !this._ticksHovered && typeof activeTick.scrollIntoView === "function") {
+      activeTick.scrollIntoView({ block: "nearest" });
     }
   }
 }

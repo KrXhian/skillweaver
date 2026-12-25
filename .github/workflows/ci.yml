@@ -58,6 +58,9 @@ jobs:
             exit $LASTEXITCODE
           }
 
+      - name: Verify web demo sync and command coverage
+        run: node scripts/check-demo-sync.mjs
+
   check-and-test-linux:
     runs-on: ubuntu-latest
     steps:

@@ -35,12 +35,14 @@ import {
   TABLE_MAX_COL_WIDTH,
   TABLE_MIN_COL_WIDTH,
   TABLE_ROW_DRAG_STEP_PX,
+  computeMultiColDropOrder,
   computeTableDropTarget,
   isPointerInsideTableDropZone,
   normalizeTableData,
   redistributeColumnWidth,
   reorderTableBodyRowData,
   reorderTableColumnData,
+  reorderTableColumnsData,
   tryParseMarkdownTable,
 } from "./table-utils.js";
 
@@ -50,13 +52,13 @@ import {
 export const editorTableMethods = {
   createTableCard(block, idx, pageLookup) {
     const norm = normalizeTableData(block.rows, block.alignments, block.col_widths);
-    block.rows = norm.rows;
-    block.alignments = norm.alignments;
-    block.col_widths = norm.col_widths;
-
-    const rows = block.rows;
+    // Keep block.rows / block.alignments / block.col_widths untouched during render
+    // so ragged markdown tables are not silently rewritten on unrelated edits (F4).
+    const rows = norm.rows;
+    const alignments = norm.alignments;
+    const colWidths = norm.col_widths;
     const colCount = rows[0].length;
-    const hasCustomWidths = block.col_widths.length === colCount;
+    const hasCustomWidths = colWidths.length === colCount;
 
     const wrap = document.createElement("div");
     wrap.className = "block-table-wrap";
@@ -77,7 +79,7 @@ export const editorTableMethods = {
     }
     if (hasCustomWidths) {
       table.classList.add("has-col-widths");
-      const totalWidth = block.col_widths.reduce((sum, w) => sum + w, 0);
+      const totalWidth = colWidths.reduce((sum, w) => sum + w, 0);
       table.style.width = `${totalWidth + 2}px`;
     }
 
@@ -86,7 +88,7 @@ export const editorTableMethods = {
     for (let c = 0; c < colCount; c++) {
       const colEl = document.createElement("col");
       if (hasCustomWidths) {
-        colEl.style.width = `${block.col_widths[c]}px`;
+        colEl.style.width = `${colWidths[c]}px`;
       }
       colgroup.appendChild(colEl);
       colEls.push(colEl);
@@ -110,7 +112,7 @@ export const editorTableMethods = {
         const cell = document.createElement(cellTag);
         cell.className = r === 0 ? "table-cell table-cell-th" : "table-cell table-cell-td";
         cell.dataset.col = String(c);
-        const align = block.alignments[c] || "";
+        const align = alignments[c] || "";
         if (align) {
           cell.style.textAlign = align;
         }
@@ -336,10 +338,13 @@ export const editorTableMethods = {
         // Ignore if pointer capture is unavailable
       }
 
+      const scrollEl = wrapEl.querySelector?.(".block-table-scroll") || null;
       this.tableColResize = {
         blockId,
         colIdx,
         startX: e.clientX,
+        startScrollLeft: scrollEl ? scrollEl.scrollLeft : 0,
+        scrollEl,
         started: false,
         snapshotTaken: false,
         startWidths,
@@ -366,7 +371,8 @@ export const editorTableMethods = {
     const drag = this.tableColResize;
     if (!drag) return;
 
-    const dx = e.clientX - drag.startX;
+    const scrollDelta = drag.scrollEl ? drag.scrollEl.scrollLeft - drag.startScrollLeft : 0;
+    const dx = e.clientX - drag.startX + scrollDelta;
     if (!drag.started) {
       if (Math.abs(dx) < 3) return;
       const block = this.blocks.find((b) => b.id === drag.blockId);
@@ -460,6 +466,12 @@ export const editorTableMethods = {
   },
 
   autoFitTableColumn(blockId, colIdx) {
+    this.autoFitTableColumns(blockId, [colIdx]);
+  },
+
+  autoFitTableColumns(blockId, colIndices) {
+    const uniqueCols = Array.from(new Set((colIndices || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0))).sort((a, b) => a - b);
+    if (!uniqueCols.length) return;
     this.syncAllEditableFromDom();
     const block = this.blocks.find((b) => b.id === blockId);
     if (!block || block.type !== "table") return;
@@ -473,7 +485,8 @@ export const editorTableMethods = {
     if (!tableEl) return;
 
     const ths = Array.from(tableEl.querySelectorAll("thead th"));
-    if (colIdx < 0 || colIdx >= ths.length) return;
+    const validCols = uniqueCols.filter((c) => c < ths.length);
+    if (!validCols.length) return;
 
     const widths =
       block.col_widths.length === ths.length
@@ -495,26 +508,28 @@ export const editorTableMethods = {
     measurer.style.boxSizing = "border-box";
     document.body.appendChild(measurer);
 
-    let maxWidth = 84;
-    tableEl.querySelectorAll(`.table-cell-editable[data-col="${colIdx}"]`).forEach((cellEl) => {
-      measurer.style.fontWeight = cellEl.closest("th") ? "600" : "400";
-      const html = cellEl.innerHTML.trim();
-      if (html) {
-        measurer.innerHTML = html;
-      } else {
-        measurer.textContent = cellEl.dataset.placeholder || "";
-      }
-      const w = measurer.getBoundingClientRect().width;
-      if (w > maxWidth) maxWidth = w;
-    });
+    for (const colIdx of validCols) {
+      let maxWidth = 84;
+      tableEl.querySelectorAll(`.table-cell-editable[data-col="${colIdx}"]`).forEach((cellEl) => {
+        measurer.style.fontWeight = cellEl.closest("th") ? "600" : "400";
+        const html = cellEl.innerHTML.trim();
+        if (html) {
+          measurer.innerHTML = html;
+        } else {
+          measurer.textContent = cellEl.dataset.placeholder || "";
+        }
+        const w = measurer.getBoundingClientRect().width;
+        if (w > maxWidth) maxWidth = w;
+      });
+      widths[colIdx] = Math.max(84, Math.min(480, Math.ceil(maxWidth) + 6));
+    }
     measurer.remove();
 
-    const idealWidth = Math.max(84, Math.min(480, Math.ceil(maxWidth) + 6));
     this.withBlockUndo(blockId, () => {
-      widths[colIdx] = idealWidth;
       block.col_widths = widths;
     });
-    this.render(blockId, { row: 0, col: colIdx, atEnd: true });
+    this.clearTableSelection();
+    this.render(blockId, { row: 0, col: validCols[0], atEnd: true });
     this.onDirty();
   },
 
@@ -779,38 +794,59 @@ export const editorTableMethods = {
   },
 
   duplicateTableColumn(blockId, colIdx) {
+    this.duplicateTableColumns(blockId, [colIdx]);
+  },
+
+  duplicateTableColumns(blockId, colIndices) {
     const block = this._getNormTable(blockId);
     if (!block) return;
-    if (block.rows[0].length >= 20 || colIdx < 0 || colIdx >= block.rows[0].length) return;
+    const colCount = block.rows[0]?.length || 0;
+    const uniqueCols = Array.from(new Set((colIndices || []).map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < colCount))).sort((a, b) => b - a);
+    if (!uniqueCols.length || colCount + uniqueCols.length > 20) return;
 
     this.withBlockUndo(blockId, () => {
-      block.alignments.splice(colIdx + 1, 0, block.alignments[colIdx] || "");
-      if (block.col_widths.length > 0) {
-        block.col_widths.splice(colIdx + 1, 0, block.col_widths[colIdx] || TABLE_DEFAULT_COL_WIDTH);
-      }
-      for (const row of block.rows) {
-        row.splice(colIdx + 1, 0, row[colIdx] || "");
+      for (const c of uniqueCols) {
+        block.alignments.splice(c + 1, 0, block.alignments[c] || "");
+        if (block.col_widths.length > 0) {
+          block.col_widths.splice(c + 1, 0, block.col_widths[c] || TABLE_DEFAULT_COL_WIDTH);
+        }
+        for (const row of block.rows) {
+          row.splice(c + 1, 0, row[c] || "");
+        }
       }
     });
-    this.render(blockId, { row: 0, col: colIdx + 1, atEnd: false });
+    this.clearTableSelection();
+    const firstOrig = uniqueCols[uniqueCols.length - 1];
+    this.render(blockId, { row: 0, col: Math.min(firstOrig + 1, block.rows[0].length - 1), atEnd: false });
     this.onDirty();
   },
 
   deleteTableColumn(blockId, colIdx) {
+    this.deleteTableColumns(blockId, [colIdx]);
+  },
+
+  deleteTableColumns(blockId, colIndices) {
     const block = this._getNormTable(blockId);
     if (!block) return;
-    if (block.rows[0].length <= 1 || colIdx < 0 || colIdx >= block.rows[0].length) return;
+    const colCount = block.rows[0]?.length || 0;
+    const uniqueCols = Array.from(new Set((colIndices || []).map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < colCount))).sort((a, b) => b - a);
+    if (!uniqueCols.length || colCount - uniqueCols.length < 1) return;
 
+    // Delete right-to-left so earlier column indices never shift.
     this.withBlockUndo(blockId, () => {
-      block.alignments.splice(colIdx, 1);
-      if (block.col_widths.length > 0) {
-        block.col_widths.splice(colIdx, 1);
-      }
-      for (const row of block.rows) {
-        row.splice(colIdx, 1);
+      for (const c of uniqueCols) {
+        block.alignments.splice(c, 1);
+        if (block.col_widths.length > 0) {
+          block.col_widths.splice(c, 1);
+        }
+        for (const row of block.rows) {
+          row.splice(c, 1);
+        }
       }
     });
-    const nextCol = Math.max(0, Math.min(colIdx, block.rows[0].length - 1));
+    this.clearTableSelection();
+    const minDeleted = uniqueCols[uniqueCols.length - 1];
+    const nextCol = Math.max(0, Math.min(minDeleted, block.rows[0].length - 1));
     this.render(blockId, { row: 0, col: nextCol, atEnd: false });
     this.onDirty();
   },
@@ -839,31 +875,48 @@ export const editorTableMethods = {
   },
 
   clearTableColumn(blockId, colIdx) {
+    this.clearTableColumns(blockId, [colIdx]);
+  },
+
+  clearTableColumns(blockId, colIndices) {
     const block = this._getNormTable(blockId);
     if (!block) return;
     const colCount = block.rows[0]?.length || 0;
-    if (colIdx < 0 || colIdx >= colCount) return;
-    if (!block.rows.some((row) => String(row[colIdx] || "") !== "")) return;
+    const uniqueCols = Array.from(new Set((colIndices || []).map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < colCount))).sort((a, b) => a - b);
+    if (!uniqueCols.length) return;
+    const hasAny = block.rows.some((row) => uniqueCols.some((c) => String(row[c] || "") !== ""));
+    if (!hasAny) return;
 
     this.withBlockUndo(blockId, () => {
       for (const row of block.rows) {
-        row[colIdx] = "";
+        for (const c of uniqueCols) {
+          row[c] = "";
+        }
       }
     });
-    this.render(blockId, { row: 0, col: colIdx, atEnd: false });
+    this.clearTableSelection();
+    this.render(blockId, { row: 0, col: uniqueCols[0], atEnd: false });
     this.onDirty();
   },
 
   setTableColumnAlignment(blockId, colIdx, align) {
+    this.setTableColumnsAlignment(blockId, [colIdx], align);
+  },
+
+  setTableColumnsAlignment(blockId, colIndices, align) {
     const block = this._getNormTable(blockId);
     if (!block) return;
-    if (colIdx < 0 || colIdx >= block.alignments.length) return;
-    if ((block.alignments[colIdx] || "") === (align || "")) return;
+    const uniqueCols = Array.from(new Set((colIndices || []).map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < block.alignments.length))).sort((a, b) => a - b);
+    if (!uniqueCols.length) return;
+    if (uniqueCols.every((c) => (block.alignments[c] || "") === (align || ""))) return;
 
     this.withBlockUndo(blockId, () => {
-      block.alignments[colIdx] = align;
+      for (const c of uniqueCols) {
+        block.alignments[c] = align;
+      }
     });
-    this.render(blockId, { row: 0, col: colIdx, atEnd: true });
+    this.clearTableSelection();
+    this.render(blockId, { row: 0, col: uniqueCols[0], atEnd: true });
     this.onDirty();
   },
 
@@ -880,6 +933,35 @@ export const editorTableMethods = {
     });
     this.render(blockId, { row: 0, col: toCol, atEnd: false });
     this.onDirty();
+  },
+
+  reorderTableColumns(blockId, fromIndices, insertSlot) {
+    const block = this._getNormTable(blockId);
+    if (!block) return null;
+    const res = reorderTableColumnsData(block, fromIndices, insertSlot);
+    if (!res.changed) return null;
+
+    this.withBlockUndo(blockId, () => {
+      block.rows = res.rows;
+      block.alignments = res.alignments;
+      block.col_widths = res.col_widths;
+    });
+    this.render(null);
+    this._lastFocusedBlockId = blockId;
+    const rowEl =
+      this._getMountedRow?.(blockId) ||
+      this.containerEl?.querySelector?.(`.block-row[data-id="${blockId}"]`) ||
+      null;
+    const firstHandle =
+      rowEl?.querySelector?.(`thead th[data-col="${res.newIndices[0]}"] .table-col-handle`) ||
+      null;
+    if (firstHandle) {
+      this.applyTableSelection("col", blockId, res.newIndices, firstHandle, {
+        anchorIndex: res.newIndices[0],
+      });
+    }
+    this.onDirty();
+    return res.newIndices;
   },
 
   reorderTableRow(blockId, fromRow, toRow) {
@@ -924,15 +1006,38 @@ export const editorTableMethods = {
       };
       handleEl.addEventListener("lostpointercapture", onLostCapture);
 
+      const curColSel =
+        type === "col" &&
+        this.activeTableSelection?.type === "col" &&
+        this.activeTableSelection.blockId === blockId
+          ? this.activeTableSelection
+          : null;
+      const clickedInMulti = Boolean(
+        curColSel &&
+          Array.isArray(curColSel.indices) &&
+          curColSel.indices.length > 1 &&
+          curColSel.indices.includes(index)
+      );
+      const fromIndices = clickedInMulti
+        ? curColSel.indices.slice().sort((a, b) => a - b)
+        : [index];
+      const wasMenuOpen = !this.tableMenuEl.hidden;
+
       this.tableReorderDrag = {
         type,
         blockId,
         fromIdx: index,
+        fromIndices,
+        wasMultiSelected: clickedInMulti,
+        wasMenuOpen,
         startX: e.clientX,
         startY: e.clientY,
+        ctrlKey: Boolean(e.ctrlKey || e.metaKey),
+        shiftKey: Boolean(e.shiftKey),
         started: false,
         insertSlot: null,
         handleEl,
+        draggingHandleEls: [],
         onLostCapture,
         tableEl,
         innerEl,
@@ -941,11 +1046,14 @@ export const editorTableMethods = {
         ghostEl: null,
         indicatorEl: null,
         originEls: [],
-        wasMenuSame:
-          !this.tableMenuEl.hidden &&
-          this.activeTableSelection?.type === type &&
-          this.activeTableSelection.blockId === blockId &&
-          this.activeTableSelection.index === index,
+        wasMenuSame: clickedInMulti
+          ? wasMenuOpen
+          : wasMenuOpen &&
+            this.activeTableSelection?.type === type &&
+            this.activeTableSelection.blockId === blockId &&
+            (this.activeTableSelection.indices?.length === 1
+              ? this.activeTableSelection.indices[0] === index
+              : this.activeTableSelection.index === index),
       };
     });
     // Preserve keyboard activation (Enter/Space emits click with detail === 0)
@@ -963,19 +1071,41 @@ export const editorTableMethods = {
     ghost.className = `table-drag-ghost ${drag.type === "col" ? "is-col" : "is-row"}`;
     const tableEl = drag.tableEl;
     if (drag.type === "col") {
-      const th = tableEl.querySelector(`thead th[data-col="${drag.fromIdx}"]`);
-      const w = th ? Math.max(80, Math.min(260, Math.round(th.getBoundingClientRect().width))) : 140;
-      ghost.style.width = `${w}px`;
-      const cells = Array.from(
-        tableEl.querySelectorAll(`th[data-col="${drag.fromIdx}"], td[data-col="${drag.fromIdx}"]`)
-      ).slice(0, 6);
-      cells.forEach((cell, i) => {
-        const editable = cell.querySelector(".table-cell-editable");
-        const item = document.createElement("div");
-        item.className = i === 0 ? "table-drag-ghost-cell is-header" : "table-drag-ghost-cell";
-        item.textContent = (editable?.textContent || "").trim() || (i === 0 ? `Col ${drag.fromIdx + 1}` : " ");
-        ghost.appendChild(item);
-      });
+      if (Array.isArray(drag.fromIndices) && drag.fromIndices.length > 1) {
+        ghost.style.width = "180px";
+        const header = document.createElement("div");
+        header.className = "table-drag-ghost-cell is-header";
+        header.textContent = `${drag.fromIndices.length} columns`;
+        ghost.appendChild(header);
+        const shown = drag.fromIndices.slice(0, 4);
+        shown.forEach((c) => {
+          const ed = tableEl.querySelector(`thead th[data-col="${c}"] .table-cell-editable`);
+          const item = document.createElement("div");
+          item.className = "table-drag-ghost-cell";
+          item.textContent = (ed?.textContent || "").trim() || `Col ${c + 1}`;
+          ghost.appendChild(item);
+        });
+        if (drag.fromIndices.length > shown.length) {
+          const more = document.createElement("div");
+          more.className = "table-drag-ghost-cell";
+          more.textContent = `+${drag.fromIndices.length - shown.length} more`;
+          ghost.appendChild(more);
+        }
+      } else {
+        const th = tableEl.querySelector(`thead th[data-col="${drag.fromIdx}"]`);
+        const w = th ? Math.max(80, Math.min(260, Math.round(th.getBoundingClientRect().width))) : 140;
+        ghost.style.width = `${w}px`;
+        const cells = Array.from(
+          tableEl.querySelectorAll(`th[data-col="${drag.fromIdx}"], td[data-col="${drag.fromIdx}"]`)
+        ).slice(0, 6);
+        cells.forEach((cell, i) => {
+          const editable = cell.querySelector(".table-cell-editable");
+          const item = document.createElement("div");
+          item.className = i === 0 ? "table-drag-ghost-cell is-header" : "table-drag-ghost-cell";
+          item.textContent = (editable?.textContent || "").trim() || (i === 0 ? `Col ${drag.fromIdx + 1}` : " ");
+          ghost.appendChild(item);
+        });
+      }
     } else {
       const tr = tableEl.querySelectorAll("tr")[drag.fromIdx];
       const w = Math.max(160, Math.min(480, Math.round(tableEl.getBoundingClientRect().width)));
@@ -1007,7 +1137,10 @@ export const editorTableMethods = {
         return;
       }
       const count = drag.type === "col" ? block.rows[0]?.length || 0 : block.rows.length;
-      if ((drag.type === "col" && count <= 1) || (drag.type === "row" && count <= 2)) {
+      if (
+        (drag.type === "col" && (count <= 1 || drag.fromIndices.length >= count)) ||
+        (drag.type === "row" && count <= 2)
+      ) {
         return;
       }
       this.closeTableMenu();
@@ -1019,10 +1152,22 @@ export const editorTableMethods = {
       drag.tableEl?.classList.add("is-table-reordering");
 
       if (drag.type === "col") {
-        drag.originEls = Array.from(
-          drag.tableEl.querySelectorAll(`th[data-col="${drag.fromIdx}"], td[data-col="${drag.fromIdx}"]`)
-        );
-        drag.originEls.forEach((el) => el.classList.add("table-col-drag-origin"));
+        drag.originEls = [];
+        drag.draggingHandleEls = [];
+        for (const c of drag.fromIndices) {
+          const cells = Array.from(
+            drag.tableEl.querySelectorAll(`th[data-col="${c}"], td[data-col="${c}"]`)
+          );
+          cells.forEach((el) => {
+            el.classList.add("table-col-drag-origin");
+            drag.originEls.push(el);
+          });
+          const h = drag.tableEl.querySelector(`thead th[data-col="${c}"] .table-col-handle`);
+          if (h) {
+            h.classList.add("is-dragging-handle");
+            drag.draggingHandleEls.push(h);
+          }
+        }
       } else {
         const tr = drag.tableEl.querySelectorAll("tr")[drag.fromIdx];
         if (tr) {
@@ -1078,9 +1223,12 @@ export const editorTableMethods = {
         bestSlot = i + 1;
         lineX = r.right;
       }
-      const toIdx = computeTableDropTarget(drag.fromIdx, bestSlot, ths.length, 0);
+      const isValidMove =
+        drag.fromIndices.length > 1
+          ? computeMultiColDropOrder(drag.fromIndices, bestSlot, ths.length) !== null
+          : computeTableDropTarget(drag.fromIdx, bestSlot, ths.length, 0) !== null;
       const validLine =
-        toIdx !== null && clampedHeight > 0 && lineX >= clipLeft - 2 && lineX <= clipRight + 2;
+        isValidMove && clampedHeight > 0 && lineX >= clipLeft - 2 && lineX <= clipRight + 2;
       drag.insertSlot = validLine ? bestSlot : null;
       if (drag.indicatorEl) {
         if (!validLine) {
@@ -1157,7 +1305,22 @@ export const editorTableMethods = {
   handleTableReorderUp(e) {
     const drag = this.tableReorderDrag;
     if (!drag) return;
-    const { type, blockId, fromIdx, started, insertSlot, handleEl, tableEl, wasMenuSame } = drag;
+    const {
+      type,
+      blockId,
+      fromIdx,
+      fromIndices,
+      wasMultiSelected,
+      wasMenuOpen,
+      started,
+      insertSlot,
+      handleEl,
+      tableEl,
+      wasMenuSame,
+      ctrlKey,
+      shiftKey,
+    } = drag;
+    const isMultiCol = type === "col" && Array.isArray(fromIndices) && fromIndices.length > 1;
     const count =
       type === "col"
         ? tableEl.querySelectorAll("thead th").length
@@ -1176,17 +1339,65 @@ export const editorTableMethods = {
     this.cleanupTableReorderDrag();
 
     if (!started) {
-      if (wasMenuSame) {
+      if (type === "col") {
+        const curSel =
+          this.activeTableSelection?.type === "col" &&
+          this.activeTableSelection.blockId === blockId
+            ? this.activeTableSelection
+            : null;
+        if (ctrlKey && curSel) {
+          const nextSet = new Set(curSel.indices || [curSel.index]);
+          if (nextSet.has(fromIdx)) nextSet.delete(fromIdx);
+          else nextSet.add(fromIdx);
+          if (nextSet.size === 0) {
+            this.closeTableMenu();
+          } else {
+            this.openTableColumnMenu(blockId, Array.from(nextSet), handleEl, { anchorIndex: fromIdx });
+          }
+        } else if (shiftKey && curSel) {
+          const anchor = Number.isInteger(curSel.anchorIndex) ? curSel.anchorIndex : curSel.index;
+          const lo = Math.min(anchor, fromIdx);
+          const hi = Math.max(anchor, fromIdx);
+          const range = [];
+          for (let c = lo; c <= hi; c++) range.push(c);
+          this.openTableColumnMenu(blockId, range, handleEl, { anchorIndex: anchor });
+        } else if (wasMenuSame && !ctrlKey && !shiftKey) {
+          this.closeTableMenu();
+        } else if (wasMultiSelected && !wasMenuOpen && !ctrlKey && !shiftKey) {
+          this.openTableColumnMenu(blockId, fromIndices, handleEl, { anchorIndex: fromIndices[0] });
+        } else {
+          this.openTableColumnMenu(blockId, [fromIdx], handleEl, { anchorIndex: fromIdx });
+        }
+      } else if (wasMenuSame) {
         this.closeTableMenu();
-      } else if (type === "col") {
-        this.openTableColumnMenu(blockId, fromIdx, handleEl);
       } else {
         this.openTableRowMenu(blockId, fromIdx, handleEl);
       }
       return;
     }
 
-    if (!validDrop) return;
+    const restoreMultiCol = () => {
+      if (!isMultiCol || !tableEl?.isConnected || !blockStillExists) return;
+      const firstHandle =
+        tableEl.querySelector(`thead th[data-col="${fromIndices[0]}"] .table-col-handle`) ||
+        handleEl;
+      if (firstHandle) {
+        this.applyTableSelection("col", blockId, fromIndices, firstHandle, {
+          anchorIndex: fromIndices[0],
+        });
+      }
+    };
+
+    if (!validDrop) {
+      restoreMultiCol();
+      return;
+    }
+
+    if (isMultiCol) {
+      const moved = this.reorderTableColumns(blockId, fromIndices, insertSlot);
+      if (!moved) restoreMultiCol();
+      return;
+    }
 
     const toIdx = computeTableDropTarget(fromIdx, insertSlot, count, type === "col" ? 0 : 1);
     if (toIdx !== null) {
@@ -1211,6 +1422,7 @@ export const editorTableMethods = {
       }
     }
     drag.handleEl?.classList.remove("is-dragging-handle");
+    drag.draggingHandleEls?.forEach((el) => el.classList.remove("is-dragging-handle"));
     drag.tableEl?.classList.remove("is-table-reordering");
     drag.originEls?.forEach((el) => {
       el.classList.remove("table-col-drag-origin", "table-row-drag-origin");
@@ -1280,35 +1492,56 @@ export const editorTableMethods = {
     this.onDirty();
   },
 
-  applyTableSelection(type, blockId, index, anchorEl) {
+  applyTableSelection(type, blockId, indexOrIndices, anchorEl, { anchorIndex = null } = {}) {
     this.clearTableSelection();
     const tableEl = anchorEl?.closest?.(".block-table");
     if (!tableEl) return;
-    anchorEl.classList.add("is-active");
     if (type === "row") {
+      anchorEl.classList.add("is-active");
       const tr = anchorEl.closest("tr");
       if (tr) tr.classList.add("table-row-selected");
       this.activeTableSelection = {
         type,
         blockId,
-        index,
+        index: indexOrIndices,
+        indices: [indexOrIndices],
+        anchorIndex: indexOrIndices,
         anchorEl,
+        anchorEls: [anchorEl],
         tableEl,
         selectedEls: tr ? [tr] : [],
       };
       return;
     }
-    const selectedEls = Array.from(
-      tableEl.querySelectorAll(`th[data-col="${index}"], td[data-col="${index}"]`)
-    );
-    for (const cell of selectedEls) {
-      cell.classList.add("table-col-selected");
+    const rawList = Array.isArray(indexOrIndices) ? indexOrIndices : [indexOrIndices];
+    const indices = Array.from(new Set(rawList.map(Number).filter((n) => Number.isInteger(n) && n >= 0))).sort((a, b) => a - b);
+    if (!indices.length) return;
+    const anchorEls = [];
+    const selectedEls = [];
+    for (const c of indices) {
+      const h = tableEl.querySelector(`thead th[data-col="${c}"] .table-col-handle`);
+      if (h) {
+        h.classList.add("is-active");
+        anchorEls.push(h);
+      }
+      const cells = Array.from(tableEl.querySelectorAll(`th[data-col="${c}"], td[data-col="${c}"]`));
+      for (const cell of cells) {
+        cell.classList.add("table-col-selected");
+        selectedEls.push(cell);
+      }
+    }
+    if (!anchorEls.length) {
+      anchorEl.classList.add("is-active");
+      anchorEls.push(anchorEl);
     }
     this.activeTableSelection = {
       type,
       blockId,
-      index,
+      index: indices[0],
+      indices,
+      anchorIndex: Number.isInteger(anchorIndex) ? anchorIndex : indices[0],
       anchorEl,
+      anchorEls,
       tableEl,
       selectedEls,
     };
@@ -1316,32 +1549,37 @@ export const editorTableMethods = {
 
   clearTableSelection() {
     if (!this.activeTableSelection) return;
-    const { type, anchorEl, selectedEls } = this.activeTableSelection;
-    anchorEl?.classList.remove("is-active");
+    const { type, anchorEl, anchorEls, selectedEls } = this.activeTableSelection;
+    if (Array.isArray(anchorEls)) {
+      for (const el of anchorEls) el?.classList?.remove?.("is-active");
+    } else {
+      anchorEl?.classList?.remove?.("is-active");
+    }
     const cls = type === "row" ? "table-row-selected" : "table-col-selected";
-    for (const el of selectedEls) {
+    for (const el of selectedEls || []) {
       el.classList.remove(cls);
     }
     this.activeTableSelection = null;
   },
 
-  openTableColumnMenu(blockId, colIdx, anchorEl) {
-    if (
-      !this.tableMenuEl.hidden &&
-      this.activeTableSelection?.type === "col" &&
-      this.activeTableSelection.blockId === blockId &&
-      this.activeTableSelection.index === colIdx
-    ) {
-      this.closeTableMenu();
-      return;
-    }
+  openTableColumnMenu(blockId, colOrCols, anchorEl, { anchorIndex = null } = {}) {
     this.syncAllEditableFromDom();
     const block = this.blocks.find((b) => b.id === blockId);
     if (!block || block.type !== "table") return;
     const colCount = block.rows[0]?.length || 1;
-    const curAlign = block.alignments?.[colIdx] || "";
+    const rawList = Array.isArray(colOrCols) ? colOrCols : [colOrCols];
+    const cols = Array.from(
+      new Set(rawList.map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < colCount))
+    ).sort((a, b) => a - b);
+    if (!cols.length) return;
+    const n = cols.length;
+    const isMulti = n > 1;
+    const firstAlign = block.alignments?.[cols[0]] || "";
+    const curAlign = cols.every((c) => (block.alignments?.[c] || "") === firstAlign) ? firstAlign : "__mixed__";
     const hasCustomWidths = Array.isArray(block.col_widths) && block.col_widths.length > 0;
-    this.applyTableSelection("col", blockId, colIdx, anchorEl);
+    this.applyTableSelection("col", blockId, cols, anchorEl, {
+      anchorIndex: Number.isInteger(anchorIndex) ? anchorIndex : cols[0],
+    });
 
     const actions = [
       {
@@ -1352,53 +1590,57 @@ export const editorTableMethods = {
             value: "left",
             icon: "alignLeft",
             title: "Align left (Ctrl+L)",
-            run: () => this.setTableColumnAlignment(blockId, colIdx, "left"),
+            run: () => this.setTableColumnsAlignment(blockId, cols, "left"),
           },
           {
             value: "center",
             icon: "alignCenter",
             title: "Align center (Ctrl+E)",
-            run: () => this.setTableColumnAlignment(blockId, colIdx, "center"),
+            run: () => this.setTableColumnsAlignment(blockId, cols, "center"),
           },
           {
             value: "right",
             icon: "alignRight",
             title: "Align right (Ctrl+R)",
-            run: () => this.setTableColumnAlignment(blockId, colIdx, "right"),
+            run: () => this.setTableColumnsAlignment(blockId, cols, "right"),
           },
           {
             value: "",
             icon: "alignAuto",
             title: "Default alignment",
-            run: () => this.setTableColumnAlignment(blockId, colIdx, ""),
+            run: () => this.setTableColumnsAlignment(blockId, cols, ""),
           },
         ],
       },
       { divider: true },
+      ...(!isMulti
+        ? [
+            {
+              label: "Insert left",
+              icon: "insertLeft",
+              run: () => this.addTableColumn(blockId, cols[0]),
+              disabled: colCount >= 20,
+            },
+            {
+              label: "Insert right",
+              icon: "insertRight",
+              run: () => this.addTableColumn(blockId, cols[0] + 1),
+              disabled: colCount >= 20,
+            },
+          ]
+        : []),
       {
-        label: "Insert left",
-        icon: "insertLeft",
-        run: () => this.addTableColumn(blockId, colIdx),
-        disabled: colCount >= 20,
-      },
-      {
-        label: "Insert right",
-        icon: "insertRight",
-        run: () => this.addTableColumn(blockId, colIdx + 1),
-        disabled: colCount >= 20,
-      },
-      {
-        label: "Duplicate",
+        label: isMulti ? `Duplicate ${n} columns` : "Duplicate",
         icon: "duplicate",
         shortcut: "Ctrl+D",
-        run: () => this.duplicateTableColumn(blockId, colIdx),
-        disabled: colCount >= 20,
+        run: () => this.duplicateTableColumns(blockId, cols),
+        disabled: colCount + n > 20,
       },
       { divider: true },
       {
-        label: "Auto-fit column",
+        label: isMulti ? `Auto-fit ${n} columns` : "Auto-fit column",
         icon: "autoFit",
-        run: () => this.autoFitTableColumn(blockId, colIdx),
+        run: () => this.autoFitTableColumns(blockId, cols),
       },
       ...(hasCustomWidths
         ? [
@@ -1411,16 +1653,16 @@ export const editorTableMethods = {
         : []),
       { divider: true },
       {
-        label: "Clear contents",
+        label: isMulti ? `Clear ${n} columns` : "Clear contents",
         icon: "clear",
-        run: () => this.clearTableColumn(blockId, colIdx),
+        run: () => this.clearTableColumns(blockId, cols),
       },
       {
-        label: "Delete column",
+        label: isMulti ? `Delete ${n} columns` : "Delete column",
         icon: "delete",
         danger: true,
-        disabled: colCount <= 1,
-        run: () => this.deleteTableColumn(blockId, colIdx),
+        disabled: colCount - n < 1,
+        run: () => this.deleteTableColumns(blockId, cols),
       },
     ];
 

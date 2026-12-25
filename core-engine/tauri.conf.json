@@ -1,29 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Skillweaver",
-  "version": "1.6.5",
+  "version": "1.6.6",
   "identifier": "com.skillweaver.app",
   "build": {
     "frontendDist": "../ui"
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "Skillweaver",
-        "width": 1180,
-        "height": 780,
-        "minWidth": 720,
-        "minHeight": 480,
-        "resizable": true,
-        "center": true,
-        "decorations": false,
-        "shadow": true,
-        "backgroundColor": "#7EAEC0",
-        "dragDropEnabled": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:"
     }

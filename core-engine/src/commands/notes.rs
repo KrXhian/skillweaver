@@ -297,11 +297,57 @@ pub fn save_note_blocks(
     expected_vault_root: Option<String>,
     save_trigger: Option<String>,
     require_rollback: Option<bool>,
+    base_md: Option<String>,
 ) -> Result<SavePayload, String> {
     let root = active_root(&state)?;
     verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::normalize_rel_path(&rel_path)?;
-    let raw_md = markdown::serialize_markdown(&blocks);
+    let raw_md = if !force.unwrap_or(false) {
+        if let Some(expected) = expected_hash.as_deref() {
+            match vault::read_note(&root, &norm) {
+                Ok(disk_md) => {
+                    let disk_hash = vault::content_hash(&disk_md);
+                    if disk_hash != expected {
+                        let mtime_ms = vault::read_note_mtime_ms(&root, &norm);
+                        return Ok(SavePayload {
+                            raw_md: String::new(),
+                            disk_hash,
+                            mtime_ms,
+                            conflict: true,
+                            disk_deleted: false,
+                            disk_md: Some(disk_md),
+                            sidecar_error: None,
+                            publish_warning: None,
+                            history_warning: None,
+                        });
+                    }
+                    markdown::patch_markdown(&disk_md, &blocks)
+                }
+                Err(err) if err.is_not_found() => {
+                    return Ok(SavePayload {
+                        raw_md: String::new(),
+                        disk_hash: String::new(),
+                        mtime_ms: None,
+                        conflict: true,
+                        disk_deleted: true,
+                        disk_md: None,
+                        sidecar_error: None,
+                        publish_warning: None,
+                        history_warning: None,
+                    });
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        } else if let Some(base) = base_md.as_deref() {
+            markdown::patch_markdown(base, &blocks)
+        } else {
+            markdown::serialize_markdown(&blocks)
+        }
+    } else if let Some(base) = base_md.as_deref() {
+        markdown::patch_markdown(base, &blocks)
+    } else {
+        markdown::serialize_markdown(&blocks)
+    };
     let (trigger, base_req) = HistoryTrigger::from_wire(save_trigger.as_deref());
     let requirement = if require_rollback.unwrap_or(false) {
         HistoryRequirement::RequiredRollback
@@ -463,7 +509,24 @@ pub fn parse_raw_markdown(raw_md: String) -> Vec<Block> {
 }
 
 #[tauri::command]
-pub fn serialize_blocks_to_md(blocks: Vec<Block>) -> String {
+pub fn serialize_blocks_to_md(
+    state: State<'_, AppState>,
+    blocks: Vec<Block>,
+    rel_path: Option<String>,
+    base_md: Option<String>,
+) -> String {
+    if let Some(base) = base_md.as_deref() {
+        return markdown::patch_markdown(base, &blocks);
+    }
+    if let Some(rel) = rel_path.as_deref() {
+        if let Ok(root) = active_root(&state) {
+            if let Ok(norm) = vault::normalize_rel_path(rel) {
+                if let Ok(disk_md) = vault::read_note(&root, &norm) {
+                    return markdown::patch_markdown(&disk_md, &blocks);
+                }
+            }
+        }
+    }
     markdown::serialize_markdown(&blocks)
 }
 
@@ -593,6 +656,7 @@ pub(super) fn delete_entry_for_vault_with_options(
     Ok(DeleteResult {
         vault: scan.snapshot,
         warnings: outcome.warnings,
+        trash_id: outcome.trash_id,
     })
 }
 
@@ -623,4 +687,105 @@ pub fn delete_entry(
         expected_vault_root.as_deref(),
         allow_missing_history.unwrap_or(false),
     )
+}
+
+#[tauri::command(async)]
+pub fn list_trashed_entries(
+    state: State<'_, AppState>,
+) -> Result<Vec<vault::TrashedEntryMeta>, String> {
+    let root = active_root(&state)?;
+    vault::list_trashed_entries(&root)
+}
+
+#[tauri::command(async)]
+pub fn read_trashed_entry_preview(
+    state: State<'_, AppState>,
+    trash_id: String,
+) -> Result<String, String> {
+    let root = active_root(&state)?;
+    vault::read_trashed_entry_preview(&root, &trash_id)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RestoreTrashResult {
+    pub restored_rel: String,
+    pub original_rel: String,
+    pub is_dir: bool,
+    pub renamed_due_to_conflict: bool,
+    pub vault: VaultSnapshot,
+}
+
+#[tauri::command(async)]
+pub fn restore_trashed_entry(
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+    trash_id: String,
+    expected_vault_root: Option<String>,
+) -> Result<RestoreTrashResult, String> {
+    let root = active_root(&state)?;
+    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
+    let outcome = vault::restore_trashed_entry(&root, &trash_id)?;
+    watcher.record_self_write(
+        &root,
+        &outcome.restored_rel,
+        SelfWriteKind::StructuralCreateOrUpdate,
+    );
+    let scan = vault::snapshot_vault_with_known(&root, None)?;
+    watcher.sync_known_vault_from_scan(&root, scan.known_pages, scan.known_dirs);
+    Ok(RestoreTrashResult {
+        restored_rel: outcome.restored_rel,
+        original_rel: outcome.original_rel,
+        is_dir: outcome.is_dir,
+        renamed_due_to_conflict: outcome.renamed_due_to_conflict,
+        vault: scan.snapshot,
+    })
+}
+
+#[tauri::command(async)]
+pub fn delete_trashed_entry_forever(
+    state: State<'_, AppState>,
+    trash_id: String,
+    expected_vault_root: Option<String>,
+) -> Result<(), String> {
+    let root = active_root(&state)?;
+    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
+    vault::delete_trashed_entry_forever(&root, &trash_id)
+}
+
+#[tauri::command(async)]
+pub fn count_folder_notes(state: State<'_, AppState>, rel_path: String) -> Result<usize, String> {
+    let root = active_root(&state)?;
+    vault::count_notes_in_folder(&root, &rel_path)
+}
+
+#[tauri::command(async)]
+pub fn save_recovery_snapshot(
+    vault_root: String,
+    rel_path: String,
+    reason: String,
+    content: String,
+) -> Result<crate::recovery::RecoverySnapshotInfo, String> {
+    crate::recovery::save_recovery_snapshot(&vault_root, &rel_path, &reason, &content)
+}
+
+#[tauri::command(async)]
+pub fn save_recovery_draft(
+    vault_root: String,
+    rel_path: String,
+    reason: String,
+    content: String,
+) -> Result<(), String> {
+    crate::recovery::save_recovery_draft(&vault_root, &rel_path, &reason, &content)
+}
+
+#[tauri::command(async)]
+pub fn clear_recovery_draft(vault_root: String, rel_path: String) -> Result<(), String> {
+    crate::recovery::clear_recovery_draft(&vault_root, &rel_path)
+}
+
+#[tauri::command(async)]
+pub fn list_recovery_drafts(
+    vault_root: String,
+) -> Result<Vec<crate::recovery::RecoveryDraft>, String> {
+    crate::recovery::list_recovery_drafts(&vault_root)
 }

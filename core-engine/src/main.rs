@@ -90,7 +90,10 @@ fn main() {
         return;
     }
 
-    skillweaver_lib::run();
+    let start_in_tray = std::env::args()
+        .skip(1)
+        .any(|a| a == "--tray" || a == "--background");
+    skillweaver_lib::run_with_options(start_in_tray);
 }
 
 #[cfg(test)]

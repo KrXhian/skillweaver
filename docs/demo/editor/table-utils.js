@@ -28,22 +28,15 @@ export const TABLE_DEFAULT_COL_WIDTH = 160;
 export function redistributeColumnWidth(startWidths, colIdx, dx, minW, maxW) {
   const widths = startWidths.slice();
   if (colIdx < 0 || colIdx >= widths.length) return widths;
-  let next = Math.round(startWidths[colIdx] + dx);
-  next = Math.max(minW, Math.min(maxW, next));
+  const next = Math.max(minW, Math.min(maxW, Math.round(startWidths[colIdx] + dx)));
   const neighbor = colIdx + 1;
   if (neighbor >= widths.length) {
     widths[colIdx] = next;
     return widths;
   }
-  let other = startWidths[neighbor] - (next - startWidths[colIdx]);
-  if (other < minW) {
-    next -= minW - other;
-    other = minW;
-  } else if (other > maxW) {
-    next += other - maxW;
-    other = maxW;
-  }
-  widths[colIdx] = Math.max(minW, Math.min(maxW, next));
+  const delta = next - startWidths[colIdx];
+  const other = Math.max(minW, Math.min(maxW, startWidths[neighbor] - delta));
+  widths[colIdx] = next;
   widths[neighbor] = other;
   return widths;
 }
@@ -240,6 +233,49 @@ export function reorderTableColumnData(data, fromCol, toCol) {
   });
 
   return { changed: true, rows, alignments, col_widths };
+}
+
+/**
+ * Computes the column permutation and new selected indices when moving one or more columns
+ * to an insertion gap slot. Returns null when the move is invalid or a no-op.
+ */
+export function computeMultiColDropOrder(fromIndices, insertSlot, colCount) {
+  if (!Number.isInteger(colCount) || colCount <= 1 || !Number.isInteger(insertSlot)) return null;
+  const raw = Array.isArray(fromIndices) ? fromIndices : [fromIndices];
+  const selected = Array.from(
+    new Set(raw.map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < colCount))
+  ).sort((a, b) => a - b);
+  if (!selected.length || selected.length >= colCount) return null;
+
+  const slot = Math.max(0, Math.min(colCount, insertSlot));
+  const selectedSet = new Set(selected);
+  const remaining = [];
+  let insertAt = 0;
+  for (let c = 0; c < colCount; c++) {
+    if (selectedSet.has(c)) continue;
+    if (c < slot) insertAt += 1;
+    remaining.push(c);
+  }
+  const order = [...remaining.slice(0, insertAt), ...selected, ...remaining.slice(insertAt)];
+  if (order.every((origIdx, i) => origIdx === i)) return null;
+  const newIndices = selected.map((_, k) => insertAt + k);
+  return { order, insertAt, newIndices };
+}
+
+/**
+ * Atomically reorders one or more table columns across all rows, alignments, and custom widths.
+ */
+export function reorderTableColumnsData(data, fromIndices, insertSlot) {
+  const norm = normalizeTableData(data?.rows, data?.alignments, data?.col_widths);
+  const colCount = norm.rows[0]?.length || 0;
+  const plan = computeMultiColDropOrder(fromIndices, insertSlot, colCount);
+  if (!plan) return { changed: false, newIndices: [], ...norm };
+
+  const alignments = plan.order.map((c) => norm.alignments[c]);
+  const col_widths =
+    norm.col_widths.length === colCount ? plan.order.map((c) => norm.col_widths[c]) : [];
+  const rows = norm.rows.map((r) => plan.order.map((c) => r[c]));
+  return { changed: true, newIndices: plan.newIndices, rows, alignments, col_widths };
 }
 
 /**

@@ -195,7 +195,7 @@ export function createStatusHandlers(ctx) {
 
     ctx.el.statusWords.hidden = false;
     ctx.el.statusChars.hidden = false;
-    ctx.el.statusTokens.hidden = false;
+    ctx.el.statusTokens.hidden = !ctx.state.prefs?.show_token_count;
 
     if (sel) {
       if (ctx.el.statusSelectionBadge) {

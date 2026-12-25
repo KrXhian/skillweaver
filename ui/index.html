@@ -34,13 +34,16 @@
   <div id="app" class="app-shell sw-booting">
     <!-- Single Unified Frameless Custom Titlebar -->
     <header id="titlebar" class="topbar">
-      <div class="topbar-left">
-        <button id="btn-toggle-sidebar" class="icon-btn" type="button" title="Toggle Sidebar (Ctrl+\)" aria-label="Toggle Sidebar">
+      <div class="topbar-sidebar-slot">
+        <button id="btn-toggle-sidebar" class="icon-btn" type="button" title="Hide Sidebar (Ctrl+\)" aria-label="Hide Sidebar">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
             <line x1="9" y1="4" x2="9" y2="20"></line>
           </svg>
         </button>
+      </div>
+
+      <div class="topbar-left">
         <button id="btn-nav-back" class="icon-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M15 18l-6-6 6-6"></path>
@@ -51,7 +54,7 @@
             <path d="M9 18l6-6-6-6"></path>
           </svg>
         </button>
-        <button id="btn-quick-open" class="icon-btn" type="button" title="Quick Switcher (Ctrl+K)" aria-label="Quick Switcher">
+        <button id="btn-quick-open" class="icon-btn" type="button" title="Search your notes (Ctrl+K)" aria-label="Search your notes">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="11" cy="11" r="7"></circle>
             <line x1="16.5" y1="16.5" x2="21" y2="21"></line>
@@ -65,10 +68,13 @@
       </div>
 
       <div class="topbar-right">
-        <span id="save-status" class="save-status" aria-live="polite"></span>
+        <div id="save-history-wrap" class="save-history-wrap" hidden>
+          <span id="save-status" class="save-status" aria-live="polite"></span>
+          <button id="btn-save-history" class="save-status-time" type="button" title="See older versions (Alt+H)" aria-label="See older versions" hidden></button>
+        </div>
 
-        <!-- History kept directly visible outside ••• -->
-        <button id="btn-history" class="icon-btn" type="button" title="Version History (Alt+H)" aria-label="Version History" hidden>
+        <!-- Hidden legacy button kept for Alt+H / accessibility compatibility -->
+        <button id="btn-history" class="icon-btn" type="button" title="Version History (Alt+H)" aria-label="Version History" hidden style="display:none">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="9"></circle>
             <polyline points="12 7 12 12 15.5 14"></polyline>
@@ -111,7 +117,7 @@
             </button>
             <button id="menu-toggle-performance-mode" class="page-menu-item" type="button" role="switch" aria-checked="false">
               <span class="page-menu-item-left">
-                <span>Performance mode</span>
+                <span>Reduce animations</span>
               </span>
               <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
             </button>
@@ -197,52 +203,70 @@
 
         <div id="file-tree" class="file-tree" role="tree" aria-label="Files"></div>
 
-        <!-- Ink and watercolor lotus pond + cute interactive mini Frobbly -->
+        <!-- Refined Frobbly + veined notched lily pads sidebar art (zero gradients) -->
         <div class="sidebar-pond-art" aria-hidden="true">
           <span id="pond-speech" class="pond-speech" aria-hidden="true" hidden></span>
-          <svg viewBox="0 0 216 84" fill="none">
-            <path d="M106 84 C106 66, 108 52, 108 42" stroke="var(--sw-leaf-lo)" stroke-width="2.2" stroke-opacity="0.78" />
-            <path d="M170 84 C172 72, 174 62, 176 54" stroke="var(--sw-leaf-lo)" stroke-width="1.8" stroke-opacity="0.72" />
-            <path d="M14 68 C10 53, 42 44, 74 49 C96 53, 100 66, 86 78 C62 85, 20 84, 14 68 Z" fill="var(--sw-leaf-lo)" stroke="rgba(22,40,34,0.34)" stroke-width="1" />
-            <path d="M22 65 C20 55, 45 48, 70 52 C82 54, 86 61, 78 69 C60 74, 28 74, 22 65 Z" fill="var(--sw-leaf-hi)" opacity="0.55" />
-            <path d="M126 66 C122 52, 152 44, 184 48 C206 52, 212 67, 198 78 C174 86, 134 84, 126 66 Z" fill="var(--sw-leaf-lo)" stroke="rgba(22,40,34,0.34)" stroke-width="1" />
-            <path d="M134 63 C132 54, 154 48, 180 51 C192 53, 196 60, 188 68 C170 73, 140 73, 134 63 Z" fill="var(--sw-leaf-hi)" opacity="0.55" />
-            <path d="M72 82 C72 62, 100 52, 128 56 C152 60, 160 74, 152 84 L72 84 Z" fill="var(--sw-leaf-lo)" opacity="0.72" />
-            <g transform="translate(108 36)" stroke="rgba(34,26,32,0.35)" stroke-width="0.9">
-              <path d="M0 9 C-20 5, -26 -7, -20 -13 C-12 -11, -5 -3, 0 9 Z" fill="var(--sw-lotus-outer-1)" />
-              <path d="M0 9 C20 5, 26 -7, 20 -13 C12 -11, 5 -3, 0 9 Z" fill="var(--sw-lotus-outer-1)" />
-              <path d="M0 9 C-13 2, -14 -14, -8 -19 C-3 -14, -1 -3, 0 9 Z" fill="var(--sw-lotus-outer-2)" />
-              <path d="M0 9 C13 2, 14 -14, 8 -19 C3 -14, 1 -3, 0 9 Z" fill="var(--sw-lotus-outer-2)" />
-              <path d="M0 9 C-7 -2, -6 -17, 0 -22 C6 -17, 7 -2, 0 9 Z" fill="var(--sw-lotus-inner-1)" />
-              <ellipse cx="0" cy="4.2" rx="5.8" ry="3.5" fill="var(--sw-sun-firefly)" stroke="none" />
-            </g>
-            <g transform="translate(176 52) scale(0.76)" stroke="rgba(34,26,32,0.28)" stroke-width="0.9">
-              <path d="M0 9 C-18 5, -22 -7, -17 -12 C-10 -10, -4 -3, 0 9 Z" fill="#f8faf5" />
-              <path d="M0 9 C18 5, 22 -7, 17 -12 C10 -10, 4 -3, 0 9 Z" fill="#f8faf5" />
-              <path d="M0 9 C-10 1, -11 -13, -6 -18 C-2 -12, -1 -3, 0 9 Z" fill="#eef4eb" />
-              <path d="M0 9 C10 1, 11 -13, 6 -18 C2 -12, 1 -3, 0 9 Z" fill="#eef4eb" />
-              <path d="M0 9 C-6 -2, -5 -15, 0 -20 C5 -15, 6 -2, 0 9 Z" fill="#ffffff" />
-              <ellipse cx="0" cy="4" rx="5" ry="3.2" fill="#f2c44d" stroke="none" />
-            </g>
+          <svg viewBox="0 0 228 84" fill="none">
             <g class="sw-pond-firefly">
-              <circle cx="66" cy="24" r="1.8" fill="var(--sw-sun-firefly)" />
-              <circle cx="152" cy="18" r="1.4" fill="var(--sw-sun-firefly)" />
+              <circle cx="30" cy="24" r="5.5" fill="#f2cf7e" opacity="0.22" />
+              <circle cx="30" cy="24" r="1.8" fill="#f2cf7e" />
+              <circle cx="195" cy="19" r="5" fill="#f2cf7e" opacity="0.20" />
+              <circle cx="195" cy="19" r="1.6" fill="#f2cf7e" />
+              <circle cx="148" cy="29" r="4" fill="#f2cf7e" opacity="0.16" />
+              <circle cx="148" cy="29" r="1.4" fill="#f2cf7e" />
             </g>
-            <ellipse id="pond-ripple" class="pond-ripple" cx="36" cy="62" rx="12" ry="3.2" />
-            <g id="pond-frog" class="pond-frog" transform="translate(22 39)">
+            <path d="M12 76 H68 M86 78 H144 M156 76 H216" stroke="var(--pond-ripple)" stroke-width="1.5" stroke-linecap="round" />
+            <ellipse cx="114" cy="70" rx="33" ry="8.5" fill="var(--pond-pad-back)" opacity="0.72" />
+            <path d="M114 71 Q113 52 114 39" stroke="var(--pond-stem)" stroke-width="2.2" stroke-linecap="round" />
+            <g transform="translate(114 37)">
+              <path d="M0 4 C-12 3 -20 -4 -22 -12 C-13 -11 -5 -5 0 4 Z" fill="var(--pond-lotus-outer)" />
+              <path d="M0 4 C12 3 20 -4 22 -12 C13 -11 5 -5 0 4 Z" fill="var(--pond-lotus-outer)" />
+              <path d="M0 4 C-9 0 -13 -10 -12 -18 C-5 -14 -1 -6 0 4 Z" fill="var(--pond-lotus-mid)" />
+              <path d="M0 4 C9 0 13 -10 12 -18 C5 -14 1 -6 0 4 Z" fill="var(--pond-lotus-mid)" />
+              <path d="M0 4 C-6 -4 -6 -16 0 -23 C6 -16 6 -4 0 4 Z" fill="var(--pond-lotus-inner)" />
+              <ellipse cx="0" cy="4.5" rx="6" ry="2.6" fill="var(--pond-stamen)" />
+            </g>
+            <g>
+              <path d="M62 67 L78 60 A36 10.5 0 1 0 92 68 Z" fill="var(--pond-pad-dark)" />
+              <path d="M62 65 L78 58 A36 10.5 0 1 0 92 66 Z" fill="var(--pond-pad-main)" />
+              <path d="M62 65 L32 61 M62 65 L44 72 M62 65 L72 72 M62 65 L48 56" stroke="var(--pond-vein)" stroke-width="1" stroke-linecap="round" />
+            </g>
+            <g>
+              <path d="M168 68 L142 64 A34 10 0 1 1 154 74 Z" fill="var(--pond-pad-dark)" />
+              <path d="M168 66 L142 62 A34 10 0 1 1 154 72 Z" fill="var(--pond-pad-main)" />
+              <path d="M168 66 L192 62 M168 66 L186 73 M168 66 L160 72" stroke="var(--pond-vein)" stroke-width="1" stroke-linecap="round" />
+              <g transform="translate(168 59)">
+                <path d="M0 2 C-10 2 -16 -3 -18 -9 C-10 -8 -4 -4 0 2 Z" fill="var(--pond-lotus-white-sh)" />
+                <path d="M0 2 C10 2 16 -3 18 -9 C10 -8 4 -4 0 2 Z" fill="var(--pond-lotus-white-sh)" />
+                <path d="M0 2 C-7 -1 -10 -8 -8 -14 C-3 -10 -1 -4 0 2 Z" fill="var(--pond-lotus-white)" />
+                <path d="M0 2 C7 -1 10 -8 8 -14 C3 -10 1 -4 0 2 Z" fill="var(--pond-lotus-white)" />
+                <path d="M0 2 C-4 -4 -4 -12 0 -17 C4 -12 4 -4 0 2 Z" fill="var(--pond-lotus-white)" />
+                <ellipse cx="0" cy="2.2" rx="4.5" ry="2" fill="var(--pond-stamen)" />
+              </g>
+            </g>
+            <ellipse id="pond-ripple" class="pond-ripple" cx="55" cy="63" rx="14" ry="3.4" />
+            <g id="pond-frog" class="pond-frog" transform="translate(55 58)">
               <g id="pond-frog-body" class="pond-frog-body">
-                <ellipse cx="14" cy="23.5" rx="11" ry="2.8" fill="rgba(16,42,36,0.24)" />
-                <path d="M5 18 C2 16, 2 10, 6.5 9.2 C8 5.8, 12 6.5, 13.5 9 C14.2 9, 14.8 9, 15.5 9 C17 6.5, 21 5.8, 22.5 9.2 C27 10, 27 16, 24 18 C22.5 23, 6.5 23, 5 18 Z" fill="var(--sw-frog-body)" stroke="#163b5c" stroke-width="1.3" stroke-linejoin="round" />
-                <path d="M7.5 18.8 C9 22, 19.8 22, 21.3 18.8 C19.5 17.2, 9.3 17.2, 7.5 18.8 Z" fill="#cdeff0" />
-                <ellipse cx="6.2" cy="22.4" rx="2.7" ry="1.2" fill="#237cc7" stroke="#163b5c" stroke-width="1" />
-                <ellipse cx="22.6" cy="22.4" rx="2.7" ry="1.2" fill="#237cc7" stroke="#163b5c" stroke-width="1" />
-                <circle cx="9.6" cy="11.2" r="2.6" fill="#0f2942" />
-                <circle cx="19.2" cy="11.2" r="2.6" fill="#0f2942" />
-                <circle cx="8.8" cy="10.4" r="0.85" fill="#ffffff" />
-                <circle cx="18.4" cy="10.4" r="0.85" fill="#ffffff" />
-                <ellipse cx="6.8" cy="14.9" rx="1.5" ry="0.85" fill="#f9a8d4" opacity="0.58" />
-                <ellipse cx="22" cy="14.9" rx="1.5" ry="0.85" fill="#f9a8d4" opacity="0.58" />
-                <path d="M11.6 15.6 Q14.4 17.6 17.2 15.6" fill="none" stroke="#163b5c" stroke-width="1.2" stroke-linecap="round" />
+                <ellipse cx="0" cy="5.5" rx="14" ry="3" fill="rgba(0,0,0,0.16)" />
+                <ellipse cx="-11.5" cy="2.8" rx="5.2" ry="3" fill="var(--pond-frog-1-sh)" />
+                <ellipse cx="11.5" cy="2.8" rx="5.2" ry="3" fill="var(--pond-frog-1-sh)" />
+                <path d="M-13 2 C-14 -7 -11 -15 -5.5 -15 C-2.5 -15 -1 -13 0 -12 C1 -13 2.5 -15 5.5 -15 C11 -15 14 -7 13 2 C12.5 5 7 6 0 6 C-7 6 -12.5 5 -13 2 Z" fill="var(--pond-frog-1)" />
+                <ellipse cx="0" cy="2" rx="7.5" ry="4" fill="var(--pond-frog-belly)" opacity="0.88" />
+                <ellipse cx="-9.5" cy="-3.5" rx="2.6" ry="1.6" fill="var(--pond-frog-cheek)" />
+                <ellipse cx="9.5" cy="-3.5" rx="2.6" ry="1.6" fill="var(--pond-frog-cheek)" />
+                <g class="pond-eye-open">
+                  <circle cx="-6.8" cy="-8.5" r="3.4" fill="#ffffff" opacity="0.92" />
+                  <circle cx="6.8" cy="-8.5" r="3.4" fill="#ffffff" opacity="0.92" />
+                  <circle cx="-6.6" cy="-8.5" r="2.2" fill="var(--pond-eye-ink)" />
+                  <circle cx="7.0" cy="-8.5" r="2.2" fill="var(--pond-eye-ink)" />
+                  <circle cx="-5.9" cy="-9.3" r="0.8" fill="#ffffff" />
+                  <circle cx="7.7" cy="-9.3" r="0.8" fill="#ffffff" />
+                </g>
+                <g class="pond-eye-closed">
+                  <path d="M-9.6 -8.2 Q-6.8 -5.8 -4.0 -8.2" stroke="var(--pond-eye-ink)" stroke-width="1.6" stroke-linecap="round" fill="none" />
+                  <path d="M4.0 -8.2 Q6.8 -5.8 9.6 -8.2" stroke="var(--pond-eye-ink)" stroke-width="1.6" stroke-linecap="round" fill="none" />
+                </g>
+                <path d="M-3.5 -2.2 Q0 0.8 3.5 -2.2" stroke="var(--pond-eye-ink)" stroke-width="1.35" stroke-linecap="round" fill="none" />
               </g>
             </g>
           </svg>
@@ -318,18 +342,12 @@
           <div class="welcome-card">
             <h1>Skillweaver</h1>
             <p id="welcome-subtitle" class="welcome-subtitle">
-              Lightweight block-based editor over plain <code>.md</code> folders.
+              Write notes. They stay on your computer.
             </p>
             <div class="welcome-actions">
-              <button id="btn-welcome-open" class="primary-btn">Open Folder <kbd>Ctrl+O</kbd></button>
-              <button id="btn-welcome-new" class="secondary-btn" hidden>New Note <kbd>Ctrl+N</kbd></button>
-            </div>
-            <div class="cheat-sheet">
-              <div class="cheat-row"><kbd># </kbd><span>Collapsible Header (<code>#</code>, <code>##</code>, <code>###</code>)</span></div>
-              <div class="cheat-row"><kbd>Ctrl+B</kbd><span>Bold text &amp; <code>`inline code`</code></span></div>
-              <div class="cheat-row"><kbd>```</kbd><span>Fenced Code Block</span></div>
-              <div class="cheat-row"><kbd>/table</kbd><span>Table block (or type <code>| A | B |</code> + Enter)</span></div>
-              <div class="cheat-row"><kbd>@@</kbd><span>Link any <code>.md</code> page (<code>[[wikilinks]]</code>)</span></div>
+              <button id="btn-welcome-start" class="primary-btn" type="button">Start writing</button>
+              <button id="btn-welcome-open" class="secondary-btn" type="button">Choose a folder</button>
+              <button id="btn-welcome-new" class="secondary-btn" type="button" hidden>New note</button>
             </div>
             <div class="welcome-credit">Skillweaver &middot; Created by Frobbly Foundation</div>
           </div>
@@ -457,7 +475,7 @@
               <span id="graph-side-stats" class="graph-side-stats">0 notes · 0 links</span>
             </div>
             <div class="graph-side-actions">
-              <button id="graph-side-local-toggle" class="icon-btn" type="button" title="Local 1-Hop Subgraph (L)" aria-label="Local 1-Hop Subgraph">
+              <button id="graph-side-local-toggle" class="icon-btn active" type="button" title="Switch: This note / Whole vault (L)" aria-label="Switch between This note and Whole vault">
                 <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
                   <circle cx="8" cy="8" r="5"/>
                   <circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/>
@@ -497,12 +515,16 @@
 
           <div class="graph-controls">
             <input id="graph-filter" class="graph-filter-input" type="search" placeholder="Filter notes or @skills (/)" autocomplete="off" />
-            <button id="graph-local-toggle" class="graph-pill-btn" type="button" title="Local 1-Hop Subgraph (L)">Local</button>
+            <div class="graph-scope-switch" role="group" aria-label="Graph view scope">
+              <button id="graph-scope-local" class="graph-pill-btn active" type="button" aria-pressed="true" title="Show this note and its direct links (L)">This note</button>
+              <button id="graph-scope-whole" class="graph-pill-btn" type="button" aria-pressed="false" title="Show all notes in your folder">Whole vault</button>
+            </div>
+            <button id="graph-local-toggle" class="graph-pill-btn active" type="button" hidden aria-hidden="true">Local</button>
             <button id="graph-cluster-toggle" class="graph-pill-btn" type="button" title="Cluster by Topic Communities (B)">Clusters</button>
             <button id="graph-orphans-toggle" class="graph-pill-btn active" type="button" title="Show Unlinked Notes">Orphans</button>
             <button id="graph-ghosts-toggle" class="graph-pill-btn active" type="button" title="Show Unresolved Ghost Links">Ghosts</button>
             <button id="graph-arrows-toggle" class="graph-pill-btn active" type="button" title="Show Link Direction Arrows">Arrows</button>
-            <button id="graph-skills-toggle" class="graph-pill-btn active" type="button" title="Show @skill Nodes">Skills</button>
+            <button id="graph-skills-toggle" class="graph-pill-btn active" type="button" title="Show @skill Notes">Skills</button>
             <button id="graph-refresh" class="graph-pill-btn graph-reset-btn" type="button" title="Reset Filters, Focus &amp; Layout to Default (R)" aria-label="Reset Graph to Default">
               <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
                 <path d="M13 4.5A5.5 5.5 0 1 0 13.5 9"/>
@@ -531,6 +553,7 @@
           <div class="graph-canvas-wrap">
             <canvas id="graph-gl-canvas" class="graph-canvas graph-gl-canvas" aria-hidden="true"></canvas>
             <canvas id="graph-canvas" class="graph-canvas graph-overlay-canvas" tabindex="-1"></canvas>
+            <div id="graph-empty-overlay" class="graph-empty-overlay" hidden></div>
             <div id="graph-legend" class="graph-legend" aria-label="Folder Legend"></div>
             <aside id="graph-inspector" class="graph-inspector" aria-label="Selected Node Inspector" hidden></aside>
             <div class="graph-zoom-controls">
@@ -853,7 +876,7 @@
   <!-- Ctrl+P Quick Switcher Modal -->
   <div id="quick-switcher" class="modal-backdrop" hidden>
     <div class="modal-panel quick-switcher-panel" role="dialog" aria-label="Quick Switcher">
-      <input id="quick-switcher-input" class="quick-switcher-input" type="text" placeholder="Jump to markdown note..." aria-label="Search notes" autocomplete="off" />
+      <input id="quick-switcher-input" class="quick-switcher-input" type="text" placeholder="Search your notes" aria-label="Search your notes" autocomplete="off" />
       <div id="quick-switcher-list" class="quick-switcher-list" role="listbox"></div>
     </div>
   </div>
@@ -933,27 +956,27 @@
         <div class="history-settings-row">
           <label class="history-toggle-label">
             <input id="history-toggle-enabled" type="checkbox" />
-            <span>Capture local note history in this folder (up to 10 revisions or 4 MiB per note, 250 MiB per vault, 3-minute auto-save coalescing, 30-day deleted-note retention)</span>
+            <span>Keep older versions of my notes, so I can go back</span>
           </label>
           <label class="history-toggle-label">
             <input id="history-toggle-share-git" type="checkbox" />
-            <span>Share history in Git (updates .skillweaver/history/.gitignore only; pruning local packs or toggling off cannot remove revisions already committed to Git; folder sync or backups may copy deleted or sensitive text)</span>
+            <span>Advanced: Share history in Git (updates .skillweaver/history/.gitignore only)</span>
           </label>
         </div>
         <div class="history-purge-actions">
-          <button id="history-purge-note" class="secondary-btn history-danger-btn" type="button">Purge Note History</button>
-          <button id="history-purge-vault" class="secondary-btn history-danger-btn" type="button">Purge All Vault History</button>
+          <button id="history-purge-note" class="secondary-btn history-danger-btn" type="button">Delete old versions of this note</button>
+          <button id="history-purge-vault" class="secondary-btn history-danger-btn" type="button">Delete all old versions</button>
         </div>
       </div>
 
       <div id="history-intro-banner" class="history-intro-banner" hidden>
         <div class="history-intro-copy">
-          <strong>Version History is off by default for this folder.</strong>
-          <span>Enable local snapshots to recover earlier edits, AI bulk changes, or deleted notes without cluttering Git.</span>
+          <strong>Version History is off for this folder.</strong>
+          <span>Turn it on to keep older versions of your notes so you can undo changes later.</span>
         </div>
         <div class="history-intro-actions">
-          <button id="history-intro-enable" class="primary-btn" type="button">Enable History</button>
-          <button id="history-intro-dismiss" class="secondary-btn" type="button">Dismiss</button>
+          <button id="history-intro-enable" class="primary-btn" type="button">Turn on History</button>
+          <button id="history-intro-dismiss" class="secondary-btn" type="button">Not now</button>
         </div>
       </div>
 
@@ -966,10 +989,10 @@
         <div id="history-rev-list" class="history-rev-list" role="listbox" aria-label="Saved versions"></div>
         <div class="history-preview-pane">
           <div class="history-preview-toolbar">
-            <span id="history-preview-meta" class="history-preview-meta">Select a snapshot</span>
+            <span id="history-preview-meta" class="history-preview-meta">Select a version</span>
             <div class="history-preview-actions">
               <button id="history-view-preview" class="history-tab-btn" type="button">Preview</button>
-              <button id="history-view-diff" class="history-tab-btn active" type="button">Diff vs Current</button>
+              <button id="history-view-diff" class="history-tab-btn active" type="button">What changed</button>
               <button id="history-btn-copy" class="secondary-btn" type="button" disabled>Copy</button>
               <button id="history-btn-restore" class="primary-btn" type="button" disabled>Restore</button>
             </div>
@@ -1008,14 +1031,26 @@
       <div class="settings-modal-body">
         <nav class="settings-nav" role="tablist" aria-label="Settings categories">
           <button class="settings-nav-btn active" type="button" role="tab" aria-selected="true" data-settings-tab="appearance">Appearance</button>
+          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="startup">Starting and closing</button>
           <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="frobbly">Frobbly AI</button>
           <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="history">History &amp; Storage</button>
           <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="shortcuts">Shortcuts</button>
-          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="about">About / Version</button>
+          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="about">About</button>
         </nav>
         <div class="settings-content">
           <section class="settings-panel" data-settings-panel="appearance" role="tabpanel">
             <h3 class="settings-panel-title">Appearance</h3>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Text and button size</span>
+                <span class="settings-row-desc">Make text and buttons bigger or smaller (Ctrl+= / Ctrl+- / Ctrl+0).</span>
+              </div>
+              <div class="settings-zoom-controls">
+                <button id="settings-zoom-out" class="secondary-btn" type="button" aria-label="Zoom out">-</button>
+                <button id="settings-zoom-reset" class="secondary-btn" type="button" title="Reset size to 100%"><span id="settings-zoom-label">100%</span></button>
+                <button id="settings-zoom-in" class="secondary-btn" type="button" aria-label="Zoom in">+</button>
+              </div>
+            </div>
             <div>
               <div class="settings-section-label">Time-of-Day Pond Theme</div>
               <div class="settings-theme-grid">
@@ -1039,7 +1074,7 @@
             <div class="settings-row">
               <div class="settings-row-info">
                 <span class="settings-row-title">Format bar</span>
-                <span class="settings-row-desc">Show the sticky formatting toolbar above the note canvas (Ctrl+Shift+T).</span>
+                <span class="settings-row-desc">Show the formatting toolbar above your note (Ctrl+Shift+T).</span>
               </div>
               <button id="settings-switch-format-bar" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Toggle Format bar">
                 <span class="sw-switch is-on"><span class="sw-switch-thumb"></span></span>
@@ -1048,7 +1083,7 @@
             <div class="settings-row">
               <div class="settings-row-info">
                 <span class="settings-row-title">Wide width</span>
-                <span class="settings-row-desc">Expand the document sheet across the full width of the editor card.</span>
+                <span class="settings-row-desc">Expand the note across the full width of the window.</span>
               </div>
               <button id="settings-switch-wide-width" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Wide width">
                 <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
@@ -1056,23 +1091,44 @@
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Performance mode</span>
-                <span class="settings-row-desc">Disable decorative animations, Frobbly blinking, pond hops, and canvas shadows for maximum speed.</span>
+                <span class="settings-row-title">Graphics</span>
+                <span class="settings-row-desc">Applies after a restart. Save power asks Windows to use your integrated GPU on dual-GPU laptops. If you change Windows Display &gt; Graphics manually, pick msedgewebview2.exe (note: this affects other WebView2 apps too).</span>
               </div>
-              <button id="settings-switch-performance-mode" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Performance mode">
+              <select id="settings-graphics-mode" class="settings-select" aria-label="Graphics mode">
+                <option value="auto">Let Windows decide</option>
+                <option value="low_power">Save power</option>
+              </select>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Reduce animations</span>
+                <span class="settings-row-desc">Turn off frog hops, blinking, fades, and subtle shadows.</span>
+              </div>
+              <button id="settings-switch-performance-mode" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Reduce animations">
                 <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="startup" role="tabpanel" hidden>
+            <h3 class="settings-panel-title">Starting and closing</h3>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Keep running when I close the window</span>
+                <span class="settings-row-desc">Stay in the Windows tray so Skillweaver opens right away next time.</span>
+              </div>
+              <button id="settings-switch-close-to-tray" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Keep running when closing the window">
+                <span class="sw-switch is-on"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Display zoom</span>
-                <span class="settings-row-desc">100% preserves the compact v1.6.4 baseline scale (Ctrl+= / Ctrl+- / Ctrl+0).</span>
+                <span class="settings-row-title">Start in the background when I sign in</span>
+                <span class="settings-row-desc">Launch quietly into the Windows tray when you sign in to your computer.</span>
               </div>
-              <div class="settings-zoom-controls">
-                <button id="settings-zoom-out" class="secondary-btn" type="button" aria-label="Zoom out">-</button>
-                <button id="settings-zoom-reset" class="secondary-btn" type="button" title="Reset zoom to 100%"><span id="settings-zoom-label">100%</span></button>
-                <button id="settings-zoom-in" class="secondary-btn" type="button" aria-label="Zoom in">+</button>
-              </div>
+              <button id="settings-switch-launch-at-login" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Start in the background at sign-in">
+                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+              </button>
             </div>
           </section>
 
@@ -1080,31 +1136,31 @@
             <h3 class="settings-panel-title">Frobbly AI</h3>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Active model profile</span>
-                <span id="settings-ai-summary" class="settings-row-desc">Configure a BYOK key to chat with Frobbly.</span>
+                <span class="settings-row-title">AI account</span>
+                <span id="settings-ai-summary" class="settings-row-desc">Frobbly needs an AI account to work.</span>
               </div>
-              <select id="settings-ai-profile" class="settings-select" aria-label="Active Frobbly profile"></select>
+              <select id="settings-ai-profile" class="settings-select" aria-label="Active Frobbly account"></select>
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Vault tools</span>
-                <span class="settings-row-desc">Allow Frobbly to search notes and read outlines using local read-only tools.</span>
+                <span class="settings-row-title">Search my notes</span>
+                <span class="settings-row-desc">Let Frobbly search and read your notes when answering questions.</span>
               </div>
-              <button id="settings-switch-vault-tools" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Toggle Vault tools">
+              <button id="settings-switch-vault-tools" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Toggle Search my notes">
                 <span class="sw-switch is-on"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
                 <span class="settings-row-title">Web search (opt-in)</span>
-                <span class="settings-row-desc">Allow Frobbly to query your configured search backend when enabled.</span>
+                <span class="settings-row-desc">Let Frobbly look up public web results when you turn it on.</span>
               </div>
               <button id="settings-switch-web-search" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Web search">
                 <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
             <div class="settings-actions-row">
-              <button id="settings-ai-manage-btn" class="primary-btn" type="button">Manage Providers, Keys &amp; Search</button>
+              <button id="settings-ai-manage-btn" class="primary-btn" type="button">Set up AI accounts &amp; search</button>
             </div>
           </section>
 
@@ -1112,20 +1168,26 @@
             <h3 class="settings-panel-title">History &amp; Storage</h3>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Active Markdown folder</span>
+                <span class="settings-row-title">Notes folder</span>
                 <span id="settings-vault-path" class="settings-row-desc">No folder open.</span>
               </div>
             </div>
             <div id="settings-history-warning" class="settings-warning-box" hidden></div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Local version history</span>
-                <span class="settings-row-desc">Opt-in snapshots (up to 10 revisions per note, 250 MiB per vault).</span>
+                <span class="settings-row-title">Version history</span>
+                <span class="settings-row-desc">Keep older versions of my notes, so I can go back.</span>
               </div>
-              <button id="settings-switch-history-enabled" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle local version history">
+              <button id="settings-switch-history-enabled" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle version history">
                 <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
+            <div class="settings-actions-row">
+              <button id="settings-history-open-btn" class="secondary-btn" type="button">See older versions (Alt+H)</button>
+              <button id="settings-history-purge-note" class="secondary-btn history-danger-btn" type="button" hidden>Delete old versions of this note</button>
+              <button id="settings-history-purge-vault" class="secondary-btn history-danger-btn" type="button" hidden>Delete all old versions</button>
+            </div>
+            <div class="settings-section-label" style="margin-top:16px;">Advanced</div>
             <div class="settings-row">
               <div class="settings-row-info">
                 <span class="settings-row-title">Share history in Git</span>
@@ -1135,10 +1197,23 @@
                 <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
-            <div class="settings-actions-row">
-              <button id="settings-history-open-btn" class="secondary-btn" type="button">Open Version History (Alt+H)</button>
-              <button id="settings-history-purge-note" class="secondary-btn history-danger-btn" type="button">Purge Note History</button>
-              <button id="settings-history-purge-vault" class="secondary-btn history-danger-btn" type="button">Purge All Vault History</button>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Show token count in status bar</span>
+                <span class="settings-row-desc">Show estimated AI token count beside word and character counts.</span>
+              </div>
+              <button id="settings-switch-token-count" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle token count in status bar">
+                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+              </button>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Show code and math buttons in toolbar</span>
+                <span class="settings-row-desc">Keep Inline Code, Inline Math, Code Block, and Math Block visible instead of inside &hellip;</span>
+              </div>
+              <button id="settings-switch-code-math-toolbar" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle code and math toolbar buttons">
+                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+              </button>
             </div>
           </section>
 
@@ -1161,7 +1236,7 @@
               <div class="settings-about-meta">
                 <div class="settings-about-name">
                   <span>Skillweaver</span>
-                  <span id="settings-about-version" class="settings-version-pill">v1.6.5</span>
+                  <span id="settings-about-version" class="settings-version-pill">v1.6.6</span>
                 </div>
                 <span class="settings-row-desc">Maintained by Frobbly Foundation · Apache-2.0 License</span>
                 <span class="settings-row-desc">Local-first block Markdown editor over plain .md folders.</span>
@@ -1170,7 +1245,10 @@
             <div class="settings-row">
               <div class="settings-row-info">
                 <span class="settings-row-title">Updates</span>
-                <span class="settings-row-desc">Signed 1-click "Update &amp; Restart" auto-update is planned for v1.6.6. For now, download verified builds from GitHub Releases.</span>
+                <span id="settings-update-status" class="settings-row-desc">Check GitHub Releases for newer versions.</span>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+                <button id="settings-btn-check-updates" class="secondary-btn" type="button">Check for Updates</button>
               </div>
             </div>
           </section>

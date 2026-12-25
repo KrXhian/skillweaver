@@ -211,10 +211,10 @@ export class FrobblyFabController {
 }
 
 const POND_PERCHES = [
-  { x: 22, y: 39 },
-  { x: 58, y: 36 },
-  { x: 132, y: 37 },
-  { x: 152, y: 39 },
+  { x: 55, y: 58 },
+  { x: 84, y: 57 },
+  { x: 146, y: 59 },
+  { x: 184, y: 58 },
 ];
 const POND_CALLOUTS = ["ribbit!", "boing!", "hop!", "wheee!", "croak!"];
 const POND_HOP_DURATION_MS = 480;
@@ -299,8 +299,8 @@ export class PondFrogController {
   _showSpeech(perch, text) {
     if (!this.speechEl) return;
     this._clearSpeech();
-    const pctX = Math.max(14, Math.min(86, ((perch.x + 14) / 216) * 100));
-    const pctY = Math.max(4, ((perch.y + 4) / 84) * 100);
+    const pctX = Math.max(14, Math.min(86, (perch.x / 228) * 100));
+    const pctY = Math.max(4, ((perch.y - 18) / 84) * 100);
     this.speechEl.textContent = text;
     this.speechEl.style.left = `${pctX.toFixed(1)}%`;
     this.speechEl.style.top = `${pctY.toFixed(1)}%`;
@@ -384,8 +384,8 @@ export class PondFrogController {
       if (this.rippleEl) {
         if (t >= 0.72) {
           const rt = (t - 0.72) / 0.28;
-          this.rippleEl.setAttribute?.("cx", String((to.x + 14).toFixed(1)));
-          this.rippleEl.setAttribute?.("cy", String((to.y + 23.5).toFixed(1)));
+          this.rippleEl.setAttribute?.("cx", String(to.x.toFixed(1)));
+          this.rippleEl.setAttribute?.("cy", String((to.y + 5.5).toFixed(1)));
           this.rippleEl.setAttribute?.("rx", String((9 + rt * 13).toFixed(1)));
           this.rippleEl.setAttribute?.("ry", String((2.4 + rt * 3).toFixed(1)));
           if (this.rippleEl.style) this.rippleEl.style.opacity = String((1 - rt).toFixed(2));

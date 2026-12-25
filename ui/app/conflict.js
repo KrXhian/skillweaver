@@ -21,7 +21,28 @@ export function createConflictHandlers(ctx) {
     if (ctx.state.rawMode) {
       return ctx.rawEditor ? ctx.rawEditor.getValue() : ctx.el.rawTextarea.value;
     }
-    return ctx.invoke("serialize_blocks_to_md", { blocks: ctx.editor.getBlocks() });
+    return ctx.invoke("serialize_blocks_to_md", {
+      blocks: ctx.editor.getBlocks(),
+      relPath: ctx.state.currentFile || null,
+      baseMd: typeof ctx.state.lastKnownDiskMd === "string" ? ctx.state.lastKnownDiskMd : null,
+    });
+  }
+
+  async function persistRecoveryDraft(reason = "conflict") {
+    const vaultRoot = ctx.state.vault?.root_path || "";
+    const relPath = ctx.state.currentFile || "";
+    if (!vaultRoot || !relPath) return;
+    try {
+      const content = await getCurrentMineMarkdown();
+      await ctx.invoke("save_recovery_draft", {
+        vaultRoot,
+        relPath,
+        reason,
+        content,
+      });
+    } catch {
+      // Best-effort draft save during banner appearance; Reload/Keep Mine fail closed explicitly.
+    }
   }
 
   function showConflictBanner(conflict) {
@@ -29,6 +50,7 @@ export function createConflictHandlers(ctx) {
     ctx.clearAutoSaveTimer?.();
     ctx.setSaveStatus("conflict");
     ctx.onHistoryInvalidate?.("Disk conflict detected. Resolve the conflict and refresh history.");
+    persistRecoveryDraft("conflict");
 
     if (conflict.kind === "deleted") {
       ctx.el.conflictBannerText.textContent =
@@ -171,6 +193,26 @@ export function createConflictHandlers(ctx) {
     const conflict = ctx.state.externalConflict;
     if (!conflict || !ctx.state.currentFile) return;
 
+    const targetVault = ctx.state.vault?.root_path || "";
+    const targetRel = ctx.state.currentFile;
+
+    // F6: save losing local edits to recovery folder before discarding them.
+    try {
+      const mineMd = await getCurrentMineMarkdown();
+      await ctx.invoke("save_recovery_snapshot", {
+        vaultRoot: targetVault,
+        relPath: targetRel,
+        reason: "conflict_reload_mine",
+        content: mineMd,
+      });
+    } catch (err) {
+      ctx.showToast?.(
+        `Could not save a recovery copy of your edits; reload cancelled (${err})`,
+        true
+      );
+      return;
+    }
+
     if (conflict.kind === "deleted") {
       clearConflictBanner();
       ctx.invalidateNav?.();
@@ -181,15 +223,14 @@ export function createConflictHandlers(ctx) {
       ctx.state.lastKnownDiskMd = null;
       if (ctx.rawEditor) ctx.rawEditor.setValue("");
       else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+      ctx.invoke("clear_recovery_draft", { vaultRoot: targetVault, relPath: targetRel }).catch(() => {});
       await ctx.handleRefreshVault();
       ctx.updateViewVisibility();
-      ctx.showToast("Closed deleted note");
+      ctx.showToast("Closed deleted note (recovery copy saved)");
       return;
     }
 
     try {
-      const targetVault = ctx.state.vault?.root_path || "";
-      const targetRel = ctx.state.currentFile;
       const disk = await ctx.invoke("check_note_on_disk", { relPath: targetRel });
       if ((ctx.state.vault?.root_path || "") !== targetVault || ctx.state.currentFile !== targetRel) {
         return;
@@ -209,8 +250,9 @@ export function createConflictHandlers(ctx) {
       applyHotReloadFromDisk(disk);
       clearConflictBanner();
       ctx.resetDirty?.();
+      ctx.invoke("clear_recovery_draft", { vaultRoot: targetVault, relPath: targetRel }).catch(() => {});
       ctx.setSaveStatus("saved");
-      ctx.showToast("Reloaded latest version from disk");
+      ctx.showToast("Reloaded latest version from disk (recovery copy saved)");
     } catch (err) {
       ctx.showToast(`Reload failed: ${err}`, true);
     }
@@ -219,15 +261,70 @@ export function createConflictHandlers(ctx) {
   async function resolveConflictKeepMine() {
     const conflict = ctx.state.externalConflict;
     if (!conflict || !ctx.state.currentFile) return;
+    const targetVault = ctx.state.vault?.root_path || "";
+    const targetRel = ctx.state.currentFile;
     const wasDeleted = conflict.kind === "deleted";
+
+    // F6: re-check disk right before Keep Mine overwrites anything.
+    if (!wasDeleted) {
+      let disk = null;
+      try {
+        disk = await ctx.invoke("check_note_on_disk", { relPath: targetRel });
+      } catch (err) {
+        ctx.showToast?.(`Could not verify disk version before Keep Mine (${err})`, true);
+        return;
+      }
+      if ((ctx.state.vault?.root_path || "") !== targetVault || ctx.state.currentFile !== targetRel) {
+        return;
+      }
+      if (disk?.exists) {
+        if (conflict.diskHash && disk.disk_hash && disk.disk_hash !== conflict.diskHash) {
+          showConflictBanner({
+            kind: "modified",
+            relPath: targetRel,
+            diskMd: disk.raw_md ?? "",
+            diskBlocks: disk.blocks ?? [],
+            diskBacklinks: disk.backlinks ?? [],
+            diskHash: disk.disk_hash,
+            mtimeMs: disk.mtime_ms ?? null,
+          });
+          await openConflictDiff();
+          ctx.showToast?.(
+            "Disk changed again since this banner appeared. Review the new diff before clicking Keep Mine.",
+            true
+          );
+          return;
+        }
+        try {
+          await ctx.invoke("save_recovery_snapshot", {
+            vaultRoot: targetVault,
+            relPath: targetRel,
+            reason: "conflict_keep_mine_disk",
+            content: typeof disk.raw_md === "string" ? disk.raw_md : conflict.diskMd || "",
+          });
+        } catch (err) {
+          ctx.showToast?.(
+            `Could not save a recovery copy of the disk version; overwrite cancelled (${err})`,
+            true
+          );
+          return;
+        }
+      }
+    }
+
     ctx.markDirty?.();
     const ok = await ctx.flushSave({ force: true });
     if (!ok) return;
     clearConflictBanner();
+    ctx.invoke("clear_recovery_draft", { vaultRoot: targetVault, relPath: targetRel }).catch(() => {});
     if (wasDeleted) {
       await ctx.handleRefreshVault();
     }
-    ctx.showToast(wasDeleted ? "Recreated note on disk" : "Kept your version and saved to disk");
+    ctx.showToast(
+      wasDeleted
+        ? "Recreated note on disk"
+        : "Kept your version and saved to disk (recovery copy saved)"
+    );
   }
 
   async function openConflictDiff() {

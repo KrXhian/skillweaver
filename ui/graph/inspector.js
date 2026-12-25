@@ -183,7 +183,8 @@ export const graphInspectorMethods = {
     const colors = this.getThemeColors();
     const currentFile = this.getCurrentFile();
     const counts = new Map();
-    for (const n of this.rawNodes) {
+    const sourceNodes = this.localMode ? this.nodes : this.rawNodes;
+    for (const n of sourceNodes) {
       if (!this.showGhosts && (!n.exists || n.kind === "ghost") && !this.isCurrentNode(n, currentFile)) {
         continue;
       }
@@ -284,7 +285,10 @@ export const graphInspectorMethods = {
       node.in_degree ?? (nIdx >= 0 ? this.inOffsets[nIdx + 1] - this.inOffsets[nIdx] : 0);
     const outCount =
       node.out_degree ?? (nIdx >= 0 ? this.outOffsets[nIdx + 1] - this.outOffsets[nIdx] : 0);
-    const prBadgeText = node.exists ? formatPageRankBadge(node.pagerank, this.rawNodes.length) : "";
+    const showRank = !this.localMode && this.viewEl?.dataset?.mode !== "side";
+    const totalCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
+    const prBadgeText =
+      showRank && node.exists ? formatPageRankBadge(node.pagerank, totalCount) : "";
     const prBadge = prBadgeText ? ` &middot; ${escapeHtml(prBadgeText)}` : "";
     const metaText = node.exists
       ? `&larr;${inCount} &rarr;${outCount} &middot; ${formatTokens(node.est_tokens)}${prBadge}`
@@ -380,7 +384,7 @@ export const graphInspectorMethods = {
     for (const item of [...outNodes, ...inNodes]) {
       if (item.exists && item.id !== node.id) neighborMap.set(item.id, item);
     }
-    const nodeCount = Math.max(1, this.rawNodes.length);
+    const nodeCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
     const existingNeighbors = Array.from(neighborMap.values()).sort((a, b) => {
       const scoreNeighbor = (item) => {
         const fwd = nIdx >= 0 ? this.getDirectedWeight(nIdx, item._idx) : 0;
@@ -433,7 +437,10 @@ export const graphInspectorMethods = {
         })
         .join("");
 
-    const prBadgeText = node.exists ? formatPageRankBadge(node.pagerank, this.rawNodes.length) : "";
+    const showRank = !this.localMode && this.viewEl?.dataset?.mode !== "side";
+    const totalCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
+    const prBadgeText =
+      showRank && node.exists ? formatPageRankBadge(node.pagerank, totalCount) : "";
     const prHtml = prBadgeText ? `<span>&middot;</span><span>${escapeHtml(prBadgeText)}</span>` : "";
     const topicHtml =
       node.exists && node.community_label

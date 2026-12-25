@@ -820,7 +820,7 @@ pub fn trash_unused_asset(
     if is_asset_referenced_in_other_notes(&canon_root, current_rel, &rel_asset, &assets_dir) {
         return Ok(false);
     }
-    let trash_rel = format!(".skillweaver/.trash/{rel_asset}");
+    let trash_rel = format!(".skillweaver/.trash/_session_assets/{rel_asset}");
     let trash_path = resolve_vault_path(&canon_root, &trash_rel)?;
     move_file_across(&src_path, &trash_path)?;
     invalidate_asset_index(&canon_root);
@@ -847,7 +847,7 @@ pub fn restore_trashed_asset(
             {
                 continue;
             }
-            let trash_rel = format!(".skillweaver/.trash/{norm}");
+            let trash_rel = format!(".skillweaver/.trash/_session_assets/{norm}");
             if let Ok(trash_path) = resolve_vault_path(&canon_root, &trash_rel) {
                 if trash_path.is_file() {
                     matched = Some((norm, trash_path));
@@ -868,12 +868,23 @@ pub fn restore_trashed_asset(
     Ok(true)
 }
 
-/// Permanently deletes `.skillweaver/.trash/` for a vault, removing `.skillweaver/` if empty.
+/// Permanently deletes session asset trash (`.skillweaver/.trash/_session_assets/`),
+/// leaving recoverable deleted notes under `.skillweaver/.trash/entries/` intact.
 pub fn purge_asset_trash(root: &Path) {
     let sw_dir = root.join(".skillweaver");
     let trash_dir = sw_dir.join(".trash");
-    if trash_dir.exists() {
-        let _ = fs::remove_dir_all(&trash_dir);
+    let session_dir = trash_dir.join("_session_assets");
+    if session_dir.exists() {
+        let _ = fs::remove_dir_all(&session_dir);
+    }
+    if trash_dir.is_dir() {
+        let only_gitignore = fs::read_dir(&trash_dir)
+            .ok()
+            .map(|rd| rd.flatten().count() == 0)
+            .unwrap_or(false);
+        if only_gitignore {
+            let _ = fs::remove_dir(&trash_dir);
+        }
     }
     if sw_dir.is_dir() {
         let _ = fs::remove_dir(&sw_dir);

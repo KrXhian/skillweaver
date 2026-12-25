@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/* In-browser Tauri IPC shim powering the static Skillweaver v1.6.5 web demo.
+/* In-browser Tauri IPC shim powering the static Skillweaver web demo.
  * Activates only when the real Tauri runtime is absent. Zero network calls. */
 (function () {
   "use strict";
@@ -21,6 +21,7 @@
     return;
   }
 
+  var APP_VERSION = "1.6.6";
   var VAULT_ROOT = "/skillweaver-demo";
   var VAULT_NAME = "skillweaver-demo";
   var IS_EMBED = /[?&]embed=1\b/.test(location.search);
@@ -499,7 +500,7 @@
     });
   }
 
-  // Curated 8-note demo vault showcasing Skillweaver v1.6.5 features
+  // Curated 8-note demo vault showcasing Skillweaver features
   var seedNow = Date.now();
   var notes = new Map();
   var extraFolders = new Set(["guides", "research", "skills", "skills/summarize-paper"]);
@@ -530,7 +531,7 @@
   addSeedNote("Welcome.md", [
     "# Welcome to Skillweaver",
     "",
-    "This is a **live, 1:1 browser preview** of the Skillweaver v1.6.5 desktop UI. Everything runs locally in your browser memory with zero network calls or API fees, so feel free to type, drag, and break things. Reloading the page resets the demo vault.",
+    "This is a **live, 1:1 browser preview** of the Skillweaver v" + APP_VERSION + " desktop UI. Everything runs locally in your browser memory with zero network calls or API fees, so feel free to type, drag, and break things. Reloading the page resets the demo vault.",
     "",
     "> **Tip:** Try switching the **Time-of-Day Pond** slider in the bottom-left corner between Morning, Afternoon, and Night. Click the little frog sitting on the lily pad to watch it hop around. ^welcome-tip",
     "",
@@ -625,7 +626,7 @@
   addSeedNote("research/Leiden Clustering.md", [
     "# Leiden Clustering",
     "",
-    "On the desktop, Rust runs deterministic citation-weighted multi-level Leiden clustering across 10,000 notes in **11.75 ms** with zero LLM calls.",
+    "On the desktop, Rust runs deterministic citation-weighted multi-level Leiden clustering across 10,000 notes in **14.04 ms** with zero LLM calls.",
     "",
     "## Modularity Objective",
     "",
@@ -649,13 +650,13 @@
   addSeedNote("research/PageRank Authority.md", [
     "# PageRank Authority",
     "",
-    "Skillweaver computes citation-weighted PageRank across 10,000 notes and 49,975 links in **0.74 ms** inside the Rust core engine.",
+    "Skillweaver computes citation-weighted PageRank across 10,000 notes and 49,975 links in **0.48 ms** inside the Rust core engine.",
     "",
     "| Metric (10k notes) | Median Time | Cache |",
     "| :--- | ---: | :--- |",
-    "| PageRank authority | `0.74 ms` | In-memory |",
-    "| Leiden clustering | `11.75 ms` | `.swidx` |",
-    "| BM25 search load | `4.42 ms` | `.swftx` v2 |",
+    "| PageRank authority | `0.48 ms` | In-memory |",
+    "| Leiden clustering | `14.04 ms` | `.swidx` |",
+    "| BM25 search load | `3.37 ms` | `.swftx` v2 |",
     "",
     "Used to size hub nodes in [[guides/Knowledge Graph|Knowledge Graph]], group topics in [[research/Leiden Clustering|Leiden Clustering]], and rank context returned to [[guides/Frobbly & MCP|Frobbly & MCP]].",
   ].join("\n"), 220);
@@ -699,7 +700,10 @@
   ].join("\n"), 600);
 
   // In-memory history store (seeded with 1 initial revision per note)
-  var historyConfig = { enabled: true, share_in_git: false, warning: null };
+  var historyConfig = { enabled: false, share_in_git: false, warning: null };
+  var trashEntries = [];
+  var recoveryDrafts = [];
+  var nextTrashNum = 1;
   var nextRecordId = 1;
   var historyByNoteId = new Map();
   var deletedNotes = [];
@@ -760,12 +764,17 @@
       return "morning";
     })(),
     sidebar_width: IS_EMBED ? 220 : 244,
-    sidebar_collapsed: false,
+    sidebar_collapsed: (typeof window !== "undefined" && window.innerWidth <= 640),
     terminal_height: 210,
     ai_panel_width: IS_EMBED ? 300 : 340,
     ai_panel_open: false,
     zoom_percent: 100,
     zoom_schema_version: 1,
+    close_to_tray: true,
+    launch_at_login: false,
+    graphics_mode: "auto",
+    show_token_count: false,
+    show_code_math_toolbar: false,
     collapsed_headings: {},
   };
 
@@ -1127,10 +1136,10 @@
       ? contextPaths.join(", ")
       : "Welcome.md";
     if (q.includes("graph") || q.includes("cluster") || q.includes("leiden") || q.includes("pagerank")) {
-      return "Ribbit! In the desktop build, Skillweaver computes citation-weighted PageRank in **0.74 ms** and Leiden topic clustering in **11.75 ms** across 10,000 notes inside Rust.\n\nTry pressing `Ctrl+G` right here to explore the live graph, then click **Clusters** (`B`) to separate topics.\n\n*Context read (demo):* `" + ctx + "`";
+      return "Ribbit! In the desktop build, Skillweaver computes citation-weighted PageRank in **0.48 ms** and Leiden topic clustering in **14.04 ms** across 10,000 notes inside Rust.\n\nTry pressing `Ctrl+G` right here to explore the live graph, then click **Clusters** (`B`) to separate topics.\n\n*Context read (demo):* `" + ctx + "`";
     }
     if (q.includes("table") || q.includes("drag") || q.includes("align")) {
-      return "Good question! Tables in Skillweaver v1.6.5 support:\n\n- **Drag-to-reorder** columns and body rows via the 6-dot pill handle\n- **Column alignment** with `Ctrl+L`, `Ctrl+E`, and `Ctrl+R` when a column is selected\n- **Safe cancellation** if you release outside the table boundary\n\n*Demo mode:* scripted reply, zero API calls.";
+      return "Good question! Tables in Skillweaver v" + APP_VERSION + " support:\n\n- **Drag-to-reorder** columns and body rows via the 6-dot pill handle\n- **Column alignment** with `Ctrl+L`, `Ctrl+E`, and `Ctrl+R` when a column is selected\n- **Safe cancellation** if you release outside the table boundary\n\n*Demo mode:* scripted reply, zero API calls.";
     }
     if (q.includes("theme") || q.includes("pond") || q.includes("frog") || q.includes("morning") || q.includes("night")) {
       return "I live in the pond! Drag the **3-stop Time-of-Day slider** above Settings to switch between **Morning**, **Afternoon**, and **Night** themes.\n\nYou can also click the little blue frog on the lily pad in the sidebar to make it hop, ribbit, or do a flip (3 quick clicks)!";
@@ -1224,6 +1233,30 @@
           if (typeof args.zoomPercent === "number") uiPrefs.zoom_percent = args.zoomPercent;
           return Promise.resolve(uiPrefs.zoom_percent);
         case "confirm_window_close":
+        case "confirm_hide_to_tray":
+          showDemoNotice();
+          return Promise.resolve(null);
+        case "cancel_window_close":
+        case "ack_window_close_request":
+          return Promise.resolve(null);
+        case "get_launch_at_login":
+          return Promise.resolve(false);
+        case "set_launch_at_login":
+          return Promise.resolve(false);
+        case "check_for_updates":
+          return Promise.resolve({
+            current_version: APP_VERSION,
+            latest_version: APP_VERSION,
+            update_available: false,
+            release_url: "https://github.com/KrXhian/skillweaver/releases",
+            asset_name: null,
+            asset_url: null,
+            checksums_url: null,
+            published_at: null,
+          });
+        case "install_update_and_restart":
+          return Promise.reject(new Error("Auto-update is available in the Windows desktop app."));
+        case "quit_app":
           return Promise.resolve(null);
         case "get_git_branch":
           return Promise.resolve("main");
@@ -1232,6 +1265,51 @@
           return Promise.resolve(null);
         case "open_folder":
           return Promise.resolve(buildVaultSnapshot(uiPrefs.last_file));
+        case "create_default_notes_folder": {
+          var starterRel = "Untitled.md";
+          if (!notes.has(starterRel)) {
+            notes.set(starterRel, { rel_path: starterRel, raw_md: "", modified_ms: Date.now() });
+          }
+          uiPrefs.last_file = starterRel;
+          return Promise.resolve(buildVaultSnapshot(starterRel));
+        }
+        case "list_trashed_entries":
+          return Promise.resolve(trashEntries.slice());
+        case "read_trashed_entry_preview": {
+          var te = trashEntries.find(function (t) { return t.id === args.trashId; });
+          return Promise.resolve(te ? te.content : "");
+        }
+        case "restore_trashed_entry": {
+          var rIdx = trashEntries.findIndex(function (t) { return t.id === args.trashId; });
+          if (rIdx === -1) return Promise.reject(new Error("Trashed entry not found"));
+          var tr = trashEntries.splice(rIdx, 1)[0];
+          notes.set(tr.original_rel, { rel_path: tr.original_rel, raw_md: tr.content, modified_ms: Date.now() });
+          graphGeneration += 1;
+          return Promise.resolve({ restored_rel: tr.original_rel, is_dir: Boolean(tr.is_dir), renamed_due_to_conflict: false });
+        }
+        case "delete_trashed_entry_forever":
+          trashEntries = trashEntries.filter(function (t) { return t.id !== args.trashId; });
+          return Promise.resolve(null);
+        case "count_folder_notes": {
+          var prefix = normRel(args.relPath || "");
+          var cnt = 0;
+          notes.forEach(function (n) {
+            if (!prefix || n.rel_path === prefix || n.rel_path.startsWith(prefix + "/")) cnt += 1;
+          });
+          return Promise.resolve(cnt);
+        }
+        case "save_recovery_snapshot":
+          return Promise.resolve("demo-recovery-" + Date.now());
+        case "save_recovery_draft":
+          recoveryDrafts.push({ rel_path: args.relPath || "", content: args.content || "", reason: args.reason || "" });
+          return Promise.resolve(null);
+        case "clear_recovery_draft":
+          recoveryDrafts = recoveryDrafts.filter(function (d) { return d.rel_path !== (args.relPath || ""); });
+          return Promise.resolve(null);
+        case "list_recovery_drafts":
+          return Promise.resolve(recoveryDrafts.slice());
+        case "ai_resolve_tool_approval":
+          return Promise.resolve(null);
         case "refresh_vault":
           return Promise.resolve(buildVaultSnapshot(uiPrefs.last_file));
         case "list_dir_children":
@@ -1413,6 +1491,68 @@
           return Promise.resolve(null);
         case "get_vault_graph":
           return Promise.resolve(buildGraphPayload(args.knownGeneration));
+        case "get_note_local_graph": {
+          var fullG = buildGraphPayload(null);
+          var gNodes = fullG.nodes || [];
+          var gTriples = fullG.edge_triples || [];
+          var targetNorm = normRel(args.relPath || "").toLowerCase();
+          var targetStem = stripMdExt(targetNorm);
+          var cIdx = gNodes.findIndex(function (n) {
+            var rel = normRel(n.rel_path || "").toLowerCase();
+            var nid = normRel(n.id || "").toLowerCase();
+            return rel === targetNorm || nid === targetNorm || stripMdExt(nid) === targetStem;
+          });
+          if (cIdx === -1) {
+            return Promise.resolve({
+              generation: fullG.generation,
+              center_id: args.relPath || "",
+              nodes: [],
+              edge_triples: [],
+              communities: [],
+              total_vault_nodes: gNodes.length,
+              total_neighbor_count: 0,
+              shown_neighbor_count: 0,
+              truncated: false,
+            });
+          }
+          var nbSet = new Set();
+          for (var gi = 0; gi + 2 < gTriples.length; gi += 3) {
+            if (gTriples[gi] === cIdx && gTriples[gi + 1] !== cIdx) nbSet.add(gTriples[gi + 1]);
+            else if (gTriples[gi + 1] === cIdx && gTriples[gi] !== cIdx) nbSet.add(gTriples[gi]);
+          }
+          var nbs = Array.from(nbSet).sort(function (a, b) {
+            return (gNodes[b].pagerank || 0) - (gNodes[a].pagerank || 0);
+          });
+          var maxNb = Math.max(1, Number(args.maxNeighbors) || 150);
+          var trunc = nbs.length > maxNb;
+          var kept = nbs.slice(0, maxNb);
+          var idxMap = new Map();
+          idxMap.set(cIdx, 0);
+          var localNodes = [gNodes[cIdx]];
+          kept.forEach(function (ri) {
+            idxMap.set(ri, localNodes.length);
+            localNodes.push(gNodes[ri]);
+          });
+          var localTriples = [];
+          for (var gj = 0; gj + 2 < gTriples.length; gj += 3) {
+            var ls = idxMap.get(gTriples[gj]);
+            var lt = idxMap.get(gTriples[gj + 1]);
+            if (ls !== undefined && lt !== undefined && ls !== lt) {
+              localTriples.push(ls, lt, gTriples[gj + 2]);
+            }
+          }
+          return Promise.resolve({
+            generation: fullG.generation,
+            center_id: gNodes[cIdx].id,
+            nodes: localNodes,
+            edge_triples: localTriples,
+            communities: fullG.communities || [],
+            total_vault_nodes: gNodes.length,
+            total_neighbor_count: nbSet.size,
+            shown_neighbor_count: kept.length,
+            truncated: trunc,
+          });
+        }
         case "get_graph_layout_binary":
           return Promise.reject(new Error("Using client-side layout in web demo"));
         case "notify_graph_closed":
@@ -1689,11 +1829,35 @@
           return Promise.resolve(null);
 
         default:
+          console.error("[Skillweaver Demo] Unknown command:", cmd, args);
           return Promise.resolve(null);
       }
     } catch (err) {
       return Promise.reject(err);
     }
+  }
+
+  var demoNoticeTimer = null;
+  function showDemoNotice() {
+    var existing = document.getElementById("sw-demo-notice");
+    if (existing) existing.remove();
+    var bar = document.createElement("div");
+    bar.id = "sw-demo-notice";
+    bar.setAttribute("role", "status");
+    bar.style.cssText =
+      "position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:9999;" +
+      "display:flex;align-items:center;gap:10px;padding:9px 14px;border-radius:10px;" +
+      "background:#111b2b;color:#f8fafc;border:1px solid rgba(255,255,255,0.18);" +
+      "font:500 13px/1.3 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;" +
+      "box-shadow:0 8px 24px rgba(0,0,0,0.28);";
+    bar.innerHTML =
+      '<span>This is a live demo. Get the real desktop app</span>' +
+      '<a href="../download/" target="_top" style="color:#7dd3fc;font-weight:600;text-decoration:underline;">Download</a>';
+    document.body.appendChild(bar);
+    clearTimeout(demoNoticeTimer);
+    demoNoticeTimer = setTimeout(function () {
+      if (bar.parentNode) bar.remove();
+    }, 4000);
   }
 
   var appWindow = {
@@ -1707,8 +1871,14 @@
       isFullscreen = Boolean(next);
       return Promise.resolve(null);
     },
-    minimize: function () { return Promise.resolve(null); },
-    close: function () { return Promise.resolve(null); },
+    minimize: function () {
+      showDemoNotice();
+      return Promise.resolve(null);
+    },
+    close: function () {
+      showDemoNotice();
+      return Promise.resolve(null);
+    },
     startDragging: function () { return Promise.resolve(null); },
     setBackgroundColor: function () { return Promise.resolve(null); },
     setZoom: function () { return Promise.resolve(null); },
@@ -1731,7 +1901,7 @@
     window: { getCurrentWindow: function () { return appWindow; } },
   };
 
-  // In embedded hero iframe, gently disable window drag grab cursor cue on the fake titlebar
+  // Sync site theme messages cleanly without adding any buttons inside the app chrome (F23).
   if (IS_EMBED) {
     document.addEventListener("DOMContentLoaded", function () {
       document.documentElement.classList.add("sw-web-demo-embed");
@@ -1749,47 +1919,6 @@
         label.click();
       } else {
         document.documentElement.setAttribute("data-time", targetTheme);
-      }
-    });
-  } else {
-    document.addEventListener("DOMContentLoaded", function () {
-      var style = document.createElement("style");
-      style.textContent = [
-        ".sw-demo-back-link {",
-        "  display: inline-flex;",
-        "  align-items: center;",
-        "  gap: 5px;",
-        "  height: 24px;",
-        "  padding: 0 10px;",
-        "  margin-right: 4px;",
-        "  border-radius: 9999px;",
-        "  border: 1px solid var(--sw-shell-border);",
-        "  background: var(--sw-shell-hover);",
-        "  color: var(--sw-shell-text);",
-        "  font-size: 11.5px;",
-        "  font-weight: 600;",
-        "  text-decoration: none;",
-        "  white-space: nowrap;",
-        "  transition: background-color 140ms ease;",
-        "}",
-        ".sw-demo-back-link:hover {",
-        "  background: var(--sw-shell-active);",
-        "}",
-      ].join("\n");
-      document.head.appendChild(style);
-
-      var topRight = document.querySelector(".topbar-right");
-      if (!topRight || topRight.querySelector(".sw-demo-back-link")) return;
-      var back = document.createElement("a");
-      back.className = "sw-demo-back-link";
-      back.href = "../";
-      back.setAttribute("data-no-drag", "");
-      back.innerHTML = "&larr; Back to site";
-      var anchor = topRight.querySelector(".topbar-divider") || topRight.querySelector(".win-controls");
-      if (anchor) {
-        topRight.insertBefore(back, anchor);
-      } else {
-        topRight.appendChild(back);
       }
     });
   }

@@ -25,6 +25,70 @@ import {
   tauriInvoke,
 } from "./helpers.js";
 
+const TURN_INTO_OPTIONS = [
+  { type: "paragraph", label: "Text", icon: "T" },
+  { type: "heading", level: 1, label: "Heading 1", icon: "H1" },
+  { type: "heading", level: 2, label: "Heading 2", icon: "H2" },
+  { type: "heading", level: 3, label: "Heading 3", icon: "H3" },
+  { type: "heading", level: 4, label: "Heading 4", icon: "H4" },
+  { type: "heading", level: 5, label: "Heading 5", icon: "H5" },
+  { type: "bullet_list", label: "Bullet List", icon: "•" },
+  { type: "numbered_list", label: "Numbered List", icon: "1." },
+  { type: "todo", label: "To-do List", icon: "☐" },
+  { type: "quote", label: "Quote", icon: "”" },
+  { type: "divider", label: "Divider", icon: "―" },
+  { type: "code", label: "Code Block", icon: "<>" },
+  { type: "math", label: "Math Block", icon: "∑" },
+  { type: "table", label: "Table", icon: "⊞" },
+];
+
+const BLOCK_MENU_ICONS = {
+  turnInto:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 6h9.6L10 3.6M13.2 10H3.6l2.4 2.4"/></svg>',
+  frobbly:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l1.2 3.3L12.5 6.8 9.2 8 8 11.4 6.8 8 3.5 6.8l3.3-1.3z"/><path d="M12.6 10.6l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3-1.3-.5 1.3-.5z"/></svg>',
+  color:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2c2.5 3.1 4.4 5.4 4.4 7.7a4.4 4.4 0 1 1-8.8 0c0-2.3 1.9-4.6 4.4-7.7z"/></svg>',
+  indent:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 3.6h11.2M7 6.8h6.6M7 10h6.6M2.4 12.8h11.2"/><path d="M2.4 6.6L4.6 8.4l-2.2 1.8"/></svg>',
+  unindent:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 3.6h11.2M7 6.8h6.6M7 10h6.6M2.4 12.8h11.2"/><path d="M4.6 6.6L2.4 8.4l2.2 1.8"/></svg>',
+  link:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3 3 0 0 0 4.3 0l1.9-1.9a3 3 0 0 0-4.3-4.3L7.6 4.1"/><path d="M9.2 6.8a3 3 0 0 0-4.3 0L3 8.7A3 3 0 0 0 7.3 13l1.1-1.1"/></svg>',
+  insertAbove:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 11.4h10.4M8 3.2v5.4M5.6 5.6L8 3.2l2.4 2.4"/></svg>',
+  insertBelow:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.6h10.4M8 12.8V7.4M5.6 10.4L8 12.8l2.4-2.4"/></svg>',
+  duplicate:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="5.6" width="8" height="8" rx="1.4"/><path d="M10.4 5.6V3.8A1.4 1.4 0 0 0 9 2.4H3.8a1.4 1.4 0 0 0-1.4 1.4V9a1.4 1.4 0 0 0 1.4 1.4h1.8"/><path d="M9.6 8v3.2M8 9.6h3.2"/></svg>',
+  cut:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.2" cy="4.4" r="1.9"/><circle cx="4.2" cy="11.6" r="1.9"/><path d="M5.7 5.7L13 12.2M5.7 10.3L13 3.8"/></svg>',
+  copy:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="5.6" width="8" height="8" rx="1.4"/><path d="M10.4 5.6V3.8A1.4 1.4 0 0 0 9 2.4H3.8a1.4 1.4 0 0 0-1.4 1.4V9a1.4 1.4 0 0 0 1.4 1.4h1.8"/></svg>',
+  paste:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.2" width="10" height="10.8" rx="1.5"/><path d="M6 2h4a.8.8 0 0 1 .8.8v1.4H5.2V2.8A.8.8 0 0 1 6 2z"/><path d="M5.6 8h4.8M5.6 10.6h3.2"/></svg>',
+  caption:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3.2" width="12" height="9.6" rx="1.5"/><path d="M4.6 7h6.8M4.6 9.6h4.2"/></svg>',
+  removeCaption:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></svg>',
+  clear:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="2.6" width="10.8" height="10.8" rx="1.8"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></svg>',
+  moveUp:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3.4M4.2 7.2L8 3.4l3.8 3.8"/></svg>',
+  moveDown:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v9.6M4.2 8.8L8 12.6l3.8-3.8"/></svg>',
+  trash:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 4.2h10.8M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4"/><path d="M4.1 4.2l.6 8.8a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.6-8.8"/><path d="M6.8 7v4.2M9.2 7v4.2"/></svg>',
+};
+
+function renderBlockMenuItemMain(a) {
+  const svg = BLOCK_MENU_ICONS[a.icon] || "";
+  const iconHtml = svg
+    ? `<span class="popover-item-icon" aria-hidden="true">${svg}</span>`
+    : "";
+  return `<span class="popover-item-main">${iconHtml}<span class="popover-item-title">${escapeHtml(a.label)}</span></span>`;
+}
+
 /**
  * Multi-block marquee selection, clipboard block operations, and block context menu methods.
  */
@@ -90,6 +154,7 @@ export const editorSelectionMethods = {
     if (
       this.selectedBlockIds.size === 0 &&
       !this.menuTargetBlockId &&
+      !this._hasHighlightedRows &&
       !this.containerEl.classList?.contains?.("has-block-selection")
     ) {
       return;
@@ -147,6 +212,7 @@ export const editorSelectionMethods = {
       }
     }
 
+    this._hasHighlightedRows = selectedFlags.some(Boolean);
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
     this.scheduleFormatBarSync();
@@ -726,12 +792,14 @@ export const editorSelectionMethods = {
     const idx = this.indexOfBlockId(blockId);
     if (idx === -1) return;
 
+    this._menuAutoSelected = false;
     if (!(this.selectedBlockIds.size > 1 && this.selectedBlockIds.has(blockId))) {
       const { depths } = this.computeVisibility();
       const subtree = getSubtreeIndices(this.blocks, depths, idx);
       if (subtree.length > 1) {
         this.selectedBlockIds = new Set(subtree.map((i) => this.blocks[i].id));
         this.lastSelectedBlockId = blockId;
+        this._menuAutoSelected = true;
       }
     }
 
@@ -740,37 +808,52 @@ export const editorSelectionMethods = {
 
     if (this.selectedBlockIds.size > 1 && this.selectedBlockIds.has(blockId)) {
       const count = this.selectedBlockIds.size;
+      const selectedBlocks = this.blocks.filter((b) => this.selectedBlockIds.has(b.id));
+      const allConvertible = selectedBlocks.some((b) => b.type !== "image" && b.type !== "frontmatter");
+      const firstType = selectedBlocks[0]?.type || "";
+      const firstLevel = selectedBlocks[0]?.level || 1;
+      const sharedType = selectedBlocks.every((b) => b.type === firstType && (b.type !== "heading" || b.level === firstLevel))
+        ? firstType
+        : "";
+      const sharedLevel = sharedType === "heading" ? firstLevel : 0;
       const multiActions = [
+        ...(allConvertible ? [{ label: "Turn into", icon: "turnInto", submenu: "turn_into" }] : []),
         {
           label: `Ask Frobbly (${count} blocks)`,
+          icon: "frobbly",
           shortcut: "Ctrl+J",
           run: () => this.onAskAiBlocks?.(this.getSelectedBlocksForAi()),
         },
         {
           label: "Color",
+          icon: "color",
           submenu: "color",
         },
         {
           label: "Insert block above",
+          icon: "insertAbove",
           shortcut: "Alt+Click +",
           run: () => this.insertParagraphBefore(idx),
         },
         {
           label: `Duplicate (${count} blocks)`,
+          icon: "duplicate",
           shortcut: "Ctrl+D",
           run: () => this.duplicateSelectedBlocks(),
         },
-        { label: "Cut", run: () => this.cutBlocksToClipboard(blockId) },
-        { label: "Copy", run: () => this.copyBlocksToClipboard(blockId) },
-        { label: "Paste", run: () => this.pasteBlocksAfter(blockId) },
+        { label: "Cut", icon: "cut", run: () => this.cutBlocksToClipboard(blockId) },
+        { label: "Copy", icon: "copy", run: () => this.copyBlocksToClipboard(blockId) },
+        { label: "Paste", icon: "paste", run: () => this.pasteBlocksAfter(blockId) },
         { divider: true },
         {
           label: "Clear selection",
+          icon: "clear",
           shortcut: "Esc",
           run: () => this.clearBlockSelection(),
         },
         {
           label: `Delete (${count} blocks)`,
+          icon: "trash",
           shortcut: "Del",
           danger: true,
           run: () => this.deleteSelectedBlocks(),
@@ -780,21 +863,22 @@ export const editorSelectionMethods = {
       this.blockMenuEl.innerHTML = multiActions
         .map((a, i) => {
           if (a.divider) return `<div class="popover-divider"></div>`;
-          if (a.submenu === "color") {
-            return `<button class="popover-item" data-idx="${i}" data-submenu="color" type="button" role="menuitem"><span>${escapeHtml(a.label)}</span><span class="popover-item-chevron">›</span></button>`;
+          if (a.submenu === "color" || a.submenu === "turn_into") {
+            return `<button class="popover-item" data-idx="${i}" data-submenu="${a.submenu}" type="button" role="menuitem" aria-haspopup="menu">${renderBlockMenuItemMain(a)}<span class="popover-item-chevron">›</span></button>`;
           }
           const cls = a.danger ? "popover-item danger" : "popover-item";
           const sc = a.shortcut ? `<span class="popover-shortcut">${escapeHtml(a.shortcut)}</span>` : "";
-          return `<button class="${cls}" data-idx="${i}" role="menuitem"><span>${escapeHtml(a.label)}</span>${sc}</button>`;
+          return `<button class="${cls}" data-idx="${i}" type="button" role="menuitem">${renderBlockMenuItemMain(a)}${sc}</button>`;
         })
         .join("");
 
       this.blockMenuEl.hidden = false;
       const rect = this.blockMenuEl.getBoundingClientRect();
-      this.blockMenuEl.style.left = `${Math.min(x, window.innerWidth - rect.width - 8)}px`;
-      this.blockMenuEl.style.top = `${Math.min(y, window.innerHeight - rect.height - 8)}px`;
+      this.blockMenuEl.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+      this.blockMenuEl.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
 
       const openMultiColorFlyout = (triggerBtn) => {
+        this.closeTurnIntoSubmenu();
         const menuRect = this.blockMenuEl.getBoundingClientRect();
         const btnRect = triggerBtn.getBoundingClientRect();
         this.openColorPopover({
@@ -815,28 +899,24 @@ export const editorSelectionMethods = {
         });
       };
 
-      this.blockMenuEl.querySelectorAll(".popover-item").forEach((btn) => {
-        if (btn.dataset.submenu === "color") {
-          btn.addEventListener("mouseenter", () => {
-            clearTimeout(this._colorFlyoutTimer);
-            openMultiColorFlyout(btn);
-          });
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            openMultiColorFlyout(btn);
-          });
-          return;
-        }
-        btn.addEventListener("mouseenter", () => {
-          if (!this.colorPopoverEl.hidden) {
-            this._colorFlyoutTimer = setTimeout(() => this.closeColorPopover(), 110);
-          }
+      const openMultiTurnIntoFlyout = (triggerBtn, { focusFirst = false } = {}) => {
+        this.closeColorPopover();
+        this.openTurnIntoSubmenu({
+          triggerBtn,
+          activeType: sharedType,
+          activeLevel: sharedLevel,
+          focusFirst,
+          onPick: (opt) => {
+            const ids = Array.from(this.selectedBlockIds);
+            this.closeBlockMenu();
+            this.turnBlocksInto(ids, opt.type, opt.level || 1);
+          },
         });
-        btn.addEventListener("click", () => {
-          const item = multiActions[Number(btn.dataset.idx)];
-          this.closeBlockMenu();
-          if (item?.run) item.run();
-        });
+      };
+
+      this._bindBlockMenuItems(multiActions, {
+        onColor: openMultiColorFlyout,
+        onTurnInto: openMultiTurnIntoFlyout,
       });
       return;
     }
@@ -845,19 +925,25 @@ export const editorSelectionMethods = {
     const maxListIndent = supportsBlockIndent(block) ? computeMaxListIndentAt(this.blocks, idx) : 0;
     const curListIndent = Math.max(0, Number(block.indent) || 0);
     const actions = [
+      ...(block.type !== "image" && block.type !== "frontmatter"
+        ? [{ label: "Turn into", icon: "turnInto", submenu: "turn_into" }]
+        : []),
       {
         label: "Ask Frobbly",
+        icon: "frobbly",
         shortcut: "Ctrl+J",
         run: () => this.onAskAiBlock?.(cloneBlock(this.blocks[idx])),
       },
       {
         label: "Color",
+        icon: "color",
         submenu: "color",
       },
       ...(supportsBlockIndent(block) && curListIndent < maxListIndent
         ? [
             {
               label: "Indent into list",
+              icon: "indent",
               shortcut: "Tab",
               run: () => this.adjustBlockIndent(idx, 2),
             },
@@ -867,6 +953,7 @@ export const editorSelectionMethods = {
         ? [
             {
               label: "Unindent from list",
+              icon: "unindent",
               shortcut: "Shift+Tab",
               run: () => this.adjustBlockIndent(idx, -2),
             },
@@ -874,6 +961,7 @@ export const editorSelectionMethods = {
         : []),
       {
         label: "Copy link to block",
+        icon: "link",
         shortcut: "Alt+Shift+L",
         run: () => {
           const bid = this.ensureBlockId(idx);
@@ -882,84 +970,74 @@ export const editorSelectionMethods = {
       },
       {
         label: "Insert block above",
+        icon: "insertAbove",
         shortcut: "Alt+Click +",
         run: () => this.insertParagraphBefore(idx),
       },
       {
         label: "Insert block below",
+        icon: "insertBelow",
         run: () => this.insertParagraphAfter(idx),
       },
       {
         label: "Duplicate",
+        icon: "duplicate",
         shortcut: "Ctrl+D",
         run: () => this.duplicateBlock(idx),
       },
-      { label: "Cut", run: () => this.cutBlocksToClipboard(blockId) },
-      { label: "Copy", run: () => this.copyBlocksToClipboard(blockId) },
-      { label: "Paste", run: () => this.pasteBlocksAfter(blockId) },
+      { label: "Cut", icon: "cut", run: () => this.cutBlocksToClipboard(blockId) },
+      { label: "Copy", icon: "copy", run: () => this.copyBlocksToClipboard(blockId) },
+      { label: "Paste", icon: "paste", run: () => this.pasteBlocksAfter(blockId) },
+      ...(block.type === "image"
+        ? [
+            { divider: true },
+            {
+              label: block.alt ? "Edit caption" : "Add caption",
+              icon: "caption",
+              run: () => this.openImageCaption(block.id),
+            },
+            ...(block.alt
+              ? [
+                  {
+                    label: "Remove caption",
+                    icon: "removeCaption",
+                    run: () => this.clearImageCaption(block.id),
+                  },
+                ]
+              : []),
+          ]
+        : []),
       { divider: true },
-    ];
-    if (block.type === "image") {
-      actions.push({
-        label: block.alt ? "Edit caption" : "Add caption",
-        run: () => this.openImageCaption(block.id),
-      });
-      if (block.alt) {
-        actions.push({
-          label: "Remove caption",
-          run: () => this.clearImageCaption(block.id),
-        });
-      }
-      actions.push({ divider: true });
-    } else {
-      actions.push(
-        { section: "Turn into" },
-        { label: "Text", run: () => this.turnBlockInto(idx, "paragraph") },
-        { label: "Heading 1", run: () => this.turnBlockInto(idx, "heading", 1) },
-        { label: "Heading 2", run: () => this.turnBlockInto(idx, "heading", 2) },
-        { label: "Heading 3", run: () => this.turnBlockInto(idx, "heading", 3) },
-        { label: "Heading 4", run: () => this.turnBlockInto(idx, "heading", 4) },
-        { label: "Heading 5", run: () => this.turnBlockInto(idx, "heading", 5) },
-        { label: "Bullet List", run: () => this.turnBlockInto(idx, "bullet_list") },
-        { label: "Numbered List", run: () => this.turnBlockInto(idx, "numbered_list") },
-        { label: "To-do List", run: () => this.turnBlockInto(idx, "todo") },
-        { label: "Quote", run: () => this.turnBlockInto(idx, "quote") },
-        { label: "Divider", run: () => this.turnBlockInto(idx, "divider") },
-        { label: "Code Block", run: () => this.turnBlockInto(idx, "code") },
-        { label: "Math Block", run: () => this.turnBlockInto(idx, "math") },
-        { label: "Table", run: () => this.turnBlockInto(idx, "table") },
-        { divider: true }
-      );
-    }
-    actions.push(
-      { label: "Move Up", run: () => this.moveBlock(idx, -1), disabled: idx === 0 },
+      { label: "Move Up", icon: "moveUp", run: () => this.moveBlock(idx, -1), disabled: idx === 0 },
       {
         label: "Move Down",
+        icon: "moveDown",
         run: () => this.moveBlock(idx, 1),
         disabled: idx === this.blocks.length - 1,
       },
-      { label: "Delete", shortcut: "Del", danger: true, run: () => this.deleteBlock(idx) }
-    );
+      { label: "Delete", icon: "trash", shortcut: "Del", danger: true, run: () => this.deleteBlock(idx) },
+    ];
 
     this.blockMenuEl.innerHTML = actions
       .map((a, i) => {
         if (a.section) return `<div class="popover-section-label">${escapeHtml(a.section)}</div>`;
         if (a.divider) return `<div class="popover-divider"></div>`;
-        if (a.submenu === "color") {
-          return `<button class="popover-item" data-idx="${i}" data-submenu="color" type="button" role="menuitem"><span>${escapeHtml(a.label)}</span><span class="popover-item-chevron">›</span></button>`;
+        if (a.submenu === "color" || a.submenu === "turn_into") {
+          return `<button class="popover-item" data-idx="${i}" data-submenu="${a.submenu}" type="button" role="menuitem" aria-haspopup="menu">${renderBlockMenuItemMain(a)}<span class="popover-item-chevron">›</span></button>`;
         }
         const cls = a.danger ? "popover-item danger" : "popover-item";
         const sc = a.shortcut ? `<span class="popover-shortcut">${escapeHtml(a.shortcut)}</span>` : "";
-        return `<button class="${cls}" data-idx="${i}" ${a.disabled ? "disabled" : ""} role="menuitem"><span>${escapeHtml(a.label)}</span>${sc}</button>`;
+        return `<button class="${cls}" data-idx="${i}" ${a.disabled ? "disabled" : ""} type="button" role="menuitem">${renderBlockMenuItemMain(a)}${sc}</button>`;
       })
       .join("");
 
     this.blockMenuEl.hidden = false;
     const rect = this.blockMenuEl.getBoundingClientRect();
-    this.blockMenuEl.style.left = `${Math.min(x, window.innerWidth - rect.width - 8)}px`;
-    this.blockMenuEl.style.top = `${Math.min(y, window.innerHeight - rect.height - 8)}px`;
+    this.blockMenuEl.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+    this.blockMenuEl.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
 
     const openSingleColorFlyout = (triggerBtn) => {
+      this.closeTurnIntoSubmenu();
       const menuRect = this.blockMenuEl.getBoundingClientRect();
       const btnRect = triggerBtn.getBoundingClientRect();
       const curBlock = this.blocks.find((b) => b.id === blockId);
@@ -981,36 +1059,182 @@ export const editorSelectionMethods = {
       });
     };
 
+    const openSingleTurnIntoFlyout = (triggerBtn, { focusFirst = false } = {}) => {
+      this.closeColorPopover();
+      const curBlock = this.blocks.find((b) => b.id === blockId) || block;
+      this.openTurnIntoSubmenu({
+        triggerBtn,
+        activeType: curBlock?.type || "",
+        activeLevel: curBlock?.level || 1,
+        focusFirst,
+        onPick: (opt) => {
+          this.closeBlockMenu();
+          this.turnBlockInto(idx, opt.type, opt.level || 1);
+        },
+      });
+    };
+
+    this._bindBlockMenuItems(actions, {
+      onColor: openSingleColorFlyout,
+      onTurnInto: openSingleTurnIntoFlyout,
+    });
+  },
+
+  _bindBlockMenuItems(actions, { onColor, onTurnInto }) {
+    const items = Array.from(this.blockMenuEl.querySelectorAll(".popover-item:not([disabled])"));
     this.blockMenuEl.querySelectorAll(".popover-item").forEach((btn) => {
       if (btn.dataset.submenu === "color") {
         btn.addEventListener("mouseenter", () => {
           clearTimeout(this._colorFlyoutTimer);
-          openSingleColorFlyout(btn);
+          clearTimeout(this._turnIntoFlyoutTimer);
+          onColor(btn);
         });
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
-          openSingleColorFlyout(btn);
+          onColor(btn);
         });
-        return;
+      } else if (btn.dataset.submenu === "turn_into") {
+        btn.addEventListener("mouseenter", () => {
+          clearTimeout(this._turnIntoFlyoutTimer);
+          clearTimeout(this._colorFlyoutTimer);
+          onTurnInto(btn, { focusFirst: false });
+        });
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onTurnInto(btn, { focusFirst: true });
+        });
+      } else {
+        btn.addEventListener("mouseenter", () => {
+          if (!this.colorPopoverEl.hidden) {
+            this._colorFlyoutTimer = setTimeout(() => this.closeColorPopover(), 180);
+          }
+          if (this.turnIntoMenuEl && !this.turnIntoMenuEl.hidden) {
+            this._turnIntoFlyoutTimer = setTimeout(() => this.closeTurnIntoSubmenu(), 180);
+          }
+        });
+        btn.addEventListener("click", () => {
+          const item = actions[Number(btn.dataset.idx)];
+          this.closeBlockMenu();
+          if (item?.run && !item.disabled) item.run();
+        });
       }
-      btn.addEventListener("mouseenter", () => {
-        if (!this.colorPopoverEl.hidden) {
-          this._colorFlyoutTimer = setTimeout(() => this.closeColorPopover(), 110);
+
+      btn.addEventListener("keydown", (e) => {
+        const curPos = items.indexOf(btn);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          items[(curPos + 1) % items.length]?.focus?.();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          items[(curPos - 1 + items.length) % items.length]?.focus?.();
+        } else if (e.key === "ArrowRight" && btn.dataset.submenu === "turn_into") {
+          e.preventDefault();
+          onTurnInto(btn, { focusFirst: true });
+        } else if (e.key === "ArrowRight" && btn.dataset.submenu === "color") {
+          e.preventDefault();
+          onColor(btn);
         }
-      });
-      btn.addEventListener("click", () => {
-        const item = actions[Number(btn.dataset.idx)];
-        this.closeBlockMenu();
-        if (item?.run && !item.disabled) item.run();
       });
     });
   },
 
+  _ensureTurnIntoMenuEl() {
+    if (this.turnIntoMenuEl) return this.turnIntoMenuEl;
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return null;
+    }
+    const el = document.createElement("div");
+    el.id = "turn-into-submenu";
+    el.className = "popover turn-into-submenu";
+    el.hidden = true;
+    el.setAttribute("role", "menu");
+    el.addEventListener("mouseenter", () => {
+      clearTimeout(this._turnIntoFlyoutTimer);
+    });
+    el.addEventListener("mouseleave", () => {
+      this._turnIntoFlyoutTimer = setTimeout(() => this.closeTurnIntoSubmenu(), 180);
+    });
+    document.body.appendChild(el);
+    this.turnIntoMenuEl = el;
+    return el;
+  },
+
+  openTurnIntoSubmenu({ triggerBtn, activeType, activeLevel, focusFirst = false, onPick }) {
+    const subEl = this._ensureTurnIntoMenuEl();
+    if (!subEl || !this.blockMenuEl) return;
+    clearTimeout(this._turnIntoFlyoutTimer);
+    this._turnIntoTriggerBtn = triggerBtn || null;
+
+    subEl.innerHTML = TURN_INTO_OPTIONS.map((opt, idx) => {
+      const isCurrent =
+        opt.type === activeType && (opt.type !== "heading" || (opt.level || 1) === (activeLevel || 1));
+      const check = isCurrent ? `<span class="turn-into-check" aria-label="Current">✓</span>` : "";
+      return `<button class="popover-item${isCurrent ? " selected" : ""}" data-turn-idx="${idx}" type="button" role="menuitem"><span class="popover-item-main"><span class="turn-into-icon" aria-hidden="true" data-icon="${escapeHtml(opt.icon)}"></span><span class="popover-item-title">${escapeHtml(opt.label)}</span></span>${check}</button>`;
+    }).join("");
+
+    subEl.hidden = false;
+    const menuRect = this.blockMenuEl.getBoundingClientRect();
+    const btnRect = triggerBtn?.getBoundingClientRect?.() || menuRect;
+    const subRect = subEl.getBoundingClientRect();
+    let left = menuRect.right + 4;
+    if (left + subRect.width > window.innerWidth - 8) {
+      left = Math.max(8, menuRect.left - subRect.width - 4);
+    }
+    const top = Math.max(8, Math.min(btnRect.top - 4, window.innerHeight - subRect.height - 8));
+    subEl.style.left = `${left}px`;
+    subEl.style.top = `${top}px`;
+
+    const subItems = Array.from(subEl.querySelectorAll(".popover-item"));
+    subItems.forEach((btn, pos) => {
+      btn.addEventListener("mouseenter", () => clearTimeout(this._turnIntoFlyoutTimer));
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const opt = TURN_INTO_OPTIONS[Number(btn.dataset.turnIdx)];
+        if (opt) onPick(opt);
+      });
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          subItems[(pos + 1) % subItems.length]?.focus?.();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          subItems[(pos - 1 + subItems.length) % subItems.length]?.focus?.();
+        } else if (e.key === "ArrowLeft" || e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          const trigger = this._turnIntoTriggerBtn;
+          this.closeTurnIntoSubmenu();
+          trigger?.focus?.();
+        }
+      });
+    });
+
+    if (focusFirst && subItems.length > 0) {
+      const activeBtn = subEl.querySelector(".popover-item.selected") || subItems[0];
+      activeBtn?.focus?.();
+    }
+  },
+
+  closeTurnIntoSubmenu() {
+    clearTimeout(this._turnIntoFlyoutTimer);
+    if (this.turnIntoMenuEl) {
+      this.turnIntoMenuEl.hidden = true;
+      this.turnIntoMenuEl.innerHTML = "";
+    }
+    this._turnIntoTriggerBtn = null;
+  },
+
   closeBlockMenu() {
+    this.closeTurnIntoSubmenu();
     this.closeColorPopover();
     this.blockMenuEl.hidden = true;
     this.blockMenuEl.innerHTML = "";
     this.menuTargetBlockId = null;
+    if (this._menuAutoSelected) {
+      this.selectedBlockIds.clear();
+      this.lastSelectedBlockId = null;
+      this._menuAutoSelected = false;
+    }
     this.syncSelectedClasses();
   },
 };

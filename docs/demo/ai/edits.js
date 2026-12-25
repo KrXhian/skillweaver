@@ -17,7 +17,7 @@ import { findInlineMathEnd } from "../math.js";
 import { isMermaidLanguage } from "../mermaid.js";
 import { streamRecovery, ungroundedTargets } from "./recovery.js";
 
-export const EDIT_FENCE_REGEX_SOURCE = "```skillweaver-edits[^\\n]*\\r?\\n([\\s\\S]*?)```";
+export const EDIT_FENCE_REGEX_SOURCE = "```skillweaver-edits[^\\n]*\\r?\\n([\\s\\S]*?)\\r?\\n[ \\t]*```[ \\t]*(?=\\r?\\n|$)";
 export const SKILL_FENCE_REGEX_SOURCE = "```skillweaver-skill[^\\n]*\\r?\\n([\\s\\S]*?)```";
 
 export const PAGE_ICON_SVG = `<svg class="ai-page-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5.5L13 5.5V14H4z"/><path d="M9.5 2v3.5H13"/><path d="M6.2 8.2h4.2M6.2 10.7h3.2"/></svg>`;
@@ -356,11 +356,21 @@ const EDIT_OP_ALIASES = {
   insert_after: "insert_after",
   insert: "insert_after",
   add_after: "insert_after",
+  insert_before: "insert_before",
+  add_before: "insert_before",
   append: "append",
   add: "append",
   delete: "delete",
   remove: "delete",
 };
+
+function stripBlockIdBrackets(raw) {
+  let s = String(raw ?? "").trim();
+  if (s.startsWith("[") && s.endsWith("]")) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
 
 function synthesizeEditBlock(op, canonicalOp) {
   if (op.block && typeof op.block === "object" && !Array.isArray(op.block)) {
@@ -445,27 +455,50 @@ export function parseEditOps(rawJson) {
             ? op.type
             : "";
     const canonicalOp = EDIT_OP_ALIASES[rawOpName.trim().toLowerCase()];
-    if (!canonicalOp) continue;
+    if (!canonicalOp) {
+      if (rawOpName.trim()) {
+        normalized.push({ ...op, op: rawOpName.trim(), _unknown: true });
+      }
+      continue;
+    }
 
     const rawBlockId = op.block_id ?? op.blockId ?? op.id;
-    const blockId = typeof rawBlockId === "string" ? rawBlockId.trim() : "";
+    const blockId = stripBlockIdBrackets(typeof rawBlockId === "string" ? rawBlockId : "");
+    const originalText =
+      typeof op.original_text === "string"
+        ? op.original_text
+        : typeof op.expected_text === "string"
+          ? op.expected_text
+          : undefined;
+    const origField = originalText !== undefined ? { original_text: originalText } : {};
 
     if (canonicalOp === "replace") {
-      const { block, preserveTargetType } = synthesizeEditBlock(op, canonicalOp);
-      if (blockId.length > 0 && block) {
+      if (Array.isArray(op.blocks) && op.blocks.length > 0 && blockId.length > 0) {
         normalized.push({
           ...op,
           op: "replace",
           block_id: blockId,
-          block,
-          ...(preserveTargetType ? { _preserveTargetType: true } : {}),
+          blocks: op.blocks,
+          ...origField,
         });
+      } else {
+        const { block, preserveTargetType } = synthesizeEditBlock(op, canonicalOp);
+        if (blockId.length > 0 && block) {
+          normalized.push({
+            ...op,
+            op: "replace",
+            block_id: blockId,
+            block,
+            ...origField,
+            ...(preserveTargetType ? { _preserveTargetType: true } : {}),
+          });
+        }
       }
-    } else if (canonicalOp === "insert_after") {
+    } else if (canonicalOp === "insert_after" || canonicalOp === "insert_before") {
       const synth = !Array.isArray(op.blocks) ? synthesizeEditBlock(op, canonicalOp).block : null;
       const blocks = Array.isArray(op.blocks) ? op.blocks : synth ? [synth] : null;
       if (blockId.length > 0 && blocks && blocks.length > 0) {
-        normalized.push({ ...op, op: "insert_after", block_id: blockId, blocks });
+        normalized.push({ ...op, op: canonicalOp, block_id: blockId, blocks, ...origField });
       }
     } else if (canonicalOp === "append") {
       const synth = !Array.isArray(op.blocks) ? synthesizeEditBlock(op, canonicalOp).block : null;
@@ -475,7 +508,7 @@ export function parseEditOps(rawJson) {
       }
     } else if (canonicalOp === "delete") {
       if (blockId.length > 0) {
-        normalized.push({ ...op, op: "delete", block_id: blockId });
+        normalized.push({ ...op, op: "delete", block_id: blockId, ...origField });
       }
     }
   }
@@ -1211,6 +1244,23 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
   if (toolTraceHtml) {
     parts.push(toolTraceHtml);
   }
+  const approvals = Array.isArray(msg?.pendingApprovals) ? msg.pendingApprovals : [];
+  for (const ap of approvals) {
+    const status = ap.status || "pending";
+    const statusText =
+      status === "allowed" ? "Allowed" : status === "denied" ? "Denied" : "";
+    const btns =
+      status === "pending"
+        ? `<button type="button" class="ai-accept-btn" data-approval-msg="${escapeHtml(msg.id || "")}" data-approval-id="${escapeHtml(ap.id)}" data-approval-decision="allow">Allow</button><button type="button" class="ai-reject-btn" data-approval-msg="${escapeHtml(msg.id || "")}" data-approval-id="${escapeHtml(ap.id)}" data-approval-decision="deny">Deny</button>`
+        : `<span class="ai-approval-status">${escapeHtml(statusText)}</span>`;
+    parts.push(`
+      <div class="ai-approval-card is-${escapeHtml(status)}">
+        <div class="ai-approval-reason">${escapeHtml(ap.reason || "Allow web request?")}</div>
+        <div class="ai-approval-target"><code>${escapeHtml(ap.target || "")}</code></div>
+        <div class="ai-approval-actions">${btns}</div>
+      </div>
+    `);
+  }
   const ungroundedSet =
     !isStreamingThisMsg && Array.isArray(msg?.evidencePaths)
       ? new Set(
@@ -1268,6 +1318,15 @@ export function renderAssistantContentHtml(msg, isStreamingThisMsg = false) {
         `);
     } else {
       parts.push(`<div class="ai-text">${renderAssistantMarkdown(remainder, ungroundedSet)}</div>`);
+    }
+  }
+
+  const toolEditProposals = Array.isArray(msg?.toolEditProposals) ? msg.toolEditProposals : [];
+  for (let tIdx = 0; tIdx < toolEditProposals.length; tIdx++) {
+    const tp = toolEditProposals[tIdx];
+    const ops = Array.isArray(tp?.ops) ? tp.ops : parseEditOps(tp?.rawJson || "");
+    if (ops) {
+      parts.push(renderEditProposalCard(ops, msg, `t${tIdx}`, fileBadgeHtml));
     }
   }
 

@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import {
+  formatHistoryExactTime,
+  formatHistoryGroup,
+  formatRelativeTime,
+} from "./app/relative-time.js";
 import { collapseUnchangedContext, computeLineDiff } from "./diff.js";
 import { escapeHtml } from "./inline.js";
 
@@ -31,20 +36,7 @@ function formatTrigger(trigger) {
 }
 
 function formatTimestamp(ms) {
-  const n = Number(ms);
-  if (!Number.isFinite(n) || n <= 0) return "Unknown time";
-  try {
-    return new Date(n).toLocaleString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return String(n);
-  }
+  return formatHistoryExactTime(ms);
 }
 
 function formatBytes(bytes) {
@@ -74,11 +66,24 @@ function setIntroDismissed() {
   }
 }
 
+const OVERSIZED_HISTORY_MSG =
+  "This note is too big for version history, so older versions won't be saved.";
+
+function formatHistoryWarning(raw, { isHistorySkip = false } = {}) {
+  const s = String(raw || "");
+  if (/per-note history byte cap|too big for version history/i.test(s)) {
+    return OVERSIZED_HISTORY_MSG;
+  }
+  return isHistorySkip && s ? `version history skipped (${s})` : s;
+}
+
 function combineOutcomeWarnings(outcome) {
   const parts = [];
   if (outcome?.sidecar_error) parts.push(`block anchor sync failed (${outcome.sidecar_error})`);
   if (outcome?.publish_warning) parts.push(outcome.publish_warning);
-  if (outcome?.history_warning) parts.push(`version history skipped (${outcome.history_warning})`);
+  if (outcome?.history_warning) {
+    parts.push(formatHistoryWarning(outcome.history_warning, { isHistorySkip: true }));
+  }
   return parts.join("; ");
 }
 
@@ -170,6 +175,9 @@ export class HistoryModal {
     this.settingsOpen = false;
     this.noteData = null;
     this.deletedItems = [];
+    this.trashedItems = [];
+    this.selectedTrashedItem = null;
+    this.selectedTrashedPreview = null;
     this.selectedDeletedNote = null;
     this.selectedDeletedVersions = [];
     this.selectedVersion = null;
@@ -238,6 +246,8 @@ export class HistoryModal {
     this.tabDeletedBtn?.addEventListener("click", () => {
       if (this.busyAction) return;
       this.activeTab = "deleted";
+      this.selectedTrashedItem = null;
+      this.selectedTrashedPreview = null;
       this.selectedDeletedNote = null;
       this.selectedDeletedVersions = [];
       this.selectedVersion = null;
@@ -358,11 +368,12 @@ export class HistoryModal {
 
   setWarning(msg, { showRefresh = false } = {}) {
     if (!this.warningBannerEl) return;
-    if (msg) {
+    const displayMsg = msg ? formatHistoryWarning(msg) : "";
+    if (displayMsg) {
       if (this.warningTextEl) {
-        this.warningTextEl.textContent = msg;
+        this.warningTextEl.textContent = displayMsg;
       } else {
-        this.warningBannerEl.textContent = msg;
+        this.warningBannerEl.textContent = displayMsg;
       }
       if (this.warningRefreshBtn) {
         this.warningRefreshBtn.hidden = !showRefresh;
@@ -453,6 +464,8 @@ export class HistoryModal {
 
     this.activeTab = curSt.currentFile ? "note" : "deleted";
     this.viewMode = curSt.currentFile ? "diff" : "preview";
+    this.selectedTrashedItem = null;
+    this.selectedTrashedPreview = null;
     this.selectedDeletedNote = null;
     this.selectedDeletedVersions = [];
     this.selectedVersion = null;
@@ -507,7 +520,7 @@ export class HistoryModal {
       this.subtitleEl.textContent = "No active note";
       this.noteData = null;
       this.setWarning(this.config.warning || null);
-      this.renderListEmpty("Open a note or switch to Deleted Notes to browse recoverable revisions.");
+      this.renderListEmpty("Open a note or switch to Deleted Notes to browse older versions.");
       this.renderPreviewPane();
       this.syncSettingsUi();
       return;
@@ -591,6 +604,8 @@ export class HistoryModal {
     const vaultRoot = st.vault?.root_path || null;
     this.previewBinding = null;
     this.previewStale = false;
+    this.selectedTrashedItem = null;
+    this.selectedTrashedPreview = null;
     this.selectedDeletedNote = null;
     this.selectedDeletedVersions = [];
     this.selectedVersion = null;
@@ -601,7 +616,10 @@ export class HistoryModal {
     this.renderPreviewPane();
     this.renderListEmpty("Loading deleted notes...");
     try {
-      const items = await this.invoke("history_list_deleted_notes");
+      const [trashRes, historyRes] = await Promise.allSettled([
+        this.invoke("list_trashed_entries"),
+        this.invoke("history_list_deleted_notes"),
+      ]);
       const latestSt = this.getState();
       if (
         !this.isOpen() ||
@@ -612,7 +630,15 @@ export class HistoryModal {
       ) {
         return;
       }
-      this.deletedItems = Array.isArray(items) ? items : [];
+      this.trashedItems =
+        trashRes.status === "fulfilled" && Array.isArray(trashRes.value) ? trashRes.value : [];
+      this.deletedItems =
+        historyRes.status === "fulfilled" && Array.isArray(historyRes.value)
+          ? historyRes.value
+          : [];
+      if (trashRes.status === "rejected" && historyRes.status === "rejected") {
+        throw trashRes.reason;
+      }
       this.syncSettingsUi();
       this.renderDeletedList();
       this.renderPreviewPane();
@@ -635,23 +661,31 @@ export class HistoryModal {
       this.renderListEmpty(
         this.config.enabled
           ? "No previous saved versions captured for this note yet."
-          : "Version history capture is turned off for this vault."
+          : "Version history is turned off for this folder."
       );
       return;
     }
-    this.listEl.innerHTML = versions
-      .map((v) => {
-        const active = this.selectedVersion?.record_id === v.record_id ? " active" : "";
-        const badge = v.explicit ? " history-badge-explicit" : "";
-        return `<button class="history-rev-item${active}" type="button" data-record-id="${escapeHtml(String(v.record_id))}">
+    const nowMs = Date.now();
+    let lastGroup = "";
+    const parts = [];
+    for (const v of versions) {
+      const group = formatHistoryGroup(v.timestamp_ms, nowMs);
+      if (group !== lastGroup) {
+        lastGroup = group;
+        parts.push(`<div class="history-date-group">${escapeHtml(group)}</div>`);
+      }
+      const active = this.selectedVersion?.record_id === v.record_id ? " active" : "";
+      const badge = v.explicit ? " history-badge-explicit" : "";
+      const rel = formatRelativeTime(v.timestamp_ms, nowMs) || "Saved";
+      parts.push(`<button class="history-rev-item${active}" type="button" data-record-id="${escapeHtml(String(v.record_id))}">
           <div class="history-rev-top">
-            <span class="history-rev-trigger${badge}">${escapeHtml(formatTrigger(v.trigger))}</span>
-            <span class="history-rev-size">${escapeHtml(formatBytes(v.byte_len))}</span>
+            <span class="history-rev-trigger${badge}">${escapeHtml(rel)}</span>
+            <span class="history-rev-size">${escapeHtml(formatTrigger(v.trigger))}</span>
           </div>
-          <div class="history-rev-time">${escapeHtml(formatTimestamp(v.timestamp_ms))}</div>
-        </button>`;
-      })
-      .join("");
+          <div class="history-rev-time">${escapeHtml(formatHistoryExactTime(v.timestamp_ms, nowMs))} &middot; ${escapeHtml(formatBytes(v.byte_len))}</div>
+        </button>`);
+    }
+    this.listEl.innerHTML = parts.join("");
 
     this.listEl.querySelectorAll(".history-rev-item").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -683,7 +717,7 @@ export class HistoryModal {
         })
         .join("");
       this.listEl.innerHTML =
-        head + (itemsHtml || '<div class="history-empty-list">No snapshots found.</div>');
+        head + (itemsHtml || '<div class="history-empty-list">No older versions found.</div>');
 
       this.listEl.querySelector("#history-deleted-back")?.addEventListener("click", () => {
         this.selectedDeletedNote = null;
@@ -707,15 +741,36 @@ export class HistoryModal {
       return;
     }
 
-    if (!this.deletedItems.length) {
-      this.renderListEmpty("No deleted or ambiguous notes in local history.");
+    if (!this.trashedItems.length && !this.deletedItems.length) {
+      this.renderListEmpty("No deleted notes yet.");
       return;
     }
 
-    this.listEl.innerHTML = this.deletedItems
+    const trashHtml = this.trashedItems
+      .map((item) => {
+        const active = this.selectedTrashedItem?.id === item.id ? " active" : "";
+        const tag = item.is_dir
+          ? `Folder · ${item.note_count} note${item.note_count === 1 ? "" : "s"}`
+          : "Deleted";
+        return `<div class="history-rev-item history-trash-row${active}" role="button" tabindex="0" data-trash-id="${escapeHtml(item.id)}">
+          <div class="history-rev-top">
+            <span class="history-rev-trigger">${escapeHtml(tag)}</span>
+            <span class="history-rev-size">${escapeHtml(formatBytes(item.size_bytes))}</span>
+          </div>
+          <div class="history-deleted-title">${escapeHtml(item.original_rel)}</div>
+          <div class="history-rev-time">${escapeHtml(formatTimestamp(item.deleted_at_ms))}</div>
+          <div class="history-trash-actions" style="display:flex;gap:6px;margin-top:6px;">
+            <button type="button" class="secondary-btn" data-trash-restore="${escapeHtml(item.id)}">Restore</button>
+            <button type="button" class="secondary-btn history-danger-btn" data-trash-forever="${escapeHtml(item.id)}">Delete forever</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    const historyHtml = this.deletedItems
       .map((item) => {
         const isAmbiguous = item.status?.kind === "ambiguous";
-        const tag = isAmbiguous ? "Needs review" : "Deleted";
+        const tag = isAmbiguous ? "Needs review" : "Old version";
         return `<button class="history-rev-item" type="button" data-note-id="${escapeHtml(item.note_id)}">
           <div class="history-rev-top">
             <span class="history-rev-trigger${isAmbiguous ? " history-badge-warn" : ""}">${escapeHtml(tag)}</span>
@@ -727,7 +782,64 @@ export class HistoryModal {
       })
       .join("");
 
-    this.listEl.querySelectorAll(".history-rev-item").forEach((btn) => {
+    this.listEl.innerHTML = trashHtml + historyHtml;
+
+    this.listEl.querySelectorAll("[data-trash-restore]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await this.restoreTrashedById(btn.dataset.trashRestore);
+      });
+    });
+
+    this.listEl.querySelectorAll("[data-trash-forever]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await this.deleteTrashedForeverById(btn.dataset.trashForever);
+      });
+    });
+
+    this.listEl.querySelectorAll("[data-trash-id]").forEach((row) => {
+      row.addEventListener("click", async () => {
+        if (this.busyAction) return;
+        const tid = row.dataset.trashId;
+        const item = this.trashedItems.find((t) => t.id === tid);
+        if (!item) return;
+        this.selectedTrashedItem = item;
+        this.selectedTrashedPreview = null;
+        this.selectedDeletedNote = null;
+        this.selectedVersion = null;
+        this.selectedVersionNoteId = null;
+        this.loadedContent = null;
+        const sessionId = this.modalSessionId;
+        const reqGen = ++this.previewReqGen;
+        this.renderDeletedList();
+        if (this.bodyEl) {
+          this.bodyEl.innerHTML = '<div class="diff-empty">Loading preview...</div>';
+        }
+        try {
+          const text = await this.invoke("read_trashed_entry_preview", { trashId: tid });
+          if (
+            !this.isOpen() ||
+            sessionId !== this.modalSessionId ||
+            reqGen !== this.previewReqGen ||
+            this.selectedTrashedItem?.id !== tid
+          ) {
+            return;
+          }
+          this.selectedTrashedPreview = String(text ?? "");
+          this.renderPreviewPane();
+        } catch (err) {
+          if (sessionId !== this.modalSessionId || reqGen !== this.previewReqGen) return;
+          this.selectedTrashedPreview = null;
+          this.renderPreviewPane();
+          if (this.bodyEl) {
+            this.bodyEl.innerHTML = `<div class="diff-empty">${escapeHtml(String(err))}</div>`;
+          }
+        }
+      });
+    });
+
+    this.listEl.querySelectorAll(".history-rev-item[data-note-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         if (this.busyAction) return;
         const noteId = btn.dataset.noteId;
@@ -761,7 +873,7 @@ export class HistoryModal {
           }
         } catch (err) {
           if (sessionId !== this.modalSessionId || listGen !== this.listReqGen) return;
-          this.showToast(`Failed to load deleted note snapshots: ${err}`, true);
+          this.showToast(`Failed to load deleted note versions: ${err}`, true);
         }
       });
     });
@@ -792,7 +904,7 @@ export class HistoryModal {
       this.renderDeletedList();
     }
     if (this.bodyEl) {
-      this.bodyEl.innerHTML = '<div class="diff-empty">Loading snapshot...</div>';
+      this.bodyEl.innerHTML = '<div class="diff-empty">Loading version...</div>';
     }
     try {
       const snap = await this.invoke("history_read_version", {
@@ -829,7 +941,73 @@ export class HistoryModal {
     }
   }
 
+  async restoreTrashedById(trashId) {
+    if (this.busyAction || !trashId) return;
+    const st = this.getState();
+    const expectedVaultRoot = this.sessionVaultRoot || st.vault?.root_path || null;
+    if (!expectedVaultRoot || (st.vault?.root_path || null) !== expectedVaultRoot) return;
+    this.busyAction = true;
+    try {
+      const res = await this.invoke("restore_trashed_entry", { trashId, expectedVaultRoot });
+      this.showToast(
+        res.renamed_due_to_conflict
+          ? `Restored as "${res.restored_rel}" (original name was already in use)`
+          : `Restored "${res.restored_rel}"`
+      );
+      this.close();
+      await this.onRestored?.({
+        created_new: true,
+        rel_path: !res.is_dir && /\.md$/i.test(res.restored_rel) ? res.restored_rel : null,
+      });
+    } catch (err) {
+      this.showToast(`Restore failed: ${err}`, true);
+    } finally {
+      this.busyAction = false;
+    }
+  }
+
+  async deleteTrashedForeverById(trashId) {
+    if (this.busyAction || !trashId) return;
+    const item = this.trashedItems.find((t) => t.id === trashId);
+    const st = this.getState();
+    const expectedVaultRoot = this.sessionVaultRoot || st.vault?.root_path || null;
+    if (!expectedVaultRoot || !item) return;
+    const ok = await this.modal?.confirm?.({
+      title: "Delete Forever?",
+      description: `Permanently delete "${item.original_rel}"? This cannot be undone.`,
+      confirmLabel: "Delete forever",
+      danger: true,
+      focusCancel: true,
+    });
+    if (!ok) return;
+    this.busyAction = true;
+    try {
+      await this.invoke("delete_trashed_entry_forever", { trashId, expectedVaultRoot });
+      this.showToast(`Permanently deleted "${item.original_rel}"`);
+      this.busyAction = false;
+      await this.loadDeletedHistory();
+    } catch (err) {
+      this.showToast(`Delete failed: ${err}`, true);
+      this.busyAction = false;
+    }
+  }
+
   renderPreviewPane() {
+    if (this.activeTab === "deleted" && this.selectedTrashedItem) {
+      const item = this.selectedTrashedItem;
+      const hasPreview = this.selectedTrashedPreview !== null;
+      this.viewPreviewBtn?.classList.toggle("active", true);
+      this.viewDiffBtn?.classList.toggle("active", false);
+      if (this.copyBtn) this.copyBtn.disabled = !hasPreview || this.busyAction;
+      if (this.restoreBtn) this.restoreBtn.disabled = this.busyAction;
+      if (this.previewMetaEl) {
+        this.previewMetaEl.textContent = `${item.original_rel} · ${formatTimestamp(item.deleted_at_ms)}`;
+      }
+      if (this.bodyEl && hasPreview) {
+        this.bodyEl.innerHTML = `<pre class="history-preview-code">${escapeHtml(this.selectedTrashedPreview)}</pre>`;
+      }
+      return;
+    }
     const hasSnap = this._hasMatchedLoadedSnapshot();
     const canRestore =
       hasSnap &&
@@ -841,10 +1019,10 @@ export class HistoryModal {
     if (this.restoreBtn) this.restoreBtn.disabled = !canRestore;
 
     if (!hasSnap) {
-      if (this.previewMetaEl) this.previewMetaEl.textContent = "Select a snapshot";
+      if (this.previewMetaEl) this.previewMetaEl.textContent = "Select a version";
       if (this.bodyEl) {
         this.bodyEl.innerHTML =
-          '<div class="diff-empty">Select a saved revision on the left to preview or restore.</div>';
+          '<div class="diff-empty">Select an older version on the left to preview or restore.</div>';
       }
       return;
     }
@@ -879,7 +1057,11 @@ export class HistoryModal {
           return `<div class="${cls}"><span class="diff-ln">${curNum}</span><span class="diff-ln">${histNum}</span><span class="diff-sign">${sign}</span><span class="diff-code">${code}</span></div>`;
         })
         .join("");
-      this.bodyEl.innerHTML = `<div class="diff-table">${htmlRows}</div>`;
+      const legendHtml = `<div class="history-diff-legend" role="note">
+        <span class="history-legend-chip is-add">+ Green</span> comes back if you restore.
+        <span class="history-legend-chip is-del">&minus; Red</span> goes away from your current note.
+      </div>`;
+      this.bodyEl.innerHTML = legendHtml + `<div class="diff-table">${htmlRows}</div>`;
       return;
     }
 
@@ -887,6 +1069,15 @@ export class HistoryModal {
   }
 
   async handleCopy() {
+    if (this.activeTab === "deleted" && this.selectedTrashedItem && this.selectedTrashedPreview !== null) {
+      try {
+        await navigator.clipboard.writeText(this.selectedTrashedPreview);
+        this.showToast("Copied text");
+      } catch (err) {
+        this.showToast(`Copy failed: ${err}`, true);
+      }
+      return;
+    }
     if (!this._hasMatchedLoadedSnapshot() || this.busyAction) return;
     try {
       await navigator.clipboard.writeText(this.loadedContent.content);
@@ -897,6 +1088,10 @@ export class HistoryModal {
   }
 
   async handleRestore() {
+    if (this.activeTab === "deleted" && this.selectedTrashedItem) {
+      await this.restoreTrashedById(this.selectedTrashedItem.id);
+      return;
+    }
     if (this.busyAction || !this._hasMatchedLoadedSnapshot()) return;
     const st = this.getState();
     const snap = this.loadedContent;
@@ -1052,9 +1247,9 @@ export class HistoryModal {
     const sessionId = this.modalSessionId;
 
     const confirmed = await this.modal.confirm({
-      title: "Purge Note History?",
-      description: `Permanently delete all local saved versions for "${label}"? This cannot be undone.`,
-      confirmLabel: "Purge Note History",
+      title: "Delete old versions of this note?",
+      description: `Permanently delete all saved older versions for "${label}"? This cannot be undone.`,
+      confirmLabel: "Delete",
       danger: true,
     });
     if (!confirmed || !this.isOpen() || sessionId !== this.modalSessionId) return;
@@ -1105,9 +1300,9 @@ export class HistoryModal {
     const sessionId = this.modalSessionId;
 
     const confirmed = await this.modal.confirm({
-      title: "Purge All Vault History?",
-      description: `Permanently delete ALL local version history and deleted-note snapshots in "${st.vault.root_name}"?`,
-      confirmLabel: "Purge All History",
+      title: "Delete all old versions?",
+      description: `Permanently delete all older versions in "${st.vault.root_name}"?`,
+      confirmLabel: "Delete all",
       danger: true,
     });
     if (!confirmed || !this.isOpen() || sessionId !== this.modalSessionId) return;

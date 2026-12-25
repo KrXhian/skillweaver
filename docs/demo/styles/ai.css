@@ -1408,16 +1408,7 @@ html[data-theme="light"] .ai-tool-pill.is-web-tool.is-done {
 }
 
 .ai-tool-pill.is-running .ai-tool-dot {
-  animation: ai-tool-pulse 1s ease-in-out infinite;
-}
-
-@keyframes ai-tool-pulse {
-  0%, 100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
+  opacity: 0.9;
 }
 
 .ai-tool-name {
@@ -1442,6 +1433,38 @@ html[data-theme="light"] .ai-tool-pill.is-web-tool.is-done {
 .ai-error {
   color: var(--danger);
   font-size: 12.5px;
+}
+
+.ai-approval-card {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  font-size: 12px;
+}
+
+.ai-approval-reason {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.ai-approval-target code {
+  display: block;
+  word-break: break-all;
+  font-size: 11.5px;
+  margin-bottom: 6px;
+}
+
+.ai-approval-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.ai-approval-status {
+  font-weight: 600;
+  opacity: 0.8;
 }
 
 .ai-ref-link {

@@ -289,7 +289,7 @@ export const graphPhysicsMethods = {
       inWeights[iPos] = storedW;
     }
 
-    const nodeCountAll = Math.max(1, rawCount);
+    const nodeCountAll = Math.max(1, this.vaultNodeCount || rawCount);
     const spacing = count > 1000 ? 22 : count > 200 ? 34 : 58;
     const prevNodeCount = this.nodes.length;
     const prevEdgeCount = this.edgeCount;
@@ -557,7 +557,11 @@ export const graphPhysicsMethods = {
 
     this.computeCurrentRelevance();
 
-    const statsText = `${this.nodes.length} ${this.nodes.length === 1 ? "node" : "nodes"} · ${this.edgeCount} ${this.edgeCount === 1 ? "link" : "links"}`;
+    const truncSuffix =
+      this.localMode && this.localTruncated
+        ? ` (Showing ${this.localShownNeighbors} of ${this.localTotalNeighbors.toLocaleString()})`
+        : "";
+    const statsText = `${this.nodes.length} ${this.nodes.length === 1 ? "note" : "notes"} · ${this.edgeCount} ${this.edgeCount === 1 ? "link" : "links"}${truncSuffix}`;
     if (this.statsEl) this.statsEl.textContent = statsText;
     if (this.sideStatsEl) this.sideStatsEl.textContent = statsText;
     this.renderLegend();

@@ -140,7 +140,7 @@ test("useVaultTools false preserves eager searchFolder and full current-page bod
   assert.ok(res.dynamicContext.includes("Matched excerpt"));
 });
 
-test("natural edit/polish prompts trigger EDITS_SCHEMA_HINT and inject active-note blocks under useVaultTools", async () => {
+test("edit prompts use read_open_note and propose_edits under useVaultTools without English keyword gating", async () => {
   const invoke = async () => null;
   const ctx = {
     vaultName: "notes",
@@ -153,9 +153,9 @@ test("natural edit/polish prompts trigger EDITS_SCHEMA_HINT and inject active-no
   assert.equal(isEditIntentPrompt("polish and tighten this"), true);
   assert.equal(isEditIntentPrompt("what does this note say?"), false);
 
-  const res = await buildContextPayload({
+  const withTools = await buildContextPayload({
     ctx,
-    userPrompt: "Make this note more cohesive and professional",
+    userPrompt: "Corrige la tercera línea",
     provider: "openai",
     includeCurrentPage: true,
     searchFolder: true,
@@ -165,9 +165,26 @@ test("natural edit/polish prompts trigger EDITS_SCHEMA_HINT and inject active-no
     invoke,
   });
 
-  assert.ok(res.stableContext.includes("[b-3] TEXT (1): Raw draft text."));
-  assert.ok(res.dynamicContext.includes("Block edit schema"));
-  assert.deepEqual(res.contextPaths, ["v1.6.0.md"]);
+  assert.ok(withTools.stableContext.includes("call read_open_note"));
+  assert.ok(withTools.stableContext.includes("call propose_edits"));
+  assert.ok(!withTools.stableContext.includes("[b-3] TEXT (1): Raw draft text."));
+  assert.deepEqual(withTools.contextPaths, []);
+
+  const withoutTools = await buildContextPayload({
+    ctx,
+    userPrompt: "Corrige la tercera línea",
+    provider: "openai",
+    includeCurrentPage: true,
+    searchFolder: false,
+    useVaultTools: false,
+    liveSelectedBlocks: [],
+    pinnedAttachments: [],
+    invoke,
+  });
+
+  assert.ok(withoutTools.stableContext.includes("[b-3] TEXT (1): Raw draft text."));
+  assert.ok(withoutTools.dynamicContext.includes("Block edit schema"));
+  assert.deepEqual(withoutTools.contextPaths, ["v1.6.0.md"]);
 });
 
 test("useWebSearch injects Vault vs Web routing guidance only when enabled", async () => {

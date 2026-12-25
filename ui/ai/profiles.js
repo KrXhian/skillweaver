@@ -57,7 +57,10 @@ export const aiProfileMethods = {
     const active = getActiveProfile(this.prefs);
 
     if (!profiles.length) {
-      this.profilesListEl.innerHTML = `<div class="ai-profiles-empty">No saved API keys yet. Add one below to start chatting.</div>`;
+      this.profilesListEl.innerHTML = `<div class="ai-profiles-empty">Frobbly is your AI writing helper. Connect an AI account to start chatting.<div style="margin-top:8px;"><button id="ai-intro-setup-btn" class="primary-btn" type="button">Set up Frobbly</button></div></div>`;
+      this.profilesListEl.querySelector("#ai-intro-setup-btn")?.addEventListener("click", () => {
+        this.openProfileForm(null);
+      });
       return;
     }
 
@@ -228,12 +231,7 @@ export const aiProfileMethods = {
     if (!nextHidden) {
       this.renderProfilesList();
       this.syncWebSearchSettingsUi();
-      const hasProfiles = Array.isArray(this.prefs.profiles) && this.prefs.profiles.length > 0;
-      if (!hasProfiles) {
-        this.openProfileForm(null);
-      } else {
-        this.syncProfileFormVisibility();
-      }
+      this.syncProfileFormVisibility();
     }
   },
 

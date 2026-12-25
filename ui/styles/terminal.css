@@ -88,6 +88,7 @@
   font-size: 13px;
   line-height: 1.38;
   cursor: text;
+  zoom: var(--sw-note-zoom, 1);
 }
 
 .terminal-output {
