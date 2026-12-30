@@ -217,7 +217,7 @@ export class DiffModal {
   ) {
     this.backdropEl = backdropEl;
     this.subtitleEl = subtitleEl;
-    this.statsEl = statsEl;
+    this.statsEl = statsEl || null;
     this.bodyEl = bodyEl;
     this.onKeepMine = onKeepMine;
     this.onReload = onReload;
@@ -261,13 +261,11 @@ export class DiffModal {
 
   render({ relPath, mineText, diskText }) {
     this.subtitleEl.textContent = relPath || "";
-    const { rows, addedCount, removedCount } = computeLineDiff(mineText, diskText);
+    const { rows } = computeLineDiff(mineText, diskText);
 
-    const parts = [];
-    if (addedCount > 0) parts.push(`<span class="diff-stat-add">+${addedCount} on disk</span>`);
-    if (removedCount > 0) parts.push(`<span class="diff-stat-del">-${removedCount} in mine</span>`);
-    if (!parts.length) parts.push(`<span class="diff-stat-same">No line differences</span>`);
-    this.statsEl.innerHTML = parts.join(" ");
+    if (this.statsEl) {
+      this.statsEl.textContent = "";
+    }
 
     if (!rows.length) {
       this.bodyEl.innerHTML = `<div class="diff-empty">Both your buffer and the file on disk are empty.</div>`;

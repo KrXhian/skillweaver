@@ -34,6 +34,30 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn f2_app_state_close_flags_default_and_reset_cleanly() {
+    use std::sync::atomic::Ordering;
+    let state = super::AppState::default();
+    assert!(!state.quitting.load(Ordering::SeqCst));
+    assert!(!state.allow_close.load(Ordering::SeqCst));
+    assert_eq!(state.pending_close_request_ms.load(Ordering::SeqCst), 0);
+
+    state.quitting.store(true, Ordering::SeqCst);
+    state.allow_close.store(true, Ordering::SeqCst);
+    state
+        .pending_close_request_ms
+        .store(12345, Ordering::SeqCst);
+
+    // Same reset performed by cancel_window_close when a Quit is cancelled.
+    state.quitting.store(false, Ordering::SeqCst);
+    state.allow_close.store(false, Ordering::SeqCst);
+    state.pending_close_request_ms.store(0, Ordering::SeqCst);
+
+    assert!(!state.quitting.load(Ordering::SeqCst));
+    assert!(!state.allow_close.load(Ordering::SeqCst));
+    assert_eq!(state.pending_close_request_ms.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn check_disk_before_save_detects_external_mod_and_deletion_unless_forced() {
     let root = temp_dir("conflict");
     vault::create_note(&root, "note").unwrap();

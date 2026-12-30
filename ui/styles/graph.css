@@ -34,11 +34,22 @@
   width: 340px;
   min-width: 260px;
   max-width: 560px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
   display: flex;
   flex-direction: column;
   background: var(--bg-canvas);
   overflow: hidden;
+}
+
+.graph-side-host.is-overlay {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 42;
+  max-width: calc(100% - 16px);
+  border-left: 1.5px solid var(--border-strong);
+  box-shadow: -2px 0 0 rgba(0, 0, 0, 0.08);
 }
 
 .graph-view {
@@ -82,8 +93,8 @@
 }
 
 .graph-side-stats {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
+  font-weight: 500;
   padding: 2px 7px;
   border-radius: 999px;
   background: var(--bg-surface);
@@ -103,7 +114,7 @@
 
 .graph-side-actions .icon-btn.active {
   background: var(--accent-bg);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .graph-canvas-wrap {
@@ -196,15 +207,14 @@
   position: absolute;
   top: 14px;
   left: 16px;
+  max-width: calc(100% - 172px);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
   padding: 6px 10px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-popover);
   z-index: 6;
@@ -219,9 +229,7 @@
   gap: 6px;
   padding: 5px 8px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-popover);
   z-index: 7;
@@ -264,6 +272,8 @@
 
 .graph-filter-input {
   width: 175px;
+  min-width: 110px;
+  max-width: 100%;
   padding: 4px 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
@@ -298,11 +308,50 @@
 .graph-pill-btn.active {
   background: var(--accent-bg);
   border-color: var(--accent-border);
-  color: var(--accent);
+  color: var(--accent-text);
+}
+
+.graph-scope-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.graph-scope-switch .graph-pill-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+}
+
+.graph-empty-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  pointer-events: none;
+  z-index: 4;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 16px;
+}
+
+.graph-empty-overlay[hidden] {
+  display: none;
+}
+
+.graph-empty-overlay button {
+  pointer-events: auto;
 }
 
 .graph-stats {
-  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
   padding-left: 6px;
@@ -314,15 +363,16 @@
   left: 16px;
   bottom: 16px;
   max-width: calc(100% - 190px);
+  max-height: min(120px, 30%);
+  overflow-y: auto;
   display: flex;
   align-items: center;
+  align-content: flex-start;
   flex-wrap: wrap;
   gap: 4px;
   padding: 5px 8px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-popover);
   z-index: 5;
@@ -366,7 +416,6 @@
 }
 
 .graph-legend-count {
-  font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--text-muted);
 }
@@ -383,9 +432,7 @@
   gap: 10px;
   padding: 12px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-popover);
   z-index: 6;
@@ -410,7 +457,7 @@
   padding: 2px 7px;
   border-radius: 999px;
   background: var(--accent-bg);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .graph-inspector-badge.is-skill {
@@ -478,7 +525,7 @@ html[data-theme="light"] .graph-inspector-badge.is-skill {
 
 .graph-inspector-actions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 6px;
 }
 
@@ -504,9 +551,9 @@ html[data-theme="light"] .graph-inspector-badge.is-skill {
 }
 
 .graph-inspector-btn.is-primary {
-  background: var(--accent);
+  background: var(--sw-accent-btn-bg, var(--accent));
   border-color: transparent;
-  color: #ffffff;
+  color: var(--sw-accent-btn-text, #ffffff);
 }
 
 .graph-inspector-btn.is-primary:hover {
@@ -514,6 +561,7 @@ html[data-theme="light"] .graph-inspector-badge.is-skill {
 }
 
 .graph-inspector-btn.is-ai {
+  grid-column: 1 / -1;
   background: rgba(139, 92, 246, 0.14);
   border-color: rgba(139, 92, 246, 0.35);
   color: #c4b5fd;
@@ -591,9 +639,7 @@ html[data-theme="light"] .graph-inspector-chip.is-skill {
   gap: 4px;
   padding: 4px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-popover);
   z-index: 5;
@@ -694,32 +740,25 @@ html[data-theme="light"] .graph-inspector-chip.is-skill {
 }
 
 .graph-side-footer-meta {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
 
 .graph-side-footer-ai {
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: var(--radius-sm);
-  border: 1px solid rgba(139, 92, 246, 0.35);
-  background: rgba(139, 92, 246, 0.14);
-  color: #c4b5fd;
+  border: 1px solid var(--sw-fab-border, var(--sw-accent-btn-bg));
+  background: var(--sw-accent-btn-bg, var(--accent));
+  color: var(--sw-accent-btn-text, #ffffff);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 
-html[data-theme="light"] .graph-side-footer-ai {
-  background: rgba(124, 58, 237, 0.10);
-  border-color: rgba(124, 58, 237, 0.28);
-  color: #6d28d9;
-}
-
 .graph-side-footer-ai:hover {
-  background: rgba(139, 92, 246, 0.22);
+  opacity: 0.92;
 }
 
 .graph-view[data-mode="fullscreen"] .graph-side-header,
@@ -744,6 +783,15 @@ html[data-theme="light"] .graph-side-footer-ai {
   gap: 5px;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
+}
+
+html.performance-mode .graph-controls,
+html.performance-mode .graph-full-actions,
+html.performance-mode .graph-legend,
+html.performance-mode .graph-inspector,
+html.performance-mode .graph-zoom-controls {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 .graph-view[data-mode="side"].side-filters-open #graph-local-toggle,

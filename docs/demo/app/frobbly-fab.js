@@ -12,22 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const IDLE_PAUSE_MS = 20000;
+const IDLE_PAUSE_MS = 4000;
 const ACTIVITY_THROTTLE_MS = 1000;
 
 /**
  * Controls the bottom-right Frobbly circular floating action button and its periodic eye blink.
- * Strictly pauses all timers when hidden, blurred, inactive (>20s), or when prefers-reduced-motion
+ * Strictly pauses all timers when hidden, blurred, inactive (>4s), or when prefers-reduced-motion
  * is active so the idle CPU/GPU budget remains at baseline.
  */
 export class FrobblyFabController {
-  constructor({ wrapEl, btnEl, frogSvgEl }, { onActivate, shouldHide, isPerformanceMode } = {}) {
+  constructor({ wrapEl, btnEl, frogSvgEl }, { onActivate, shouldHide, isPerformanceMode, onVisibilityChange } = {}) {
     this.wrapEl = wrapEl;
     this.btnEl = btnEl;
     this.frogSvgEl = frogSvgEl;
     this.onActivate = onActivate || (() => {});
     this.shouldHide = shouldHide || (() => false);
     this.isPerformanceMode = isPerformanceMode || (() => false);
+    this.onVisibilityChange = onVisibilityChange || null;
 
     this._blinkTimer = null;
     this._subTimers = new Set();
@@ -206,15 +207,19 @@ export class FrobblyFabController {
     if (!this.wrapEl) return;
     const hide = Boolean(this.shouldHide());
     this.wrapEl.hidden = hide;
+    if (typeof document !== "undefined" && document.documentElement?.classList) {
+      document.documentElement.classList.toggle("sw-fab-visible", !hide);
+    }
     this._syncBlinkState();
+    this.onVisibilityChange?.(!hide);
   }
 }
 
 const POND_PERCHES = [
-  { x: 22, y: 39 },
-  { x: 58, y: 36 },
-  { x: 132, y: 37 },
-  { x: 152, y: 39 },
+  { x: 55, y: 58 },
+  { x: 84, y: 57 },
+  { x: 146, y: 59 },
+  { x: 184, y: 58 },
 ];
 const POND_CALLOUTS = ["ribbit!", "boing!", "hop!", "wheee!", "croak!"];
 const POND_HOP_DURATION_MS = 480;
@@ -299,8 +304,8 @@ export class PondFrogController {
   _showSpeech(perch, text) {
     if (!this.speechEl) return;
     this._clearSpeech();
-    const pctX = Math.max(14, Math.min(86, ((perch.x + 14) / 216) * 100));
-    const pctY = Math.max(4, ((perch.y + 4) / 84) * 100);
+    const pctX = Math.max(14, Math.min(86, (perch.x / 228) * 100));
+    const pctY = Math.max(4, ((perch.y - 18) / 84) * 100);
     this.speechEl.textContent = text;
     this.speechEl.style.left = `${pctX.toFixed(1)}%`;
     this.speechEl.style.top = `${pctY.toFixed(1)}%`;
@@ -384,8 +389,8 @@ export class PondFrogController {
       if (this.rippleEl) {
         if (t >= 0.72) {
           const rt = (t - 0.72) / 0.28;
-          this.rippleEl.setAttribute?.("cx", String((to.x + 14).toFixed(1)));
-          this.rippleEl.setAttribute?.("cy", String((to.y + 23.5).toFixed(1)));
+          this.rippleEl.setAttribute?.("cx", String(to.x.toFixed(1)));
+          this.rippleEl.setAttribute?.("cy", String((to.y + 5.5).toFixed(1)));
           this.rippleEl.setAttribute?.("rx", String((9 + rt * 13).toFixed(1)));
           this.rippleEl.setAttribute?.("ry", String((2.4 + rt * 3).toFixed(1)));
           if (this.rippleEl.style) this.rippleEl.style.opacity = String((1 - rt).toFixed(2));

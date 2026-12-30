@@ -16,7 +16,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  applySvgImageSizing,
   computeMaxListIndentAt,
+  extractSvgIntrinsicBox,
   getSubtreeIndices,
   supportsBlockIndent,
 } from "../../ui/editor/helpers.js";
@@ -108,4 +110,73 @@ test("supportsBlockIndent and computeMaxListIndentAt compute valid list nesting 
   assert.equal(computeMaxListIndentAt(blocks, 5), 4);
   assert.equal(computeMaxListIndentAt(blocks, 3, new Set([3])), 2);
   assert.equal(computeMaxListIndentAt(blocks, 2, new Set([1])), 0);
+});
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (n) => s.add(n),
+    remove: (n) => s.delete(n),
+    contains: (n) => s.has(n),
+  };
+}
+
+function toSvgDataUrl(svg) {
+  return `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+}
+
+test("extractSvgIntrinsicBox and applySvgImageSizing handle viewBox-only, tall, percentage, fixed-size SVGs, and raster reset", () => {
+  // ViewBox-only base64 SVG (matches pond-map.svg)
+  const pondUrl = toSvgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360"></svg>'
+  );
+  const pondBox = extractSvgIntrinsicBox(pondUrl);
+  assert.deepEqual(pondBox, { fluid: true, width: 960, height: 360 });
+
+  const img = { classList: makeClassList(), style: {} };
+  const frame = { classList: makeClassList(), style: {} };
+  applySvgImageSizing(img, frame, pondUrl);
+  assert.equal(img.classList.contains("is-svg-fluid"), true);
+  assert.equal(frame.classList.contains("is-svg-fluid"), true);
+  assert.equal(frame.style.maxWidth, "min(100%, 960px)");
+  assert.equal(img.style.aspectRatio, "960 / 360");
+
+  // Tall viewBox-only SVG caps width based on maxHeightPx=540
+  const tallUrl = toSvgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 1080"></svg>'
+  );
+  applySvgImageSizing(img, frame, tallUrl);
+  assert.equal(frame.style.maxWidth, "min(100%, 200px)");
+  assert.equal(img.style.aspectRatio, "400 / 1080");
+
+  // Preview mode (no frame, maxHeightPx=0) sets width directly on img
+  const previewImg = { classList: makeClassList(), style: {} };
+  applySvgImageSizing(previewImg, null, tallUrl, { maxHeightPx: 0 });
+  assert.equal(previewImg.classList.contains("is-svg-fluid"), true);
+  assert.equal(previewImg.style.width, "min(100%, 400px)");
+  assert.equal(previewImg.style.aspectRatio, "400 / 1080");
+
+  // Percentage width + viewBox remains fluid
+  const pctUrl = toSvgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0, 0, 800, 400"></svg>'
+  );
+  assert.deepEqual(extractSvgIntrinsicBox(pctUrl), { fluid: true, width: 800, height: 400 });
+
+  // Explicit pixel width & height stays non-fluid (small icons are not stretched)
+  const fixedUrl = toSvgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48"></svg>'
+  );
+  assert.deepEqual(extractSvgIntrinsicBox(fixedUrl), { fluid: false, width: 48, height: 48 });
+  applySvgImageSizing(img, frame, fixedUrl);
+  assert.equal(img.classList.contains("is-svg-fluid"), false);
+  assert.equal(frame.classList.contains("is-svg-fluid"), false);
+  assert.equal(frame.style.maxWidth, "");
+  assert.equal(img.style.aspectRatio, "");
+
+  // Raster PNG returns null and clears prior fluid state
+  applySvgImageSizing(previewImg, null, "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(extractSvgIntrinsicBox("data:image/png;base64,iVBORw0KGgo="), null);
+  assert.equal(previewImg.classList.contains("is-svg-fluid"), false);
+  assert.equal(previewImg.style.width, "");
+  assert.equal(previewImg.style.aspectRatio, "");
 });

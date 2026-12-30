@@ -38,8 +38,7 @@
   <rect x="96" y="122" width="286" height="34" rx="17" fill="#EDF4FF" stroke="#CBE0FF"/>
   <text x="239" y="144" text-anchor="middle" fill="#0047AB" font-family="Consolas, monospace" font-size="13.5" font-weight="700">RUST + TAURI V2 · PLAIN .MD</text>
   <text x="96" y="232" fill="#071A38" font-family="Segoe UI, sans-serif" font-size="68" font-weight="800" letter-spacing="-1.5">Skillweaver</text>
-  <text x="96" y="290" fill="#2E466E" font-family="Georgia, serif" font-style="italic" font-size="27">Local-First Markdown Editor, Weighted Graph</text>
-  <text x="96" y="328" fill="#2E466E" font-family="Georgia, serif" font-style="italic" font-size="27">&amp; Multi-Key BYOK AI Workspace</text>
+  <text x="96" y="294" fill="#2E466E" font-family="Georgia, serif" font-style="italic" font-size="30">See your thoughts connect.</text>
 
   <g transform="translate(96, 392)" font-family="Consolas, monospace" font-size="15.5" fill="#071A38">
     <rect x="0" y="0" width="174" height="38" rx="8" fill="#FFFFFF" stroke="#CBE0FF"/>

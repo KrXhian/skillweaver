@@ -29,6 +29,7 @@ export class TitlebarController {
       winCloseBtn,
       pageMenuBtn,
       pageMenuEl,
+      readModeSwitch = null,
       formatBarSwitch,
       wideWidthSwitch,
       performanceModeSwitch,
@@ -38,6 +39,7 @@ export class TitlebarController {
       terminalBtn,
     },
     {
+      onToggleReadMode,
       onToggleFormatBar,
       onToggleWideWidth,
       onTogglePerformanceMode,
@@ -52,6 +54,7 @@ export class TitlebarController {
     this.winMaxBtn = winMaxBtn;
     this.pageMenuBtn = pageMenuBtn;
     this.pageMenuEl = pageMenuEl;
+    this.readModeSwitch = readModeSwitch;
     this.formatBarSwitch = formatBarSwitch;
     this.wideWidthSwitch = wideWidthSwitch;
     this.performanceModeSwitch = performanceModeSwitch;
@@ -60,6 +63,7 @@ export class TitlebarController {
     this.rawModeBtn = rawModeBtn;
     this.terminalBtn = terminalBtn;
 
+    this._onToggleReadMode = onToggleReadMode || (() => {});
     this._onToggleFormatBar = onToggleFormatBar || (() => {});
     this._onToggleWideWidth = onToggleWideWidth || (() => {});
     this._onTogglePerformanceMode = onTogglePerformanceMode || (() => {});
@@ -189,6 +193,11 @@ export class TitlebarController {
       }
     });
 
+    this.readModeSwitch?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._onToggleReadMode();
+    });
+
     this.formatBarSwitch?.addEventListener("click", (e) => {
       e.stopPropagation();
       this._onToggleFormatBar();
@@ -290,6 +299,7 @@ export class TitlebarController {
   syncPageMenu({
     hasFile = false,
     rawMode = false,
+    readMode = false,
     showFullGraph = false,
     showFolder = false,
     formatBarVisible = true,
@@ -300,8 +310,10 @@ export class TitlebarController {
     const canBlockEdit = hasFile && !rawMode && !showFullGraph && !showFolder;
     const canToggleRaw = hasFile && !showFullGraph && !showFolder;
 
+    this._setSwitchState(this.readModeSwitch, readMode);
+
     this._setSwitchState(this.formatBarSwitch, formatBarVisible);
-    if (this.formatBarSwitch) this.formatBarSwitch.disabled = !canBlockEdit;
+    if (this.formatBarSwitch) this.formatBarSwitch.disabled = !canBlockEdit || Boolean(readMode);
 
     this._setSwitchState(this.wideWidthSwitch, wideWidth);
     if (this.wideWidthSwitch) this.wideWidthSwitch.disabled = !canBlockEdit;

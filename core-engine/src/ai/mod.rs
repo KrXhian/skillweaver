@@ -17,6 +17,7 @@
 mod chats;
 mod http;
 mod models;
+pub mod open_note_tools;
 mod prefs;
 mod skills;
 mod sse_tools;
@@ -36,6 +37,10 @@ pub use models::{
     save_models_cache_to, AiListModelsRequest, AiModelInfo, CachedModelList, ListModelsHttpRequest,
     ModelsCache,
 };
+pub use open_note_tools::{
+    execute_read_open_note, open_note_tool_definitions, validate_propose_edits, OpenNoteBlock,
+    OpenNoteSnapshot,
+};
 pub use prefs::{
     ai_prefs_path, load_ai_prefs, load_ai_prefs_from, normalize_ai_prefs, save_ai_prefs,
     save_ai_prefs_to, AiPrefs, AiProviderProfile,
@@ -48,7 +53,8 @@ pub use skills::{
 pub use sse_tools::SseTurnAccumulator;
 pub use stream::{
     build_provider_http_request, cancel_stream, parse_sse_delta, parse_sse_finish_reason,
-    start_chat_stream, AiChatMessage, AiChatRequest, AiState, AiStreamEvent, ProviderHttpRequest,
+    resolve_tool_approval, start_chat_stream, AiChatMessage, AiChatRequest, AiState, AiStreamEvent,
+    ProviderHttpRequest,
 };
 pub use tools::{
     build_anthropic_tools, build_gemini_tools, build_openai_tools, build_tool_output_preview,

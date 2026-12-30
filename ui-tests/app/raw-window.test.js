@@ -768,3 +768,722 @@ test("P0 Raw composition preflight: 14B control, exact 4,194,255 vs 4,194,256 bo
   assert.equal(evUndo.defaultPrevented, true);
   assert.equal(ctrlOver.getValue(), "日");
 });
+
+test("P1: RawEditorController preserves untouched CRLF, BOM, and mixed endings on edit, undo, and redo", () => {
+  // 1. CRLF note: textarea exposes LF, edit writes only the changed span back to original CRLF
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  const crlfDoc = "# Title\r\n\r\nalpha paragraph\r\n\r\nbeta paragraph\r\n";
+  ctrl.setValue(crlfDoc);
+  assert.equal(ta.value, crlfDoc.replace(/\r\n/g, "\n"));
+  ta.value = ta.value.replace("alpha paragraph", "alpha paragraph changed");
+  ta.setSelectionRange(ta.value.indexOf("changed") + 7, ta.value.indexOf("changed") + 7);
+  ta.emit("input");
+  const wantCrlf = "# Title\r\n\r\nalpha paragraph changed\r\n\r\nbeta paragraph\r\n";
+  assert.equal(ctrl.getValue(), wantCrlf);
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), crlfDoc);
+  assert.equal(ctrl.redo(), true);
+  assert.equal(ctrl.getValue(), wantCrlf);
+
+  // 2. BOM + mixed line endings
+  const mixedDoc = "\uFEFF# BOM\r\nalpha paragraph\nbeta\r\ngamma\n";
+  ctrl.setValue(mixedDoc);
+  ta.value = ta.value.replace("alpha paragraph", "alpha paragraph!");
+  ta.emit("input");
+  assert.equal(ctrl.getValue(), "\uFEFF# BOM\r\nalpha paragraph!\nbeta\r\ngamma\n");
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), mixedDoc);
+
+  // 3. Large windowed CRLF note preserves CRLF outside and inside window
+  const bigCrlf = Array.from({ length: 2500 }, (_, i) => `Line ${i}`).join("\r\n") + "\r\n";
+  const origCrCount = (bigCrlf.match(/\r/g) || []).length;
+  ctrl.setValue(bigCrlf);
+  assert.equal(ctrl.isWindowed(), true);
+  ta.value = ta.value.replace("Line 0", "Line 0 edited");
+  ta.emit("input");
+  assert.equal((ctrl.getValue().match(/\r/g) || []).length, origCrCount);
+  assert.ok(ctrl.getValue().startsWith("Line 0 edited\r\nLine 1\r\n"));
+});
+
+test("CRLF raw mode groups continuous typing/deleting into undo entries and breaks on pause, caret move, newline, and paste", () => {
+  let fakeNow = 10000;
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta, now: () => fakeNow });
+  const base = "# Title\r\n\r\nBody\r\n";
+  ctrl.setValue(base);
+
+  // Type 300 characters continuously at end of "Body"
+  const insertAt = ta.value.indexOf("Body") + 4;
+  ta.setSelectionRange(insertAt, insertAt);
+  let typed = "";
+  for (let i = 0; i < 300; i++) {
+    const ch = String.fromCharCode(97 + (i % 26));
+    typed += ch;
+    fakeNow += 40;
+    ta.value = ta.value.slice(0, insertAt + i) + ch + ta.value.slice(insertAt + i);
+    ta.setSelectionRange(insertAt + i + 1, insertAt + i + 1);
+    ta.emit("input");
+  }
+  const after300 = "# Title\r\n\r\nBody" + typed + "\r\n";
+  assert.equal(ctrl.getValue(), after300);
+  assert.equal(ctrl._undoStack.length, 1, "300 continuous chars should coalesce into 1 undo entry");
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), base);
+  assert.equal(ctrl.redo(), true);
+  assert.equal(ctrl.getValue(), after300);
+
+  // Pause breaks group
+  fakeNow += 1500;
+  ta.value = ta.value.slice(0, insertAt + 300) + "!" + ta.value.slice(insertAt + 300);
+  ta.setSelectionRange(insertAt + 301, insertAt + 301);
+  ta.emit("input");
+  assert.equal(ctrl._undoStack.length, 2);
+
+  // Caret move (ArrowLeft) breaks group
+  ta.emit("keydown", { key: "ArrowLeft", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false });
+  ta.value = ta.value.slice(0, insertAt + 300) + "?" + ta.value.slice(insertAt + 300);
+  ta.setSelectionRange(insertAt + 301, insertAt + 301);
+  ta.emit("input");
+  assert.equal(ctrl._undoStack.length, 3);
+
+  // Newline breaks group
+  const posNl = insertAt + 302;
+  ta.value = ta.value.slice(0, posNl) + "\n" + ta.value.slice(posNl);
+  ta.setSelectionRange(posNl + 1, posNl + 1);
+  ta.emit("input");
+  assert.equal(ctrl._undoStack.length, 4);
+
+  // Paste breaks group
+  ta.emit("paste", { clipboardData: { getData: () => "PASTE" } });
+  ta.value = ta.value.slice(0, posNl + 1) + "PASTE" + ta.value.slice(posNl + 1);
+  ta.setSelectionRange(posNl + 6, posNl + 6);
+  ta.emit("input");
+  assert.equal(ctrl._undoStack.length, 5);
+
+  // Continuous backspace groups together
+  fakeNow += 50;
+  for (let d = 0; d < 5; d++) {
+    const endPos = posNl + 6 - d;
+    ta.value = ta.value.slice(0, endPos - 1) + ta.value.slice(endPos);
+    ta.setSelectionRange(endPos - 1, endPos - 1);
+    ta.emit("input");
+  }
+  assert.equal(ctrl._undoStack.length, 6);
+  assert.equal(ctrl.undo(), true);
+  assert.ok(ctrl.getValue().includes("PASTE"));
+
+  // Undo everything returns byte-identical CRLF original
+  while (ctrl.undo()) {}
+  assert.equal(ctrl.getValue(), base);
+});
+
+test("CRLF raw mode undo grouping still enforces RAW_UNDO_MAX_BYTES", () => {
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  ctrl.setValue("a\r\nb\r\n");
+  // Insert a diff larger than RAW_UNDO_MAX_BYTES directly
+  const huge = "x".repeat(RAW_UNDO_MAX_BYTES);
+  const ok = ctrl._pushUndoOp({ start: 0, removed: "", inserted: huge });
+  assert.equal(ok, false);
+  assert.equal(ctrl._undoStack.length, 0);
+});
+
+test("P0 regression: active mouse drag through Ctrl+A leaving partial selection never truncates windowed note", () => {
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  const doc = "## Section 0001\n\n" + "alpha beta gamma delta\n".repeat(5500) + "## Section 2000 END\n";
+  assert.ok(doc.length > 120000);
+  ctrl.setValue(doc);
+  assert.equal(ctrl.isWindowed(), true);
+  assert.ok(ta.value.length > 1000);
+
+  // Start mouse drag, select 38..58, press Ctrl+A while holding left mouse button.
+  ta.emit("mousedown", { button: 0, buttons: 1 });
+  ta.setSelectionRange(38, 58);
+  ta.emit("mousemove", { buttons: 1 });
+  const evA = ta.emit("keydown", { key: "a", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+  assert.equal(evA.defaultPrevented, true);
+  assert.equal(ta.selectionStart, 0);
+  assert.equal(ta.selectionEnd, ta.value.length);
+
+  // Continue dragging with button still held, adjusting selection to 0..233, then release.
+  ta.emit("mousemove", { buttons: 1 });
+  ta.setSelectionRange(0, 233);
+  ta.emit("mouseup", { button: 0, buttons: 0 });
+
+  assert.equal(ctrl.isSelectAllFull(), false);
+  assert.equal(ctrl.getSelectedText(), doc.slice(0, 233));
+
+  const expected = "x" + doc.slice(233);
+  ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+  ta.value = "x" + ta.value.slice(233);
+  ta.setSelectionRange(1, 1);
+  ta.emit("input");
+
+  assert.equal(ctrl.getValue(), expected);
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), doc);
+  assert.equal(ctrl.redo(), true);
+  assert.equal(ctrl.getValue(), expected);
+});
+
+test("P0 regression: active mouse drag through Ctrl+A ending spanning entire rendered window only replaces window", () => {
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  const doc = "## Section 0001\n\n" + "line text sample here\n".repeat(6000) + "## Section 2000 END\n";
+  ctrl.setValue(doc);
+  assert.equal(ctrl.isWindowed(), true);
+  const winLen = ta.value.length;
+  assert.ok(winLen > 1000 && winLen < doc.length);
+
+  ta.emit("mousedown", { button: 0, buttons: 1 });
+  ta.emit("keydown", { key: "a", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+  ta.emit("mousemove", { buttons: 1 });
+  ta.setSelectionRange(0, winLen);
+  ta.emit("mouseup", { button: 0, buttons: 0 });
+
+  assert.equal(ctrl.isSelectAllFull(), false);
+  assert.equal(ctrl.getSelectedText(), doc.slice(0, winLen));
+
+  const expected = "x" + doc.slice(winLen);
+  ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+  ta.value = "x";
+  ta.setSelectionRange(1, 1);
+  ta.emit("input");
+
+  assert.equal(ctrl.getValue(), expected);
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), doc);
+  assert.equal(ctrl.redo(), true);
+  assert.equal(ctrl.getValue(), expected);
+});
+
+test("P0 regression: programmatic collapse and non-collapsed selection change after Ctrl+A never truncate", () => {
+  const doc = "## Section 0001\n\n" + "body content line text\n".repeat(5500) + "## Section 2000 END\n";
+
+  // (a) With selectionchange + beforeinput + input
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    ctrl.selectAll();
+    ta.setSelectionRange(0, 0);
+    ta.emit("selectionchange");
+    assert.equal(ctrl.isSelectAllFull(), false);
+    assert.equal(ctrl.getSelectedText(), "");
+    ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+    ta.value = "x" + ta.value;
+    ta.setSelectionRange(1, 1);
+    ta.emit("input");
+    assert.equal(ctrl.getValue(), "x" + doc);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "x" + doc);
+  }
+
+  // (b) Immediately with beforeinput + input BEFORE deferred selectionchange
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    ctrl.selectAll();
+    ta.setSelectionRange(0, 0);
+    ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+    ta.value = "x" + ta.value;
+    ta.setSelectionRange(1, 1);
+    ta.emit("input");
+    assert.equal(ctrl.getValue(), "x" + doc);
+    assert.equal(ctrl.isSelectAllFull(), false);
+  }
+
+  // (c) Synthetic input without selectionchange or beforeinput
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    ctrl.selectAll();
+    ta.setSelectionRange(0, 0);
+    ta.value = "x" + ta.value;
+    ta.setSelectionRange(1, 1);
+    ta.emit("input");
+    assert.equal(ctrl.getValue(), "x" + doc);
+    assert.equal(ctrl.isSelectAllFull(), false);
+  }
+
+  // (d) Non-collapsed programmatic selection change (10..50)
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    ctrl.selectAll();
+    ta.setSelectionRange(10, 50);
+    assert.equal(ctrl.isSelectAllFull(), false);
+    assert.equal(ctrl.getSelectedText(), doc.slice(10, 50));
+    ta.emit("beforeinput", { inputType: "insertText", data: "Z" });
+    ta.value = ta.value.slice(0, 10) + "Z" + ta.value.slice(50);
+    ta.setSelectionRange(11, 11);
+    ta.emit("input");
+    const expected = doc.slice(0, 10) + "Z" + doc.slice(50);
+    assert.equal(ctrl.getValue(), expected);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), expected);
+  }
+});
+
+test("P0 regression: genuine Ctrl+A replacement with beforeinput preserves full-document replace semantics", () => {
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  const doc = "## Section 0001\n\n" + "w".repeat(120000) + "\n## Section 2000 END\n";
+  ctrl.setValue(doc);
+
+  ctrl.selectAll();
+  assert.equal(ctrl.isSelectAllFull(), true);
+  ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+  // Simulate native collapse after beforeinput during replacement.
+  ta.value = "x";
+  ta.setSelectionRange(1, 1);
+  ta.emit("input");
+
+  assert.equal(ctrl.getValue(), "x");
+  assert.equal(ctrl.isWindowed(), false);
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), doc);
+  assert.equal(ctrl.isWindowed(), true);
+  assert.equal(ctrl.redo(), true);
+  assert.equal(ctrl.getValue(), "x");
+});
+
+test("P0 regression: nonzero rendered window offsets (CRLF + BOM + Unicode) preserve prefix and suffix byte-for-byte", () => {
+  const unit = "Line café 😀 item\r\n";
+  const doc = "\uFEFF## Start\r\n" + unit.repeat(7000) + "## Section 2000 END\r\n";
+  assert.ok(doc.length > 120000);
+
+  for (const offset of [Math.floor(doc.length / 2), doc.length - 10]) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    ctrl.centerOnOffset(offset, 0);
+    assert.ok(ctrl._winStart > 0);
+    const winStart = ctrl._winStart;
+    const origSlice = doc.slice(winStart, ctrl._winEnd);
+
+    // Drag through Ctrl+A leaving partial selection inside nonzero window
+    ta.emit("mousedown", { button: 0, buttons: 1 });
+    ta.emit("keydown", { key: "a", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+    ta.emit("mousemove", { buttons: 1 });
+    const normA = 5;
+    const normB = Math.min(ta.value.length, 25);
+    ta.setSelectionRange(normA, normB);
+    ta.emit("mouseup", { button: 0, buttons: 0 });
+    const gA = ctrl._mapNormOffsetToGlobal(normA);
+    const gB = ctrl._mapNormOffsetToGlobal(normB);
+    const expected = doc.slice(0, gA) + "X" + doc.slice(gB);
+    assert.ok(origSlice.length > 0);
+
+    ta.emit("beforeinput", { inputType: "insertText", data: "X" });
+    ta.value = ta.value.slice(0, normA) + "X" + ta.value.slice(normB);
+    ta.setSelectionRange(normA + 1, normA + 1);
+    ta.emit("input");
+    assert.equal(ctrl.getValue(), expected);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), expected);
+
+    // Restore original doc before testing programmatic collapse inside nonzero window
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+    ctrl.centerOnOffset(offset, 0);
+    const collapseWinStart = ctrl._winStart;
+    assert.ok(collapseWinStart > 0);
+    ctrl.selectAll();
+    ta.setSelectionRange(0, 0);
+    ta.emit("beforeinput", { inputType: "insertText", data: "Y" });
+    ta.value = "Y" + ta.value;
+    ta.setSelectionRange(1, 1);
+    ta.emit("input");
+    const expected2 = doc.slice(0, collapseWinStart) + "Y" + doc.slice(collapseWinStart);
+    assert.equal(ctrl.getValue(), expected2);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+  }
+});
+
+test("P1 regression: Raw Read Mode Ctrl+A selects and copies entire windowed doc, blocks edits, preserves Tab, clears on mode switch", () => {
+  const ta = makeMockTextarea();
+  let blocked = 0;
+  let changed = 0;
+  const ctrl = new RawEditorController({
+    textarea: ta,
+    onReadOnlyBlocked: () => { blocked += 1; },
+    onChange: () => { changed += 1; },
+  });
+  const doc = "## Section 0001\n\n" + "raw line text\n".repeat(9000) + "## Section 2000 END\n";
+  assert.ok(doc.length > 120000);
+  ctrl.setValue(doc);
+  ctrl.setReadOnly(true);
+
+  const evA = ta.emit("keydown", { key: "a", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+  assert.equal(evA.defaultPrevented, true);
+  assert.equal(ctrl.isSelectAllFull(), true);
+  assert.equal(ctrl.getSelectedText(), doc);
+  assert.equal(blocked, 0);
+
+  let copied = "";
+  const evCopy = ta.emit("copy", {
+    clipboardData: { setData(_t, v) { copied = v; } },
+  });
+  assert.equal(evCopy.defaultPrevented, true);
+  assert.equal(copied, doc);
+  assert.ok(copied.includes("Section 2000 END"));
+
+  // ArrowLeft, Home, Escape clear logical selectAllFull in Read Mode
+  for (const k of ["ArrowLeft", "Home", "Escape"]) {
+    ta.emit("keydown", { key: "a", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+    assert.equal(ctrl.isSelectAllFull(), true);
+    ta.emit("keydown", { key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false });
+    assert.equal(ctrl.isSelectAllFull(), false, `${k} must clear selectAllFull in Read Mode`);
+  }
+
+  // Tab and Shift+Tab remain unblocked
+  for (const shiftKey of [false, true]) {
+    const evTab = ta.emit("keydown", { key: "Tab", ctrlKey: false, metaKey: false, altKey: false, shiftKey });
+    assert.equal(evTab.defaultPrevented, false);
+  }
+  assert.equal(blocked, 0);
+
+  // Mode switch clears selectAllFull (both directions)
+  ta.emit("keydown", { key: "a", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+  assert.equal(ctrl.isSelectAllFull(), true);
+  ctrl.setReadOnly(false);
+  assert.equal(ctrl.isSelectAllFull(), false);
+
+  ctrl.selectAll();
+  assert.equal(ctrl.isSelectAllFull(), true);
+  ctrl.setReadOnly(true);
+  assert.equal(ctrl.isSelectAllFull(), false);
+
+  // Mutating events remain strictly blocked in Read Mode
+  const blockedBefore = blocked;
+  assert.equal(ta.emit("cut", { clipboardData: { setData() {} } }).defaultPrevented, true);
+  assert.equal(ta.emit("paste", { clipboardData: { getData: () => "hack" } }).defaultPrevented, true);
+  assert.equal(ta.emit("beforeinput", { inputType: "insertText", data: "x" }).defaultPrevented, true);
+  ta.value = "tampered";
+  ta.emit("input");
+  assert.equal(ta.value.length > 0 && ta.value !== "tampered", true);
+  for (const ev of [
+    { key: "Backspace" },
+    { key: "Delete" },
+    { key: "Enter" },
+    { key: "x" },
+    { key: "x", ctrlKey: true },
+    { key: "v", ctrlKey: true },
+    { key: "z", ctrlKey: true },
+    { key: "y", ctrlKey: true },
+    { key: "b", ctrlKey: true },
+    { key: "i", ctrlKey: true },
+    { key: "e", ctrlKey: true },
+    { key: "d", ctrlKey: true },
+    { key: "x", ctrlKey: true, shiftKey: true },
+    { key: "h", ctrlKey: true, shiftKey: true },
+  ]) {
+    const res = ta.emit("keydown", { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...ev });
+    assert.equal(res.defaultPrevented, true, `Read Mode must block ${JSON.stringify(ev)}`);
+  }
+  assert.ok(blocked > blockedBefore);
+  assert.equal(changed, 0);
+  assert.equal(ctrl.getValue(), doc);
+});
+
+function makeLargeStructuredDoc() {
+  const sections = [];
+  for (let i = 1; i <= 250; i++) {
+    const num = String(i).padStart(4, "0");
+    sections.push(
+      `## Section ${num}\n\nFind-${num} alpha beta\n\n1. First ${i}\n2. Next ${i}\n\nBody ` +
+        "x".repeat(420) +
+        "\n\n"
+    );
+  }
+  return sections.join("");
+}
+
+test("Data-integrity A: scripted Ctrl+A -> same-task setSelectionRange(10, end) -> insertText without beforeinput preserves full doc", () => {
+  const doc = makeLargeStructuredDoc();
+  assert.ok(doc.length > 120000);
+  assert.ok(doc.includes("Section 0250"));
+
+  for (const offset of [0, 40000]) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    assert.equal(ctrl.isWindowed(), true);
+    if (offset > 0) ctrl.centerOnOffset(offset, 0);
+    const winStart = ctrl._winStart;
+    const winEnd = ctrl._winEnd;
+    const winText = ta.value;
+    assert.ok(winText.length > 1000);
+
+    // Same-task sequence matching document.execCommand("insertText", false, "x") after setSelectionRange.
+    ctrl.selectAll();
+    ta.setSelectionRange(10, winText.length);
+    ta.value = winText.slice(0, 10) + "x";
+    ta.setSelectionRange(11, 11);
+    ta.emit("input", { inputType: "insertText", data: "x" });
+    // Delayed selectionchange arrives after input.
+    ta.emit("selectionchange");
+
+    const expected = doc.slice(0, winStart + 10) + "x" + doc.slice(winEnd);
+    assert.equal(ctrl.isSelectAllFull(), false);
+    assert.equal(ctrl.getValue(), expected, `offset=${offset}: partial edit must preserve full doc`);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc, `offset=${offset}: undo must restore exact doc`);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), expected, `offset=${offset}: redo must restore exact edit`);
+  }
+});
+
+test("Data-integrity B: 1, 10, 63, 64, 65, 100 boundary matrix across first, middle, and final windows", () => {
+  const doc = makeLargeStructuredDoc();
+  const midOff = Math.floor(doc.length / 2);
+  const endOff = doc.length - 10;
+
+  for (const inputKind of ["insertText", "plain"]) {
+    for (const evMode of ["synthetic", "selectionchange", "beforeinput", "both"]) {
+      for (const offset of [0, midOff, endOff]) {
+        for (const start of [1, 10, 63, 64, 65, 100]) {
+          const ta = makeMockTextarea();
+          const ctrl = new RawEditorController({ textarea: ta });
+          ctrl.setValue(doc);
+          if (offset > 0) ctrl.centerOnOffset(offset, 0);
+          const a = ctrl._winStart;
+          const b = ctrl._winEnd;
+          const w = ta.value;
+          assert.ok(w.length > start + 10);
+
+          ctrl.selectAll();
+          ta.setSelectionRange(start, w.length);
+          if (evMode === "selectionchange" || evMode === "both") ta.emit("selectionchange");
+          if (evMode === "beforeinput" || evMode === "both") {
+            ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+          }
+          ta.value = w.slice(0, start) + "x";
+          ta.setSelectionRange(start + 1, start + 1);
+          ta.emit(
+            "input",
+            inputKind === "insertText" ? { inputType: "insertText", data: "x" } : {}
+          );
+          if (evMode === "synthetic" || evMode === "beforeinput") {
+            ta.emit("selectionchange");
+          }
+          const expected = doc.slice(0, a + start) + "x" + doc.slice(b);
+          assert.equal(
+            ctrl.getValue(),
+            expected,
+            `${inputKind}/${evMode}/offset=${offset}/start=${start}`
+          );
+          assert.equal(ctrl.undo(), true);
+          assert.equal(ctrl.getValue(), doc);
+        }
+      }
+    }
+  }
+
+  // Preserving trailing characters and interior ranges without beforeinput.
+  for (const keepTail of [1, 10, 63, 64]) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const a = ctrl._winStart;
+    const b = ctrl._winEnd;
+    const w = ta.value;
+    const cutEnd = w.length - keepTail;
+    ctrl.selectAll();
+    ta.setSelectionRange(0, cutEnd);
+    ta.value = "x" + w.slice(cutEnd);
+    ta.setSelectionRange(1, 1);
+    ta.emit("input", { inputType: "insertText", data: "x" });
+    ta.emit("selectionchange");
+    const expected = doc.slice(0, a) + "x" + doc.slice(a + cutEnd);
+    assert.equal(ctrl.getValue(), expected, `keepTail=${keepTail}`);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+  }
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const w = ta.value;
+    ctrl.selectAll();
+    ta.setSelectionRange(10, w.length - 10);
+    ta.value = w.slice(0, 10) + "MID" + w.slice(w.length - 10);
+    ta.setSelectionRange(13, 13);
+    ta.emit("input", { inputType: "insertText", data: "MID" });
+    const expected = doc.slice(0, 10) + "MID" + doc.slice(w.length - 10);
+    assert.equal(ctrl.getValue(), expected);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+  }
+});
+
+test("Data-integrity C: partial replacement ops without beforeinput preserve full underlying doc", () => {
+  const doc = makeLargeStructuredDoc();
+  const ops = [
+    { name: "single char", start: 10, ins: "x", ev: { inputType: "insertText", data: "x" } },
+    { name: "multi char", start: 10, ins: "hello world", ev: { inputType: "insertText", data: "hello world" } },
+    { name: "delete", start: 10, ins: "", ev: { inputType: "deleteContentBackward", data: null } },
+    { name: "empty insert", start: 10, ins: "", ev: { inputType: "insertText", data: "" } },
+    { name: "multiline with data", start: 10, ins: "line1\nline2\n", ev: { inputType: "insertText", data: "line1\nline2\n" } },
+    { name: "multiline null data", start: 10, ins: "line1\nline2\n", ev: { inputType: "insertText", data: null } },
+    { name: "shared prefix", start: 10, ins: "## Section 0001\n\n", ev: { inputType: "insertText", data: "## Section 0001\n\n" } },
+    { name: "shared hash", start: 1, ins: "#", ev: { inputType: "insertText", data: "#" } },
+    { name: "shared suffix", start: 10, ins: doc.slice(-20), ev: { inputType: "insertText", data: doc.slice(-20) } },
+  ];
+
+  for (const op of ops) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const w = ta.value;
+    ctrl.selectAll();
+    ta.setSelectionRange(op.start, w.length);
+    ta.value = w.slice(0, op.start) + op.ins;
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    ta.emit("input", op.ev);
+    ta.emit("selectionchange");
+    const expected = doc.slice(0, op.start) + op.ins + doc.slice(w.length);
+    assert.equal(ctrl.getValue(), expected, `op=${op.name}`);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc, `op=${op.name} undo`);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), expected, `op=${op.name} redo`);
+  }
+});
+
+test("Data-integrity D: stale pending beforeinput clears after macrotask and rejects mismatched types", async () => {
+  const doc = makeLargeStructuredDoc();
+
+  // Cancelled beforeinput (no input fired) must not authorize a next-tick partial edit.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const w = ta.value;
+    ctrl.selectAll();
+    ta.emit("beforeinput", { inputType: "insertText", data: "x" });
+    await new Promise((r) => setTimeout(r, 15));
+
+    ta.setSelectionRange(10, w.length);
+    ta.value = w.slice(0, 10) + "x";
+    ta.setSelectionRange(11, 11);
+    ta.emit("input", { inputType: "insertText", data: "x" });
+    ta.emit("selectionchange");
+    assert.equal(ctrl.getValue(), doc.slice(0, 10) + "x" + doc.slice(w.length));
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), doc);
+  }
+
+  // Mismatched pending beforeinput type (delete vs insert) must not authorize partial replace.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const w = ta.value;
+    ctrl.selectAll();
+    ta.emit("beforeinput", { inputType: "deleteContentBackward" });
+    ta.setSelectionRange(10, w.length);
+    ta.value = w.slice(0, 10) + "x";
+    ta.setSelectionRange(11, 11);
+    ta.emit("input", { inputType: "insertText", data: "x" });
+    ta.emit("selectionchange");
+    assert.equal(ctrl.getValue(), doc.slice(0, 10) + "x" + doc.slice(w.length));
+  }
+});
+
+test("Data-integrity E: intentional whole-document replacement works across typing, Backspace, Delete, Enter, paste, and shared prefix/suffix", () => {
+  const doc = makeLargeStructuredDoc();
+  const cases = [
+    { name: "typing with beforeinput", before: { inputType: "insertText", data: "x" }, val: "x", inp: { inputType: "insertText", data: "x" } },
+    { name: "typing without beforeinput", before: null, val: "x", inp: { inputType: "insertText", data: "x" } },
+    { name: "typing '#' matching prefix with beforeinput", before: { inputType: "insertText", data: "#" }, val: "#", inp: { inputType: "insertText", data: "#" } },
+    { name: "typing '#' matching prefix without beforeinput", before: null, val: "#", inp: { inputType: "insertText", data: "#" } },
+    { name: "shared prefix text with beforeinput", before: { inputType: "insertText", data: "## Section 0001\n\nnew" }, val: "## Section 0001\n\nnew", inp: { inputType: "insertText", data: "## Section 0001\n\nnew" } },
+    { name: "shared prefix text without beforeinput", before: null, val: "## Section 0001\n\nnew", inp: { inputType: "insertText", data: "## Section 0001\n\nnew" } },
+    { name: "shared suffix text with beforeinput", before: { inputType: "insertText", data: doc.slice(-25) }, val: doc.slice(-25), inp: { inputType: "insertText", data: doc.slice(-25) } },
+    { name: "Backspace with beforeinput", before: { inputType: "deleteContentBackward" }, val: "", inp: { inputType: "deleteContentBackward", data: null } },
+    { name: "Backspace without beforeinput", before: null, val: "", inp: { inputType: "deleteContentBackward", data: null } },
+    { name: "Delete with beforeinput", before: { inputType: "deleteContentForward" }, val: "", inp: { inputType: "deleteContentForward", data: null } },
+    { name: "Delete without beforeinput", before: null, val: "", inp: { inputType: "deleteContentForward", data: null } },
+    { name: "Enter with beforeinput", before: { inputType: "insertLineBreak" }, val: "\n", inp: { inputType: "insertLineBreak", data: null } },
+    { name: "Enter without beforeinput", before: null, val: "\n", inp: { inputType: "insertLineBreak", data: null } },
+    { name: "paste with beforeinput", paste: "## Section 0001\n\npasted", before: { inputType: "insertFromPaste", data: "## Section 0001\n\npasted" }, val: "## Section 0001\n\npasted", inp: { inputType: "insertFromPaste", data: null } },
+    { name: "paste without beforeinput", paste: "## Section 0001\n\npasted", before: null, val: "## Section 0001\n\npasted", inp: { inputType: "insertFromPaste", data: null } },
+  ];
+
+  for (const c of cases) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    ctrl.selectAll();
+    if (c.paste !== undefined) {
+      ta.emit("paste", { clipboardData: { getData: () => c.paste } });
+    }
+    if (c.before) {
+      ta.emit("beforeinput", c.before);
+    }
+    ta.value = c.val;
+    ta.setSelectionRange(c.val.length, c.val.length);
+    ta.emit("input", c.inp);
+    assert.equal(ctrl.getValue(), c.val, `case=${c.name}`);
+    assert.equal(ctrl.isWindowed(), false, `case=${c.name} unwindowed`);
+    assert.equal(ctrl.undo(), true, `case=${c.name} undo`);
+    assert.equal(ctrl.getValue(), doc, `case=${c.name} undo exact`);
+    assert.equal(ctrl.isWindowed(), true, `case=${c.name} undo rewindowed`);
+    assert.equal(ctrl.redo(), true, `case=${c.name} redo`);
+    assert.equal(ctrl.getValue(), c.val, `case=${c.name} redo exact`);
+  }
+});
+
+test("Data-integrity F: CRLF, LF, mixed endings, BOM, Unicode, and surrogate pairs survive scripted partial and full replacements", () => {
+  const unit = "Line café 😀 日本語\r\n";
+  const mixedDoc = "\uFEFF## Start\r\nLF line\n" + unit.repeat(7000) + "## Section 2000 END\r\n";
+  assert.ok(mixedDoc.length > 120000);
+
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  ctrl.setValue(mixedDoc);
+  ctrl.centerOnOffset(Math.floor(mixedDoc.length / 2), 0);
+  const w = ta.value;
+  const gStart = ctrl._mapNormOffsetToGlobal(10);
+  const gEnd = ctrl._mapNormOffsetToGlobal(w.length);
+
+  // Scripted partial replace without beforeinput in nonzero CRLF+BOM+Unicode window
+  ctrl.selectAll();
+  ta.setSelectionRange(10, w.length);
+  ta.value = w.slice(0, 10) + "🚀";
+  ta.setSelectionRange(12, 12);
+  ta.emit("input", { inputType: "insertText", data: "🚀" });
+  ta.emit("selectionchange");
+
+  const expected = mixedDoc.slice(0, gStart) + "🚀" + mixedDoc.slice(gEnd);
+  assert.equal(ctrl.getValue(), expected);
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), mixedDoc);
+  assert.equal(ctrl.redo(), true);
+  assert.equal(ctrl.getValue(), expected);
+
+  // Genuine full replace after undo
+  assert.equal(ctrl.undo(), true);
+  ctrl.selectAll();
+  ta.emit("beforeinput", { inputType: "insertText", data: "done\nline2" });
+  ta.value = "done\nline2";
+  ta.setSelectionRange(10, 10);
+  ta.emit("input", { inputType: "insertText", data: "done\nline2" });
+  assert.equal(ctrl.getValue(), "done\r\nline2");
+  assert.equal(ctrl.undo(), true);
+  assert.equal(ctrl.getValue(), mixedDoc);
+});

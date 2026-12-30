@@ -21,7 +21,7 @@ use super::links::resolve_in_lookup_maps_fast;
 use super::neighborhood::note_node_kind_and_label;
 use super::types::{
     CappedVaultGraph, CompactVersionedVaultGraph, GraphCommunitySummary, GraphEdge, GraphNode,
-    PageEntry, VaultGraph, VersionedVaultGraph,
+    LocalNoteGraph, PageEntry, VaultGraph, VersionedVaultGraph,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -555,6 +555,139 @@ pub fn build_compact_vault_graph_if_changed(
         edge_triples: Some(full.edge_triples.clone()),
         communities: Some(full.communities.clone()),
         omitted_ghost_count: full.omitted_ghost_count,
+    })
+}
+
+/// Builds a lightweight 1-hop subgraph around `rel_path` without serializing the
+/// whole vault or computing a full-vault layout. Caps direct neighbors at
+/// `max_neighbors` sorted by PageRank descending while returning `total_vault_nodes`.
+pub fn build_note_local_graph(
+    root: &Path,
+    rel_path: &str,
+    max_neighbors: usize,
+) -> Result<LocalNoteGraph, String> {
+    let _test_guard = vault_test_guard();
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let (full, gen_now) = build_vault_graph_arc_with_gen(&canon_root)?;
+    let total_vault_nodes = full.nodes.len();
+
+    let norm_target = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase();
+    let norm_stem = norm_target
+        .strip_suffix(".md")
+        .unwrap_or(&norm_target)
+        .to_string();
+
+    let Some(center_raw_idx) = full.nodes.iter().position(|n| {
+        let rel = n
+            .rel_path
+            .as_deref()
+            .unwrap_or("")
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let id = n.id.replace('\\', "/").to_ascii_lowercase();
+        let id_stem = id.strip_suffix(".md").unwrap_or(&id);
+        rel == norm_target || id == norm_target || id_stem == norm_stem
+    }) else {
+        return Ok(LocalNoteGraph {
+            generation: gen_now,
+            center_id: rel_path.to_string(),
+            nodes: Vec::new(),
+            edge_triples: Vec::new(),
+            communities: Vec::new(),
+            total_vault_nodes,
+            total_neighbor_count: 0,
+            shown_neighbor_count: 0,
+            truncated: false,
+        });
+    };
+
+    let mut neighbor_set = HashSet::new();
+    let mut k = 0usize;
+    while k + 2 < full.edge_triples.len() {
+        let s = full.edge_triples[k] as usize;
+        let t = full.edge_triples[k + 1] as usize;
+        if s == center_raw_idx && t != center_raw_idx {
+            neighbor_set.insert(t);
+        } else if t == center_raw_idx && s != center_raw_idx {
+            neighbor_set.insert(s);
+        }
+        k += 3;
+    }
+
+    let total_neighbor_count = neighbor_set.len();
+    let cap = max_neighbors.max(1);
+    let mut neighbors: Vec<usize> = neighbor_set.into_iter().collect();
+    neighbors.sort_by(|&a, &b| {
+        let pa = full.nodes[a].pagerank;
+        let pb = full.nodes[b].pagerank;
+        pb.partial_cmp(&pa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| full.nodes[a].id.cmp(&full.nodes[b].id))
+    });
+    let truncated = neighbors.len() > cap;
+    neighbors.truncate(cap);
+    let shown_neighbor_count = neighbors.len();
+
+    let mut raw_to_local = HashMap::with_capacity(1 + neighbors.len());
+    let mut local_nodes = Vec::with_capacity(1 + neighbors.len());
+    let mut used_communities = HashSet::new();
+
+    raw_to_local.insert(center_raw_idx, 0u32);
+    let center_node = full.nodes[center_raw_idx].clone();
+    let center_id = center_node.id.clone();
+    if let Some(cid) = center_node.community_id {
+        used_communities.insert(cid);
+    }
+    local_nodes.push(center_node);
+
+    for raw_idx in neighbors {
+        let next_local = local_nodes.len() as u32;
+        raw_to_local.insert(raw_idx, next_local);
+        let n = full.nodes[raw_idx].clone();
+        if let Some(cid) = n.community_id {
+            used_communities.insert(cid);
+        }
+        local_nodes.push(n);
+    }
+
+    let mut local_triples = Vec::new();
+    let mut j = 0usize;
+    while j + 2 < full.edge_triples.len() {
+        let s = full.edge_triples[j] as usize;
+        let t = full.edge_triples[j + 1] as usize;
+        let w = full.edge_triples[j + 2];
+        if let (Some(&ls), Some(&lt)) = (raw_to_local.get(&s), raw_to_local.get(&t)) {
+            if ls != lt {
+                local_triples.push(ls);
+                local_triples.push(lt);
+                local_triples.push(w);
+            }
+        }
+        j += 3;
+    }
+
+    let communities = full
+        .communities
+        .iter()
+        .filter(|c| used_communities.contains(&c.id))
+        .cloned()
+        .collect();
+
+    Ok(LocalNoteGraph {
+        generation: gen_now,
+        center_id,
+        nodes: local_nodes,
+        edge_triples: local_triples,
+        communities,
+        total_vault_nodes,
+        total_neighbor_count,
+        shown_neighbor_count,
+        truncated,
     })
 }
 

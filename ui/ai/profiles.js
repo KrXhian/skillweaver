@@ -19,6 +19,7 @@ import {
   createProfileId,
   defaultProfileLabel,
   getActiveProfile,
+  getProviderModelPlaceholder,
   maskApiKey,
   syncActiveProfileFields,
 } from "./models.js";
@@ -27,6 +28,16 @@ import {
  * Profile management and settings drawer methods for AiPanel.
  */
 export const aiProfileMethods = {
+  syncKeyVisibilityButton(inputEl, btnEl, label = "API key") {
+    if (!btnEl || !inputEl) return;
+    const visible = inputEl.type !== "password";
+    btnEl.textContent = visible ? "Hide" : "Show";
+    const action = visible ? `Hide ${label}` : `Show ${label}`;
+    btnEl.title = action;
+    btnEl.setAttribute("aria-label", action);
+    btnEl.setAttribute("aria-pressed", String(visible));
+  },
+
   syncProfileFormVisibility() {
     if (!this.profileFormEl) return;
     this.profileFormEl.hidden = !this.profileFormOpen;
@@ -46,8 +57,10 @@ export const aiProfileMethods = {
     this.providerSelect.value = provider;
     this.apiKeyInput.value = target.api_key || "";
     this.apiKeyInput.type = "password";
+    this.syncKeyVisibilityButton?.(this.apiKeyInput, this.toggleKeyVisBtn, "API key");
     this.baseUrlInput.value = target.base_url || preset.baseUrl;
     this.modelInput.value = target.model || "";
+    this.modelInput.placeholder = getProviderModelPlaceholder(provider);
     this.modelPicker.updateHeader();
   },
 
@@ -57,7 +70,10 @@ export const aiProfileMethods = {
     const active = getActiveProfile(this.prefs);
 
     if (!profiles.length) {
-      this.profilesListEl.innerHTML = `<div class="ai-profiles-empty">No saved API keys yet. Add one below to start chatting.</div>`;
+      this.profilesListEl.innerHTML = `<div class="ai-profiles-empty">Frobbly is your AI writing helper. Connect an AI account to start chatting.<div style="margin-top:8px;"><button id="ai-intro-setup-btn" class="primary-btn" type="button">Set up Frobbly</button></div></div>`;
+      this.profilesListEl.querySelector("#ai-intro-setup-btn")?.addEventListener("click", () => {
+        this.openProfileForm(null);
+      });
       return;
     }
 
@@ -142,8 +158,10 @@ export const aiProfileMethods = {
       this.providerSelect.value = provider;
       this.apiKeyInput.value = "";
       this.apiKeyInput.type = "password";
+      this.syncKeyVisibilityButton?.(this.apiKeyInput, this.toggleKeyVisBtn, "API key");
       this.baseUrlInput.value = PROVIDER_PRESETS[provider].baseUrl;
       this.modelInput.value = "";
+      this.modelInput.placeholder = getProviderModelPlaceholder(provider);
     }
     this.syncProfileFormVisibility();
     this.profileNameInput?.focus();
@@ -228,12 +246,7 @@ export const aiProfileMethods = {
     if (!nextHidden) {
       this.renderProfilesList();
       this.syncWebSearchSettingsUi();
-      const hasProfiles = Array.isArray(this.prefs.profiles) && this.prefs.profiles.length > 0;
-      if (!hasProfiles) {
-        this.openProfileForm(null);
-      } else {
-        this.syncProfileFormVisibility();
-      }
+      this.syncProfileFormVisibility();
     }
   },
 
@@ -251,6 +264,11 @@ export const aiProfileMethods = {
     if (this.webSearchApiKeyInput) {
       this.webSearchApiKeyInput.value = this.prefs.web_search_api_key || "";
       this.webSearchApiKeyInput.type = "password";
+      this.syncKeyVisibilityButton?.(
+        this.webSearchApiKeyInput,
+        this.toggleWebSearchKeyBtn,
+        "search API key"
+      );
     }
     if (this.webSearchBaseUrlInput) {
       this.webSearchBaseUrlInput.value = this.prefs.web_search_base_url || "";

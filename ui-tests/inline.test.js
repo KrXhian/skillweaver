@@ -273,3 +273,291 @@ test("inlineMarkdownToHtml chunkGiantRuns splits long runs, keeps surrogates and
   });
   assert.equal(domToInlineMarkdown(domChunked), "hello world\n**bold end**");
 });
+
+test("bold + italic combinations render cleanly and round-trip losslessly", () => {
+  const cases = [
+    ["***a***", "<strong><em>a</em></strong>"],
+    ["**bold *it***", "<strong>bold <em>it</em></strong>"],
+    ["*it **bold** it*", "<em>it <strong>bold</strong> it</em>"],
+    ["*it **bold***", "<em>it <strong>bold</strong></em>"],
+    ["***it* bold**", "<strong><em>it</em> bold</strong>"],
+    ["***bold** it*", "<em><strong>bold</strong> it</em>"],
+  ];
+  for (const [md, expectedHtml] of cases) {
+    assert.equal(inlineMarkdownToHtml(md), expectedHtml, `render mismatch for ${md}`);
+  }
+
+  // Round-trip DOM -> Markdown -> HTML matches
+  const domCases = [
+    [
+      makeEl("div", {
+        children: [makeEl("strong", { children: [makeEl("em", { children: [makeText("a")] })] })],
+      }),
+      "***a***",
+      "<strong><em>a</em></strong>",
+    ],
+    [
+      makeEl("div", {
+        children: [
+          makeEl("strong", {
+            children: [makeText("bold "), makeEl("em", { children: [makeText("it")] })],
+          }),
+        ],
+      }),
+      "**bold *it***",
+      "<strong>bold <em>it</em></strong>",
+    ],
+    [
+      makeEl("div", {
+        children: [
+          makeEl("em", {
+            children: [
+              makeText("it "),
+              makeEl("strong", { children: [makeText("bold")] }),
+              makeText(" it"),
+            ],
+          }),
+        ],
+      }),
+      "*it **bold** it*",
+      "<em>it <strong>bold</strong> it</em>",
+    ],
+    [
+      makeEl("div", {
+        children: [
+          makeEl("em", {
+            children: [makeText("it "), makeEl("strong", { children: [makeText("bold")] })],
+          }),
+        ],
+      }),
+      "*it **bold***",
+      "<em>it <strong>bold</strong></em>",
+    ],
+    [
+      makeEl("div", {
+        children: [
+          makeEl("strong", {
+            children: [makeEl("em", { children: [makeText("it")] }), makeText(" bold")],
+          }),
+        ],
+      }),
+      "***it* bold**",
+      "<strong><em>it</em> bold</strong>",
+    ],
+  ];
+  for (const [dom, expectedMd, expectedHtml] of domCases) {
+    const md = domToInlineMarkdown(dom);
+    assert.equal(md, expectedMd);
+    assert.equal(inlineMarkdownToHtml(md), expectedHtml);
+  }
+
+  // Literal asterisks and inline code asterisks stay safe
+  assert.equal(inlineMarkdownToHtml("2 * 3 * 4"), "2 * 3 * 4");
+  assert.equal(inlineMarkdownToHtml("**a * b**"), "<strong>a * b</strong>");
+  assert.equal(
+    inlineMarkdownToHtml("**bold `a*b` end**"),
+    '<strong>bold <code class="inline-code" spellcheck="false">a*b</code> end</strong>'
+  );
+});
+
+function parseHtmlFragmentToDom(html) {
+  const root = makeEl("div", { children: [] });
+  const stack = [root];
+  const tokenRe = /<(\/?)([a-z0-9]+)([^>]*)>|([^<]+)/gi;
+  const decode = (s) =>
+    s
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&amp;/g, "&");
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[4] !== undefined) {
+      stack[stack.length - 1].childNodes.push(makeText(decode(m[4])));
+      continue;
+    }
+    const isClose = m[1] === "/";
+    const tag = m[2].toLowerCase();
+    const attrs = m[3] || "";
+    if (isClose) {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const clsM = attrs.match(/class="([^"]*)"/);
+    const classList = clsM ? clsM[1].split(/\s+/).filter(Boolean) : [];
+    const el = makeEl(tag, { classList, children: [] });
+    stack[stack.length - 1].childNodes.push(el);
+    if (tag !== "br") stack.push(el);
+  }
+  return root;
+}
+
+function visibleCharMap(domNode, fmt = { bold: false, italic: false, code: false }, out = []) {
+  for (const ch of domNode.childNodes || []) {
+    if (ch.nodeType === 3) {
+      for (const c of ch.nodeValue || "") {
+        out.push({ c, bold: fmt.bold, italic: fmt.italic, code: fmt.code });
+      }
+      continue;
+    }
+    if (ch.nodeType !== 1) continue;
+    const tag = ch.tagName.toUpperCase();
+    const nextFmt = {
+      bold: fmt.bold || tag === "STRONG" || tag === "B",
+      italic: fmt.italic || tag === "EM" || tag === "I",
+      code: fmt.code || tag === "CODE",
+    };
+    visibleCharMap(ch, nextFmt, out);
+  }
+  return out;
+}
+
+function assertDomRoundTrip(dom, expectedMd, label) {
+  const md = domToInlineMarkdown(dom);
+  assert.equal(md, expectedMd, `${label}: markdown mismatch`);
+  const html = inlineMarkdownToHtml(md);
+  const reopenedDom = parseHtmlFragmentToDom(html);
+  const beforeMap = visibleCharMap(dom);
+  const afterMap = visibleCharMap(reopenedDom);
+  const beforeText = beforeMap.map((x) => x.c).join("");
+  const afterText = afterMap.map((x) => x.c).join("");
+  assert.equal(afterText, beforeText, `${label}: visible text mismatch`);
+  // Compare formatting on every non-whitespace character (edge spaces move outside markers by design)
+  for (let i = 0; i < beforeMap.length; i++) {
+    const ch = beforeMap[i].c;
+    if (ch === " " || ch === "\t" || ch === "\u00A0") continue;
+    assert.deepEqual(afterMap[i], beforeMap[i], `${label}: formatting mismatch at char ${i} (${JSON.stringify(ch)})`);
+  }
+  return html;
+}
+
+test("bold/italic edge spaces, touching delimiters, legacy bold, keep-working cases, and linear time", () => {
+  // 1. Reading legacy spaced bold and adjacent bold
+  assert.equal(inlineMarkdownToHtml("**word **next"), "<strong>word </strong>next");
+  assert.equal(inlineMarkdownToHtml("**word ** next"), "<strong>word </strong> next");
+  assert.equal(inlineMarkdownToHtml("alpha **second **third"), "alpha <strong>second </strong>third");
+  assert.equal(inlineMarkdownToHtml("**a****b**"), "<strong>a</strong><strong>b</strong>");
+
+  // 2. Saving & DOM -> Markdown -> DOM round-trips with edge spaces outside markers
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeText("alpha "), makeEl("strong", { children: [makeText("second ")] }), makeText("third")] }),
+    "alpha **second** third",
+    "bold trailing space"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText("word ")] }), makeText("next")] }),
+    "**word** next",
+    "bold trailing space start"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText(" word ")] }), makeText("next")] }),
+    " **word** next",
+    "bold both edge spaces"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText("\u00A0word\u00A0")] }), makeText("next")] }),
+    "\u00A0**word**\u00A0next",
+    "bold nbsp edge spaces"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText("   ")] }), makeText("next")] }),
+    "   next",
+    "bold space-only tag"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("em", { children: [makeText("word ")] }), makeText("next")] }),
+    "*word* next",
+    "italic trailing space"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("em", { children: [makeText("\u00A0word\u00A0")] }), makeText("next")] }),
+    "\u00A0*word*\u00A0next",
+    "italic nbsp edge spaces"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeEl("em", { children: [makeText("word ")] })] }), makeText("next")] }),
+    "***word*** next",
+    "bold+italic trailing space"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("em", { children: [makeEl("strong", { children: [makeText(" word ")] })] }), makeText("next")] }),
+    " ***word*** next",
+    "italic+bold both edge spaces"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText("bold "), makeEl("em", { children: [makeText("it ")] })] }), makeText("next")] }),
+    "**bold *it*** next",
+    "bold containing italic trailing space"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("em", { children: [makeText("it "), makeEl("strong", { children: [makeText("bold ")] })] }), makeText("next")] }),
+    "*it **bold*** next",
+    "italic containing bold trailing space"
+  );
+
+  // 3. Italic touching bold (and vice versa)
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("em", { children: [makeText("a")] }), makeEl("strong", { children: [makeText("b")] })] }),
+    "*a***b**",
+    "italic touching bold"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("em", { children: [makeText("b ")] }), makeEl("strong", { children: [makeText("c")] })] }),
+    "*b* **c**",
+    "italic space touching bold"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText("a")] }), makeEl("em", { children: [makeText("b")] })] }),
+    "**a***b*",
+    "bold touching italic"
+  );
+  assertDomRoundTrip(
+    makeEl("div", { children: [makeEl("strong", { children: [makeText("b ")] }), makeEl("em", { children: [makeText("c")] })] }),
+    "**b** *c*",
+    "bold space touching italic"
+  );
+
+  // 4. All keep-working cases as DOM -> Markdown -> DOM
+  const keepMdCases = [
+    "***a***",
+    "**bold *it***",
+    "*it **bold** it*",
+    "*it **bold***",
+    "***it* bold**",
+    "***bold** it*",
+    "**a `x**y` b**",
+    "2 * 3 * 4",
+    "5 ** 2 and 3 ** 4",
+  ];
+  for (const md of keepMdCases) {
+    const html1 = inlineMarkdownToHtml(md);
+    const dom1 = parseHtmlFragmentToDom(html1);
+    const rtMd = domToInlineMarkdown(dom1);
+    const html2 = inlineMarkdownToHtml(rtMd);
+    const dom2 = parseHtmlFragmentToDom(html2);
+    assert.deepEqual(visibleCharMap(dom2), visibleCharMap(dom1), `keep-working mismatch for ${md}`);
+  }
+  assert.equal(inlineMarkdownToHtml("5 ** 2 and 3 ** 4"), "5 ** 2 and 3 ** 4");
+  assert.equal(inlineMarkdownToHtml("2 * 3 * 4"), "2 * 3 * 4");
+  assert.equal(
+    inlineMarkdownToHtml("**a `x**y` b**"),
+    '<strong>a <code class="inline-code" spellcheck="false">x**y</code> b</strong>'
+  );
+
+  // 5. Linear-time performance on 20,000 chars of repeated openers
+  for (const [sample, expectUnchanged] of [
+    ["**a ".repeat(5000), false],
+    ["*a ".repeat(6667), true],
+    ["5 ** 2 ".repeat(2858), true],
+  ]) {
+    const t0 = performance.now();
+    const out = inlineMarkdownToHtml(sample);
+    const dt = performance.now() - t0;
+    if (expectUnchanged) {
+      assert.equal(out, sample);
+    } else {
+      assert.ok(out.startsWith("<strong>a </strong>a "));
+    }
+    assert.ok(dt < 50, `expected <50ms for ${sample.length} chars of ${JSON.stringify(sample.slice(0, 8))}, got ${dt.toFixed(1)}ms`);
+  }
+});

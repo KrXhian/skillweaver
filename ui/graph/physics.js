@@ -289,7 +289,7 @@ export const graphPhysicsMethods = {
       inWeights[iPos] = storedW;
     }
 
-    const nodeCountAll = Math.max(1, rawCount);
+    const nodeCountAll = Math.max(1, this.vaultNodeCount || rawCount);
     const spacing = count > 1000 ? 22 : count > 200 ? 34 : 58;
     const prevNodeCount = this.nodes.length;
     const prevEdgeCount = this.edgeCount;
@@ -557,9 +557,18 @@ export const graphPhysicsMethods = {
 
     this.computeCurrentRelevance();
 
-    const statsText = `${this.nodes.length} ${this.nodes.length === 1 ? "node" : "nodes"} · ${this.edgeCount} ${this.edgeCount === 1 ? "link" : "links"}`;
+    const truncSuffix =
+      this.localMode && this.localTruncated
+        ? ` (Showing ${this.localShownNeighbors} of ${this.localTotalNeighbors.toLocaleString()})`
+        : "";
+    const statsText = `${this.nodes.length} ${this.nodes.length === 1 ? "note" : "notes"} · ${this.edgeCount} ${this.edgeCount === 1 ? "link" : "links"}${truncSuffix}`;
     if (this.statsEl) this.statsEl.textContent = statsText;
-    if (this.sideStatsEl) this.sideStatsEl.textContent = statsText;
+    if (typeof this.updateSideStats === "function") {
+      this.updateSideStats(this.nodes.length, statsText);
+    } else if (this.sideStatsEl) {
+      this.sideStatsEl.textContent = `${this.nodes.length} ${this.nodes.length === 1 ? "note" : "notes"}`;
+      this.sideStatsEl.title = statsText;
+    }
     this.renderLegend();
     this.renderInspector();
     this.renderSideFooter();
@@ -591,7 +600,7 @@ export const graphPhysicsMethods = {
       }
 
       if (count <= 400) {
-        const maxWarmupSteps = 40;
+        const maxWarmupSteps = count <= 60 ? 80 : 40;
         const t0 = performance.now();
         this.energy = 1.0;
         for (let step = 0; step < maxWarmupSteps; step++) {

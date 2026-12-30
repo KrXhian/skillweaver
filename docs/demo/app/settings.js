@@ -15,20 +15,19 @@
 import { escapeHtml } from "../inline.js";
 import { normalizeTheme } from "./theme.js";
 
-const FALLBACK_VERSION = "1.6.5";
+const FALLBACK_VERSION = "1.7.0";
 
 const SHORTCUT_SECTIONS = [
   {
     title: "Navigation & Workspace",
     items: [
       ["Open Settings", "Ctrl+,"],
-      ["Quick Switcher", "Ctrl+K / Ctrl+P"],
+      ["Search your notes", "Ctrl+K / Ctrl+P"],
       ["Toggle Sidebar", "Ctrl+\\"],
       ["Toggle Fullscreen", "F11"],
       ["Back / Forward", "Alt+Left / Alt+Right"],
       ["Open Folder", "Ctrl+O"],
       ["New Note", "Ctrl+N"],
-      ["Toggle Terminal", "Ctrl+`"],
       ["Version History", "Alt+H"],
       ["Graph View (Side / Full)", "Ctrl+G / Ctrl+Shift+G"],
       ["Document Outline", "Ctrl+Shift+O"],
@@ -47,7 +46,6 @@ const SHORTCUT_SECTIONS = [
     title: "Editor & Formatting",
     items: [
       ["Toggle Format Bar", "Ctrl+Shift+T"],
-      ["Toggle Raw Markdown", "Ctrl+Shift+M"],
       ["Collapse / Expand All", "Ctrl+Shift+[ / ]"],
       ["Find in Note", "Ctrl+F"],
       ["Save Note", "Ctrl+S"],
@@ -56,7 +54,7 @@ const SHORTCUT_SECTIONS = [
       ["Last Used Color", "Ctrl+Shift+H"],
       ["Duplicate Block", "Ctrl+D"],
       ["Copy Block Link", "Alt+Shift+L"],
-      ["Zoom In / Out / Reset", "Ctrl+= / Ctrl+- / Ctrl+0"],
+      ["Text & Button Size", "Ctrl+= / Ctrl+- / Ctrl+0"],
     ],
   },
   {
@@ -69,7 +67,71 @@ const SHORTCUT_SECTIONS = [
       ["Reorder Columns & Body Rows", "Drag 6-dot handle"],
     ],
   },
+  {
+    title: "Advanced",
+    items: [
+      ["Toggle Terminal", "Ctrl+`"],
+      ["Toggle Raw Markdown", "Ctrl+Shift+M"],
+    ],
+  },
 ];
+
+export function normalizeEditorWidthMode(raw) {
+  return String(raw || "").trim().toLowerCase() === "wide" ? "wide" : "default";
+}
+
+/**
+ * Resolves crash-safe display preferences from durable `ui.prefs`, migrating
+ * legacy `localStorage` values once when `ui.prefs` fields are null/missing.
+ * Durable `ui.prefs` values always win over `localStorage`.
+ */
+export function resolveUiDisplayPrefs(prefs, storage) {
+  const safeGet = (key) => {
+    try {
+      return storage && typeof storage.getItem === "function" ? storage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  };
+  let migrated = false;
+
+  let formatBarVisible;
+  if (typeof prefs?.format_bar_visible === "boolean") {
+    formatBarVisible = prefs.format_bar_visible;
+  } else {
+    const legacy = safeGet("skillweaver.formatBarVisible");
+    formatBarVisible = legacy !== "false";
+    if (legacy !== null) migrated = true;
+  }
+
+  let editorWidthMode;
+  if (typeof prefs?.editor_width_mode === "string") {
+    editorWidthMode = normalizeEditorWidthMode(prefs.editor_width_mode);
+  } else {
+    const legacy = safeGet("skillweaver.editorWidthMode");
+    editorWidthMode = legacy === "wide" ? "wide" : "default";
+    if (legacy !== null) migrated = true;
+  }
+
+  let performanceMode;
+  if (typeof prefs?.reduce_animations === "boolean") {
+    performanceMode = prefs.reduce_animations;
+  } else {
+    const legacyNext = safeGet("skillweaver.reduceAnimations");
+    const legacyOld = safeGet("skillweaver.performanceMode");
+    if (legacyNext !== null) {
+      performanceMode = legacyNext === "true";
+      migrated = true;
+    } else if (legacyOld !== null) {
+      performanceMode = legacyOld === "true";
+      migrated = true;
+    } else {
+      performanceMode = false;
+    }
+  }
+
+  return { formatBarVisible, editorWidthMode, performanceMode, migrated };
+}
 
 /**
  * Unified Settings modal anchored to the pinned sidebar Settings row (Ctrl+,).
@@ -86,6 +148,11 @@ export class SettingsModal {
       onToggleFormatBar,
       onToggleWideWidth,
       onTogglePerformanceMode,
+      onSelectGraphicsMode,
+      onToggleCloseToTray,
+      onToggleLaunchAtLogin,
+      onToggleShowTokenCount,
+      onToggleShowCodeMathToolbar,
       onStepZoom,
       onResetZoom,
       onOpenAiSettings,
@@ -108,6 +175,11 @@ export class SettingsModal {
     this.onToggleFormatBar = onToggleFormatBar || (() => {});
     this.onToggleWideWidth = onToggleWideWidth || (() => {});
     this.onTogglePerformanceMode = onTogglePerformanceMode || (() => {});
+    this.onSelectGraphicsMode = onSelectGraphicsMode || (() => {});
+    this.onToggleCloseToTray = onToggleCloseToTray || (() => {});
+    this.onToggleLaunchAtLogin = onToggleLaunchAtLogin || (() => {});
+    this.onToggleShowTokenCount = onToggleShowTokenCount || (() => {});
+    this.onToggleShowCodeMathToolbar = onToggleShowCodeMathToolbar || (() => {});
     this.onStepZoom = onStepZoom || (() => {});
     this.onResetZoom = onResetZoom || (() => {});
     this.onOpenAiSettings = onOpenAiSettings || (() => {});
@@ -134,6 +206,9 @@ export class SettingsModal {
     this.formatBarSwitch = this.backdropEl.querySelector("#settings-switch-format-bar");
     this.wideWidthSwitch = this.backdropEl.querySelector("#settings-switch-wide-width");
     this.performanceModeSwitch = this.backdropEl.querySelector("#settings-switch-performance-mode");
+    this.graphicsModeSelect = this.backdropEl.querySelector("#settings-graphics-mode");
+    this.closeToTraySwitch = this.backdropEl.querySelector("#settings-switch-close-to-tray");
+    this.launchAtLoginSwitch = this.backdropEl.querySelector("#settings-switch-launch-at-login");
     this.zoomLabel = this.backdropEl.querySelector("#settings-zoom-label");
     this.zoomOutBtn = this.backdropEl.querySelector("#settings-zoom-out");
     this.zoomResetBtn = this.backdropEl.querySelector("#settings-zoom-reset");
@@ -148,6 +223,8 @@ export class SettingsModal {
     this.historyVaultPath = this.backdropEl.querySelector("#settings-vault-path");
     this.historyEnabledSwitch = this.backdropEl.querySelector("#settings-switch-history-enabled");
     this.historyGitSwitch = this.backdropEl.querySelector("#settings-switch-history-git");
+    this.tokenCountSwitch = this.backdropEl.querySelector("#settings-switch-token-count");
+    this.codeMathToolbarSwitch = this.backdropEl.querySelector("#settings-switch-code-math-toolbar");
     this.historyWarningEl = this.backdropEl.querySelector("#settings-history-warning");
     this.historyOpenBtn = this.backdropEl.querySelector("#settings-history-open-btn");
     this.historyPurgeNoteBtn = this.backdropEl.querySelector("#settings-history-purge-note");
@@ -155,6 +232,8 @@ export class SettingsModal {
 
     this.shortcutsBody = this.backdropEl.querySelector("#settings-shortcuts-body");
     this.aboutVersionEl = this.backdropEl.querySelector("#settings-about-version");
+    this.updateStatusEl = this.backdropEl.querySelector("#settings-update-status");
+    this.checkUpdatesBtn = this.backdropEl.querySelector("#settings-btn-check-updates");
   }
 
   _renderShortcuts() {
@@ -244,6 +323,20 @@ export class SettingsModal {
       this.onTogglePerformanceMode();
       this.syncState();
     });
+    this.graphicsModeSelect?.addEventListener("change", () => {
+      const mode = this.graphicsModeSelect.value === "low_power" ? "low_power" : "auto";
+      this.onSelectGraphicsMode(mode);
+      this.syncState();
+    });
+    this.closeToTraySwitch?.addEventListener("click", () => {
+      this.onToggleCloseToTray();
+      this.syncState();
+    });
+    this.launchAtLoginSwitch?.addEventListener("click", async () => {
+      await this.onToggleLaunchAtLogin();
+      this.syncState();
+    });
+    this.checkUpdatesBtn?.addEventListener("click", () => this._checkForUpdates());
     this.zoomOutBtn?.addEventListener("click", () => {
       this.onStepZoom(-10);
       this.syncState();
@@ -282,6 +375,14 @@ export class SettingsModal {
     });
     this.historyGitSwitch?.addEventListener("click", async () => {
       await this._updateHistorySettings(this._historyCfg.enabled, !this._historyCfg.share_in_git);
+    });
+    this.tokenCountSwitch?.addEventListener("click", () => {
+      this.onToggleShowTokenCount();
+      this.syncState();
+    });
+    this.codeMathToolbarSwitch?.addEventListener("click", () => {
+      this.onToggleShowCodeMathToolbar();
+      this.syncState();
     });
     this.historyOpenBtn?.addEventListener("click", () => {
       this.close();
@@ -370,6 +471,11 @@ export class SettingsModal {
     this._setSwitch(this.formatBarSwitch, st.formatBarVisible);
     this._setSwitch(this.wideWidthSwitch, st.wideWidth);
     this._setSwitch(this.performanceModeSwitch, st.performanceMode);
+    if (this.graphicsModeSelect) {
+      this.graphicsModeSelect.value = st.graphicsMode === "low_power" ? "low_power" : "auto";
+    }
+    this._setSwitch(this.closeToTraySwitch, st.closeToTray !== false);
+    this._setSwitch(this.launchAtLoginSwitch, Boolean(st.launchAtLogin));
     if (this.zoomLabel) {
       this.zoomLabel.textContent = `${Number(st.zoomPercent) || 100}%`;
     }
@@ -395,25 +501,34 @@ export class SettingsModal {
     if (this.aiActiveSummary) {
       const active = profiles.find((p) => p.id === activeProfileId) || profiles[0];
       this.aiActiveSummary.textContent = active
-        ? `Active: ${active.name || active.provider} · ${active.model || "no model set"}`
-        : "Add a BYOK provider key (OpenAI, Gemini, Anthropic, OpenRouter, Ollama, or Custom) to start chatting with Frobbly.";
+        ? `Using: ${active.name || active.provider} · ${active.model || "no model set"}`
+        : "Frobbly needs an AI account to work. Add one to get started.";
     }
     this._setSwitch(this.aiVaultToolsSwitch, st.enableVaultTools);
     this._setSwitch(this.aiWebSearchSwitch, st.enableWebSearch);
+    this._setSwitch(this.tokenCountSwitch, Boolean(st.showTokenCount));
+    this._setSwitch(this.codeMathToolbarSwitch, Boolean(st.showCodeMathToolbar));
 
-    // History vault status
+    // History folder status
     const hasVault = Boolean(st.vaultRoot);
     const hasFile = Boolean(st.currentFile);
     if (this.historyVaultPath) {
       this.historyVaultPath.textContent = hasVault
         ? st.vaultRoot
-        : "Open a Markdown folder to configure local version history.";
+        : "Open a notes folder to turn on version history.";
     }
     if (this.historyEnabledSwitch) this.historyEnabledSwitch.disabled = !hasVault;
     if (this.historyGitSwitch) this.historyGitSwitch.disabled = !hasVault;
     if (this.historyOpenBtn) this.historyOpenBtn.disabled = !hasVault;
-    if (this.historyPurgeNoteBtn) this.historyPurgeNoteBtn.disabled = !hasVault || !hasFile;
-    if (this.historyPurgeVaultBtn) this.historyPurgeVaultBtn.disabled = !hasVault;
+    const showDeleteBtns = hasVault && Boolean(this._historyCfg.enabled);
+    if (this.historyPurgeNoteBtn) {
+      this.historyPurgeNoteBtn.hidden = !showDeleteBtns || !hasFile;
+      this.historyPurgeNoteBtn.disabled = !hasVault || !hasFile;
+    }
+    if (this.historyPurgeVaultBtn) {
+      this.historyPurgeVaultBtn.hidden = !showDeleteBtns;
+      this.historyPurgeVaultBtn.disabled = !hasVault;
+    }
     this._setSwitch(this.historyEnabledSwitch, this._historyCfg.enabled);
     this._setSwitch(this.historyGitSwitch, this._historyCfg.share_in_git);
   }
@@ -480,9 +595,9 @@ export class SettingsModal {
     const st = this.getState();
     if (!st.vaultRoot || !st.currentFile || !this.invoke) return;
     const ok = await this.modal?.confirm?.({
-      title: "Purge Note History?",
-      description: `Permanently delete saved local snapshots for "${st.currentFile}"? This cannot be undone.`,
-      confirmLabel: "Purge",
+      title: "Delete old versions of this note?",
+      description: `Permanently delete saved older versions for "${st.currentFile}"? This cannot be undone.`,
+      confirmLabel: "Delete",
       danger: true,
     });
     if (!ok) return;
@@ -491,9 +606,9 @@ export class SettingsModal {
         relPath: st.currentFile,
         expectedVaultRoot: st.vaultRoot,
       });
-      this.showToast(`Purged history for ${st.currentFile}`);
+      this.showToast(`Deleted old versions for ${st.currentFile}`);
     } catch (err) {
-      this.showToast(`Purge failed: ${err}`, true);
+      this.showToast(`Could not delete old versions: ${err}`, true);
     }
   }
 
@@ -501,10 +616,10 @@ export class SettingsModal {
     const st = this.getState();
     if (!st.vaultRoot || !this.invoke) return;
     const ok = await this.modal?.confirm?.({
-      title: "Purge All Vault History?",
+      title: "Delete all old versions?",
       description:
-        "Permanently delete all local snapshots and deleted-note history for this folder? This cannot be undone.",
-      confirmLabel: "Purge All",
+        "Permanently delete all saved older versions for this notes folder? This cannot be undone.",
+      confirmLabel: "Delete all",
       danger: true,
     });
     if (!ok) return;
@@ -512,9 +627,9 @@ export class SettingsModal {
       await this.invoke("history_purge_vault", {
         expectedVaultRoot: st.vaultRoot,
       });
-      this.showToast("Purged all local vault history");
+      this.showToast("Deleted all old versions");
     } catch (err) {
-      this.showToast(`Purge failed: ${err}`, true);
+      this.showToast(`Could not delete old versions: ${err}`, true);
     }
   }
 
@@ -529,6 +644,33 @@ export class SettingsModal {
       }
     } catch {
       this.aboutVersionEl.textContent = `v${FALLBACK_VERSION}`;
+    }
+  }
+
+  async _checkForUpdates() {
+    if (!this.invoke || !this.checkUpdatesBtn) return;
+    this.checkUpdatesBtn.disabled = true;
+    if (this.updateStatusEl) {
+      this.updateStatusEl.textContent = "Checking GitHub Releases...";
+    }
+    try {
+      const res = await this.invoke("check_for_updates");
+      if (res?.update_available) {
+        if (this.updateStatusEl) {
+          this.updateStatusEl.textContent = `Update available: v${res.latest_version} (current v${res.current_version}). Opening the release page...`;
+        }
+        if (res.release_url) {
+          await this.invoke("open_external_url", { url: res.release_url });
+        }
+      } else if (this.updateStatusEl) {
+        this.updateStatusEl.textContent = `You are up to date (v${res?.current_version || FALLBACK_VERSION}).`;
+      }
+    } catch (err) {
+      if (this.updateStatusEl) {
+        this.updateStatusEl.textContent = `Update check failed: ${err}`;
+      }
+    } finally {
+      this.checkUpdatesBtn.disabled = false;
     }
   }
 }

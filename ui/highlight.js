@@ -91,7 +91,7 @@ const LANG_ALIASES = {
 
 /** Normalizes a code block language identifier to a Prism grammar key. */
 export function normalizeLanguage(lang) {
-  const key = String(lang || "").trim().toLowerCase();
+  const key = String(lang || "").trim().split(/\s+/)[0].toLowerCase();
   return LANG_ALIASES[key] || key || "text";
 }
 

@@ -14,8 +14,9 @@
 
 export const VIRTUALIZE_THRESHOLD = 150;
 export const HEIGHT_SCALE = 16;
-export const DEFAULT_ROW_HEIGHT = 40;
+export const DEFAULT_ROW_HEIGHT = 34;
 export const OVERSCAN_PX = 600;
+export const HYSTERESIS_MARGIN_PX = 450;
 const INT32_PROMOTE_LIMIT = 1500000000;
 
 export function estimateBlockHeight(block, containerWidth = 760) {
@@ -33,10 +34,13 @@ export function estimateBlockHeight(block, containerWidth = 760) {
       return 28;
     case "image":
       return 248;
-    case "code":
-    case "math": {
+    case "code": {
       const lines = (block.content || "").split("\n").length;
       return Math.min(440, 68 + Math.min(16, lines) * 21);
+    }
+    case "math": {
+      const lines = (block.content || "").split("\n").length;
+      return Math.min(440, 56 + Math.min(16, lines) * 16);
     }
     case "table":
       return Math.min(660, 48 + (block.rows?.length || 2) * 35);
@@ -47,7 +51,7 @@ export function estimateBlockHeight(block, containerWidth = 760) {
       const len = block.content?.length || 0;
       if (len <= charsPerLine) return DEFAULT_ROW_HEIGHT;
       const lines = Math.ceil(len / charsPerLine);
-      return DEFAULT_ROW_HEIGHT + Math.min(30, lines - 1) * 24;
+      return DEFAULT_ROW_HEIGHT + Math.min(30, lines - 1) * 23;
     }
   }
 }

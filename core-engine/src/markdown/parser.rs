@@ -93,7 +93,7 @@ fn parse_fence_open_with_max_indent(line: &str, max_indent: u8) -> Option<FenceS
     if first == '`' && info.contains('`') {
         return None;
     }
-    let language = info.split_whitespace().next().unwrap_or("").to_string();
+    let language = info.to_string();
     Some(FenceStart {
         indent,
         ch: first,
@@ -556,16 +556,29 @@ fn try_parse_frontmatter(lines: &[&str]) -> Option<(usize, String)> {
     None
 }
 
+pub(super) struct SpannedBlock {
+    pub block: Block,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub is_synthetic_empty: bool,
+}
+
 #[derive(Default)]
 struct MarkdownParser<'a> {
     blocks: Vec<Block>,
+    spans: Vec<(usize, usize, bool)>,
     counter: usize,
     para_lines: Vec<&'a str>,
+    para_start_line: Option<usize>,
+    para_end_line: Option<usize>,
     para_indent: Option<u8>,
     pending_outdent: Option<u8>,
+    pending_outdent_start: Option<usize>,
     pending_col_widths: Vec<u16>,
+    pending_col_widths_start: Option<usize>,
     pending_color: Option<String>,
     pending_bg: Option<String>,
+    pending_style_start: Option<usize>,
     numbered_stack: Vec<(u8, u32)>,
 }
 
@@ -648,10 +661,64 @@ impl<'a> MarkdownParser<'a> {
         start
     }
 
+    fn push_block(
+        &mut self,
+        block: Block,
+        own_start: usize,
+        end_line: usize,
+        consumed_outdent_start: Option<usize>,
+        consumed_style_start: Option<usize>,
+        consumed_col_widths_start: Option<usize>,
+    ) {
+        let mut start = own_start;
+        for s in [
+            consumed_outdent_start,
+            consumed_style_start,
+            consumed_col_widths_start,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            start = start.min(s);
+        }
+        self.blocks.push(block);
+        self.spans.push((start, end_line, false));
+    }
+
+    fn take_style(&mut self) -> (Option<String>, Option<String>, Option<usize>) {
+        let color = self.pending_color.take();
+        let bg = self.pending_bg.take();
+        let start = if color.is_some() || bg.is_some() {
+            self.pending_style_start.take()
+        } else {
+            self.pending_style_start = None;
+            None
+        };
+        (color, bg, start)
+    }
+
+    fn take_outdent(&mut self) -> (Option<u8>, Option<usize>) {
+        let out = self.pending_outdent.take();
+        let start = if out.is_some() {
+            self.pending_outdent_start.take()
+        } else {
+            self.pending_outdent_start = None;
+            None
+        };
+        (out, start)
+    }
+
+    fn clear_col_widths(&mut self) {
+        self.pending_col_widths.clear();
+        self.pending_col_widths_start = None;
+    }
+
     fn flush_paragraph(&mut self) {
         if self.para_lines.is_empty() {
             return;
         }
+        let own_start = self.para_start_line.take().unwrap_or(0);
+        let end_line = self.para_end_line.take().unwrap_or(own_start + 1);
         let indent = self.para_indent.take();
         let joined = if let Some(sp) = indent {
             self.para_lines
@@ -663,23 +730,32 @@ impl<'a> MarkdownParser<'a> {
             self.para_lines.join("\n")
         };
         self.para_lines.clear();
-        self.pending_col_widths.clear();
+        self.clear_col_widths();
         self.pop_numbered_for_indent(indent.unwrap_or(0));
         let (clean, block_id) = strip_trailing_block_id(&joined);
         let id = self.next_block_id();
-        self.blocks.push(Block::Paragraph {
-            id,
-            block_id,
-            indent,
-            outdent: self.pending_outdent.take(),
-            color: self.pending_color.take(),
-            bg: self.pending_bg.take(),
-            content: clean.to_string(),
-        });
+        let (outdent, out_start) = self.take_outdent();
+        let (color, bg, style_start) = self.take_style();
+        self.push_block(
+            Block::Paragraph {
+                id,
+                block_id,
+                indent,
+                outdent,
+                color,
+                bg,
+                content: clean.to_string(),
+            },
+            own_start,
+            end_line,
+            out_start,
+            style_start,
+            None,
+        );
     }
 
-    fn try_attach_block_id(&mut self, bid: String) -> bool {
-        match self.blocks.last_mut() {
+    fn try_attach_block_id(&mut self, bid: String, line_idx: usize) -> bool {
+        let attached = match self.blocks.last_mut() {
             Some(Block::Code { block_id, .. })
             | Some(Block::Math { block_id, .. })
             | Some(Block::Image { block_id, .. })
@@ -692,7 +768,13 @@ impl<'a> MarkdownParser<'a> {
                 true
             }
             _ => false,
+        };
+        if attached {
+            if let Some(last_span) = self.spans.last_mut() {
+                last_span.1 = last_span.1.max(line_idx + 1);
+            }
         }
+        attached
     }
 
     fn parse_table_at(&mut self, lines: &[&'a str], start: usize) -> Option<usize> {
@@ -709,9 +791,13 @@ impl<'a> MarkdownParser<'a> {
         self.numbered_stack.clear();
         let col_count = header_cells.len();
         let mut col_widths = std::mem::take(&mut self.pending_col_widths);
-        if !col_widths.is_empty() {
+        let cw_start = if !col_widths.is_empty() {
             col_widths.resize(col_count, 160);
-        }
+            self.pending_col_widths_start.take()
+        } else {
+            self.pending_col_widths_start = None;
+            None
+        };
         let mut rows = vec![header_cells];
         let mut i = start + 2;
         while i < lines.len() {
@@ -735,22 +821,33 @@ impl<'a> MarkdownParser<'a> {
             let Some(mut cells) = split_table_row(body_line) else {
                 break;
             };
-            cells.resize(col_count, String::new());
+            if cells.len() < col_count {
+                cells.resize(col_count, String::new());
+            }
             rows.push(cells);
             i += 1;
         }
 
         let id = self.next_block_id();
-        self.blocks.push(Block::Table {
-            id,
-            block_id: None,
-            outdent: self.pending_outdent.take(),
-            color: self.pending_color.take(),
-            bg: self.pending_bg.take(),
-            alignments,
-            col_widths,
-            rows,
-        });
+        let (outdent, out_start) = self.take_outdent();
+        let (color, bg, style_start) = self.take_style();
+        self.push_block(
+            Block::Table {
+                id,
+                block_id: None,
+                outdent,
+                color,
+                bg,
+                alignments,
+                col_widths,
+                rows,
+            },
+            start,
+            i,
+            out_start,
+            style_start,
+            cw_start,
+        );
         Some(i)
     }
 
@@ -771,7 +868,7 @@ impl<'a> MarkdownParser<'a> {
         }
 
         self.flush_paragraph();
-        self.pending_col_widths.clear();
+        self.clear_col_widths();
         self.pop_numbered_for_indent(indent);
 
         let (without_bid, mut block_id) = strip_trailing_block_id(rest.trim_end());
@@ -780,16 +877,25 @@ impl<'a> MarkdownParser<'a> {
             let inner = &trimmed_first[2..trimmed_first.len() - 2];
             if !inner.contains("$$") {
                 let id = self.next_block_id();
-                self.blocks.push(Block::Math {
-                    id,
-                    block_id,
-                    indent: (indent > 0).then_some(indent),
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    inline_delim: true,
-                    content: inner.trim().to_string(),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Math {
+                        id,
+                        block_id,
+                        indent: (indent > 0).then_some(indent),
+                        outdent,
+                        color,
+                        bg,
+                        inline_delim: true,
+                        content: inner.trim().to_string(),
+                    },
+                    start,
+                    start + 1,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 return Some(start + 1);
             }
         }
@@ -825,16 +931,25 @@ impl<'a> MarkdownParser<'a> {
         }
 
         let id = self.next_block_id();
-        self.blocks.push(Block::Math {
-            id,
-            block_id,
-            indent: (indent > 0).then_some(indent),
-            outdent: self.pending_outdent.take(),
-            color: self.pending_color.take(),
-            bg: self.pending_bg.take(),
-            inline_delim: false,
-            content: math_lines.join("\n"),
-        });
+        let (outdent, out_start) = self.take_outdent();
+        let (color, bg, style_start) = self.take_style();
+        self.push_block(
+            Block::Math {
+                id,
+                block_id,
+                indent: (indent > 0).then_some(indent),
+                outdent,
+                color,
+                bg,
+                inline_delim: false,
+                content: math_lines.join("\n"),
+            },
+            start,
+            end,
+            out_start,
+            style_start,
+            None,
+        );
         Some(end)
     }
 
@@ -861,11 +976,18 @@ impl<'a> MarkdownParser<'a> {
                 }
             }
             let id = self.next_block_id();
-            self.blocks.push(Block::RawMarkdown {
-                id,
-                block_id: None,
-                raw: lines[start..end].join("\n"),
-            });
+            self.push_block(
+                Block::RawMarkdown {
+                    id,
+                    block_id: None,
+                    raw: lines[start..end].join("\n"),
+                },
+                start,
+                end,
+                None,
+                None,
+                None,
+            );
             return Some(end);
         }
 
@@ -880,11 +1002,18 @@ impl<'a> MarkdownParser<'a> {
                 end += 1;
             }
             let id = self.next_block_id();
-            self.blocks.push(Block::RawMarkdown {
-                id,
-                block_id: None,
-                raw: lines[start..end].join("\n"),
-            });
+            self.push_block(
+                Block::RawMarkdown {
+                    id,
+                    block_id: None,
+                    raw: lines[start..end].join("\n"),
+                },
+                start,
+                end,
+                None,
+                None,
+                None,
+            );
             return Some(end);
         }
 
@@ -909,11 +1038,18 @@ impl<'a> MarkdownParser<'a> {
                 break;
             }
             let id = self.next_block_id();
-            self.blocks.push(Block::RawMarkdown {
-                id,
-                block_id: None,
-                raw: lines[start..end].join("\n"),
-            });
+            self.push_block(
+                Block::RawMarkdown {
+                    id,
+                    block_id: None,
+                    raw: lines[start..end].join("\n"),
+                },
+                start,
+                end,
+                None,
+                None,
+                None,
+            );
             return Some(end);
         }
 
@@ -931,11 +1067,18 @@ impl<'a> MarkdownParser<'a> {
                 }
             }
             let id = self.next_block_id();
-            self.blocks.push(Block::RawMarkdown {
-                id,
-                block_id: None,
-                raw: lines[start..end].join("\n"),
-            });
+            self.push_block(
+                Block::RawMarkdown {
+                    id,
+                    block_id: None,
+                    raw: lines[start..end].join("\n"),
+                },
+                start,
+                end,
+                None,
+                None,
+                None,
+            );
             return Some(end);
         }
 
@@ -947,7 +1090,14 @@ impl<'a> MarkdownParser<'a> {
 
         if let Some((next_i, raw_fm)) = try_parse_frontmatter(lines) {
             let id = self.next_block_id();
-            self.blocks.push(Block::Frontmatter { id, raw: raw_fm });
+            self.push_block(
+                Block::Frontmatter { id, raw: raw_fm },
+                0,
+                next_i,
+                None,
+                None,
+                None,
+            );
             i = next_i;
         }
 
@@ -960,8 +1110,9 @@ impl<'a> MarkdownParser<'a> {
             };
 
             if let Some(fence) = parse_fence_open_with_max_indent(line, max_nested_indent) {
+                let fence_start = i;
                 self.flush_paragraph();
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 self.pop_numbered_for_indent(fence.indent);
                 let mut code_lines = Vec::new();
                 i += 1;
@@ -984,16 +1135,25 @@ impl<'a> MarkdownParser<'a> {
                     i += 1;
                 }
                 let id = self.next_block_id();
-                self.blocks.push(Block::Code {
-                    id,
-                    block_id: None,
-                    indent: (fence.indent > 0).then_some(fence.indent),
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    language: fence.language,
-                    content: code_lines.join("\n"),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Code {
+                        id,
+                        block_id: None,
+                        indent: (fence.indent > 0).then_some(fence.indent),
+                        outdent,
+                        color,
+                        bg,
+                        language: fence.language,
+                        content: code_lines.join("\n"),
+                    },
+                    fence_start,
+                    i,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 continue;
             }
 
@@ -1002,6 +1162,7 @@ impl<'a> MarkdownParser<'a> {
             if let Some(outdent_val) = parse_outdent_comment(trimmed) {
                 self.flush_paragraph();
                 self.pending_outdent = Some(outdent_val);
+                self.pending_outdent_start = Some(i);
                 i += 1;
                 continue;
             }
@@ -1010,6 +1171,7 @@ impl<'a> MarkdownParser<'a> {
                 self.flush_paragraph();
                 self.pending_color = style.color;
                 self.pending_bg = style.bg;
+                self.pending_style_start = Some(i);
                 i += 1;
                 continue;
             }
@@ -1017,6 +1179,7 @@ impl<'a> MarkdownParser<'a> {
             if let Some(widths) = parse_col_widths_comment(trimmed) {
                 self.flush_paragraph();
                 self.pending_col_widths = widths;
+                self.pending_col_widths_start = Some(i);
                 i += 1;
                 continue;
             }
@@ -1034,45 +1197,63 @@ impl<'a> MarkdownParser<'a> {
             if let Some((level, content)) = parse_atx_heading(line) {
                 self.flush_paragraph();
                 self.pending_outdent = None;
-                self.pending_col_widths.clear();
+                self.pending_outdent_start = None;
+                self.clear_col_widths();
                 self.numbered_stack.clear();
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
-                self.blocks.push(Block::Heading {
-                    id,
-                    block_id,
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    level,
-                    content: clean.to_string(),
-                });
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Heading {
+                        id,
+                        block_id,
+                        color,
+                        bg,
+                        level,
+                        content: clean.to_string(),
+                    },
+                    i,
+                    i + 1,
+                    None,
+                    style_start,
+                    None,
+                );
                 i += 1;
                 continue;
             }
 
             if let Some((src, alt)) = parse_image_line(trimmed) {
                 self.flush_paragraph();
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 let (img_indent, _) = leading_indent(line);
                 self.pop_numbered_for_indent(img_indent);
                 let id = self.next_block_id();
-                self.blocks.push(Block::Image {
-                    id,
-                    block_id: None,
-                    indent: (img_indent > 0).then_some(img_indent.min(12)),
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    src,
-                    alt,
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Image {
+                        id,
+                        block_id: None,
+                        indent: (img_indent > 0).then_some(img_indent.min(12)),
+                        outdent,
+                        color,
+                        bg,
+                        src,
+                        alt,
+                    },
+                    i,
+                    i + 1,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 i += 1;
                 continue;
             }
 
             if self.para_lines.is_empty() {
                 if let Some(bid) = parse_standalone_block_id_line(trimmed) {
-                    if self.try_attach_block_id(bid) {
+                    if self.try_attach_block_id(bid, i) {
                         i += 1;
                         continue;
                     }
@@ -1085,16 +1266,25 @@ impl<'a> MarkdownParser<'a> {
             }
 
             if self.para_lines.is_empty() && parse_divider_line(trimmed) {
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 self.numbered_stack.clear();
                 let id = self.next_block_id();
-                self.blocks.push(Block::Divider {
-                    id,
-                    block_id: None,
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Divider {
+                        id,
+                        block_id: None,
+                        outdent,
+                        color,
+                        bg,
+                    },
+                    i,
+                    i + 1,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 i += 1;
                 continue;
             }
@@ -1102,8 +1292,9 @@ impl<'a> MarkdownParser<'a> {
             if let Some((q_indent, first_quote)) =
                 parse_quote_line_with_max_indent(line, max_nested_indent)
             {
+                let q_start = i;
                 self.flush_paragraph();
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 self.pop_numbered_for_indent(q_indent);
                 let mut quote_lines = vec![first_quote];
                 i += 1;
@@ -1133,73 +1324,109 @@ impl<'a> MarkdownParser<'a> {
                 let joined = quote_lines.join("\n");
                 let (clean, block_id) = strip_trailing_block_id(&joined);
                 let id = self.next_block_id();
-                self.blocks.push(Block::Quote {
-                    id,
-                    block_id,
-                    indent: (q_indent > 0).then_some(q_indent),
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    content: clean.to_string(),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Quote {
+                        id,
+                        block_id,
+                        indent: (q_indent > 0).then_some(q_indent),
+                        outdent,
+                        color,
+                        bg,
+                        content: clean.to_string(),
+                    },
+                    q_start,
+                    i,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 continue;
             }
 
             if let Some((indent, checked, content)) = parse_todo_line(line) {
                 self.flush_paragraph();
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 self.pop_numbered_for_indent(indent);
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
-                self.blocks.push(Block::Todo {
-                    id,
-                    block_id,
-                    indent: (indent > 0).then_some(indent),
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    checked,
-                    content: clean.to_string(),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::Todo {
+                        id,
+                        block_id,
+                        indent: (indent > 0).then_some(indent),
+                        outdent,
+                        color,
+                        bg,
+                        checked,
+                        content: clean.to_string(),
+                    },
+                    i,
+                    i + 1,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 i += 1;
                 continue;
             }
 
             if let Some((indent, content)) = parse_bullet_line(line) {
                 self.flush_paragraph();
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 self.pop_numbered_for_indent(indent);
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
-                self.blocks.push(Block::BulletList {
-                    id,
-                    block_id,
-                    indent: (indent > 0).then_some(indent),
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    content: clean.to_string(),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::BulletList {
+                        id,
+                        block_id,
+                        indent: (indent > 0).then_some(indent),
+                        outdent,
+                        color,
+                        bg,
+                        content: clean.to_string(),
+                    },
+                    i,
+                    i + 1,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 i += 1;
                 continue;
             }
 
             if let Some((indent, ordinal, content)) = parse_numbered_line(line) {
                 self.flush_paragraph();
-                self.pending_col_widths.clear();
+                self.clear_col_widths();
                 let start = self.record_numbered(indent, ordinal);
                 let (clean, block_id) = strip_trailing_block_id(&content);
                 let id = self.next_block_id();
-                self.blocks.push(Block::NumberedList {
-                    id,
-                    block_id,
-                    indent: (indent > 0).then_some(indent),
-                    start,
-                    outdent: self.pending_outdent.take(),
-                    color: self.pending_color.take(),
-                    bg: self.pending_bg.take(),
-                    content: clean.to_string(),
-                });
+                let (outdent, out_start) = self.take_outdent();
+                let (color, bg, style_start) = self.take_style();
+                self.push_block(
+                    Block::NumberedList {
+                        id,
+                        block_id,
+                        indent: (indent > 0).then_some(indent),
+                        start,
+                        outdent,
+                        color,
+                        bg,
+                        content: clean.to_string(),
+                    },
+                    i,
+                    i + 1,
+                    out_start,
+                    style_start,
+                    None,
+                );
                 i += 1;
                 continue;
             }
@@ -1210,12 +1437,16 @@ impl<'a> MarkdownParser<'a> {
                 continue;
             }
 
-            if self.para_lines.is_empty() && self.in_list_context() {
-                let (p_indent, _) = leading_indent(line);
-                if p_indent >= 2 {
-                    self.para_indent = Some(p_indent);
+            if self.para_lines.is_empty() {
+                self.para_start_line = Some(i);
+                if self.in_list_context() {
+                    let (p_indent, _) = leading_indent(line);
+                    if p_indent >= 2 {
+                        self.para_indent = Some(p_indent);
+                    }
                 }
             }
+            self.para_end_line = Some(i + 1);
             self.para_lines.push(line);
             i += 1;
         }
@@ -1233,13 +1464,35 @@ impl<'a> MarkdownParser<'a> {
                 bg: None,
                 content: String::new(),
             });
+            self.spans.push((0, 0, true));
         }
     }
 }
 
+/// Parses Markdown lines into blocks paired with exact `start_line..end_line` spans.
+pub(super) fn parse_markdown_lines_with_spans(lines: &[&str]) -> Vec<SpannedBlock> {
+    let mut parser = MarkdownParser::default();
+    parser.parse_lines(lines);
+    let spans = parser.spans;
+    parser
+        .blocks
+        .into_iter()
+        .zip(spans)
+        .map(
+            |(block, (start_line, end_line, is_synthetic_empty))| SpannedBlock {
+                block,
+                start_line,
+                end_line,
+                is_synthetic_empty,
+            },
+        )
+        .collect()
+}
+
 /// Parses a Markdown string into Skillweaver editor blocks.
 pub fn parse_markdown(input: &str) -> Vec<Block> {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut parser = MarkdownParser::default();
     parser.parse_lines(&lines);

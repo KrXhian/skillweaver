@@ -16,6 +16,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { BlockEditor } from "../ui/editor.js";
+import { inlineMarkdownToHtml } from "../ui/inline.js";
+import { installMiniDom } from "./editor/mini-dom.js";
 import { extractBlocksMetrics, IncrementalBlockMetrics } from "../ui/metrics.js";
 
 test("E1: syncAllEditableFromDom never flushes pending render and preserves unmounted blocks", () => {
@@ -100,48 +102,25 @@ test("E1: toggleInlineTag resolves row index cleanly without ReferenceError", ()
   const prevWin = globalThis.window;
   const prevDoc = globalThis.document;
   const prevNode = globalThis.Node;
+  const prevNF = globalThis.NodeFilter;
+  const prevRange = globalThis.Range;
   try {
-    let text = "hello";
-    const wrapper = { className: "", spellcheck: false, setAttribute() {}, textContent: "" };
-    const editable = {
-      nodeType: 1,
-      classList: { contains: (c) => c === "block-editable" },
-      closest: (s) => (s === ".block-editable, .table-cell-editable" || s === ".block-editable" ? editable : s === ".block-row" ? { dataset: { id: "b1" } } : null),
-      contains: () => true,
-      textContent: text,
-      childNodes: [{ nodeType: 3, nodeValue: text, textContent: text }],
-    };
-    const range = {
-      collapsed: false,
-      startContainer: editable,
-      endContainer: editable,
-      commonAncestorContainer: editable,
-      toString: () => "hello",
-      deleteContents() {},
-      insertNode() {
-        editable.childNodes = [
-          {
-            nodeType: 1,
-            tagName: "STRONG",
-            classList: { contains: () => false },
-            dataset: {},
-            getAttribute: () => null,
-            childNodes: [{ nodeType: 3, nodeValue: "hello", textContent: "hello" }],
-          },
-        ];
-      },
-    };
-    globalThis.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
-    globalThis.document = { createElement: () => wrapper, createRange: () => ({ selectNodeContents() {} }) };
-    globalThis.window = {
-      getSelection: () => ({
-        rangeCount: 1,
-        isCollapsed: false,
-        getRangeAt: () => range,
-        removeAllRanges() {},
-        addRange() {},
-      }),
-    };
+    const { doc, body, selection } = installMiniDom();
+    const row = doc.createElement("div");
+    row.className = "block-row";
+    row.dataset.id = "b1";
+    const editable = doc.createElement("div");
+    editable.className = "block-editable";
+    editable.textContent = "hello";
+    row.appendChild(editable);
+    body.appendChild(row);
+
+    const range = doc.createRange();
+    range.setStart(editable.firstChild, 0);
+    range.setEnd(editable.firstChild, 5);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
     const ed = Object.create(BlockEditor.prototype);
     ed.blocks = [{ id: "b1", type: "paragraph", content: "hello" }];
     ed._indexById = new Map([["b1", 0]]);
@@ -152,6 +131,9 @@ test("E1: toggleInlineTag resolves row index cleanly without ReferenceError", ()
     };
     ed.updateSelectionToolbar = () => {};
     ed.scheduleFormatBarSync = () => {};
+    ed.syncFormatBarState = () => {};
+    ed.formatBarEl = { hidden: true };
+    ed.selectionToolbarEl = { hidden: true };
 
     ed.toggleInlineTag("STRONG");
     assert.equal(ed.blocks[0].content, "**hello**");
@@ -160,5 +142,147 @@ test("E1: toggleInlineTag resolves row index cleanly without ReferenceError", ()
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
     globalThis.Node = prevNode;
+    globalThis.NodeFilter = prevNF;
+    globalThis.Range = prevRange;
+  }
+});
+
+test("bolding double-clicked word with trailing space preserves space, caret, and Undo/Redo", () => {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNode = globalThis.Node;
+  const prevNF = globalThis.NodeFilter;
+  const prevRange = globalThis.Range;
+  const prevCss = globalThis.CSS;
+  try {
+    globalThis.CSS = { escape: (s) => String(s) };
+    const { doc, body, selection } = installMiniDom();
+    const row = doc.createElement("div");
+    row.className = "block-row";
+    row.dataset.id = "b1";
+    const editable = doc.createElement("div");
+    editable.className = "block-editable";
+    editable.textContent = "alpha second third";
+    row.appendChild(editable);
+    body.appendChild(row);
+    doc.setActiveElement(editable);
+
+    const range = doc.createRange();
+    range.setStart(editable.firstChild, 6);
+    range.setEnd(editable.firstChild, 13);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    const offsetOf = (node, off) => {
+      let total = 0;
+      let found = false;
+      const walk = (n) => {
+        if (found) return;
+        if (n === node) {
+          if (n.nodeType === 3) {
+            total += off;
+          } else {
+            for (let i = 0; i < off && i < n.childNodes.length; i += 1) {
+              total += (n.childNodes[i].textContent || "").length;
+            }
+          }
+          found = true;
+          return;
+        }
+        if (n.nodeType === 3) {
+          total += n.nodeValue.length;
+        } else {
+          for (const c of n.childNodes) walk(c);
+        }
+      };
+      walk(editable);
+      return total;
+    };
+    const getSel = () => {
+      const r = selection.getRangeAt(0);
+      return { anchor: offsetOf(r.startContainer, r.startOffset), focus: offsetOf(r.endContainer, r.endOffset) };
+    };
+
+    const ed = Object.create(BlockEditor.prototype);
+    ed.blocks = [{ id: "b1", type: "paragraph", content: "alpha second third" }];
+    ed._indexById = new Map([["b1", 0]]);
+    ed.docGen = 1;
+    ed.containerEl = {
+      dataset: { docGen: "1" },
+      contains: (n) => n === editable || editable.contains(n),
+      querySelector: () => row,
+      querySelectorAll: () => [],
+    };
+    ed._dirtyDomIds = new Set();
+    ed._mountedRows = new Map([["b1", row]]);
+    ed.undoStack = [];
+    ed.redoStack = [];
+    ed.undoBytes = 0;
+    ed.redoBytes = 0;
+    ed._docRevision = 0;
+    ed._dirtyGiantIds = new Set();
+    ed._typingGroupSeq = 0;
+    ed._lastFocusedBlockId = "b1";
+    ed.collapsedIds = new Set();
+    ed.selectedBlockIds = new Set();
+    ed.formatBarEl = { hidden: true };
+    ed.selectionToolbarEl = { hidden: true };
+    ed.captureSelState = () => {
+      const s = getSel();
+      return { blockId: "b1", offset: s.focus, anchorOffset: s.anchor, focusOffset: s.focus };
+    };
+    ed.onDirty = () => {};
+    ed.updateSelectionToolbar = () => {};
+    ed.scheduleFormatBarSync = () => {};
+    ed.syncFormatBarState = () => {};
+    ed._renderEditableHtml = (el, md) => {
+      el.innerHTML = inlineMarkdownToHtml(md);
+    };
+    ed._revealRestoredSelectionEndpoint = () => {};
+
+    // 1. Ctrl+B on "second " (6..13) saves "**second** " with exact visible text and no dropped space
+    ed.toggleInlineTag("STRONG");
+    assert.equal(ed.blocks[0].content, "alpha **second** third");
+    assert.equal(editable.textContent, "alpha second third");
+    assert.equal(getSel().anchor, 6);
+    assert.equal(getSel().focus, 13);
+
+    // 2. Typing on after bolding (e.g. "x" at caret 13)
+    const beforeType = ed.blocks[0].content;
+    const beforeTypeSel = ed.captureSelState();
+    ed.blocks[0].content = "alpha **second** xthird";
+    editable.lastChild.nodeValue = "xthird";
+    const typedCaret = doc.createRange();
+    typedCaret.setStart(editable.lastChild, 1);
+    typedCaret.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(typedCaret);
+    ed.recordTextUndo("b1", "content", beforeType, ed.blocks[0].content, { beforeSel: beforeTypeSel });
+    assert.equal(ed.undoStack.length, 2);
+
+    // 3. First Undo reverses typing and keeps bolded markdown + caret offset 13
+    ed.undo();
+    assert.equal(ed.blocks[0].content, "alpha **second** third");
+    assert.equal(ed.undoStack.length, 1);
+    assert.equal(ed.redoStack[0].beforeSel.offset, 13);
+
+    // 4. Second Undo reverses bolding and restores original plain text + selection 6..13
+    ed.undo();
+    assert.equal(ed.blocks[0].content, "alpha second third");
+    assert.equal(ed.redoStack[1].beforeSel.anchorOffset, 6);
+    assert.equal(ed.redoStack[1].beforeSel.focusOffset, 13);
+
+    // 5. Redo reapplies bolding cleanly with trailing space outside markers
+    ed.redo();
+    assert.equal(ed.blocks[0].content, "alpha **second** third");
+    assert.equal(ed.undoStack[0].afterSel.anchorOffset, 6);
+    assert.equal(ed.undoStack[0].afterSel.focusOffset, 13);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.Node = prevNode;
+    globalThis.NodeFilter = prevNF;
+    globalThis.Range = prevRange;
+    globalThis.CSS = prevCss;
   }
 });
