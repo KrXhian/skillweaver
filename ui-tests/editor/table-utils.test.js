@@ -215,3 +215,16 @@ test("isPointerInsideTableDropZone enforces strict clipped table bounds on all e
   assert.equal(isPointerInsideTableDropZone(Number.NaN, 260, bounds, "col"), false);
   assert.equal(isPointerInsideTableDropZone(400, 260, null, "col"), false);
 });
+
+test("P0: tryParseMarkdownTable preserves body rows wider than header without truncating extra cells", () => {
+  const md = "| A | B |\n| --- | --- |\n| 1 | 2 | KEEP CELL |";
+  const parsed = tryParseMarkdownTable(md);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.alignments, ["", "", ""]);
+  assert.deepEqual(parsed.rows, [
+    ["A", "B", ""],
+    ["1", "2", "KEEP CELL"],
+  ]);
+  const norm = normalizeTableData(parsed.rows, parsed.alignments);
+  assert.deepEqual(norm.rows[1], ["1", "2", "KEEP CELL"]);
+});

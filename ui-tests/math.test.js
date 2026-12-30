@@ -16,14 +16,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyLatexCompletion,
+  cancelMathCacheWarmup,
   cancelMathHydration,
+  clearMathCache,
   extractLatexCommandPrefix,
   filterLatexCommands,
   findInlineMathEnd,
   findNextLatexPlaceholder,
+  getCachedMathHtml,
   handleMathSmartBackspace,
   handleMathSmartPairInput,
   hydrateMathElements,
+  renderMathToHtml,
+  scheduleMathCacheWarmup,
 } from "../ui/math.js";
 
 test("LaTeX command prefix extraction and filtering prioritize prefix matches", () => {
@@ -190,5 +195,66 @@ test("QA-14: hydrateMathElements isolates concurrent owners and cancellation per
     globalThis.window = prevWindow;
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test("P1-1 regression: getCachedMathHtml and scheduleMathCacheWarmup populate cache without DOM writes", async () => {
+  const prevWindow = globalThis.window;
+  const prevIdle = globalThis.requestIdleCallback;
+  const prevCancelIdle = globalThis.cancelIdleCallback;
+  let calls = 0;
+  const pendingIdle = [];
+
+  globalThis.window = {
+    katex: {
+      renderToString(latex) {
+        calls += 1;
+        return `<span class="katex">${latex}</span>`;
+      },
+    },
+  };
+  globalThis.requestIdleCallback = (fn) => {
+    const id = pendingIdle.length + 1;
+    pendingIdle.push({ id, fn });
+    return id;
+  };
+  globalThis.cancelIdleCallback = (id) => {
+    const idx = pendingIdle.findIndex((p) => p.id === id);
+    if (idx !== -1) pendingIdle.splice(idx, 1);
+  };
+
+  try {
+    clearMathCache();
+    assert.equal(getCachedMathHtml("x^2", true), null);
+    assert.equal(calls, 0);
+
+    assert.equal(renderMathToHtml("x^2", true), '<span class="katex">x^2</span>');
+    assert.equal(getCachedMathHtml("x^2", true), '<span class="katex">x^2</span>');
+    assert.equal(calls, 1);
+
+    scheduleMathCacheWarmup([
+      { latex: "x^2", displayMode: true },
+      { latex: "y^2", displayMode: true },
+      { latex: "z^2", displayMode: true },
+    ]);
+    assert.equal(pendingIdle.length, 1);
+    while (pendingIdle.length > 0) {
+      pendingIdle.shift().fn();
+    }
+    assert.equal(getCachedMathHtml("y^2", true), '<span class="katex">y^2</span>');
+    assert.equal(getCachedMathHtml("z^2", true), '<span class="katex">z^2</span>');
+    assert.equal(calls, 3);
+
+    // Cancel clears pending slice cleanly
+    scheduleMathCacheWarmup([{ latex: "w^2", displayMode: true }]);
+    assert.equal(pendingIdle.length, 1);
+    cancelMathCacheWarmup();
+    assert.equal(pendingIdle.length, 0);
+    assert.equal(getCachedMathHtml("w^2", true), null);
+  } finally {
+    clearMathCache();
+    globalThis.window = prevWindow;
+    globalThis.requestIdleCallback = prevIdle;
+    globalThis.cancelIdleCallback = prevCancelIdle;
   }
 });

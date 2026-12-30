@@ -352,6 +352,22 @@ pub struct CompactVersionedVaultGraph {
     pub omitted_ghost_count: usize,
 }
 
+/// Focused 1-hop graph payload for a single open note, capped at `max_neighbors`
+/// highest-PageRank direct neighbors while preserving the real vault node count
+/// so rankings and dot sizes match the whole-vault view identically.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalNoteGraph {
+    pub generation: u64,
+    pub center_id: String,
+    pub nodes: Vec<GraphNode>,
+    pub edge_triples: Vec<u32>,
+    pub communities: Vec<GraphCommunitySummary>,
+    pub total_vault_nodes: usize,
+    pub total_neighbor_count: usize,
+    pub shown_neighbor_count: usize,
+    pub truncated: bool,
+}
+
 /// Real-time background vault indexing progress emitted to the desktop UI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultIndexProgress {
@@ -379,6 +395,7 @@ pub struct RenameOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteOutcome {
     pub warnings: Vec<String>,
+    pub trash_id: Option<String>,
 }
 
 /// Result of saving a pasted image into the vault's configured assets directory.

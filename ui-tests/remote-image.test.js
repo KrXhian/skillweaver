@@ -95,9 +95,14 @@ test("R1 & R2: editor remote image gate blocks automatic fetch, isolates per-row
       classList: {
         add() {},
         remove() {},
+        toggle() {},
         contains() {
           return false;
         },
+      },
+      setAttribute() {},
+      getAttribute() {
+        return null;
       },
       appendChild(c) {
         c.parentNode = el;

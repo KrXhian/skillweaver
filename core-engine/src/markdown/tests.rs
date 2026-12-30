@@ -438,7 +438,7 @@ Not A Table
         Block::Table { rows, .. } if rows == &vec![
             vec!["A", "B"],
             vec!["1", ""],
-            vec!["2", "3"]
+            vec!["2", "3", "extra"]
         ]
     ));
 }
@@ -1017,4 +1017,94 @@ graph TD
     assert!(targets.contains(&"apps/engine/src/load_pipeline"));
     assert!(targets.contains(&"apps/engine/src/insert_update/postgres"));
     assert!(!targets.contains(&"apps/config/metadata/rdbms/postgres.md"));
+}
+
+#[test]
+#[ignore]
+fn f4_vault_and_10mib_note_one_block_edit_changes_only_that_block() {
+    use std::path::Path;
+
+    fn collect_md(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    collect_md(&p, out);
+                }
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                out.push(p);
+            }
+        }
+    }
+
+    fn verify_single_block_edit(path: &Path) -> Result<(), String> {
+        let orig = std::fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+        let mut blocks = parse_markdown(&orig);
+        let untouched = patch_markdown(&orig, &blocks);
+        if untouched != orig {
+            return Err(format!(
+                "round-trip without edit differed (len {} vs {})",
+                orig.len(),
+                untouched.len()
+            ));
+        }
+        // Pick the first non-empty paragraph that appears only once in the file so we can locate its exact edit.
+        let mut target_idx = None;
+        for (i, b) in blocks.iter().enumerate() {
+            if let Block::Paragraph { content, .. } = b {
+                let c = content.trim();
+                if c.len() >= 12 && !c.contains('\n') && orig.matches(c).count() == 1 {
+                    target_idx = Some((i, c.to_string()));
+                    break;
+                }
+            }
+        }
+        let Some((idx, needle)) = target_idx else {
+            return Ok(());
+        };
+        let marker = " F4EDIT12345";
+        if let Block::Paragraph { content, .. } = &mut blocks[idx] {
+            content.push_str(marker);
+        }
+        let patched = patch_markdown(&orig, &blocks);
+        let expected = orig.replacen(&needle, &format!("{needle}{marker}"), 1);
+        if patched != expected {
+            return Err(format!(
+                "unexpected bytes changed outside edited block (len {} vs {})",
+                patched.len(),
+                expected.len()
+            ));
+        }
+        Ok(())
+    }
+
+    let big_path =
+        Path::new(r"C:\Users\Krist\development-folder\h2h-test\run1\big-original\big-10240-KiB.md");
+    assert!(big_path.is_file(), "big-10240-KiB.md not found");
+    let t0 = std::time::Instant::now();
+    verify_single_block_edit(big_path).expect("10 MiB note failed F4 byte check");
+    println!("F4 10 MiB note PASS in {} ms", t0.elapsed().as_millis());
+
+    let wiki_root = Path::new(r"C:\Users\Krist\development-folder\h2h-test\run1\wiki-skillweaver");
+    assert!(wiki_root.is_dir(), "wiki-skillweaver not found");
+    let mut files = Vec::new();
+    collect_md(wiki_root, &mut files);
+    let mut failures = Vec::new();
+    for f in &files {
+        if let Err(err) = verify_single_block_edit(f) {
+            failures.push(format!("{}: {err}", f.display()));
+            if failures.len() >= 10 {
+                break;
+            }
+        }
+    }
+    println!(
+        "F4 wiki vault: {} files checked, {} with unintended byte changes",
+        files.len(),
+        failures.len()
+    );
+    assert!(failures.is_empty(), "F4 failures:\n{}", failures.join("\n"));
 }

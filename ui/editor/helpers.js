@@ -357,6 +357,7 @@ export const SLASH_ITEMS = [
   { id: "numbered_list", label: "Numbered List", hint: "1. List item" },
   { id: "todo", label: "To-do Checklist", hint: "- [ ] Task checkbox" },
   { id: "quote", label: "Quote", hint: "> Blockquote" },
+  { id: "callout", label: "Callout", hint: "Note, tip, or warning box (/callout)" },
   { id: "divider", label: "Divider", hint: "--- Horizontal rule" },
   { id: "code", label: "Code Block", hint: "``` Fenced code" },
   { id: "mermaid", label: "Mermaid Diagram", hint: "Flowchart, sequence, ER diagram (/mermaid)" },
@@ -694,7 +695,7 @@ function resolveGiantPointByOffset(root, target) {
   return { node: textNode, offset: mapCleanOffsetToDom(val, Math.max(0, target - chunkStart)) };
 }
 
-function resolvePointOffsetInText(root, container, offset, fallbackRange = null) {
+export function resolvePointOffsetInText(root, container, offset, fallbackRange = null) {
   if (!root || !container || !root.contains(container)) return null;
   if (root.classList?.contains("is-giant-block") && root.childNodes.length > 0) {
     const children = root.childNodes;
@@ -1179,6 +1180,13 @@ export function captureEditableSelectionSnapshot(
 
   const coversAll = !range.collapsed && editableSelectionCoversAll(editable);
   const expectedBlockContent = String(block?.content ?? "");
+  const callout = block?.type === "quote" ? parseCalloutContent(expectedBlockContent) : null;
+  const wrapCalloutMd = (domMd) => (callout ? joinCalloutContent(callout, domMd) : domMd);
+  const wrapCalloutBefore = (domBefore) => {
+    if (!callout) return domBefore;
+    if (domBefore) return joinCalloutContent(callout, domBefore);
+    return callout.sep ? callout.prefix : `${callout.leading}${callout.rawTag}\n`;
+  };
   const plainInfo = getPlainOrChunkedSegments(editable);
 
   if (plainInfo) {
@@ -1191,27 +1199,28 @@ export function captureEditableSelectionSnapshot(
     if (typeof startOffset === "number" && typeof endOffset === "number") {
       const safeStart = Math.max(0, Math.min(plainInfo.total, Math.min(startOffset, endOffset)));
       const safeEnd = Math.max(safeStart, Math.min(plainInfo.total, Math.max(startOffset, endOffset)));
-      const liveContent = plainInfo.segments.map((s) => s.text).join("");
+      const liveBodyText = plainInfo.segments.map((s) => s.text).join("");
       const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
-      const beforeMd = liveContent.slice(0, safeStart);
-      const selectedMd = liveContent.slice(safeStart, safeEnd);
-      const afterMd = liveContent.slice(safeEnd);
-      const nextContent = beforeMd + ins.md + afterMd;
+      const beforeBody = liveBodyText.slice(0, safeStart);
+      const selectedMd = liveBodyText.slice(safeStart, safeEnd);
+      const afterMd = liveBodyText.slice(safeEnd);
+      const nextBody = beforeBody + ins.md + afterMd;
       return {
         coversAll,
         expectedBlockContent,
-        liveContent,
-        beforeMd,
+        liveContent: wrapCalloutMd(liveBodyText),
+        beforeMd: wrapCalloutBefore(beforeBody),
         selectedMd,
         afterMd,
-        nextContent,
+        nextContent: wrapCalloutMd(nextBody),
         caretStartOffset: safeStart,
         caretAfterOffset: safeStart + ins.plainLen,
       };
     }
   }
 
-  const liveContent = domToInlineMarkdown(editable);
+  const liveBodyMd = domToInlineMarkdown(editable);
+  const liveContent = wrapCalloutMd(liveBodyMd);
   const caretStartOffset = getCaretOffsetInText(editable);
   if (coversAll) {
     const ins = computeInsertedMdAndPlainLen(insertStr, isInlinePaste, pageLookup, false);
@@ -1219,10 +1228,10 @@ export function captureEditableSelectionSnapshot(
       coversAll: true,
       expectedBlockContent,
       liveContent,
-      beforeMd: "",
-      selectedMd: liveContent,
+      beforeMd: callout ? wrapCalloutBefore("") : "",
+      selectedMd: liveBodyMd,
       afterMd: "",
-      nextContent: ins.md,
+      nextContent: wrapCalloutMd(ins.md),
       caretStartOffset: 0,
       caretAfterOffset: ins.plainLen,
     };
@@ -1288,13 +1297,13 @@ export function captureEditableSelectionSnapshot(
       cloneRange.insertNode(document.createTextNode(isInlinePaste ? ins.md : insertStr));
     }
   }
-  const nextContent = domToInlineMarkdown(clone);
+  const nextContent = wrapCalloutMd(domToInlineMarkdown(clone));
 
   return {
     coversAll: false,
     expectedBlockContent,
     liveContent,
-    beforeMd,
+    beforeMd: wrapCalloutBefore(beforeMd),
     selectedMd,
     afterMd,
     nextContent,
@@ -1360,6 +1369,99 @@ export function classifyImageSrc(src) {
   return { kind: "local", host: "", isHttps: false, isAllowedData: false };
 }
 
+function parseSvgTagAttr(openTag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const m = openTag.match(re);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? "").trim() : "";
+}
+
+function parseSvgPositiveLength(raw) {
+  if (!raw || raw.includes("%")) return null;
+  const m = raw.match(/^([0-9]*\.?[0-9]+)(?:px)?$/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+/**
+ * Inspects a data:image/svg+xml URL's opening <svg> tag to detect viewBox-only
+ * fluid SVGs that would collapse to 0x0 inside shrink-to-fit containers.
+ */
+export function extractSvgIntrinsicBox(dataUrl) {
+  const s = String(dataUrl || "").trim();
+  const match = s.match(/^data:image\/svg\+xml([^,]*),/i);
+  if (!match) return null;
+  const meta = (match[1] || "").toLowerCase();
+  const payload = s.slice(match[0].length);
+  let header = "";
+  try {
+    if (meta.includes(";base64")) {
+      const compact = payload.replace(/\s+/g, "");
+      const sliceLen = Math.floor(Math.min(compact.length, 2048) / 4) * 4;
+      if (sliceLen === 0) return { fluid: true, width: null, height: null };
+      header = atob(compact.slice(0, sliceLen));
+    } else {
+      header = decodeURIComponent(payload.slice(0, 2048));
+    }
+  } catch {
+    return { fluid: true, width: null, height: null };
+  }
+  const tagMatch = header.match(/<svg\b[^>]*>/i);
+  if (!tagMatch) return { fluid: true, width: null, height: null };
+  const openTag = tagMatch[0];
+  const width = parseSvgPositiveLength(parseSvgTagAttr(openTag, "width"));
+  const height = parseSvgPositiveLength(parseSvgTagAttr(openTag, "height"));
+  if (width !== null && height !== null) {
+    return { fluid: false, width, height };
+  }
+  const viewBoxRaw = parseSvgTagAttr(openTag, "viewBox");
+  if (viewBoxRaw) {
+    const parts = viewBoxRaw.split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
+      return { fluid: true, width: parts[2], height: parts[3] };
+    }
+  }
+  return { fluid: true, width: null, height: null };
+}
+
+/**
+ * Gives viewBox-only SVG <img> elements explicit fluid sizing and aspect ratio,
+ * and resets those overrides for explicit-size SVGs and raster images.
+ */
+export function applySvgImageSizing(imgEl, frameEl, dataUrl, { maxHeightPx = 540 } = {}) {
+  if (!imgEl) return null;
+  imgEl.classList?.remove?.("is-svg-fluid");
+  if (imgEl.style) {
+    imgEl.style.aspectRatio = "";
+    imgEl.style.width = "";
+  }
+  if (frameEl) {
+    frameEl.classList?.remove?.("is-svg-fluid");
+    if (frameEl.style) {
+      frameEl.style.maxWidth = "";
+    }
+  }
+  const box = extractSvgIntrinsicBox(dataUrl);
+  if (!box?.fluid) return box;
+  imgEl.classList?.add?.("is-svg-fluid");
+  if (frameEl) frameEl.classList?.add?.("is-svg-fluid");
+  if (box.width > 0 && box.height > 0) {
+    const cappedW =
+      maxHeightPx > 0 && box.height > maxHeightPx
+        ? Math.round(maxHeightPx * (box.width / box.height))
+        : Math.round(box.width);
+    if (frameEl?.style) {
+      frameEl.style.maxWidth = `min(100%, ${cappedW}px)`;
+    } else if (imgEl.style) {
+      imgEl.style.width = `min(100%, ${cappedW}px)`;
+    }
+    if (imgEl.style) {
+      imgEl.style.aspectRatio = `${box.width} / ${box.height}`;
+    }
+  }
+  return box;
+}
+
 export function collectLocalImageSrcs(blocks) {
   const out = new Set();
   for (const b of blocks || []) {
@@ -1388,6 +1490,115 @@ export function stripBlockTriggerPrefix(text, targetType) {
     return s.replace(/^>(?:[\u00A0 ]+|$)/, "");
   }
   return s;
+}
+
+export const CALLOUT_TYPES = [
+  { id: "note", tag: "NOTE", label: "Note" },
+  { id: "tip", tag: "TIP", label: "Tip" },
+  { id: "important", tag: "IMPORTANT", label: "Important" },
+  { id: "warning", tag: "WARNING", label: "Warning" },
+  { id: "caution", tag: "CAUTION", label: "Caution" },
+];
+
+export const CALLOUT_META_BY_ID = Object.fromEntries(CALLOUT_TYPES.map((t) => [t.id, t]));
+
+export const CALLOUT_ICONS = {
+  note: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6M8 5h.01"/></svg>',
+  tip: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 12.2h3.6M6.8 14h2.4"/><path d="M5.4 9.7a4 4 0 1 1 5.2 0c-.5.4-.8 1-.8 1.6v.2H6.2v-.2c0-.6-.3-1.2-.8-1.6z"/></svg>',
+  important: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h10a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 13 12H7.2L4 14.3V12H3a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 3 3z"/><path d="M8 5.8v2.6M8 10h.01"/></svg>',
+  warning: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7.1 2.7a1 1 0 0 1 1.8 0l5.2 9.4A1 1 0 0 1 13.2 13.5H2.8a1 1 0 0 1-.9-1.4z"/><path d="M8 6.4v3M8 11.2h.01"/></svg>',
+  caution: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 2h4.8l3.6 3.6v4.8L10.4 14H5.6L2 10.4V5.6z"/><path d="M8 5.2v3.2M8 10.8h.01"/></svg>',
+};
+
+export const CALLOUT_CHEVRON_SVG =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>';
+
+const CALLOUT_TAG_RE = /^([ \t]*)(\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\])([ \t]*\r?\n|[ \t]+|$)([\s\S]*)$/i;
+
+/**
+ * Splits a callout quote block's content into its exact original prefix and body.
+ * Returns null for normal quotes and unknown tags (e.g. [!FOO]).
+ * Invariant: parsed.prefix + parsed.body === content byte-for-byte.
+ */
+export function parseCalloutContent(content) {
+  if (typeof content !== "string") return null;
+  const m = CALLOUT_TAG_RE.exec(content);
+  if (!m) return null;
+  const leading = m[1];
+  const rawTag = m[2];
+  const type = m[3].toLowerCase();
+  const sep = m[4];
+  const body = m[5];
+  return { leading, rawTag, type, sep, body, prefix: leading + rawTag + sep };
+}
+
+export function isCalloutBlock(block) {
+  return Boolean(block && block.type === "quote" && parseCalloutContent(block.content));
+}
+
+/**
+ * Reattaches the callout tag prefix to an edited body string.
+ * Leaves untouched content byte-identical (preserving lowercase tags and separators).
+ */
+export function joinCalloutContent(parsed, nextBody) {
+  const body = String(nextBody ?? "");
+  if (!parsed) return body;
+  if (body === parsed.body) return parsed.prefix + parsed.body;
+  if (body === "") return parsed.leading + parsed.rawTag;
+  if (parsed.sep === "") return `${parsed.leading}${parsed.rawTag}\n${body}`;
+  return `${parsed.leading}${parsed.rawTag}${parsed.sep}${body}`;
+}
+
+export function replaceCalloutType(content, nextType) {
+  const parsed = parseCalloutContent(content);
+  const meta = CALLOUT_META_BY_ID[String(nextType || "").toLowerCase()];
+  if (!parsed || !meta) return content;
+  return `${parsed.leading}[!${meta.tag}]${parsed.sep}${parsed.body}`;
+}
+
+export function stripCalloutPrefix(content) {
+  const parsed = parseCalloutContent(content);
+  return parsed ? parsed.body : String(content ?? "");
+}
+
+export function getCalloutDisplayBody(block) {
+  if (block?.type === "quote") {
+    const parsed = parseCalloutContent(block.content);
+    if (parsed) return parsed.body;
+  }
+  return String(block?.content ?? "");
+}
+
+export function isEditableHtmlUnchanged(editable, nextHtml) {
+  if (!editable) return false;
+  if (editable.innerHTML === nextHtml) return true;
+  if (typeof document === "undefined") return false;
+  const probe = document.createElement("div");
+  probe.innerHTML = nextHtml;
+  return editable.innerHTML === probe.innerHTML;
+}
+
+export function restoreSelectionOffsetsNoFocus(editable, offsets) {
+  if (!editable || !offsets || typeof window === "undefined") return;
+  const anchor = Math.max(0, Number(offsets.anchor ?? offsets.anchorOffset) || 0);
+  const focus = Math.max(0, Number(offsets.focus ?? offsets.focusOffset) || 0);
+  const start = Math.min(anchor, focus);
+  const end = Math.max(anchor, focus);
+  const range = createRangeAtCharOffsets(editable, start, end);
+  if (!range) return;
+  const sel = window.getSelection();
+  if (!sel) return;
+  sel.removeAllRanges();
+  if (anchor > focus && typeof sel.setBaseAndExtent === "function") {
+    sel.setBaseAndExtent(
+      range.endContainer,
+      range.endOffset,
+      range.startContainer,
+      range.startOffset
+    );
+  } else {
+    sel.addRange(range);
+  }
 }
 
 /**

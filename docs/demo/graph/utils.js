@@ -15,16 +15,16 @@
 
 export const FOLDER_PALETTE_MORNING = [
   "#2474a6", // Pond Blue
-  "#5ea34f", // Lily Leaf
+  "#4f9142", // Lily Leaf
   "#e06187", // Lotus Pink
-  "#d9a429", // Sun Gold
+  "#b38214", // Sun Gold
   "#3d8fa3", // Shallow Teal
   "#7b6bb8", // Iris
-  "#d97742", // Terracotta
+  "#cb6a35", // Terracotta
   "#2f8f78", // Reed Green
   "#b85c8f", // Dusk Rose
   "#4c7ecf", // Sky
-  "#8fa33a", // Moss
+  "#738529", // Moss
   "#c9646b", // Coral
 ];
 
@@ -32,7 +32,7 @@ export const FOLDER_PALETTE_AFTERNOON = [
   "#c95b32", // Sunlit Terracotta
   "#3d7d8a", // Cool Teal
   "#639a4b", // Meadow Green
-  "#d99a26", // Apricot Gold
+  "#b37a12", // Apricot Gold
   "#b8526a", // Lotus Coral
   "#546e8f", // Slate Blue
   "#8c7a3e", // Warm Reed
@@ -101,6 +101,14 @@ export function rectsOverlap(a, b, padX = 5, padY = 4) {
     a.y + a.h + padY < b.y ||
     b.y + b.h + padY < a.y
   );
+}
+
+export function rectHitsCircle(rect, cx, cy, r) {
+  const nearX = cx < rect.x ? rect.x : cx > rect.x + rect.w ? rect.x + rect.w : cx;
+  const nearY = cy < rect.y ? rect.y : cy > rect.y + rect.h ? rect.y + rect.h : cy;
+  const dx = cx - nearX;
+  const dy = cy - nearY;
+  return dx * dx + dy * dy < r * r;
 }
 
 export function formatTokens(n) {

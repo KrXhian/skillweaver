@@ -20,9 +20,53 @@ import {
   blendColors,
   colorWithAlpha,
   parseColorRgb,
+  rectHitsCircle,
   rectsOverlap,
   roundRectPath,
 } from "./utils.js";
+
+/**
+ * Word-wraps canvas text to fit within maxWidth pixels, breaking a single
+ * overlong word only when necessary so text never clips past the edge.
+ */
+export function wrapCanvasText(ctx, text, maxWidth) {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  const limit = Math.max(48, Number(maxWidth) || 240);
+  const words = clean.split(/\s+/);
+  const lines = [];
+  let current = "";
+  const measure = (s) => (ctx?.measureText ? ctx.measureText(s).width : s.length * 7);
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (measure(candidate) <= limit) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      lines.push(current);
+      current = "";
+    }
+    if (measure(word) <= limit) {
+      current = word;
+      continue;
+    }
+    let chunk = "";
+    for (const ch of word) {
+      const next = chunk + ch;
+      if (chunk && measure(next) > limit) {
+        lines.push(chunk);
+        chunk = ch;
+      } else {
+        chunk = next;
+      }
+    }
+    current = chunk;
+  }
+  if (current) lines.push(current);
+  return lines;
+}
 
 /**
  * 2D Canvas palette, node/edge styling, and draw methods for GraphView.
@@ -58,8 +102,8 @@ export const graphRenderer2dMethods = {
       strongEdge: cs.getPropertyValue("--sw-graph-edge-active").trim() || accent,
       mediumEdge: accent,
       weakEdge: isAfternoon ? "#787066" : isLight ? "#6c8596" : "#8ca3b8",
-      skillColor: isAfternoon ? "#b8526a" : isLight ? "#8459ab" : "#d9a7c7",
-      ghostColor: isAfternoon ? "#c95b32" : isLight ? "#d95f76" : "#f2cf7e",
+      skillColor: isAfternoon ? "#a34259" : isLight ? "#8459ab" : "#d9a7c7",
+      ghostColor: isLight ? "#8a4a6b" : "#f2cf7e",
       rootColor: isAfternoon ? "#526569" : isLight ? "#415c6d" : "#8ca3b8",
       neutralNode: isAfternoon ? "#a89f91" : isLight ? "#8ea3b0" : "#5c748c",
       mutedIncoming: isAfternoon ? "#635b52" : isLight ? "#415c6d" : "#8ca3b8",
@@ -70,10 +114,10 @@ export const graphRenderer2dMethods = {
       graphGrid: cs.getPropertyValue("--sw-graph-grid").trim() || (isLight ? "rgba(22, 43, 56, 0.055)" : "rgba(140, 163, 184, 0.075)"),
       edgeBase: cs.getPropertyValue("--sw-graph-edge").trim() || (isLight ? "rgba(36, 116, 166, 0.24)" : "rgba(104, 187, 227, 0.22)"),
       pillBg: isAfternoon
-        ? "rgba(255, 253, 249, 0.92)"
+        ? "rgba(255, 253, 249, 0.96)"
         : isLight
-          ? "rgba(252, 254, 253, 0.92)"
-          : "rgba(30, 42, 59, 0.90)",
+          ? "rgba(252, 254, 253, 0.96)"
+          : "rgba(28, 40, 56, 0.95)",
       pillBorder: cs.getPropertyValue("--border-subtle").trim() || (isLight ? "rgba(22, 43, 56, 0.14)" : "rgba(140, 163, 184, 0.22)"),
       folderPalette,
     };
@@ -102,7 +146,7 @@ export const graphRenderer2dMethods = {
   nodeRadius(node, currentFile = null) {
     let base = node._baseRadius;
     if (base === undefined) {
-      const nodeCount = Math.max(1, this.rawNodes.length);
+      const nodeCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
       const prRatio =
         typeof node.pagerank === "number" && node.pagerank > 0 ? node.pagerank * nodeCount : 1;
       const excessPr = Math.max(0, prRatio - 1);
@@ -141,7 +185,8 @@ export const graphRenderer2dMethods = {
 
   draw() {
     if (!this.width || !this.height) return;
-    const ctx = this.ctx;
+    const ctx = typeof this.ensure2dContext === "function" ? this.ensure2dContext() : this.ctx;
+    if (!ctx) return;
     const colors = this.getThemeColors();
     const currentFile = this.getCurrentFile();
     const currentNode = currentFile ? this.findNodeById(currentFile) : null;
@@ -151,6 +196,7 @@ export const graphRenderer2dMethods = {
     const focusNeighbors = focusNode ? this.getUndirectedNeighborIds(focusNode) : null;
     const folderHover = !focusId ? this.hoveredFolderGroup : null;
     const hasActiveRest = Boolean(activeCurrentId && !focusId && !folderHover && !this.clusterMode);
+    const isWholeVaultRest = Boolean(hasActiveRest && !this.localMode);
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -175,20 +221,72 @@ export const graphRenderer2dMethods = {
 
     if (this.nodes.length === 0) {
       this.glRenderer?.clear();
-      ctx.fillStyle = colors.textMuted;
-      ctx.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(
-        this._loadInFlight
-          ? "Building knowledge graph..."
-          : this.rawNodes.length === 0
-            ? "Open a folder with Markdown notes to view the graph."
-            : "No nodes match the current graph filter.",
-        this.width / 2,
-        this.height / 2
-      );
+      this.renderEmptyOverlay?.();
+      if (!this.emptyOverlayEl || this.emptyOverlayEl.hidden) {
+        const emptyText = this._loadInFlight
+          ? "Loading graph..."
+          : this._loadError
+            ? "Could not load graph."
+            : this.rawNodes.length === 0
+              ? "Open a folder with Markdown notes to view the graph."
+              : "No notes match the current filter.";
+        ctx.fillStyle = colors.textMuted;
+        ctx.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        const maxWidth = Math.max(80, this.width - 32);
+        const lineHeight = 18;
+        const lines = wrapCanvasText(ctx, emptyText, maxWidth);
+        const totalH = lines.length * lineHeight;
+        const startY = Math.round((this.height - totalH) / 2);
+        lines.forEach((line, i) => {
+          ctx.fillText(line, this.width / 2, startY + i * lineHeight);
+        });
+      }
       ctx.restore();
       return;
+    }
+    if (this.emptyOverlayEl) this.emptyOverlayEl.hidden = true;
+
+    if (this.edgeCount === 0 && !this._loadInFlight) {
+      ctx.save();
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      ctx.fillStyle = colors.textMuted;
+      ctx.font = "12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      const hintText = this.localMode
+        ? "This note has no links yet. Type @@ to link it to another note."
+        : "Your notes are not linked yet. Type @@ in a note to link to another one.";
+      const maxWidth = Math.max(80, this.width - 32);
+      const lineHeight = 17;
+      const lines = wrapCanvasText(ctx, hintText, maxWidth);
+      const blockH = lines.length * lineHeight;
+      const topSafeY = this.displayMode === "fullscreen" ? 72 : 20;
+      const bottomSafeY = this.height - 68;
+      let minNodeTop = Infinity;
+      let maxNodeBottom = -Infinity;
+      const zoom = this.camera?.zoom || 1;
+      const camY = this.camera?.y || 0;
+      for (const n of this.nodes) {
+        const sy = this.height / 2 + (n.y + camY) * zoom;
+        const r = (this.getNodeRadius?.(n, currentFile) || 8) * Math.min(1.5, Math.max(0.7, zoom));
+        minNodeTop = Math.min(minNodeTop, sy - r - 12);
+        maxNodeBottom = Math.max(maxNodeBottom, sy + r + 32);
+      }
+      const bottomCandidate = Math.max(topSafeY, bottomSafeY - blockH);
+      let startY = bottomCandidate;
+      if (Number.isFinite(maxNodeBottom) && bottomCandidate < maxNodeBottom + 14) {
+        const bottomGap = bottomSafeY - maxNodeBottom;
+        const topGap = minNodeTop - topSafeY;
+        if (topGap >= blockH + 14 || topGap > bottomGap) {
+          startY = topSafeY;
+        }
+      }
+      lines.forEach((line, i) => {
+        ctx.fillText(line, this.width / 2, Math.round(startY + i * lineHeight));
+      });
+      ctx.restore();
     }
 
     const useWebGL = Boolean(this.nodes.length > 1500 && this.ensureGlRenderer()?.supported);
@@ -245,6 +343,7 @@ export const graphRenderer2dMethods = {
       if (this._glEdgesDirty) {
         const edgeN = this.edgeCount;
         const baseRgbBytes = getRgbBytes(colors.edgeBase);
+        const neutralRgbBytes = getRgbBytes(colors.neutralNode);
         const strongRgbBytes = getRgbBytes(colors.strongEdge);
         const mediumRgbBytes = getRgbBytes(colors.mediumEdge);
         const nodes = this.nodes;
@@ -281,6 +380,7 @@ export const graphRenderer2dMethods = {
 
         const totalEdges = nHi + nMed + nLo;
         const totalBytes = totalEdges * 16; // 2 vertices * 8 bytes (float32 nodeIdx + uint8 rgba)
+        this._glBridgeVertStart = this.clusterMode && nLo > 0 ? (nHi + nMed) * 2 : 0;
         if (totalBytes > 0) {
           const ab = new ArrayBuffer(totalBytes);
           const f32 = new Float32Array(ab);
@@ -290,7 +390,7 @@ export const graphRenderer2dMethods = {
           let offLo = (nHi + nMed) * 16;
 
           const ALPHA_CLUSTER_TOPIC = Math.round(0.30 * 255);
-          const ALPHA_CLUSTER_OTHER = Math.round(0.09 * 255);
+          const ALPHA_CLUSTER_OTHER = Math.round(0.05 * 255);
           const ALPHA_STRONG = Math.round(0.52 * 255);
           const ALPHA_MEDIUM = Math.round(0.40 * 255);
           const ALPHA_BASE = Math.round(0.24 * 255);
@@ -315,6 +415,7 @@ export const graphRenderer2dMethods = {
                 aByte = ALPHA_CLUSTER_TOPIC;
                 tier = strength >= 1 ? 0 : 1;
               } else {
+                rgb = neutralRgbBytes;
                 aByte = ALPHA_CLUSTER_OTHER;
                 tier = 2;
               }
@@ -392,25 +493,28 @@ export const graphRenderer2dMethods = {
           let rgb;
           let a;
 
-          if (hasActiveRest) {
+          if (isWholeVaultRest) {
             const rel = this.relevanceMap?.get(node.id);
             const hop = rel?.hop ?? 3;
-            const score = rel?.score ?? 0.12;
+            rgb = getRgb(this.nodeColor(node, colors));
+            a = isGhost ? 0.80 : hop === 1 ? 1.0 : 0.90;
+          } else if (hasActiveRest) {
+            const rel = this.relevanceMap?.get(node.id);
+            const hop = rel?.hop ?? 3;
+            const baseCol = this.nodeColor(node, colors);
             if (hop === 1) {
-              const colorMix =
-                rel.strength === "strong" ? 0.50 : rel.strength === "medium" ? 0.36 : 0.22;
-              rgb = getRgb(blendColors(colors.neutralNode, this.nodeColor(node, colors), colorMix));
-              a = Math.min(0.84, 0.44 + (score - 0.48) * 0.9);
+              rgb = getRgb(baseCol);
+              a = isGhost ? 0.95 : 1.0;
             } else if (hop === 2) {
-              rgb = neutralRgb;
-              a = this.displayMode === "side" ? 0.24 : 0.32;
+              rgb = getRgb(blendColors(colors.neutralNode, baseCol, 0.45));
+              a = isGhost ? 0.68 : 0.72;
             } else {
               rgb = neutralRgb;
-              a = this.displayMode === "side" ? 0.13 : 0.18;
+              a = this.displayMode === "side" ? 0.45 : 0.50;
             }
           } else {
             rgb = getRgb(this.nodeColor(node, colors));
-            a = isDimmed ? 0.16 : isGhost ? 0.45 : 1.0;
+            a = isDimmed ? (isGhost ? 0.30 : 0.55) : isGhost ? 0.45 : 1.0;
           }
 
           buf[ptr++] = i;
@@ -433,13 +537,22 @@ export const graphRenderer2dMethods = {
         maxEdgeVerts = Math.max(40000, Math.floor((maxEdgeVerts * frac) / 2) * 2);
         edgeAlphaScale = 0.58 + 0.42 * t;
       }
+      if (this._cameraInteracting && maxEdgeVerts > 48000) {
+        const interactCap = z > 0.40 ? 48000 : z > 0.25 ? 80000 : 120000;
+        maxEdgeVerts = Math.min(maxEdgeVerts, interactCap);
+      }
 
       let edgeDimColor = null;
       if (focusId || folderHover || hasActiveRest) {
-        const baseRgb = getRgb(colors.edgeBase);
+        const dimRgb = getRgb(colors.neutralNode);
         const dimAlpha = focusId ? 0.06 : folderHover ? 0.10 : 0.05;
-        edgeDimColor = [baseRgb[0], baseRgb[1], baseRgb[2], dimAlpha];
+        edgeDimColor = [dimRgb[0], dimRgb[1], dimRgb[2], dimAlpha];
       }
+
+      const lineCap = focusId || folderHover ? 0.25 : 0.35;
+      const useBridgeCap = this.clusterMode && !focusId && !folderHover && !hasActiveRest;
+      const bridgeVertStart = useBridgeCap ? this._glBridgeVertStart || 0 : 0;
+      const bridgeCap = useBridgeCap && bridgeVertStart > 0 ? 0.10 : 0;
 
       this.glRenderer.render(
         this.camera.x,
@@ -449,7 +562,10 @@ export const graphRenderer2dMethods = {
         this.height,
         maxEdgeVerts,
         edgeAlphaScale,
-        edgeDimColor
+        edgeDimColor,
+        lineCap,
+        bridgeVertStart,
+        bridgeCap
       );
     }
 
@@ -502,14 +618,16 @@ export const graphRenderer2dMethods = {
     const overlayStrokeBatches = new Map();
     const overlayArrowBatches = new Map();
     const focusIdx = focusNode && typeof focusNode._idx === "number" ? focusNode._idx : -1;
+    const focusDeg = focusNeighbors ? focusNeighbors.size : 0;
     const currentIdx = currentNode && typeof currentNode._idx === "number" ? currentNode._idx : -1;
-    const skip2dEdgeLoop = useWebGL && !folderHover && focusIdx < 0 && currentIdx < 0;
+    const draw2dFolderEdges = Boolean(folderHover && !useWebGL);
+    const skip2dEdgeLoop = useWebGL && !draw2dFolderEdges && focusIdx < 0 && currentIdx < 0;
     for (let i = 0; !skip2dEdgeLoop && i < edgeN; i++) {
       const sIdx = edgeSrc[i];
       const tIdx = edgeDst[i];
       if (
         useWebGL &&
-        !folderHover &&
+        !draw2dFolderEdges &&
         sIdx !== focusIdx &&
         tIdx !== focusIdx &&
         sIdx !== currentIdx &&
@@ -548,7 +666,7 @@ export const graphRenderer2dMethods = {
       const isFolderEdge =
         folderHover && (src.groupKey === folderHover || dst.groupKey === folderHover);
 
-      if (useWebGL && !touchesFocus && !touchesCurrent && !isFolderEdge) {
+      if (useWebGL && !touchesFocus && !touchesCurrent && !draw2dFolderEdges) {
         continue; // Rendered by WebGL2 batch above
       }
 
@@ -611,10 +729,20 @@ export const graphRenderer2dMethods = {
       if (focusId) {
         if (touchesFocus) {
           strokeColor = strengthColor;
-          alpha = 0.94;
-          lineWidth = baseLineWidth * 1.42 * weightWidthMult;
+          if (focusDeg > 30) {
+            const hubT = Math.min(1, Math.log2(focusDeg / 30) / Math.log2(400 / 30));
+            const widthScale = 1.42 - 0.77 * hubT;
+            const effWeightMult = 1 + (weightWidthMult - 1) * (1 - 0.65 * hubT);
+            const baseAlpha = 0.94 - 0.68 * Math.pow(hubT, 0.85);
+            const strengthMod = strength === 2 ? 1.15 : strength === 1 ? 1.0 : 0.78;
+            alpha = Math.round(Math.min(0.94, Math.max(0.18, baseAlpha * strengthMod)) * 50) / 50;
+            lineWidth = baseLineWidth * widthScale * effWeightMult;
+          } else {
+            alpha = 0.94;
+            lineWidth = baseLineWidth * 1.42 * weightWidthMult;
+          }
         } else {
-          strokeColor = colors.edgeBase;
+          strokeColor = colors.neutralNode;
           alpha = 0.07;
           lineWidth = baseLineWidth;
         }
@@ -652,8 +780,8 @@ export const graphRenderer2dMethods = {
           strokeColor = this.groupColor(src.groupKey, colors);
           alpha = strength === 2 ? 0.56 : strength === 1 ? 0.44 : 0.30;
         } else {
-          strokeColor = colors.edgeBase;
-          alpha = strength === 2 ? 0.24 : 0.12;
+          strokeColor = colors.neutralNode;
+          alpha = strength === 2 ? 0.16 : 0.08;
           lineWidth = baseLineWidth * 0.9;
         }
       } else {
@@ -667,6 +795,7 @@ export const graphRenderer2dMethods = {
 
       const drawArrow =
         this.showArrows &&
+        !(touchesFocus && focusDeg > 120) &&
         (alpha >= 0.20 || touchesFocus) &&
         (!largeGraph || touchesFocus || touchesCurrent || zoom >= 0.35);
       const arrowInset = drawArrow ? arrowSize * 0.65 : 0;
@@ -761,12 +890,12 @@ export const graphRenderer2dMethods = {
       ctx.stroke();
     };
     if (clusterEdgeBatches) {
-      flushEdgeBatch(clusterBridgeBatch, colors.edgeBase, 0.11, baseLineWidth * 0.85);
+      flushEdgeBatch(clusterBridgeBatch, colors.neutralNode, 0.07, baseLineWidth * 0.85);
       for (const [groupKey, batch] of clusterEdgeBatches.entries()) {
         flushEdgeBatch(batch, this.groupColor(groupKey, colors), 0.34, baseLineWidth);
       }
     }
-    flushEdgeBatch(bgDimBatch, colors.edgeBase, focusId ? 0.07 : folderHover ? 0.12 : 0.06, baseLineWidth * 0.9);
+    flushEdgeBatch(bgDimBatch, colors.neutralNode, focusId ? 0.07 : folderHover ? 0.12 : 0.06, baseLineWidth * 0.9);
     flushEdgeBatch(bgWeakBatch, colors.edgeBase, 0.36, baseLineWidth);
     flushEdgeBatch(bgMediumBatch, colors.mediumEdge, 0.44, baseLineWidth * 1.15);
     flushEdgeBatch(bgStrongBatch, colors.strongEdge, 0.58, baseLineWidth * 1.3);
@@ -862,30 +991,29 @@ export const graphRenderer2dMethods = {
 
         let nodeAlpha;
         let nodeCol;
-        if (hasActiveRest) {
+        if (isWholeVaultRest) {
           const rel = this.relevanceMap?.get(node.id);
           const hop = rel?.hop ?? 3;
-          const score = rel?.score ?? 0.12;
+          nodeAlpha = isGhost ? 0.80 : hop === 1 ? 1 : 0.90;
+          nodeCol = baseGroupCol;
+        } else if (hasActiveRest) {
+          const rel = this.relevanceMap?.get(node.id);
+          const hop = rel?.hop ?? 3;
           if (hop === 1) {
-            const colorMix =
-              rel.strength === "strong" ? 0.50 : rel.strength === "medium" ? 0.36 : 0.22;
-            nodeAlpha = Math.min(0.84, 0.44 + (score - 0.48) * 0.9);
-            nodeCol = blendColors(colors.neutralNode, baseGroupCol, colorMix);
+            nodeAlpha = isGhost ? 0.95 : 1;
+            nodeCol = baseGroupCol;
           } else if (hop === 2) {
-            nodeAlpha =
-              this.displayMode === "side"
-                ? Math.min(0.30, 0.18 + (score - 0.22) * 0.65)
-                : Math.min(0.38, 0.24 + (score - 0.22) * 0.75);
-            nodeCol = colors.neutralNode;
+            nodeAlpha = isGhost ? 0.68 : 0.72;
+            nodeCol = blendColors(colors.neutralNode, baseGroupCol, 0.45);
           } else {
-            nodeAlpha = this.displayMode === "side" ? 0.13 : 0.18;
+            nodeAlpha = this.displayMode === "side" ? 0.45 : 0.50;
             nodeCol = colors.neutralNode;
           }
         } else if (isGhost) {
-          nodeAlpha = isDimmed ? 0.12 : 0.45;
+          nodeAlpha = isDimmed ? 0.30 : 0.45;
           nodeCol = baseGroupCol;
         } else {
-          nodeAlpha = isDimmed ? 0.16 : 1;
+          nodeAlpha = isDimmed ? 0.55 : 1;
           nodeCol = baseGroupCol;
         }
 
@@ -1029,26 +1157,25 @@ export const graphRenderer2dMethods = {
             : !node.exists || node.kind === "ghost"
               ? colors.ghostColor
               : colors.accent;
+      } else if (isWholeVaultRest) {
+        const hop = rel?.hop ?? 3;
+        nodeAlpha = node.exists ? (hop === 1 ? 1 : 0.90) : 0.80;
+        nodeCol = baseGroupCol;
       } else if (hasActiveRest) {
         const hop = rel?.hop ?? 3;
-        const score = rel?.score ?? 0.12;
+        const isGhost = !node.exists || node.kind === "ghost";
         if (hop === 1) {
-          const colorMix =
-            rel.strength === "strong" ? 0.50 : rel.strength === "medium" ? 0.36 : 0.22;
-          nodeAlpha = Math.min(0.84, 0.44 + (score - 0.48) * 0.9);
-          nodeCol = blendColors(colors.neutralNode, baseGroupCol, colorMix);
+          nodeAlpha = isGhost ? 0.95 : 1;
+          nodeCol = baseGroupCol;
         } else if (hop === 2) {
-          nodeAlpha =
-            this.displayMode === "side"
-              ? Math.min(0.30, 0.18 + (score - 0.22) * 0.65)
-              : Math.min(0.38, 0.24 + (score - 0.22) * 0.75);
-          nodeCol = blendColors(colors.neutralNode, baseGroupCol, 0.10);
+          nodeAlpha = isGhost ? 0.68 : 0.72;
+          nodeCol = blendColors(colors.neutralNode, baseGroupCol, 0.45);
         } else {
-          nodeAlpha = this.displayMode === "side" ? 0.13 : 0.18;
+          nodeAlpha = this.displayMode === "side" ? 0.45 : 0.50;
           nodeCol = colors.neutralNode;
         }
       } else {
-        nodeAlpha = isDimmed ? 0.16 : node.exists ? 1 : 0.78;
+        nodeAlpha = isDimmed ? (node.exists ? 0.55 : 0.30) : node.exists ? 1 : 0.78;
         nodeCol = baseGroupCol;
       }
 
@@ -1062,7 +1189,7 @@ export const graphRenderer2dMethods = {
         ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
         ctx.fillStyle = colorWithAlpha(
           nodeCol,
-          hasActiveRest ? 0.12 : colors.isLight ? 0.10 : 0.14
+          hasActiveRest && !isWholeVaultRest ? 0.12 : colors.isLight ? 0.10 : 0.14
         );
         ctx.fill();
         ctx.setLineDash([2.8, 2.8]);
@@ -1168,7 +1295,25 @@ export const graphRenderer2dMethods = {
     // 3. Screen-space collision-free frosted label pills
     const fontSize = Math.max(10.5, Math.min(12.5, 11.5 * Math.pow(Math.max(0.1, zoom), 0.12)));
     const placedRects = [];
+    const drawnLabels = [];
     const pillHeight = fontSize + 8;
+    const EDGE_MARGIN = 6;
+
+    const nodeCircles = [];
+    for (let i = 0; i < visibleNodes.length; i++) {
+      const vn = visibleNodes[i];
+      const vs = this.worldToScreen(vn.x, vn.y);
+      const vr = this.nodeRadius(vn, currentFile) * zoom;
+      if (
+        vs.x + vr < -32 ||
+        vs.x - vr > this.width + 32 ||
+        vs.y + vr < -32 ||
+        vs.y - vr > this.height + 32
+      ) {
+        continue;
+      }
+      nodeCircles.push({ id: vn.id, x: vs.x, y: vs.y, r: vr });
+    }
 
     let labelCandidates;
     const zoomShowsAllLabels = zoom >= 0.45 || (this.nodes.length <= 28 && zoom >= 0.28);
@@ -1207,7 +1352,7 @@ export const graphRenderer2dMethods = {
         labelCandidates.push(n);
       }
     } else {
-      const nodeCount = Math.max(1, this.rawNodes.length);
+      const nodeCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
       labelCandidates = visibleNodes
         .filter((node) => {
           const isPriority =
@@ -1217,6 +1362,7 @@ export const graphRenderer2dMethods = {
           if (isPriority) return true;
           const isNeighbor = Boolean(focusNeighbors && focusNeighbors.has(node.id));
           if (isNeighbor) return true;
+          if (focusId) return false;
           return zoomShowsAllLabels;
         })
         .sort((a, b) => {
@@ -1256,6 +1402,7 @@ export const graphRenderer2dMethods = {
 
       if (
         hasActiveRest &&
+        !this.localMode &&
         this.displayMode === "side" &&
         !isCurrent &&
         (rel?.hop ?? 3) >= 2 &&
@@ -1281,31 +1428,88 @@ export const graphRenderer2dMethods = {
       const textWidth = ctx.measureText(rawLabel).width;
       const leadDotSpace = isCurrent ? 10 : 0;
       const pillWidth = textWidth + 12 + leadDotSpace;
-      const px = screen.x - pillWidth / 2;
-      const py = screen.y + rScreen + (isCurrent ? 9 : 6);
+      const gap = isCurrent ? 9 : 6;
+      const maxClampShift = pillWidth * 0.45 + rScreen;
+      const minXAllowed = EDGE_MARGIN;
+      const maxXAllowed = this.width - EDGE_MARGIN - pillWidth;
 
-      if (
-        px + pillWidth < 0 ||
-        px > this.width ||
-        py + pillHeight < 0 ||
-        py > this.height
-      ) {
-        continue;
+      const fitsInPanel = (rect) =>
+        rect.x >= EDGE_MARGIN &&
+        rect.x + rect.w <= this.width - EDGE_MARGIN &&
+        rect.y >= EDGE_MARGIN &&
+        rect.y + rect.h <= this.height - EDGE_MARGIN;
+
+      const hitsPlaced = (rect) => {
+        for (let rIdx = 0; rIdx < placedRects.length; rIdx++) {
+          if (rectsOverlap(rect, placedRects[rIdx], 5, 4)) return true;
+        }
+        return false;
+      };
+
+      const hitsAnyDot = (rect) => {
+        for (let cIdx = 0; cIdx < nodeCircles.length; cIdx++) {
+          const c = nodeCircles[cIdx];
+          if (rectHitsCircle(rect, c.x, c.y, c.r + 3)) return true;
+        }
+        return false;
+      };
+
+      const centeredX = screen.x - pillWidth / 2;
+      const clampedX = Math.max(minXAllowed, Math.min(maxXAllowed, centeredX));
+      const belowY = screen.y + rScreen + gap;
+      const aboveY = screen.y - rScreen - gap - pillHeight;
+      const candidates = [{ x: centeredX, y: belowY, w: pillWidth, h: pillHeight }];
+      if (maxXAllowed >= minXAllowed && Math.abs(clampedX - centeredX) > 0.5 && Math.abs(clampedX + pillWidth / 2 - screen.x) <= maxClampShift) {
+        candidates.push({ x: clampedX, y: belowY, w: pillWidth, h: pillHeight });
+      }
+      candidates.push({ x: centeredX, y: aboveY, w: pillWidth, h: pillHeight });
+      if (maxXAllowed >= minXAllowed && Math.abs(clampedX - centeredX) > 0.5 && Math.abs(clampedX + pillWidth / 2 - screen.x) <= maxClampShift) {
+        candidates.push({ x: clampedX, y: aboveY, w: pillWidth, h: pillHeight });
       }
 
-      const candidateRect = { x: px, y: py, w: pillWidth, h: pillHeight };
-      if (!isHovered && !isSelected && !isCurrent) {
-        let collides = false;
-        for (let rIdx = 0; rIdx < placedRects.length; rIdx++) {
-          if (rectsOverlap(candidateRect, placedRects[rIdx])) {
-            collides = true;
+      let chosen = null;
+      for (let k = 0; k < candidates.length; k++) {
+        const cand = candidates[k];
+        if (fitsInPanel(cand) && !hitsPlaced(cand) && !hitsAnyDot(cand)) {
+          chosen = cand;
+          break;
+        }
+      }
+
+      if (!chosen && (isPriority || isNeighbor || largeGraph) && maxXAllowed >= minXAllowed) {
+        for (let k = 0; k < candidates.length; k++) {
+          const cand = candidates[k];
+          if (fitsInPanel(cand) && !hitsPlaced(cand)) {
+            chosen = cand;
             break;
           }
         }
-        if (collides) continue;
       }
 
-      placedRects.push(candidateRect);
+      if (!chosen && isPriority && maxXAllowed >= minXAllowed) {
+        const safeY = Math.max(EDGE_MARGIN, Math.min(this.height - EDGE_MARGIN - pillHeight, belowY));
+        const clampedCand = { x: clampedX, y: safeY, w: pillWidth, h: pillHeight };
+        if (fitsInPanel(clampedCand) && !hitsPlaced(clampedCand)) {
+          chosen = clampedCand;
+        }
+      }
+
+      if (!chosen) continue;
+
+      const px = chosen.x;
+      const py = chosen.y;
+      placedRects.push(chosen);
+      drawnLabels.push({
+        id: node.id,
+        label: rawLabel,
+        x: px,
+        y: py,
+        w: pillWidth,
+        h: pillHeight,
+        hop: rel?.hop ?? 0,
+        isGhost: !node.exists || node.kind === "ghost",
+        isCurrent,
+      });
 
       const matchesFolder = folderHover && node.groupKey === folderHover;
       const isDimmed = Boolean(
@@ -1317,8 +1521,7 @@ export const graphRenderer2dMethods = {
       if (isCurrent) {
         pillAlpha = isDimmed ? 0.65 : 1;
       } else if (hasActiveRest) {
-        const hop = rel?.hop ?? 3;
-        pillAlpha = hop === 1 ? (rel.mutual ? 0.80 : 0.62) : hop === 2 ? 0.34 : 0.22;
+        pillAlpha = 1;
       } else {
         pillAlpha = isDimmed ? 0.16 : 1;
       }
@@ -1331,7 +1534,7 @@ export const graphRenderer2dMethods = {
         : colors.pillBg;
       ctx.fill();
       if (isCurrent) {
-        ctx.fillStyle = colors.isLight ? "rgba(255, 255, 255, 0.72)" : "rgba(20, 24, 34, 0.55)";
+        ctx.fillStyle = colors.isLight ? "rgba(255, 255, 255, 0.80)" : "rgba(20, 24, 34, 0.62)";
         ctx.fill();
       }
       ctx.lineWidth = isCurrent ? 1.4 : !hasActiveRest && (isHovered || isSelected) ? 1.25 : 0.85;
@@ -1351,19 +1554,21 @@ export const graphRenderer2dMethods = {
 
       ctx.fillStyle = isPriority
         ? colors.textPrimary
-        : hasActiveRest
-          ? rel?.hop === 1
-            ? colors.textSecondary
-            : colors.textMuted
+        : !node.exists || node.kind === "ghost"
+          ? colors.ghostColor
           : node.kind === "skill"
             ? colors.skillColor
-            : !node.exists || node.kind === "ghost"
-              ? colors.ghostColor
-              : colors.textSecondary;
+            : colors.textPrimary;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(rawLabel, screen.x + leadDotSpace / 2, py + pillHeight / 2);
+      ctx.fillText(rawLabel, px + leadDotSpace + (pillWidth - leadDotSpace) / 2, py + pillHeight / 2);
       ctx.restore();
+    }
+
+    this._lastDrawnLabels = drawnLabels;
+    if (this.canvasEl) {
+      this.canvasEl._swLastDrawnLabels = drawnLabels;
+      this.canvasEl._swLastVisibleDots = nodeCircles;
     }
 
     ctx.restore();

@@ -19,6 +19,7 @@ export const RAW_GIANT_LINE_SLICE = 4096;
 const RAW_WINDOW_OVERLAP = 512;
 const RAW_UNDO_MAX_ENTRIES = 100;
 export const RAW_UNDO_MAX_BYTES = 8 * 1024 * 1024;
+export const RAW_UNDO_GROUP_PAUSE_MS = 1000;
 
 export function estimateRawDiffBytes(diff) {
   if (!diff) return 0;
@@ -36,6 +37,93 @@ export function clampSurrogateBoundary(text, pos, dir = 1) {
     }
   }
   return Math.max(0, Math.min(s.length, p));
+}
+
+export function clampCrLfBoundary(text, pos, dir = 1) {
+  const s = String(text ?? "");
+  let p = Math.max(0, Math.min(s.length, pos | 0));
+  if (p > 0 && p < s.length && s.charCodeAt(p - 1) === 13 && s.charCodeAt(p) === 10) {
+    p = dir < 0 ? p - 1 : p + 1;
+  }
+  return Math.max(0, Math.min(s.length, p));
+}
+
+/**
+ * Builds an LF-normalized editing view matching textarea behavior while recording
+ * exact character offsets back into the original source slice.
+ */
+export function buildNormalizedRawView(origSlice) {
+  const s = String(origSlice ?? "");
+  const len = s.length;
+  if (!s.includes("\r")) {
+    const normToOrig = new Int32Array(len + 1);
+    for (let i = 0; i <= len; i++) normToOrig[i] = i;
+    return { normText: s, normToOrig };
+  }
+  const chunks = [];
+  const map = [];
+  let i = 0;
+  let runStart = 0;
+  while (i < len) {
+    const ch = s.charCodeAt(i);
+    if (ch === 13) {
+      if (i > runStart) {
+        chunks.push(s.slice(runStart, i));
+        for (let k = runStart; k < i; k++) map.push(k);
+      }
+      chunks.push("\n");
+      map.push(i);
+      if (i + 1 < len && s.charCodeAt(i + 1) === 10) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      runStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  if (runStart < len) {
+    chunks.push(s.slice(runStart, len));
+    for (let k = runStart; k < len; k++) map.push(k);
+  }
+  map.push(len);
+  return { normText: chunks.join(""), normToOrig: Int32Array.from(map) };
+}
+
+export function origToNormOffset(normToOrig, origRel) {
+  const arr = normToOrig;
+  if (!arr || arr.length <= 1) return 0;
+  const maxOrig = arr[arr.length - 1];
+  const target = Math.max(0, Math.min(maxOrig, origRel | 0));
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (arr[mid] <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+export function detectPreferredEol(fullText, origOffset = 0) {
+  const s = String(fullText ?? "");
+  if (!s.includes("\r\n")) return "\n";
+  const off = Math.max(0, Math.min(s.length, origOffset | 0));
+  const prevNl = s.lastIndexOf("\n", Math.max(0, off - 1));
+  if (prevNl > 0 && s.charCodeAt(prevNl - 1) === 13) return "\r\n";
+  if (prevNl >= 0) return "\n";
+  const firstNl = s.indexOf("\n");
+  if (firstNl > 0 && s.charCodeAt(firstNl - 1) === 13) return "\r\n";
+  return "\n";
+}
+
+export function applyPreferredEol(inserted, fullText, origOffset = 0) {
+  const raw = String(inserted ?? "");
+  if (!raw.includes("\n") && !raw.includes("\r")) return raw;
+  const eol = detectPreferredEol(fullText, origOffset);
+  const lf = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return eol === "\r\n" ? lf.replace(/\n/g, "\r\n") : lf;
 }
 
 function diffStrings(before, after) {
@@ -92,10 +180,12 @@ export class RawEditorController {
     nextBtn = null,
     onChange = null,
     onGuardReject = null,
+    onReadOnlyBlocked = null,
     onConfirmOversizedDelete = null,
     onToast = null,
     writeClipboardText = null,
     getDocContext = null,
+    now = () => Date.now(),
   } = {}) {
     this.textarea = textarea;
     this.barEl = barEl;
@@ -104,27 +194,41 @@ export class RawEditorController {
     this.nextBtn = nextBtn;
     this.onChange = onChange;
     this.onGuardReject = onGuardReject;
+    this.onReadOnlyBlocked = onReadOnlyBlocked;
+    this.readOnly = false;
     this.onConfirmOversizedDelete = onConfirmOversizedDelete;
     this.onToast = onToast;
     this.writeClipboardText = writeClipboardText;
     this.getDocContext = getDocContext;
+    this._now = now;
     this._fullText = "";
     this._lineStarts = new Int32Array(1);
     this._lineStartsDirty = false;
     this._windowed = false;
     this._winStart = 0;
     this._winEnd = 0;
+    this._renderedNormText = "";
+    this._renderedNormToOrig = new Int32Array([0]);
     this._revision = 0;
     this._isComposing = false;
     this._composeStartWinText = null;
     this._composeSession = null;
     this._suppressCompositionInput = false;
     this._selectAllFull = false;
+    this._pointerDown = false;
+    this._pendingBeforeInput = null;
+    this._pendingBeforeInputTimer = null;
     this._managedUndo = false;
+    this._nextInputBreaksUndo = false;
     this._undoStack = [];
     this._redoStack = [];
     this._findCursor = 0;
     this._bindEvents();
+  }
+
+  _sealUndoGroup() {
+    const top = this._undoStack[this._undoStack.length - 1];
+    if (top) top.sealed = true;
   }
 
   _usesManagedUndo() {
@@ -132,18 +236,68 @@ export class RawEditorController {
       this._windowed ||
       this._managedUndo ||
       this._undoStack.length > 0 ||
-      this._redoStack.length > 0
+      this._redoStack.length > 0 ||
+      this._fullText.includes("\r")
     );
+  }
+
+  _isSelectAllFullValid() {
+    if (!this._windowed || !this._selectAllFull) return false;
+    const ta = this.textarea;
+    if (!ta) return false;
+    const normLen = this._renderedNormText.length;
+    if (normLen === 0) return false;
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? start;
+    return start === 0 && end === normLen;
+  }
+
+  _syncSelectAllFull() {
+    if (this._selectAllFull && !this._isSelectAllFullValid()) {
+      this._selectAllFull = false;
+    }
+    return this._selectAllFull;
+  }
+
+  isSelectAllFull() {
+    return this._syncSelectAllFull();
+  }
+
+  _clearPendingBeforeInput() {
+    if (this._pendingBeforeInputTimer !== null) {
+      clearTimeout(this._pendingBeforeInputTimer);
+      this._pendingBeforeInputTimer = null;
+    }
+    this._pendingBeforeInput = null;
+  }
+
+  _setPendingBeforeInput(info) {
+    this._clearPendingBeforeInput();
+    if (!info) return;
+    this._pendingBeforeInput = info;
+    this._pendingBeforeInputTimer = setTimeout(() => {
+      this._pendingBeforeInputTimer = null;
+      this._pendingBeforeInput = null;
+    }, 0);
+    this._pendingBeforeInputTimer?.unref?.();
+  }
+
+  _mapNormOffsetToGlobal(normPos) {
+    const arr = this._renderedNormToOrig;
+    const base = this._windowed ? this._winStart : 0;
+    const maxNorm = Math.max(0, (arr?.length || 1) - 1);
+    const clampedNorm = Math.max(0, Math.min(maxNorm, normPos | 0));
+    const origRel = arr ? arr[clampedNorm] : clampedNorm;
+    return Math.max(0, Math.min(this._fullText.length, base + origRel));
   }
 
   _getGlobalSelectionRange() {
     const len = this._fullText.length;
-    if (this._windowed && this._selectAllFull) return [0, len];
-    const base = this._windowed ? this._winStart : 0;
+    if (this._syncSelectAllFull()) return [0, len];
     const rawA = this.textarea?.selectionStart ?? 0;
     const rawB = this.textarea?.selectionEnd ?? rawA;
-    const a = Math.max(0, Math.min(len, base + Math.min(rawA, rawB)));
-    const b = Math.max(a, Math.min(len, base + Math.max(rawA, rawB)));
+    const a = this._mapNormOffsetToGlobal(Math.min(rawA, rawB));
+    const b = Math.max(a, this._mapNormOffsetToGlobal(Math.max(rawA, rawB)));
     return [a, b];
   }
 
@@ -183,7 +337,24 @@ export class RawEditorController {
     await navigator.clipboard.writeText(String(text ?? ""));
   }
 
+  setReadOnly(enabled) {
+    const next = Boolean(enabled);
+    if (this.readOnly !== next) {
+      this._selectAllFull = false;
+      this._clearPendingBeforeInput();
+    }
+    this.readOnly = next;
+    if (this.textarea) {
+      this.textarea.readOnly = this.readOnly;
+      this.textarea.classList?.toggle?.("is-read-mode", this.readOnly);
+    }
+  }
+
   _applyRawEditDirect(globalStart, globalEnd, insertText, diffOverride = null) {
+    if (this.readOnly) {
+      this.onReadOnlyBlocked?.();
+      return false;
+    }
     const oldGlobal = this._fullText;
     const nextFull = oldGlobal.slice(0, globalStart) + insertText + oldGlobal.slice(globalEnd);
     const diff = diffOverride || diffStrings(oldGlobal, nextFull);
@@ -194,8 +365,9 @@ export class RawEditorController {
     }
     this._windowed = this._shouldWindow(nextFull);
     this._selectAllFull = false;
+    this._clearPendingBeforeInput();
     this._managedUndo = true;
-    this._pushUndoOp(diff);
+    this._pushUndoOp(diff, { breakGroup: true });
     this._revision += 1;
     const nextCaret = Math.max(0, Math.min(nextFull.length, globalStart + insertText.length));
     if (!this._windowed) {
@@ -269,23 +441,58 @@ export class RawEditorController {
   _bindEvents() {
     if (!this.textarea) return;
     this.textarea.addEventListener("mousedown", () => {
+      this._pointerDown = true;
       this._selectAllFull = false;
+      this._clearPendingBeforeInput();
+      this._sealUndoGroup();
+    });
+    this.textarea.addEventListener("mousemove", (e) => {
+      const hasButtons = typeof e?.buttons === "number";
+      const primaryHeld = hasButtons ? (e.buttons & 1) !== 0 : this._pointerDown;
+      if (hasButtons && !primaryHeld) {
+        this._pointerDown = false;
+      }
+      if (this._selectAllFull && primaryHeld) {
+        this._selectAllFull = false;
+        this._clearPendingBeforeInput();
+      }
     });
     this.textarea.addEventListener("mouseup", () => {
-      if (this._selectAllFull && this.textarea.selectionStart === this.textarea.selectionEnd) {
+      const wasPointerDown = this._pointerDown;
+      this._pointerDown = false;
+      if (this._selectAllFull && (wasPointerDown || !this._isSelectAllFullValid())) {
         this._selectAllFull = false;
+        this._clearPendingBeforeInput();
+      }
+    });
+    this.textarea.addEventListener("selectionchange", () => {
+      this._clearPendingBeforeInput();
+      this._syncSelectAllFull();
+    });
+    this.textarea.addEventListener("select", () => {
+      if (this._selectAllFull && !this._isSelectAllFullValid()) {
+        this._selectAllFull = false;
+        this._clearPendingBeforeInput();
       }
     });
     this.textarea.addEventListener("blur", () => {
+      this._pointerDown = false;
       this._selectAllFull = false;
+      this._clearPendingBeforeInput();
+      this._sealUndoGroup();
     });
     this.textarea.addEventListener("copy", (e) => {
-      if (this._windowed && this._selectAllFull) {
+      if (this._syncSelectAllFull()) {
         e.preventDefault();
         e.clipboardData?.setData?.("text/plain", this._fullText);
       }
     });
     this.textarea.addEventListener("cut", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this.onReadOnlyBlocked?.();
+        return;
+      }
       const [gStart, gEnd] = this._getGlobalSelectionRange();
       if (gEnd <= gStart) return;
       const plan = this._preflightRawReplacement(gStart, gEnd, "");
@@ -295,7 +502,7 @@ export class RawEditorController {
         this._runGuardedOversizedRawEdit(plan, { isCut: true, action: "cut_text" });
         return;
       }
-      if (!this._windowed || !this._selectAllFull) return;
+      if (!this._syncSelectAllFull()) return;
       if (this.onGuardReject && this.onGuardReject() === true) return;
       e.preventDefault();
       e.clipboardData?.setData?.("text/plain", this._fullText);
@@ -307,28 +514,69 @@ export class RawEditorController {
       this._winStart = 0;
       this._winEnd = 0;
       this._selectAllFull = false;
+      this._clearPendingBeforeInput();
       this._managedUndo = true;
-      this._pushUndoOp({ start: 0, removed: oldGlobal, inserted: "" });
+      this._pushUndoOp({ start: 0, removed: oldGlobal, inserted: "" }, { breakGroup: true });
       this._revision += 1;
       this._renderWindow(0, 0);
       this.onChange?.();
     });
     this.textarea.addEventListener("paste", (e) => {
+      if (this.readOnly) {
+        this._clearPendingBeforeInput();
+        e.preventDefault();
+        this.onReadOnlyBlocked?.();
+        return;
+      }
+      this._sealUndoGroup();
+      this._nextInputBreaksUndo = true;
+      const isFullReplace = this._syncSelectAllFull();
       const rawClip = e.clipboardData?.getData?.("text/plain");
-      if (typeof rawClip !== "string") return;
-      const pasted = rawClip.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      if (typeof rawClip !== "string") {
+        if (isFullReplace && !e?.defaultPrevented) {
+          this._setPendingBeforeInput({
+            revision: this._revision,
+            normLen: this._renderedNormText.length,
+            fullReplace: true,
+            inputType: "insertFromPaste",
+          });
+        } else {
+          this._clearPendingBeforeInput();
+        }
+        return;
+      }
       const [gStart, gEnd] = this._getGlobalSelectionRange();
+      const pasted = applyPreferredEol(rawClip, this._fullText, gStart);
       const plan = this._preflightRawReplacement(gStart, gEnd, pasted);
       if (plan) {
+        this._clearPendingBeforeInput();
         e.preventDefault();
         e.stopPropagation?.();
         this._runGuardedOversizedRawEdit(plan, { isCut: false, action: "replace_text" });
+        return;
+      }
+      if (isFullReplace && !e?.defaultPrevented) {
+        this._setPendingBeforeInput({
+          revision: this._revision,
+          normLen: this._renderedNormText.length,
+          fullReplace: true,
+          inputType: "insertFromPaste",
+        });
+      } else {
+        this._clearPendingBeforeInput();
       }
     });
     this.textarea.addEventListener("beforeinput", (e) => {
+      if (this.readOnly) {
+        this._clearPendingBeforeInput();
+        e.preventDefault();
+        this.onReadOnlyBlocked?.();
+        return;
+      }
       if (e?.isComposing || this._isComposing) return;
       const inputType = String(e?.inputType || "");
       if (inputType === "historyUndo" || inputType === "historyRedo") {
+        this._clearPendingBeforeInput();
         if (this._usesManagedUndo()) {
           e.preventDefault();
           this._selectAllFull = false;
@@ -337,6 +585,7 @@ export class RawEditorController {
         }
         return;
       }
+      const isFullReplace = this._syncSelectAllFull();
       if (
         !inputType.startsWith("delete") &&
         inputType !== "insertText" &&
@@ -346,21 +595,44 @@ export class RawEditorController {
         inputType !== "insertFromPaste" &&
         inputType !== "insertFromDrop"
       ) {
+        if (isFullReplace && !e?.defaultPrevented) {
+          this._setPendingBeforeInput({
+            revision: this._revision,
+            normLen: this._renderedNormText.length,
+            fullReplace: true,
+            inputType,
+          });
+        } else {
+          this._clearPendingBeforeInput();
+        }
         return;
       }
-      let insertText = "";
-      if (inputType === "insertLineBreak" || inputType === "insertParagraph") {
-        insertText = "\n";
-      } else if (inputType === "insertFromPaste" || inputType === "insertFromDrop") {
-        insertText = String(e.dataTransfer?.getData?.("text/plain") ?? e.data ?? "")
-          .replace(/\r\n/g, "\n")
-          .replace(/\r/g, "\n");
-      } else if (inputType === "insertText" || inputType === "insertReplacementText") {
-        insertText = String(e.data ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      if (
+        inputType === "insertFromPaste" ||
+        inputType === "insertFromDrop" ||
+        inputType === "deleteByCut" ||
+        inputType === "insertLineBreak" ||
+        inputType === "insertParagraph"
+      ) {
+        this._sealUndoGroup();
+        this._nextInputBreaksUndo = true;
       }
       const [gStart, gEnd] = this._getGlobalSelectionRange();
+      let insertText = "";
+      if (inputType === "insertLineBreak" || inputType === "insertParagraph") {
+        insertText = applyPreferredEol("\n", this._fullText, gStart);
+      } else if (inputType === "insertFromPaste" || inputType === "insertFromDrop") {
+        insertText = applyPreferredEol(
+          String(e.dataTransfer?.getData?.("text/plain") ?? e.data ?? ""),
+          this._fullText,
+          gStart
+        );
+      } else if (inputType === "insertText" || inputType === "insertReplacementText") {
+        insertText = applyPreferredEol(String(e.data ?? ""), this._fullText, gStart);
+      }
       const plan = this._preflightRawReplacement(gStart, gEnd, insertText);
       if (plan) {
+        this._clearPendingBeforeInput();
         e.preventDefault();
         e.stopPropagation?.();
         const isCut = inputType === "deleteByCut";
@@ -370,24 +642,42 @@ export class RawEditorController {
             ? "delete_text"
             : "replace_text";
         this._runGuardedOversizedRawEdit(plan, { isCut, action });
+        return;
+      }
+      if (isFullReplace && !e?.defaultPrevented) {
+        this._setPendingBeforeInput({
+          revision: this._revision,
+          normLen: this._renderedNormText.length,
+          fullReplace: true,
+          inputType,
+        });
+      } else {
+        this._clearPendingBeforeInput();
       }
     });
     this.textarea.addEventListener("compositionstart", () => {
+      if (this.readOnly) {
+        this.onReadOnlyBlocked?.();
+        return;
+      }
+      this._clearPendingBeforeInput();
       this._isComposing = true;
+      const beforeSelectAllFull = this._syncSelectAllFull();
       const [gStart, gEnd] = this._getGlobalSelectionRange();
       this._composeSession = {
-        beforeWinText: this.textarea.value,
+        beforeWinText: this._renderedNormText,
+        beforeNormToOrig: this._renderedNormToOrig,
         beforeWinStart: this._winStart,
         beforeWinEnd: this._winEnd,
         beforeSelStart: this.textarea.selectionStart ?? 0,
         beforeSelEnd: this.textarea.selectionEnd ?? 0,
-        beforeSelectAllFull: this._selectAllFull,
+        beforeSelectAllFull,
         globalStart: gStart,
         globalEnd: gEnd,
         beforeFullText: this._fullText,
         beforeRevision: this._revision,
       };
-      this._composeStartWinText = this.textarea.value;
+      this._composeStartWinText = this._renderedNormText;
     });
     this.textarea.addEventListener("compositionend", (e) => {
       this._isComposing = false;
@@ -414,7 +704,10 @@ export class RawEditorController {
       }
       if (typeof e?.data === "string" && e.data.length === 0) {
         this._selectAllFull = false;
-        this._renderWindow(session.beforeSelStart, session.beforeSelEnd);
+        this._renderWindow(
+          session.beforeNormToOrig[Math.min(session.beforeSelStart, session.beforeNormToOrig.length - 1)] ?? 0,
+          session.beforeNormToOrig[Math.min(session.beforeSelEnd, session.beforeNormToOrig.length - 1)] ?? 0
+        );
         return;
       }
       let gStart;
@@ -423,27 +716,45 @@ export class RawEditorController {
       if (session.beforeSelectAllFull) {
         gStart = 0;
         gEnd = session.beforeFullText.length;
-        insertedText = typeof e?.data === "string" ? e.data : (this.textarea?.value ?? "");
+        insertedText = applyPreferredEol(
+          typeof e?.data === "string" ? e.data : (this.textarea?.value ?? ""),
+          session.beforeFullText,
+          0
+        );
       } else {
         const localVal = this.textarea?.value ?? "";
         if (localVal === session.beforeWinText) return;
         const localDiff = diffStrings(session.beforeWinText, localVal);
         if (!localDiff) return;
         const base = this._windowed ? session.beforeWinStart : 0;
-        gStart = base + localDiff.start;
-        gEnd = gStart + localDiff.removed.length;
-        insertedText = localDiff.inserted;
+        const map = session.beforeNormToOrig;
+        const origRelStart = map ? map[Math.min(localDiff.start, map.length - 1)] : localDiff.start;
+        const origRelEnd = map
+          ? map[Math.min(localDiff.start + localDiff.removed.length, map.length - 1)]
+          : localDiff.start + localDiff.removed.length;
+        gStart = base + origRelStart;
+        gEnd = base + origRelEnd;
+        insertedText = applyPreferredEol(localDiff.inserted, session.beforeFullText, gStart);
       }
       const plan = this._preflightRawReplacement(gStart, gEnd, insertedText);
       if (plan) {
         this._selectAllFull = false;
-        this._renderWindow(session.beforeSelStart, session.beforeSelEnd);
+        const map = session.beforeNormToOrig;
+        this._renderWindow(
+          map ? map[Math.min(session.beforeSelStart, map.length - 1)] : session.beforeSelStart,
+          map ? map[Math.min(session.beforeSelEnd, map.length - 1)] : session.beforeSelEnd
+        );
         this._runGuardedOversizedRawEdit(plan, { isCut: false, action: "replace_text" });
         return;
       }
       this._applyRawEditDirect(gStart, gEnd, insertedText);
     });
     this.textarea.addEventListener("input", (e) => {
+      if (this.readOnly) {
+        this._renderWindow();
+        this.onReadOnlyBlocked?.();
+        return;
+      }
       if (
         this._isComposing ||
         e?.isComposing ||
@@ -451,9 +762,50 @@ export class RawEditorController {
       ) {
         return;
       }
-      this._commitTextareaChange();
+      this._commitTextareaChange(null, e);
     });
     this.textarea.addEventListener("keydown", (e) => {
+      this._clearPendingBeforeInput();
+      if (this.readOnly) {
+        const mod = e.ctrlKey || e.metaKey;
+        const k = String(e.key || "").toLowerCase();
+        const isEditMod =
+          mod &&
+          !e.altKey &&
+          ((!e.shiftKey &&
+            (k === "z" || k === "y" || k === "x" || k === "v" || k === "b" || k === "i" || k === "d" || k === "e")) ||
+            (e.shiftKey && (k === "x" || k === "h")));
+        const isEditBare =
+          !mod &&
+          !e.altKey &&
+          (k === "backspace" ||
+            k === "delete" ||
+            k === "enter" ||
+            (e.key && e.key.length === 1));
+        if (isEditMod || isEditBare) {
+          e.preventDefault();
+          this.onReadOnlyBlocked?.();
+          return;
+        }
+        if (this._windowed) {
+          if (mod && !e.shiftKey && !e.altKey && k === "a") {
+            e.preventDefault();
+            this.selectAll();
+          } else if (
+            this._selectAllFull &&
+            !(mod && (k === "c" || k === "a")) &&
+            (k.startsWith("arrow") ||
+              k === "home" ||
+              k === "end" ||
+              k === "pageup" ||
+              k === "pagedown" ||
+              k === "escape")
+          ) {
+            this._selectAllFull = false;
+          }
+        }
+        return;
+      }
       if (e.isComposing || e.keyCode === 229) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = String(e.key || "").toLowerCase();
@@ -497,7 +849,11 @@ export class RawEditorController {
       if (key === "enter" && !mod && !e.altKey) {
         const [gStart, gEnd] = this._getGlobalSelectionRange();
         if (gEnd > gStart) {
-          const plan = this._preflightRawReplacement(gStart, gEnd, "\n");
+          const plan = this._preflightRawReplacement(
+            gStart,
+            gEnd,
+            applyPreferredEol("\n", this._fullText, gStart)
+          );
           if (plan) {
             e.preventDefault();
             e.stopPropagation?.();
@@ -505,6 +861,16 @@ export class RawEditorController {
             return;
           }
         }
+      }
+      if (
+        key.startsWith("arrow") ||
+        key === "home" ||
+        key === "end" ||
+        key === "pageup" ||
+        key === "pagedown" ||
+        key === "escape"
+      ) {
+        this._sealUndoGroup();
       }
       if (!this._windowed) return;
       if (mod && !e.shiftKey && !e.altKey && key === "a") {
@@ -598,33 +964,26 @@ export class RawEditorController {
         if (nl > start) end = nl + 1;
       }
     }
-    start = clampSurrogateBoundary(s, start, 1);
-    end = clampSurrogateBoundary(s, end, -1);
+    start = clampCrLfBoundary(s, clampSurrogateBoundary(s, start, 1), 1);
+    end = clampCrLfBoundary(s, clampSurrogateBoundary(s, end, -1), -1);
     if (end < start) end = start;
     return [start, end];
   }
 
   _renderWindow(focusStart = null, focusEnd = null) {
     if (!this.textarea) return;
-    if (!this._windowed) {
-      if (this.textarea.value !== this._fullText) this.textarea.value = this._fullText;
-      if (typeof focusStart === "number") {
-        const len = this.textarea.value.length;
-        const a = Math.max(0, Math.min(len, focusStart));
-        const b = Math.max(a, Math.min(len, focusEnd ?? a));
-        this.textarea.setSelectionRange?.(a, b);
-      }
-      this._syncBar();
-      return;
-    }
-    const targetSlice = this._fullText.slice(this._winStart, this._winEnd);
-    if (this.textarea.value !== targetSlice) {
-      this.textarea.value = targetSlice;
+    const origSlice = this._windowed ? this._fullText.slice(this._winStart, this._winEnd) : this._fullText;
+    const { normText, normToOrig } = buildNormalizedRawView(origSlice);
+    this._renderedNormText = normText;
+    this._renderedNormToOrig = normToOrig;
+    if (this.textarea.value !== normText) {
+      this.textarea.value = normText;
     }
     if (typeof focusStart === "number") {
-      const len = this.textarea.value.length;
-      const a = Math.max(0, Math.min(len, focusStart));
-      const b = Math.max(a, Math.min(len, focusEnd ?? a));
+      const aOrig = Math.max(0, Math.min(origSlice.length, focusStart));
+      const bOrig = Math.max(aOrig, Math.min(origSlice.length, focusEnd ?? aOrig));
+      const a = origToNormOffset(normToOrig, aOrig);
+      const b = Math.max(a, origToNormOffset(normToOrig, bOrig));
       this.textarea.setSelectionRange?.(a, b);
     }
     this._syncBar();
@@ -645,31 +1004,32 @@ export class RawEditorController {
   setValue(text, { preserveScroll = false, keepSelection = false, resetUndo = true } = {}) {
     const next = String(text ?? "");
     const wasScroll = this.textarea?.scrollTop ?? 0;
-    const prevSelStart = this.textarea?.selectionStart ?? 0;
-    const prevSelEnd = this.textarea?.selectionEnd ?? 0;
-    const prevGlobalStart = this._windowed ? this._winStart + prevSelStart : prevSelStart;
+    const [prevGlobalStart, prevGlobalEnd] = this._getGlobalSelectionRange();
     this._fullText = next;
     this._rebuildLineIndex();
     this._windowed = this._shouldWindow(next);
     this._selectAllFull = false;
+    this._pointerDown = false;
+    this._clearPendingBeforeInput();
     this._isComposing = false;
     this._composeSession = null;
     this._composeStartWinText = null;
     this._suppressCompositionInput = false;
+    this._nextInputBreaksUndo = false;
     this._findCursor = 0;
     if (resetUndo) {
       this._undoStack = [];
       this._redoStack = [];
-      this._managedUndo = this._windowed;
-    } else if (this._windowed) {
+      this._managedUndo = this._windowed || next.includes("\r");
+    } else if (this._windowed || next.includes("\r")) {
       this._managedUndo = true;
     }
     if (!this._windowed) {
       this._winStart = 0;
       this._winEnd = next.length;
       this._renderWindow(
-        keepSelection ? Math.min(prevSelStart, next.length) : null,
-        keepSelection ? Math.min(prevSelEnd, next.length) : null
+        keepSelection ? Math.min(prevGlobalStart, next.length) : null,
+        keepSelection ? Math.min(prevGlobalEnd, next.length) : null
       );
     } else {
       const anchor = keepSelection ? Math.min(prevGlobalStart, next.length) : 0;
@@ -680,16 +1040,90 @@ export class RawEditorController {
     if (preserveScroll && this.textarea) this.textarea.scrollTop = wasScroll;
   }
 
-  _pushUndoOp(diff) {
+  _pushUndoOp(diff, { breakGroup = false } = {}) {
     if (!diff) return false;
     this._managedUndo = true;
-    const bytes = estimateRawDiffBytes(diff);
+    const now = Number(this._now?.() ?? Date.now());
+    const hasNewline =
+      diff.inserted.includes("\n") ||
+      diff.inserted.includes("\r") ||
+      diff.removed.includes("\n") ||
+      diff.removed.includes("\r");
+    let groupKind = null;
+    if (!breakGroup && !hasNewline) {
+      if (diff.removed.length === 0 && diff.inserted.length > 0 && diff.inserted.length <= 2) {
+        groupKind = "insert";
+      } else if (diff.inserted.length === 0 && diff.removed.length > 0 && diff.removed.length <= 2) {
+        groupKind = "delete";
+      }
+    }
     this._redoStack = [];
+
+    const prev = this._undoStack[this._undoStack.length - 1];
+    if (
+      groupKind !== null &&
+      prev &&
+      !prev.sealed &&
+      prev.groupKind === groupKind &&
+      now - prev.timestamp <= RAW_UNDO_GROUP_PAUSE_MS
+    ) {
+      let merged = null;
+      if (groupKind === "insert" && diff.start === prev.start + prev.inserted.length) {
+        merged = {
+          start: prev.start,
+          removed: "",
+          inserted: prev.inserted + diff.inserted,
+          groupKind,
+          timestamp: now,
+          sealed: false,
+        };
+      } else if (groupKind === "delete") {
+        if (diff.start + diff.removed.length === prev.start) {
+          merged = {
+            start: diff.start,
+            removed: diff.removed + prev.removed,
+            inserted: "",
+            groupKind,
+            timestamp: now,
+            sealed: false,
+          };
+        } else if (diff.start === prev.start) {
+          merged = {
+            start: prev.start,
+            removed: prev.removed + diff.removed,
+            inserted: "",
+            groupKind,
+            timestamp: now,
+            sealed: false,
+          };
+        }
+      }
+      if (merged) {
+        merged.bytes = estimateRawDiffBytes(merged);
+        if (merged.bytes <= RAW_UNDO_MAX_BYTES) {
+          this._undoStack[this._undoStack.length - 1] = merged;
+          let total = this._undoStack.reduce((s, e) => s + e.bytes, 0);
+          while (total > RAW_UNDO_MAX_BYTES && this._undoStack.length > 0) {
+            const rem = this._undoStack.shift();
+            total -= rem.bytes;
+          }
+          return true;
+        }
+      }
+    }
+
+    const bytes = estimateRawDiffBytes(diff);
     if (bytes > RAW_UNDO_MAX_BYTES) {
       this._undoStack = [];
       return false;
     }
-    this._undoStack.push({ ...diff, bytes });
+    this._undoStack.push({
+      ...diff,
+      bytes,
+      groupKind,
+      timestamp: now,
+      sealed: groupKind === null,
+    });
     while (this._undoStack.length > RAW_UNDO_MAX_ENTRIES) this._undoStack.shift();
     let total = this._undoStack.reduce((s, e) => s + e.bytes, 0);
     while (total > RAW_UNDO_MAX_BYTES && this._undoStack.length > 0) {
@@ -699,7 +1133,14 @@ export class RawEditorController {
     return true;
   }
 
-  _commitTextareaChange(beforeSliceOverride = null) {
+  _commitTextareaChange(beforeNormOverride = null, inputEvent = null) {
+    const pending = this._pendingBeforeInput;
+    this._clearPendingBeforeInput();
+    if (this.readOnly) {
+      this._renderWindow();
+      this.onReadOnlyBlocked?.();
+      return;
+    }
     if (this.onGuardReject && this.onGuardReject() === true) {
       this._renderWindow();
       return;
@@ -707,94 +1148,186 @@ export class RawEditorController {
     const localVal = this.textarea?.value ?? "";
     const selStart = this.textarea?.selectionStart ?? localVal.length;
     const selEnd = this.textarea?.selectionEnd ?? selStart;
-    if (!this._windowed) {
-      const oldGlobal = this._fullText;
-      if (localVal === oldGlobal) return;
-      const diff = diffStrings(oldGlobal, localVal);
+    const oldGlobal = this._fullText;
+    const prevNorm = beforeNormOverride !== null ? beforeNormOverride : this._renderedNormText;
+
+    let useFullReplace = false;
+    if (this._windowed && this._selectAllFull) {
+      const evInputType = String(inputEvent?.inputType || "");
+      const pendingTypeMatches =
+        !pending?.inputType ||
+        !evInputType ||
+        pending.inputType === evInputType ||
+        (pending.inputType.startsWith("insert") && evInputType.startsWith("insert")) ||
+        (pending.inputType.startsWith("delete") && evInputType.startsWith("delete"));
+      if (
+        pending &&
+        pending.fullReplace &&
+        pending.revision === this._revision &&
+        pending.normLen === prevNorm.length &&
+        pendingTypeMatches
+      ) {
+        useFullReplace = true;
+      } else if (prevNorm.length > 0 && localVal !== prevNorm) {
+        const caretAtEnd = selStart === localVal.length && selEnd === localVal.length;
+        if (caretAtEnd) {
+          const rawData = inputEvent?.data;
+          if (
+            (evInputType === "insertText" ||
+              evInputType === "insertReplacementText" ||
+              evInputType === "insertFromPaste" ||
+              evInputType === "insertFromDrop") &&
+            typeof rawData === "string"
+          ) {
+            const normData = rawData.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+            useFullReplace = localVal === normData;
+          } else if (evInputType.startsWith("delete")) {
+            useFullReplace = localVal.length === 0;
+          } else if (evInputType === "insertLineBreak" || evInputType === "insertParagraph") {
+            useFullReplace = localVal === "\n";
+          } else {
+            const probeDiff = diffStrings(prevNorm, localVal);
+            useFullReplace = Boolean(
+              probeDiff &&
+                probeDiff.start === 0 &&
+                probeDiff.removed.length === prevNorm.length
+            );
+          }
+        }
+      }
+      if (!useFullReplace) {
+        this._selectAllFull = false;
+      }
+    }
+
+    if (useFullReplace) {
+      const nextFull = applyPreferredEol(localVal, oldGlobal, 0);
+      const diff = diffStrings(oldGlobal, nextFull);
       if (!diff) return;
-      this._fullText = localVal;
+      this._winStart = 0;
+      this._winEnd = nextFull.length;
+      this._selectAllFull = false;
+      this._fullText = nextFull;
       if (diff.removed.includes("\n") || diff.inserted.includes("\n")) {
         this._lineStartsDirty = true;
       }
-      const nextWindowed = this._shouldWindow(localVal);
-      this._windowed = nextWindowed;
-      this._selectAllFull = false;
+      this._windowed = this._shouldWindow(nextFull);
+      this._managedUndo = true;
+      this._nextInputBreaksUndo = false;
+      this._pushUndoOp(diff, { breakGroup: true });
       this._revision += 1;
-      if (nextWindowed) {
-        this._managedUndo = true;
-        this._pushUndoOp(diff);
-        [this._winStart, this._winEnd] = this._computeWindowSlice(selStart);
-        const winLen = this._winEnd - this._winStart;
-        const localSelStart = Math.max(0, Math.min(winLen, selStart - this._winStart));
-        const localSelEnd = Math.max(localSelStart, Math.min(winLen, selEnd - this._winStart));
-        this._renderWindow(localSelStart, localSelEnd);
-      } else {
+      const tmpView = buildNormalizedRawView(nextFull);
+      const gSelStart = tmpView.normToOrig[Math.min(selStart, tmpView.normToOrig.length - 1)] ?? 0;
+      const gSelEnd = tmpView.normToOrig[Math.min(selEnd, tmpView.normToOrig.length - 1)] ?? gSelStart;
+      if (!this._windowed) {
         this._winStart = 0;
-        this._winEnd = localVal.length;
-        if (this._managedUndo || this._undoStack.length > 0 || this._redoStack.length > 0) {
-          this._pushUndoOp(diff);
-        }
-        this._syncBar();
+        this._winEnd = nextFull.length;
+        this._renderWindow(gSelStart, gSelEnd);
+      } else {
+        this.centerOnOffset(gSelStart, Math.max(0, gSelEnd - gSelStart), { focus: false });
       }
       this.onChange?.();
       return;
     }
 
-    const oldGlobal = this._fullText;
-    const wasSelectAll = this._selectAllFull;
-    const globalSelStart = wasSelectAll ? selStart : this._winStart + selStart;
-    const globalSelEnd = wasSelectAll ? selEnd : this._winStart + selEnd;
-    let nextFull;
-    let diff;
-    if (wasSelectAll) {
-      nextFull = localVal;
-      diff = diffStrings(oldGlobal, nextFull);
-      this._winStart = 0;
-      this._winEnd = localVal.length;
-      this._selectAllFull = false;
-    } else {
-      const prevSlice = beforeSliceOverride !== null ? beforeSliceOverride : oldGlobal.slice(this._winStart, this._winEnd);
-      if (localVal === prevSlice) return;
-      const localDiff = diffStrings(prevSlice, localVal);
-      if (!localDiff) return;
-      diff = {
-        start: this._winStart + localDiff.start,
-        removed: localDiff.removed,
-        inserted: localDiff.inserted,
-      };
-      nextFull = oldGlobal.slice(0, this._winStart) + localVal + oldGlobal.slice(this._winEnd);
-      this._winEnd = this._winStart + localVal.length;
-    }
-    if (!diff) return;
+    if (localVal === prevNorm) return;
+    const localDiff = diffStrings(prevNorm, localVal);
+    if (!localDiff) return;
+
+    const map = this._renderedNormToOrig;
+    const base = this._windowed ? this._winStart : 0;
+    const maxMap = Math.max(0, (map?.length || 1) - 1);
+    const origRelStart = map ? map[Math.min(localDiff.start, maxMap)] : localDiff.start;
+    const origRelEnd = map
+      ? map[Math.min(localDiff.start + localDiff.removed.length, maxMap)]
+      : localDiff.start + localDiff.removed.length;
+    const globalOrigStart = Math.max(0, Math.min(oldGlobal.length, base + origRelStart));
+    const globalOrigEnd = Math.max(globalOrigStart, Math.min(oldGlobal.length, base + origRelEnd));
+    const origRemoved = oldGlobal.slice(globalOrigStart, globalOrigEnd);
+    const origInserted = applyPreferredEol(localDiff.inserted, oldGlobal, globalOrigStart);
+    const diff = {
+      start: globalOrigStart,
+      removed: origRemoved,
+      inserted: origInserted,
+    };
+    const nextFull = oldGlobal.slice(0, globalOrigStart) + origInserted + oldGlobal.slice(globalOrigEnd);
+    const nextWinEnd = this._windowed
+      ? Math.max(this._winStart, this._winEnd + (origInserted.length - origRemoved.length))
+      : nextFull.length;
+    const globalSelStart =
+      globalOrigStart +
+      (selStart >= localDiff.start + localDiff.inserted.length
+        ? origInserted.length +
+          ((map ? map[Math.min(selStart - localDiff.inserted.length + localDiff.removed.length, maxMap)] : 0) -
+            origRelEnd)
+        : Math.max(0, applyPreferredEol(localDiff.inserted.slice(0, Math.max(0, selStart - localDiff.start)), oldGlobal, globalOrigStart).length));
+    const globalSelEnd = Math.max(
+      globalSelStart,
+      selEnd === selStart
+        ? globalSelStart
+        : globalOrigStart +
+          (selEnd >= localDiff.start + localDiff.inserted.length
+            ? origInserted.length +
+              ((map ? map[Math.min(selEnd - localDiff.inserted.length + localDiff.removed.length, maxMap)] : 0) -
+                origRelEnd)
+            : Math.max(0, applyPreferredEol(localDiff.inserted.slice(0, Math.max(0, selEnd - localDiff.start)), oldGlobal, globalOrigStart).length))
+    );
+
     this._fullText = nextFull;
     if (diff.removed.includes("\n") || diff.inserted.includes("\n")) {
       this._lineStartsDirty = true;
     }
     this._windowed = this._shouldWindow(nextFull);
-    this._managedUndo = true;
-    this._pushUndoOp(diff);
+    this._selectAllFull = false;
     this._revision += 1;
+    const breakGroup = this._nextInputBreaksUndo;
+    this._nextInputBreaksUndo = false;
+    if (
+      this._windowed ||
+      this._managedUndo ||
+      this._undoStack.length > 0 ||
+      this._redoStack.length > 0 ||
+      oldGlobal.includes("\r") ||
+      nextFull.includes("\r")
+    ) {
+      this._pushUndoOp(diff, { breakGroup });
+    }
+
     if (!this._windowed) {
       this._winStart = 0;
       this._winEnd = nextFull.length;
-      this._renderWindow(globalSelStart, globalSelEnd);
-    } else {
-      if (localVal.length > RAW_GIANT_LINE_SLICE + 4096) {
-        const center = Math.max(0, Math.min(nextFull.length, globalSelStart));
-        const lineSpanEnd = nextFull.indexOf("\n", center);
-        const lineSpanStart = nextFull.lastIndexOf("\n", Math.max(0, center - 1)) + 1;
-        const curLineLen = (lineSpanEnd === -1 ? nextFull.length : lineSpanEnd) - lineSpanStart;
-        const maxSlice = (curLineLen > RAW_GIANT_LINE_SLICE ? RAW_GIANT_LINE_SLICE : RAW_WINDOW_CHARS) + 4096;
-        if (localVal.length > maxSlice) {
-          [this._winStart, this._winEnd] = this._computeWindowSlice(center);
-          const winLen = this._winEnd - this._winStart;
-          const localSelStart = Math.max(0, Math.min(winLen, globalSelStart - this._winStart));
-          const localSelEnd = Math.max(localSelStart, Math.min(winLen, globalSelEnd - this._winStart));
-          this._renderWindow(localSelStart, localSelEnd);
-        } else {
-          this._syncBar();
-        }
+      if (this._shouldWindow(oldGlobal)) {
+        this._renderWindow(globalSelStart, globalSelEnd);
       } else {
+        const nextView = buildNormalizedRawView(nextFull);
+        this._renderedNormText = nextView.normText;
+        this._renderedNormToOrig = nextView.normToOrig;
+        this._syncBar();
+      }
+    } else {
+      this._winEnd = Math.min(nextFull.length, nextWinEnd);
+      const needsReslice =
+        !this._shouldWindow(oldGlobal) ||
+        (localVal.length > RAW_GIANT_LINE_SLICE + 4096 &&
+          (() => {
+            const center = Math.max(0, Math.min(nextFull.length, globalSelStart));
+            const lineSpanEnd = nextFull.indexOf("\n", center);
+            const lineSpanStart = nextFull.lastIndexOf("\n", Math.max(0, center - 1)) + 1;
+            const curLineLen = (lineSpanEnd === -1 ? nextFull.length : lineSpanEnd) - lineSpanStart;
+            const maxSlice = (curLineLen > RAW_GIANT_LINE_SLICE ? RAW_GIANT_LINE_SLICE : RAW_WINDOW_CHARS) + 4096;
+            return localVal.length > maxSlice;
+          })());
+      if (needsReslice) {
+        [this._winStart, this._winEnd] = this._computeWindowSlice(globalSelStart);
+        this._renderWindow(
+          Math.max(0, globalSelStart - this._winStart),
+          Math.max(0, globalSelEnd - this._winStart)
+        );
+      } else {
+        const nextSlice = nextFull.slice(this._winStart, this._winEnd);
+        const nextView = buildNormalizedRawView(nextSlice);
+        this._renderedNormText = nextView.normText;
+        this._renderedNormToOrig = nextView.normToOrig;
         this._syncBar();
       }
     }
@@ -837,10 +1370,10 @@ export class RawEditorController {
         }
       }
     }
-    start = clampSurrogateBoundary(s, start, -1);
-    end = clampSurrogateBoundary(s, end, 1);
-    if (start > boundary) start = clampSurrogateBoundary(s, boundary, -1);
-    if (end <= boundary) end = clampSurrogateBoundary(s, Math.min(len, boundary + RAW_GIANT_LINE_SLICE), 1);
+    start = clampCrLfBoundary(s, clampSurrogateBoundary(s, start, -1), -1);
+    end = clampCrLfBoundary(s, clampSurrogateBoundary(s, end, 1), 1);
+    if (start > boundary) start = clampCrLfBoundary(s, clampSurrogateBoundary(s, boundary, -1), -1);
+    if (end <= boundary) end = clampCrLfBoundary(s, clampSurrogateBoundary(s, Math.min(len, boundary + RAW_GIANT_LINE_SLICE), 1), 1);
     if (end < start) end = start;
     return [start, end];
   }
@@ -875,10 +1408,10 @@ export class RawEditorController {
         if (nl !== -1 && nl + 1 < boundary) start = nl + 1;
       }
     }
-    start = clampSurrogateBoundary(s, start, -1);
-    end = clampSurrogateBoundary(s, end, 1);
-    if (end < boundary) end = clampSurrogateBoundary(s, boundary, 1);
-    if (start >= boundary) start = clampSurrogateBoundary(s, Math.max(0, boundary - RAW_GIANT_LINE_SLICE), -1);
+    start = clampCrLfBoundary(s, clampSurrogateBoundary(s, start, -1), -1);
+    end = clampCrLfBoundary(s, clampSurrogateBoundary(s, end, 1), 1);
+    if (end < boundary) end = clampCrLfBoundary(s, clampSurrogateBoundary(s, boundary, 1), 1);
+    if (start >= boundary) start = clampCrLfBoundary(s, clampSurrogateBoundary(s, Math.max(0, boundary - RAW_GIANT_LINE_SLICE), -1), -1);
     if (end < start) start = end;
     return [start, end];
   }
@@ -887,12 +1420,17 @@ export class RawEditorController {
     if (!this._windowed || this._isComposing) return false;
     const next = dir < 0 ? this._computePrevWindow(this._winStart) : this._computeNextWindow(this._winEnd);
     if (!next) return false;
+    this._sealUndoGroup();
+    this._selectAllFull = false;
+    this._clearPendingBeforeInput();
     [this._winStart, this._winEnd] = next;
     this._renderWindow(0, 0);
     return true;
   }
 
   centerOnOffset(offset, selectLen = 0, { focus = true } = {}) {
+    this._selectAllFull = false;
+    this._clearPendingBeforeInput();
     const total = this._fullText.length;
     const safeOffset = Math.max(0, Math.min(total, offset | 0));
     const safeEnd = Math.max(safeOffset, Math.min(total, safeOffset + Math.max(0, selectLen | 0)));
@@ -911,18 +1449,21 @@ export class RawEditorController {
   }
 
   selectAll() {
-    if (this._windowed) this._selectAllFull = true;
+    this._sealUndoGroup();
+    this._clearPendingBeforeInput();
+    if (this._windowed && this._renderedNormText.length > 0) {
+      this._selectAllFull = true;
+    }
     this.textarea?.focus?.();
     this.textarea?.setSelectionRange?.(0, this.textarea.value.length);
   }
 
   getSelectedText() {
-    if (this._windowed && this._selectAllFull) return this._fullText;
+    if (this._syncSelectAllFull()) return this._fullText;
     const ta = this.textarea;
     if (!ta) return "";
-    const a = ta.selectionStart ?? 0;
-    const b = ta.selectionEnd ?? 0;
-    return b > a ? ta.value.slice(a, b) : "";
+    const [a, b] = this._getGlobalSelectionRange();
+    return b > a ? this._fullText.slice(a, b) : "";
   }
 
   find(query, dir = 1, { focus = true } = {}) {
@@ -941,16 +1482,23 @@ export class RawEditorController {
     }
     if (idx === -1) return null;
     this._findCursor = idx + Math.max(1, q.length);
+    this._sealUndoGroup();
     this.centerOnOffset(idx, q.length, { focus });
     return { offset: idx, length: q.length };
   }
 
   undo() {
+    if (this.readOnly) {
+      this.onReadOnlyBlocked?.();
+      return false;
+    }
     if (!this._undoStack.length) return false;
+    this._sealUndoGroup();
     this._managedUndo = true;
     const op = this._undoStack.pop();
     this._redoStack.push(op);
     this._selectAllFull = false;
+    this._clearPendingBeforeInput();
     this._fullText = this._fullText.slice(0, op.start) + op.removed + this._fullText.slice(op.start + op.inserted.length);
     if (op.removed.includes("\n") || op.inserted.includes("\n")) {
       this._lineStartsDirty = true;
@@ -967,11 +1515,17 @@ export class RawEditorController {
   }
 
   redo() {
+    if (this.readOnly) {
+      this.onReadOnlyBlocked?.();
+      return false;
+    }
     if (!this._redoStack.length) return false;
+    this._sealUndoGroup();
     this._managedUndo = true;
     const op = this._redoStack.pop();
     this._undoStack.push(op);
     this._selectAllFull = false;
+    this._clearPendingBeforeInput();
     this._fullText = this._fullText.slice(0, op.start) + op.inserted + this._fullText.slice(op.start + op.removed.length);
     if (op.removed.includes("\n") || op.inserted.includes("\n")) {
       this._lineStartsDirty = true;

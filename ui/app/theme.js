@@ -49,7 +49,7 @@ export function themeWindowBgColor(theme) {
   const norm = normalizeTheme(theme);
   if (norm === "afternoon") return "#f2c9a2";
   if (norm === "night") return "#111b2b";
-  return "#7eaec0";
+  return "#84d0d4";
 }
 
 /**

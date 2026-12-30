@@ -34,7 +34,7 @@ let renderSeq = 0;
 let renderQueue = Promise.resolve();
 
 export function isMermaidLanguage(lang) {
-  const clean = String(lang || "").trim().toLowerCase();
+  const clean = String(lang || "").trim().split(/\s+/)[0].toLowerCase();
   return clean === "mermaid" || clean === "mmd";
 }
 
@@ -289,6 +289,10 @@ export async function hydrateMermaidElements(container, { force = false } = {}) 
       slot.innerHTML = `<div class="sw-mermaid-error">${escapeHtml(
         res.error || "Invalid Mermaid syntax"
       )}</div><pre class="code-highlight"><code>${highlighted}</code></pre>`;
+    }
+    const cardZoomBtn = el.closest?.(".block-mermaid-card")?.querySelector?.(".mermaid-zoom-btn");
+    if (cardZoomBtn) {
+      cardZoomBtn.hidden = !(res.ok && slot.querySelector("svg"));
     }
     el.dataset.mermaidRendered = theme;
   }

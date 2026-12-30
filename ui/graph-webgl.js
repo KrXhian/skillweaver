@@ -45,6 +45,19 @@ void main() {
   outColor = vec4(v_color.rgb * v_color.a, v_color.a);
 }`;
 
+const CAP_VS = `#version 300 es
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const CAP_FS = `#version 300 es
+precision mediump float;
+out vec4 outColor;
+void main() {
+  outColor = vec4(0.0);
+}`;
+
 const NODE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_quad;
@@ -150,9 +163,19 @@ export class GraphWebGLRenderer {
 
     this.edgeProgram = linkProgram(gl, EDGE_VS, EDGE_FS);
     this.nodeProgram = linkProgram(gl, NODE_VS, NODE_FS);
-    if (!this.edgeProgram || !this.nodeProgram) return;
+    this.capProgram = linkProgram(gl, CAP_VS, CAP_FS);
+    if (!this.edgeProgram || !this.nodeProgram || !this.capProgram) {
+      if (this.edgeProgram) gl.deleteProgram(this.edgeProgram);
+      if (this.nodeProgram) gl.deleteProgram(this.nodeProgram);
+      if (this.capProgram) gl.deleteProgram(this.capProgram);
+      this.edgeProgram = null;
+      this.nodeProgram = null;
+      this.capProgram = null;
+      return;
+    }
 
     this.gl = gl;
+    this.capVao = gl.createVertexArray();
     this.uEdgeCam = gl.getUniformLocation(this.edgeProgram, "u_cam");
     this.uEdgeRes = gl.getUniformLocation(this.edgeProgram, "u_res");
     this.uEdgePosTex = gl.getUniformLocation(this.edgeProgram, "u_posTex");
@@ -296,7 +319,10 @@ export class GraphWebGLRenderer {
     height,
     maxEdgeVerts = this.edgeCount,
     edgeAlphaScale = 1.0,
-    edgeDimColor = null
+    edgeDimColor = null,
+    lineCap = 1.0,
+    bridgeVertStart = 0,
+    bridgeCap = 0
   ) {
     if (!this.supported || !this.gl) return;
     const gl = this.gl;
@@ -308,11 +334,20 @@ export class GraphWebGLRenderer {
 
     const drawVerts = Math.min(this.edgeCount, Math.max(0, maxEdgeVerts | 0));
     if (drawVerts > 0) {
+      const cap = lineCap > 0 && lineCap < 1 ? lineCap : 1.0;
+      const applyCap = (alpha) => {
+        gl.useProgram(this.capProgram);
+        gl.bindVertexArray(this.capVao);
+        gl.blendColor(0, 0, 0, alpha);
+        gl.blendFunc(gl.ZERO, gl.CONSTANT_ALPHA);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      };
+
       gl.useProgram(this.edgeProgram);
       gl.uniform1i(this.uEdgePosTex, 0);
       gl.uniform4f(this.uEdgeCam, camX, camY, zoom, 0);
       gl.uniform2f(this.uEdgeRes, width, height);
-      gl.uniform1f(this.uEdgeAlphaScale, edgeAlphaScale);
       if (edgeDimColor) {
         gl.uniform4f(
           this.uEdgeDimColor,
@@ -325,7 +360,27 @@ export class GraphWebGLRenderer {
         gl.uniform4f(this.uEdgeDimColor, 0, 0, 0, -1.0);
       }
       gl.bindVertexArray(this.edgeVao);
-      gl.drawArrays(gl.LINES, 0, drawVerts);
+
+      if (
+        bridgeVertStart > 0 &&
+        bridgeVertStart < drawVerts &&
+        bridgeCap > 0 &&
+        bridgeCap < cap
+      ) {
+        const bridgePassAlpha = bridgeCap / cap;
+        gl.uniform1f(this.uEdgeAlphaScale, edgeAlphaScale / bridgeCap);
+        gl.drawArrays(gl.LINES, bridgeVertStart, drawVerts - bridgeVertStart);
+        applyCap(bridgePassAlpha);
+        gl.useProgram(this.edgeProgram);
+        gl.uniform1f(this.uEdgeAlphaScale, edgeAlphaScale / cap);
+        gl.bindVertexArray(this.edgeVao);
+        gl.drawArrays(gl.LINES, 0, bridgeVertStart);
+        if (cap < 1.0) applyCap(cap);
+      } else {
+        gl.uniform1f(this.uEdgeAlphaScale, edgeAlphaScale / cap);
+        gl.drawArrays(gl.LINES, 0, drawVerts);
+        if (cap < 1.0) applyCap(cap);
+      }
     }
 
     if (this.nodeCount > 0) {
@@ -357,9 +412,13 @@ export class GraphWebGLRenderer {
     if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
     if (this.edgeVao) gl.deleteVertexArray(this.edgeVao);
     if (this.nodeVao) gl.deleteVertexArray(this.nodeVao);
+    if (this.capVao) gl.deleteVertexArray(this.capVao);
     if (this.posTex) gl.deleteTexture(this.posTex);
     if (this.edgeProgram) gl.deleteProgram(this.edgeProgram);
     if (this.nodeProgram) gl.deleteProgram(this.nodeProgram);
+    if (this.capProgram) gl.deleteProgram(this.capProgram);
+    this.capVao = null;
+    this.capProgram = null;
     if (this.canvasEl) {
       this.canvasEl.width = 1;
       this.canvasEl.height = 1;

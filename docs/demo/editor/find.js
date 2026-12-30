@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { getCalloutDisplayBody } from "./helpers.js";
+
 /**
  * Model-level in-editor Find controller (Ctrl+F) compatible with virtualized and folded blocks.
  */
@@ -113,7 +115,10 @@ export class EditorFindController {
       return out;
     }
     const field = block.type === "frontmatter" || block.type === "raw_markdown" ? "raw" : block.type === "image" ? "alt" : "content";
-    const text = String(block[field] ?? "");
+    const text =
+      field === "content" && block.type === "quote"
+        ? getCalloutDisplayBody(block)
+        : String(block[field] ?? "");
     return text ? [{ field, text }] : [];
   }
 

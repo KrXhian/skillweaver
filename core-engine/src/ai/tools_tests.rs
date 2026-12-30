@@ -31,6 +31,7 @@ fn sample_req(enable_vault_tools: bool) -> AiChatRequest {
         enable_vault_tools,
         enable_web_search: false,
         context_paths: Vec::new(),
+        open_note: None,
     }
 }
 
@@ -1153,4 +1154,90 @@ fn web_tools_unwrap_classify_guard_and_cancel_work() {
     ));
     assert_eq!(seen_has_tools, vec![true, false]);
     assert_eq!(fb_events.last().unwrap().kind, "done");
+}
+
+#[test]
+fn f27_read_open_note_paginates_600_blocks_and_propose_edits_validates_original_text() {
+    use super::super::open_note_tools::{
+        execute_read_open_note, validate_propose_edits, OpenNoteBlock, OpenNoteSnapshot,
+    };
+
+    let mut blocks = Vec::new();
+    for i in 1..=600 {
+        blocks.push(OpenNoteBlock {
+            id: format!("b-{i}"),
+            block_id: None,
+            block_type: "paragraph".into(),
+            content: Some(format!("Line number {i}")),
+            raw: None,
+            level: None,
+            checked: None,
+            language: None,
+            rows: None,
+            alignments: None,
+            src: None,
+            alt: None,
+        });
+    }
+    let snap = OpenNoteSnapshot {
+        rel_path: "Long.md".into(),
+        blocks,
+    };
+
+    // Pagination reads all 600 blocks without silent truncation.
+    let p1: Value =
+        serde_json::from_str(&execute_read_open_note(&snap, &json!({})).unwrap()).unwrap();
+    assert_eq!(p1["total_blocks"], 600);
+    assert_eq!(p1["shown_from"], 1);
+    assert_eq!(p1["shown_to"], 250);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["next_start_block"], 251);
+
+    let p3: Value = serde_json::from_str(
+        &execute_read_open_note(&snap, &json!({ "start_block": 501 })).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p3["shown_from"], 501);
+    assert_eq!(p3["shown_to"], 600);
+    assert_eq!(p3["has_more"], false);
+    assert!(p3["content"].as_str().unwrap().contains("[b-600]"));
+
+    // Valid replace with shifted id relocates via unique original_text.
+    let shifted_json = validate_propose_edits(
+        &snap,
+        &json!({
+            "edits": [{
+                "op": "replace",
+                "block_id": "[b-49]",
+                "original_text": "Line number 50",
+                "block": { "type": "paragraph", "content": "Updated 50" }
+            }]
+        }),
+    )
+    .unwrap();
+    let shifted: Value = serde_json::from_str(&shifted_json).unwrap();
+    assert_eq!(shifted[0]["block_id"], "b-50");
+
+    // Wrong original_text refuses instead of overwriting the wrong line.
+    let err = validate_propose_edits(
+        &snap,
+        &json!({
+            "edits": [{
+                "op": "replace",
+                "block_id": "b-50",
+                "original_text": "Text not in note",
+                "block": { "type": "paragraph", "content": "X" }
+            }]
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("refused"));
+
+    // Unknown op is rejected explicitly.
+    let unk = validate_propose_edits(
+        &snap,
+        &json!({ "edits": [{ "op": "teleport", "block_id": "b-1" }] }),
+    )
+    .unwrap_err();
+    assert!(unk.contains("Unsupported edit op"));
 }

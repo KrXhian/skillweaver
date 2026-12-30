@@ -187,7 +187,7 @@ test("QA-01: failed save keeps dirty state and blocks switch flush", async () =>
   assert.equal(ok, false);
   assert.equal(state.isDirty, true);
   assert.equal(state.errors.length, 1);
-  assert.equal(state.statusHistory[state.statusHistory.length - 1], "unsaved");
+  assert.equal(state.statusHistory[state.statusHistory.length - 1], "failed");
 });
 
 test("QA-04: createNavigationTracker rejects stale note opens across note and vault switches", () => {
@@ -766,4 +766,195 @@ test("QA-05: classifyAiEditOps enforces bulk rollback for destructive, multi-blo
     ),
     { validOpCount: 1, isBulk: false }
   );
+});
+
+test("F2: requestHideToTray waits for in-flight save and newer edits before hiding", async () => {
+  const { state, coord, pendingSaves, flushMicrotasks } = createFixture({ rawMode: true });
+  let hideCalls = 0;
+  let ackCalls = 0;
+  let cancelCalls = 0;
+  const closeGuard = createCloseGuard({
+    saveCoordinator: coord,
+    hasConflict: () => Boolean(state.externalConflict),
+    onAckCloseRequest: () => {
+      ackCalls += 1;
+    },
+    onConfirmHideToTray: async () => {
+      hideCalls += 1;
+    },
+    onCancelClose: async () => {
+      cancelCalls += 1;
+    },
+  });
+
+  state.rawText = "Draft 1";
+  coord.markDirty();
+  const firstFlush = coord.flushSave({ drainNewer: false });
+  state.rawText = "Draft 2";
+  coord.scheduleAutoSave();
+
+  const hidePromise = closeGuard.requestHideToTray();
+  assert.equal(ackCalls, 1);
+  assert.equal(hideCalls, 0);
+
+  pendingSaves[0].resolve({ conflict: false, disk_hash: "h1" });
+  await firstFlush;
+  await flushMicrotasks();
+  assert.equal(hideCalls, 0);
+  assert.equal(pendingSaves.length, 2);
+
+  pendingSaves[1].resolve({ conflict: false, disk_hash: "h2" });
+  assert.equal(await hidePromise, true);
+  assert.equal(hideCalls, 1);
+  assert.equal(cancelCalls, 0);
+});
+
+test("F2: requestHideToTray and requestClose keep window open and cancel on conflict or failure", async () => {
+  const { state, coord, pendingSaves } = createFixture({ rawMode: true });
+  let hideCalls = 0;
+  let closeCalls = 0;
+  let cancelCalls = 0;
+  const closeGuard = createCloseGuard({
+    saveCoordinator: coord,
+    hasConflict: () => Boolean(state.externalConflict),
+    onConfirmHideToTray: async () => {
+      hideCalls += 1;
+    },
+    onConfirmClose: async () => {
+      closeCalls += 1;
+    },
+    onCancelClose: async () => {
+      cancelCalls += 1;
+    },
+  });
+
+  state.externalConflict = { kind: "modified" };
+  assert.equal(await closeGuard.requestHideToTray(), false);
+  assert.equal(hideCalls, 0);
+  assert.equal(cancelCalls, 1);
+
+  assert.equal(await closeGuard.requestClose(), false);
+  assert.equal(closeCalls, 0);
+  assert.equal(cancelCalls, 2);
+
+  state.externalConflict = null;
+  state.rawText = "Fails to save";
+  coord.markDirty();
+  const hideFail = closeGuard.requestHideToTray();
+  pendingSaves[0].reject(new Error("disk read-only"));
+  assert.equal(await hideFail, false);
+  assert.equal(hideCalls, 0);
+  assert.equal(cancelCalls, 3);
+});
+
+test("F3: failed save retries with backoff, never forces overwrite, toasts once, and recovers", async () => {
+  const scheduled = [];
+  const errors = [];
+  const state = {
+    vaultPath: "C:\\VaultA",
+    currentFile: "note.md",
+    rawMode: true,
+    rawText: "Initial",
+    isDirty: false,
+    lastKnownDiskHash: "h0",
+    externalConflict: null,
+    statusHistory: [],
+  };
+  const pendingSaves = [];
+  let nextTimerId = 1;
+  const timers = new Map();
+  const coord = createSaveCoordinator({
+    getActiveTarget: () => ({ vaultPath: state.vaultPath, relPath: state.currentFile }),
+    getExpectedHash: () => state.lastKnownDiskHash,
+    capturePayload: () => ({ mode: "raw", rawMd: state.rawText }),
+    isBlockedByConflict: () => Boolean(state.externalConflict),
+    setDirtyFlag: (d) => { state.isDirty = d; },
+    setSaveStatus: (s) => { state.statusHistory.push(s); },
+    invokeSave: (req) => new Promise((resolve, reject) => { pendingSaves.push({ req, resolve, reject }); }),
+    onSaved: ({ res }) => { state.lastKnownDiskHash = res.disk_hash; },
+    onSaveError: (info) => { errors.push(info); },
+    scheduleTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduled.push(ms);
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+  });
+  coord.resetForNote(state.vaultPath, state.currentFile);
+
+  const fireNext = async () => {
+    const first = timers.entries().next();
+    if (first.done) return;
+    timers.delete(first.value[0]);
+    first.value[1]();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+
+  state.rawText = "Edit 1";
+  coord.markDirty();
+  const p0 = coord.flushSave();
+  pendingSaves[0].reject(new Error("locked"));
+  assert.equal(await p0, false);
+  assert.equal(state.statusHistory.at(-1), "failed");
+  assert.equal(errors[0].isFirstFailure, true);
+  assert.equal(coord.hasPendingRetry(), true);
+
+  for (let i = 1; i <= 5; i++) {
+    await fireNext();
+    assert.equal(pendingSaves[i].req.force, false);
+    pendingSaves[i].reject(new Error("still locked"));
+    for (let k = 0; k < 8; k++) await Promise.resolve();
+    assert.equal(errors[i].isFirstFailure, false);
+  }
+  assert.deepEqual(scheduled, [1000, 2000, 5000, 10000, 30000, 30000]);
+
+  await fireNext();
+  pendingSaves[6].resolve({ conflict: false, disk_hash: "h1" });
+  for (let k = 0; k < 8; k++) await Promise.resolve();
+  assert.equal(state.statusHistory.at(-1), "saved");
+  assert.equal(state.isDirty, false);
+  assert.equal(coord.hasPendingRetry(), false);
+});
+
+test("F3: retry stops on note switch, folder switch, and conflict; retryNow runs non-forced", async () => {
+  const { state, coord, pendingSaves, timers, flushMicrotasks } = createFixture({ rawMode: true });
+
+  // Note switch cancels retry
+  state.rawText = "Old note edit";
+  coord.markDirty();
+  let p = coord.flushSave();
+  pendingSaves[0].reject(new Error("locked"));
+  await p;
+  assert.equal(coord.hasPendingRetry(), true);
+  state.currentFile = "other.md";
+  coord.resetForNote(state.vaultPath, state.currentFile);
+  assert.equal(coord.hasPendingRetry(), false);
+  assert.equal(timers.size, 0);
+
+  // Folder switch cancels retry
+  state.rawText = "Vault A edit";
+  coord.markDirty();
+  p = coord.flushSave();
+  pendingSaves[1].reject(new Error("locked"));
+  await p;
+  assert.equal(coord.hasPendingRetry(), true);
+  state.vaultPath = "C:\\VaultB";
+  assert.equal(coord.isDirty(), false);
+  assert.equal(coord.hasPendingRetry(), false);
+
+  // Conflict stops retry and never forces overwrite
+  coord.resetForNote(state.vaultPath, state.currentFile);
+  state.rawText = "Conflict edit";
+  coord.markDirty();
+  p = coord.flushSave();
+  pendingSaves[2].reject(new Error("locked"));
+  await p;
+  assert.equal(coord.hasPendingRetry(), true);
+  const retryP = coord.retryNow();
+  assert.equal(pendingSaves[3].req.force, false);
+  pendingSaves[3].resolve({ conflict: true, disk_hash: "h-ext" });
+  assert.equal(await retryP, false);
+  await flushMicrotasks();
+  assert.equal(coord.hasPendingRetry(), false);
 });

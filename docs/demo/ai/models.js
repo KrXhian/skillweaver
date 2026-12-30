@@ -21,39 +21,50 @@ export const PROVIDER_PRESETS = {
     label: "OpenAI",
     short: "OpenAI",
     baseUrl: "https://api.openai.com/v1/chat/completions",
+    modelPlaceholder: "e.g. gpt-4o-mini",
     needsKey: true,
   },
   gemini: {
     label: "Google Gemini",
     short: "Gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    modelPlaceholder: "e.g. gemini-2.5-flash",
     needsKey: true,
   },
   anthropic: {
     label: "Anthropic (Claude)",
     short: "Claude",
     baseUrl: "https://api.anthropic.com/v1/messages",
+    modelPlaceholder: "e.g. claude-sonnet-4-5",
     needsKey: true,
   },
   openrouter: {
     label: "OpenRouter",
     short: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1/chat/completions",
+    modelPlaceholder: "e.g. openai/gpt-4o-mini",
     needsKey: true,
   },
   ollama: {
     label: "Ollama (Local)",
     short: "Ollama",
     baseUrl: "http://localhost:11434/v1/chat/completions",
+    modelPlaceholder: "e.g. llama3.2",
     needsKey: false,
   },
   custom: {
     label: "Custom (OpenAI-compatible)",
     short: "Custom",
     baseUrl: "http://localhost:1234/v1/chat/completions",
+    modelPlaceholder: "e.g. my-model-name",
     needsKey: false,
   },
 };
+
+export function getProviderModelPlaceholder(provider) {
+  const key = String(provider || "openai").trim().toLowerCase();
+  return PROVIDER_PRESETS[key]?.modelPlaceholder || PROVIDER_PRESETS.openai.modelPlaceholder;
+}
 
 export function defaultProfileLabel(provider) {
   const key = String(provider || "openai").trim().toLowerCase();

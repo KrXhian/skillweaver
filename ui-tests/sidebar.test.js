@@ -303,10 +303,12 @@ test("QA-05 & QA-07: SidebarController exposes ARIA tree state, keyboard navigat
   // Dismissing an open confirmation dialog (e.g. on vault switch) closes it and resolves null
   const cfm = modal.confirm({
     title: "Delete Note?",
-    description: "Permanently deletes Shared.md",
+    description: "Move Shared.md to Deleted Notes?",
     confirmLabel: "Delete",
     danger: true,
+    focusCancel: true,
   });
+  assert.equal(globalThis.document.activeElement, cancelBtn, "F18: Cancel must be focused by default for destructive confirm");
   assert.equal(modal.isOpen(), true);
   assert.equal(backdrop.hidden, false);
   modal.dismiss();

@@ -19,6 +19,11 @@ import { graphPhysicsMethods } from "./graph/physics.js";
 import { graphRenderer2dMethods } from "./graph/renderer-2d.js";
 import { normalizeNodeId, parseSwg1Buffer, topLevelFolder } from "./graph/utils.js";
 
+const SIDE_SCOPE_GLOBE_SVG =
+  '<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><circle cx="8" cy="8" r="5.5"/><path d="M2.6 8h10.8"/><ellipse cx="8" cy="8" rx="2.6" ry="5.5"/></svg>';
+const SIDE_SCOPE_LOCAL_SVG =
+  '<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/></svg>';
+
 /**
  * Interactive force-directed knowledge graph supporting both side-docked live exploration
  * and fullscreen mode with folder clusters, active note highlighting, and AI integration.
@@ -30,6 +35,9 @@ export class GraphView {
     this.glCanvasEl = elements.glCanvasEl || null;
     this.canvasEl = elements.canvasEl;
     this.filterInputEl = elements.filterInputEl;
+    this.scopeLocalBtn = elements.scopeLocalBtn || null;
+    this.scopeWholeBtn = elements.scopeWholeBtn || null;
+    this.emptyOverlayEl = elements.emptyOverlayEl || null;
     this.localToggleBtn = elements.localToggleBtn;
     this.clusterToggleBtn = elements.clusterToggleBtn;
     this.orphansToggleBtn = elements.orphansToggleBtn;
@@ -70,9 +78,14 @@ export class GraphView {
     this.sideFiltersOpen = false;
     this.activePulseUntil = 0;
 
-    this.localMode = false;
+    this.localMode = true;
     this.clusterMode = false;
     this.localCenterId = null;
+    this.vaultNodeCount = 0;
+    this.localTruncated = false;
+    this.localTotalNeighbors = 0;
+    this.localShownNeighbors = 0;
+    this._loadSeq = 0;
     this.showOrphans = true;
     this.showGhosts = true;
     this._userToggledGhosts = false;
@@ -153,14 +166,18 @@ export class GraphView {
     this.hasBuiltGraph = false;
     this._hasFramedView = false;
     this._loadInFlight = null;
+    this._loadInFlightMeta = null;
+    this._loadError = null;
     this._interactiveLoadWanted = false;
     this._interactiveResetWanted = false;
     this._prewarmTimer = null;
     this._idleWarmupHandle = null;
     this._idleWarmupRemaining = 0;
     this._pointerInsideCanvas = false;
+    this._cameraInteracting = false;
+    this._interactSettleTimer = null;
 
-    this.ctx = this.canvasEl.getContext("2d");
+    this.ctx = null;
     this.width = 0;
     this.height = 0;
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -169,6 +186,36 @@ export class GraphView {
       this.viewEl.dataset.mode = this.displayMode;
     }
     this.bindEvents();
+  }
+
+  ensure2dContext() {
+    if (!this.ctx && this.canvasEl && typeof this.canvasEl.getContext === "function") {
+      this.ctx = this.canvasEl.getContext("2d");
+    }
+    return this.ctx;
+  }
+
+  updateSideStats(noteCount, fullStatsText) {
+    if (!this.sideStatsEl) return;
+    const count = Number.isFinite(noteCount) ? noteCount : 0;
+    this.sideStatsEl.textContent = `${count} ${count === 1 ? "note" : "notes"}`;
+    this.sideStatsEl.title = fullStatsText;
+  }
+
+  _setLoadingStats() {
+    if (this.statsEl) this.statsEl.textContent = "Loading graph...";
+    if (this.sideStatsEl) {
+      this.sideStatsEl.textContent = "Loading...";
+      this.sideStatsEl.title = "Loading graph...";
+    }
+  }
+
+  _setErrorStats() {
+    if (this.statsEl) this.statsEl.textContent = "Failed to load graph";
+    if (this.sideStatsEl) {
+      this.sideStatsEl.textContent = "Load failed";
+      this.sideStatsEl.title = this._loadError || "Failed to load graph";
+    }
   }
 
   bindEvents() {
@@ -183,6 +230,14 @@ export class GraphView {
     this.filterInputEl?.addEventListener("input", () => {
       this.filterText = this.filterInputEl.value.trim().toLowerCase();
       this.rebuildActiveGraph(false);
+    });
+
+    this.scopeLocalBtn?.addEventListener("click", () => {
+      this.setGraphScope("local");
+    });
+
+    this.scopeWholeBtn?.addEventListener("click", () => {
+      this.setGraphScope("whole");
     });
 
     this.localToggleBtn?.addEventListener("click", () => {
@@ -271,11 +326,41 @@ export class GraphView {
     window.addEventListener("blur", () => {
       this.spacePressed = false;
     });
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          this.stopSimulation();
+        } else if (this.isOpen && (this.energy >= 0.015 || this.cameraAnim || this.activePulseUntil > performance.now())) {
+          this.wakeSimulation(this.energy);
+        } else if (this.isOpen) {
+          this.scheduleDraw();
+        }
+      });
+    }
   }
 
   syncControlStates() {
     this.localToggleBtn?.classList.toggle("active", this.localMode);
-    this.sideLocalToggleBtn?.classList.toggle("active", this.localMode);
+    if (this.sideLocalToggleBtn) {
+      this.sideLocalToggleBtn.classList.remove("active");
+      const label = this.localMode ? "Show whole vault (L)" : "Show this note only (L)";
+      this.sideLocalToggleBtn.title = label;
+      this.sideLocalToggleBtn.setAttribute("aria-label", label);
+      this.sideLocalToggleBtn.innerHTML = this.localMode
+        ? SIDE_SCOPE_GLOBE_SVG
+        : SIDE_SCOPE_LOCAL_SVG;
+    }
+    if (this.scopeLocalBtn) {
+      this.scopeLocalBtn.classList.toggle("active", this.localMode);
+      this.scopeLocalBtn.setAttribute("aria-pressed", String(this.localMode));
+    }
+    if (this.scopeWholeBtn) {
+      this.scopeWholeBtn.classList.toggle("active", !this.localMode);
+      this.scopeWholeBtn.setAttribute("aria-pressed", String(!this.localMode));
+    }
+    if (this.orphansToggleBtn) {
+      this.orphansToggleBtn.hidden = this.localMode;
+    }
     this.clusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.sideClusterToggleBtn?.classList.toggle("active", this.clusterMode);
     this.orphansToggleBtn?.classList.toggle("active", this.showOrphans);
@@ -316,7 +401,8 @@ export class GraphView {
     this.localMode = false;
     this.clusterMode = false;
     this.communityAnchors.clear();
-    this.localCenterId = null;
+    this.localMode = true;
+    this.localCenterId = this.getCurrentFile() || null;
     this.showOrphans = true;
     if (!this._userToggledGhosts) {
       this.showGhosts = true;
@@ -391,6 +477,9 @@ export class GraphView {
     const nextMode = mode === "fullscreen" ? "fullscreen" : "side";
     const changed = this.displayMode !== nextMode;
     this.displayMode = nextMode;
+    if (changed) {
+      this._glNodesDirty = true;
+    }
     if (this.viewEl) {
       this.viewEl.dataset.mode = nextMode;
     }
@@ -441,6 +530,8 @@ export class GraphView {
     this.hasBuiltGraph = false;
     this._hasFramedView = false;
     this._loadInFlight = null;
+    this._loadInFlightMeta = null;
+    this._loadError = null;
     this._interactiveLoadWanted = false;
     this._interactiveResetWanted = false;
     this._userToggledGhosts = false;
@@ -460,8 +551,13 @@ export class GraphView {
     this.folderIndexMap.clear();
     this.communityLabelMap.clear();
     this.communityAnchors.clear();
-    if (this.statsEl) this.statsEl.textContent = "0 nodes · 0 links";
-    if (this.sideStatsEl) this.sideStatsEl.textContent = "0 nodes · 0 links";
+    if (this.statsEl) this.statsEl.textContent = "0 notes · 0 links";
+    if (typeof this.updateSideStats === "function") {
+      this.updateSideStats(0, "0 notes · 0 links");
+    } else if (this.sideStatsEl) {
+      this.sideStatsEl.textContent = "0 notes";
+      this.sideStatsEl.title = "0 notes · 0 links";
+    }
   }
 
   findNodeById(id) {
@@ -595,29 +691,108 @@ export class GraphView {
     }
   }
 
+  setGraphScope(mode, { keepFilter = false } = {}) {
+    const wantLocal = mode === "local";
+    if (this.localMode === wantLocal && this.rawNodes.length > 0 && !wantLocal) {
+      this.syncControlStates();
+      return;
+    }
+    const prevFilter = keepFilter ? this.filterText : "";
+    this.localMode = wantLocal;
+    if (wantLocal) {
+      this.localCenterId = this.getCurrentFile() || null;
+      // Free whole-vault graph buffers immediately when returning to This note.
+      this.glRenderer?.dispose();
+      this.glRenderer = null;
+      this.rawNodes = [];
+      this.rawEdges = [];
+      this.rawEdgeTriples = new Int32Array(0);
+      this._rawPositions = new Float32Array(0);
+      this.rawIdxByNormId.clear();
+      this.clearDisplayEdges();
+      this.nodes = [];
+      this.nodesByPriority = [];
+      this.nodeMap.clear();
+      this.loadedGeneration = null;
+      this.hasBuiltGraph = false;
+      this._hasFramedView = false;
+    } else {
+      this.localCenterId = null;
+      this.localTruncated = false;
+      this.localTotalNeighbors = 0;
+      this.localShownNeighbors = 0;
+      this._hasFramedView = false;
+    }
+    if (keepFilter) {
+      this.filterText = prevFilter;
+      if (this.filterInputEl) this.filterInputEl.value = prevFilter;
+    }
+    this.syncControlStates();
+    if (this.isOpen) {
+      this.loadAndRender(true);
+    }
+  }
+
+  renderEmptyOverlay() {
+    if (!this.emptyOverlayEl) return;
+    if (this._loadInFlight) {
+      this.emptyOverlayEl.hidden = true;
+      return;
+    }
+    if (this._loadError && this.nodes.length === 0) {
+      const msgDiv = document.createElement("div");
+      msgDiv.textContent = `Could not load graph: ${this._loadError}`;
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "primary-btn";
+      retryBtn.dataset.graphAction = "retry";
+      retryBtn.textContent = "Retry";
+      retryBtn.addEventListener("click", () => {
+        this.loadAndRender(true);
+      });
+      this.emptyOverlayEl.innerHTML = "";
+      this.emptyOverlayEl.appendChild(msgDiv);
+      this.emptyOverlayEl.appendChild(retryBtn);
+      this.emptyOverlayEl.hidden = false;
+      return;
+    }
+    if (this.localMode && !this.localCenterId && !this.getCurrentFile()) {
+      this.emptyOverlayEl.innerHTML = `<div>Open a note to see its links</div><button type="button" class="primary-btn" data-graph-action="whole">Show whole vault</button>`;
+      this.emptyOverlayEl.hidden = false;
+      this.emptyOverlayEl.querySelector('[data-graph-action="whole"]')?.addEventListener("click", () => {
+        this.setGraphScope("whole");
+      });
+      return;
+    }
+    if (this.localMode && this.filterText && this.nodes.length === 0) {
+      this.emptyOverlayEl.innerHTML = `<div>No matches in this note's links.</div><button type="button" class="primary-btn" data-graph-action="search-whole">Search whole vault</button>`;
+      this.emptyOverlayEl.hidden = false;
+      this.emptyOverlayEl.querySelector('[data-graph-action="search-whole"]')?.addEventListener("click", () => {
+        this.setGraphScope("whole", { keepFilter: true });
+      });
+      return;
+    }
+    this.emptyOverlayEl.hidden = true;
+    this.emptyOverlayEl.innerHTML = "";
+  }
+
   toggleLocalMode(explicitCenterId = null) {
     if (explicitCenterId) {
       if (this.localMode && this.localCenterId === explicitCenterId) {
-        this.localMode = false;
-        this.localCenterId = null;
+        this.setGraphScope("whole");
       } else {
         this.localMode = true;
         this.localCenterId = explicitCenterId;
+        this.syncControlStates();
+        if (this.isOpen) this.loadAndRender(true);
       }
-      this.syncControlStates();
-      this.rebuildActiveGraph(true);
       return;
     }
-
-    const center = this.selectedNodeId || this.getCurrentFile();
-    if (!this.localMode && !center) {
-      this.onToast("Select a node or open a note first to inspect its 1-hop subgraph", false);
-      return;
+    if (this.localMode) {
+      this.setGraphScope("whole");
+    } else {
+      this.setGraphScope("local");
     }
-    this.localMode = !this.localMode;
-    this.localCenterId = this.localMode ? center : null;
-    this.syncControlStates();
-    this.rebuildActiveGraph(true);
   }
 
   toggleClusterMode() {
@@ -685,6 +860,14 @@ export class GraphView {
   }
 
   scheduleClosedGraphRelease() {
+    if (
+      !this.hasBuiltGraph &&
+      !this.glRenderer &&
+      this.nodes.length === 0 &&
+      this.rawNodes.length === 0
+    ) {
+      return;
+    }
     if (this._gpuReleaseTimer) clearTimeout(this._gpuReleaseTimer);
     this._gpuReleaseTimer = setTimeout(() => {
       this._gpuReleaseTimer = null;
@@ -694,6 +877,11 @@ export class GraphView {
 
   releaseClosedGraphMemory() {
     if (this.isOpen) return;
+    if (this._interactSettleTimer) {
+      clearTimeout(this._interactSettleTimer);
+      this._interactSettleTimer = null;
+    }
+    this._cameraInteracting = false;
     if (this.nodes.length <= 1500) {
       const positions = new Map();
       for (const node of this.nodes) {
@@ -745,9 +933,16 @@ export class GraphView {
     const wasOpen = this.isOpen;
     this.isOpen = Boolean(open);
     if (!this.isOpen) {
+      if (this._interactSettleTimer) {
+        clearTimeout(this._interactSettleTimer);
+        this._interactSettleTimer = null;
+      }
+      this._cameraInteracting = false;
       this.stopSimulation();
       this.cancelIdleWarmup();
       this.scheduleClosedGraphRelease();
+      this.localMode = true;
+      this.localCenterId = null;
       this.draggedNode = null;
       this.isPanning = false;
       this.panButton = -1;
@@ -795,38 +990,158 @@ export class GraphView {
 
   async loadAndRender(resetPositions = false, { background = false } = {}) {
     if (!background && !this.isOpen) return;
+    if (background && this.localMode) return;
     if (!background) {
       this._interactiveLoadWanted = true;
       if (resetPositions) this._interactiveResetWanted = true;
     }
 
-    if (this._loadInFlight) {
-      await this._loadInFlight;
-      if (this.isOpen && this.hasBuiltGraph && !this._hasFramedView && this.nodes.length > 0) {
-        this.resizeCanvas();
-        this.fitToView(false);
-        this._hasFramedView = true;
-        if (this.energy >= 0.015) {
-          this.wakeSimulation(this.energy);
+    const seq = ++this._loadSeq;
+    this._loadError = null;
+    if (this.localMode) {
+      const center = this.localCenterId || this.getCurrentFile();
+      this.localCenterId = center || null;
+      if (!center) {
+        this.rawNodes = [];
+        this.rawEdges = [];
+        this.rawEdgeTriples = new Int32Array(0);
+        this.rawIdxByNormId.clear();
+        this.nodes = [];
+        this.nodesByPriority = [];
+        this.edgeCount = 0;
+        this.localTruncated = false;
+        this.localTotalNeighbors = 0;
+        this.localShownNeighbors = 0;
+        this.hasBuiltGraph = false;
+        this._loadInFlight = null;
+        this._loadInFlightMeta = null;
+        this._loadError = null;
+        this.syncControlStates();
+        if (this.statsEl) this.statsEl.textContent = "0 notes · 0 links";
+        if (typeof this.updateSideStats === "function") {
+          this.updateSideStats(0, "0 notes · 0 links");
+        } else if (this.sideStatsEl) {
+          this.sideStatsEl.textContent = "0 notes";
+          this.sideStatsEl.title = "0 notes · 0 links";
+        }
+        this.renderEmptyOverlay();
+        this.scheduleDraw();
+        return;
+      }
+
+      const localPromise = this.invoke("get_note_local_graph", {
+        relPath: center,
+        maxNeighbors: 150,
+      });
+      this._loadInFlight = localPromise;
+      this._loadInFlightMeta = { promise: localPromise, scope: "local", centerId: center };
+      if (this.isOpen && this.rawNodes.length === 0) {
+        this._setLoadingStats();
+        this.renderEmptyOverlay();
+        this.scheduleDraw();
+      }
+      try {
+        const data = await localPromise;
+        if (seq !== this._loadSeq) return;
+        this._loadError = null;
+        this.loadedGeneration =
+          typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
+        this.rawNodes = Array.isArray(data?.nodes) ? data.nodes : [];
+        this.vaultNodeCount = Number(data?.total_vault_nodes) || this.rawNodes.length;
+        this.localTruncated = Boolean(data?.truncated);
+        this.localTotalNeighbors = Number(data?.total_neighbor_count) || 0;
+        this.localShownNeighbors = Number(data?.shown_neighbor_count) || 0;
+        this.omittedGhostCount = 0;
+        this.rawIdxByNormId = new Map();
+        for (let i = 0; i < this.rawNodes.length; i++) {
+          this.rawIdxByNormId.set(normalizeNodeId(this.rawNodes[i].id), i);
+        }
+        this.rawEdgeTriples = Array.isArray(data?.edge_triples)
+          ? Int32Array.from(data.edge_triples)
+          : data?.edge_triples instanceof Int32Array
+            ? data.edge_triples
+            : new Int32Array(0);
+        this.rawEdges = [];
+        this._rawPositions = new Float32Array(0);
+        this.communities = Array.isArray(data?.communities) ? data.communities : [];
+        this.communityLabelMap = new Map(
+          this.communities.map((c) => [c.id, c.label || `Topic ${c.id + 1}`])
+        );
+        const uniqueTopFolders = Array.from(
+          new Set(
+            this.rawNodes
+              .filter((n) => n.exists && n.kind !== "skill" && topLevelFolder(n.folder))
+              .map((n) => topLevelFolder(n.folder))
+          )
+        ).sort((a, b) => a.localeCompare(b));
+        this.folderIndexMap = new Map(uniqueTopFolders.map((f, idx) => [f, idx]));
+        this.syncControlStates();
+        this.rebuildActiveGraph(resetPositions || !this.hasBuiltGraph, { deferWarmup: false });
+        this.renderEmptyOverlay();
+      } catch (err) {
+        if (seq === this._loadSeq) {
+          this._loadError = String(err || "Failed to load note graph");
+          if (this.nodes.length === 0) {
+            this._setErrorStats();
+            this.renderEmptyOverlay();
+            this.scheduleDraw();
+          }
+          this.onToast(`Failed to load note graph: ${err}`, true);
+        }
+      } finally {
+        if (this._loadInFlight === localPromise) {
+          this._loadInFlight = null;
+          this._loadInFlightMeta = null;
+          this._interactiveLoadWanted = false;
+          this._interactiveResetWanted = false;
+          if (this.isOpen && this.nodes.length === 0) {
+            this.renderEmptyOverlay();
+            this.scheduleDraw();
+          }
         }
       }
       return;
     }
 
-    const knownGeneration = resetPositions ? null : this.loadedGeneration;
+    if (this._loadInFlight && this._loadInFlightMeta?.scope === "whole") {
+      const prevPromise = this._loadInFlight;
+      await prevPromise;
+      if (seq !== this._loadSeq) return;
+      if (this.hasBuiltGraph && this.rawNodes.length > 0) {
+        if (this.isOpen && !this._hasFramedView && this.nodes.length > 0) {
+          this.resizeCanvas();
+          this.fitToView(false);
+          this._hasFramedView = true;
+          if (this.energy >= 0.015) {
+            this.wakeSimulation(this.energy);
+          }
+        }
+        return;
+      }
+      // Previous whole-vault load failed or left an empty graph; fall through to retry cleanly.
+    }
+
+    const reqClusterMode = this.clusterMode;
+    const knownGeneration =
+      resetPositions || this.rawNodes.length === 0 ? null : this.loadedGeneration;
     const reqPromise = this.invoke("get_vault_graph_binary", {
       knownGeneration,
-      clusterMode: this.clusterMode,
+      clusterMode: reqClusterMode,
     })
       .then((res) => parseSwg1Buffer(res) || this.invoke("get_vault_graph", { knownGeneration }))
       .catch(() => this.invoke("get_vault_graph", { knownGeneration }));
     this._loadInFlight = reqPromise;
+    this._loadInFlightMeta = { promise: reqPromise, scope: "whole", clusterMode: reqClusterMode };
     if (this.isOpen && this.rawNodes.length === 0) {
+      this._setLoadingStats();
+      this.renderEmptyOverlay();
       this.scheduleDraw();
     }
 
     try {
       const data = await reqPromise;
+      if (seq !== this._loadSeq) return;
+      this._loadError = null;
       const effectiveBackground =
         background && !this._interactiveLoadWanted && !this.isOpen;
       const effectiveReset = resetPositions || this._interactiveResetWanted;
@@ -844,6 +1159,10 @@ export class GraphView {
       this.loadedGeneration =
         typeof data?.generation === "number" ? data.generation : this.loadedGeneration;
       this.rawNodes = data?.nodes || [];
+      this.vaultNodeCount = this.rawNodes.length;
+      this.localTruncated = false;
+      this.localTotalNeighbors = 0;
+      this.localShownNeighbors = 0;
       this.omittedGhostCount = Number(data?.omitted_ghost_count) || 0;
       this.rawIdxByNormId = new Map();
       let ghostCount = 0;
@@ -881,6 +1200,16 @@ export class GraphView {
       this._rawPositions =
         data?.positions instanceof Float32Array ? data.positions : new Float32Array(0);
 
+      if (reqClusterMode !== this.clusterMode && this.rawNodes.length > 1500) {
+        const layoutBuf = await this.invoke("get_graph_layout_binary", {
+          clusterMode: this.clusterMode,
+        }).catch(() => null);
+        if (seq !== this._loadSeq) return;
+        if (layoutBuf instanceof ArrayBuffer && layoutBuf.byteLength >= 8) {
+          this._rawPositions = new Float32Array(layoutBuf);
+        }
+      }
+
       if (!this._userToggledGhosts) {
         this.showGhosts = ghostCount <= 1500 && this.omittedGhostCount === 0;
       }
@@ -912,16 +1241,27 @@ export class GraphView {
       this.rebuildActiveGraph(effectiveReset || !this.hasBuiltGraph, {
         deferWarmup: effectiveBackground,
       });
+      this.renderEmptyOverlay();
     } catch (err) {
+      if (seq === this._loadSeq) {
+        this._loadError = String(err || "Failed to load graph");
+        if (this.nodes.length === 0) {
+          this._setErrorStats();
+          this.renderEmptyOverlay();
+          this.scheduleDraw();
+        }
+      }
       if (!background || this.isOpen) {
         this.onToast(`Failed to load graph: ${err}`, true);
       }
     } finally {
       if (this._loadInFlight === reqPromise) {
         this._loadInFlight = null;
+        this._loadInFlightMeta = null;
         this._interactiveLoadWanted = false;
         this._interactiveResetWanted = false;
         if (this.isOpen && this.nodes.length === 0) {
+          this.renderEmptyOverlay();
           this.scheduleDraw();
         }
       }
@@ -929,9 +1269,11 @@ export class GraphView {
   }
 
   handleActiveFileChanged(relPath) {
-    if (this.localMode && relPath) {
-      this.localCenterId = relPath;
-      this.rebuildActiveGraph(false);
+    if (this.localMode) {
+      this.localCenterId = relPath || null;
+      if (this.isOpen) {
+        this.loadAndRender(true);
+      }
       return;
     }
     if (this.displayMode === "fullscreen" && relPath) {
@@ -1008,7 +1350,7 @@ export class GraphView {
   nodeGroupLabel(groupKey) {
     if (groupKey === "__ghost__") return "Unresolved";
     if (groupKey === "__skill__") return "@skills";
-    if (groupKey === "__root__") return "Root Vault";
+    if (groupKey === "__root__") return "Not in a folder";
     if (groupKey === "__unclustered__") return "Long Tail";
     if (groupKey.startsWith("topic:")) {
       const cid = Number(groupKey.slice(6));
@@ -1030,10 +1372,10 @@ export class GraphView {
   }
 
   scheduleDraw() {
-    if (!this.isOpen || this.rafId || this._drawRaf) return;
+    if (!this.isOpen || (typeof document !== "undefined" && document.hidden) || this.rafId || this._drawRaf) return;
     this._drawRaf = requestAnimationFrame(() => {
       this._drawRaf = null;
-      if (this.isOpen && !this.rafId) {
+      if (this.isOpen && !(typeof document !== "undefined" && document.hidden) && !this.rafId) {
         this.draw();
       }
     });
@@ -1041,7 +1383,7 @@ export class GraphView {
 
   wakeSimulation(energy = 0.6) {
     this.energy = Math.max(this.energy, energy);
-    if (!this.rafId && this.isOpen) {
+    if (!this.rafId && this.isOpen && !(typeof document !== "undefined" && document.hidden)) {
       this.tick();
     }
   }
@@ -1087,7 +1429,7 @@ export class GraphView {
   }
 
   tick() {
-    if (!this.isOpen) {
+    if (!this.isOpen || (typeof document !== "undefined" && document.hidden)) {
       this.rafId = null;
       return;
     }
@@ -1161,34 +1503,110 @@ export class GraphView {
       return;
     }
 
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const node of this.nodes) {
-      minX = Math.min(minX, node.x);
-      maxX = Math.max(maxX, node.x);
-      minY = Math.min(minY, node.y);
-      maxY = Math.max(maxY, node.y);
-    }
-
     const isSide = this.displayMode === "side";
     const w = this.width || (isSide ? 340 : 900);
     const h = this.height || 600;
-    const padX = isSide ? 120 : 180;
-    const padY = isSide ? 140 : 180;
-    const spanX = Math.max(200, maxX - minX + padX);
-    const spanY = Math.max(180, maxY - minY + padY);
-    const fillX = isSide ? 0.86 : 0.82;
-    const fillY = isSide ? 0.80 : 0.78;
+    const edgeMarginX = isSide ? 14 : 24;
+    const edgeMarginTop = isSide ? 18 : 28;
+    const edgeMarginBot = isSide ? 24 : 36;
+    const availW = Math.max(80, w - edgeMarginX * 2);
+    const availH = Math.max(80, h - edgeMarginTop - edgeMarginBot);
     const minFitZoom = this.nodes.length > 2000 ? 0.05 : 0.14;
-    const zoom = Math.min(
-      1.35,
-      Math.max(minFitZoom, Math.min((w * fillX) / spanX, (h * fillY) / spanY))
-    );
+    const currentFile = this.getCurrentFile();
+    const currentNode = currentFile ? this.findNodeById(currentFile) : null;
+    const activeCurrentId = currentNode ? currentNode.id : null;
+    const includeAllLabels = this.nodes.length <= 40;
+    const ctx = includeAllLabels || activeCurrentId ? this.ctx : null;
+    const pillBotOverhang = 32;
+
+    const estimateHalfLabelWidth = (node, isCur) => {
+      const maxLen = isSide && !isCur ? 22 : 34;
+      const raw = String(node.label || "");
+      const shown = raw.length > maxLen ? `${raw.slice(0, maxLen - 1)}…` : raw;
+      const lead = isCur ? 10 : 0;
+      if (ctx && typeof ctx.measureText === "function") {
+        ctx.font = `${isCur ? 600 : 500} 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        return (ctx.measureText(shown).width + 12 + lead) / 2;
+      }
+      return (shown.length * 6.8 + 18 + lead) / 2;
+    };
+
+    const extents = this.nodes.map((node) => {
+      const r = this.nodeRadius(node, currentFile);
+      const isCur = Boolean(activeCurrentId && node.id === activeCurrentId);
+      const withLabel = includeAllLabels || isCur;
+      return {
+        x: node.x,
+        y: node.y,
+        r,
+        hw: withLabel ? estimateHalfLabelWidth(node, isCur) : 0,
+        bot: withLabel ? pillBotOverhang : 0,
+      };
+    });
+
+    let zoom = 1.0;
+    let worldMinX = Infinity;
+    let worldMaxX = -Infinity;
+    let worldMinY = Infinity;
+    let worldMaxY = -Infinity;
+
+    if (includeAllLabels) {
+      for (let iter = 0; iter < 4; iter++) {
+        worldMinX = Infinity;
+        worldMaxX = -Infinity;
+        worldMinY = Infinity;
+        worldMaxY = -Infinity;
+        const z = Math.max(minFitZoom, zoom);
+        for (let i = 0; i < extents.length; i++) {
+          const e = extents[i];
+          const hx = Math.max(e.r, e.hw / z);
+          const hyBot = e.r + e.bot / z;
+          if (e.x - hx < worldMinX) worldMinX = e.x - hx;
+          if (e.x + hx > worldMaxX) worldMaxX = e.x + hx;
+          if (e.y - e.r < worldMinY) worldMinY = e.y - e.r;
+          if (e.y + hyBot > worldMaxY) worldMaxY = e.y + hyBot;
+        }
+        const spanX = Math.max(120, worldMaxX - worldMinX);
+        const spanY = Math.max(120, worldMaxY - worldMinY);
+        const nextZoom = Math.min(1.35, Math.max(minFitZoom, Math.min(availW / spanX, availH / spanY)));
+        zoom = iter < 3 ? Math.min(zoom, nextZoom) : nextZoom;
+      }
+      worldMinX = Infinity;
+      worldMaxX = -Infinity;
+      worldMinY = Infinity;
+      worldMaxY = -Infinity;
+      for (let i = 0; i < extents.length; i++) {
+        const e = extents[i];
+        const hx = Math.max(e.r, e.hw / zoom);
+        const hyBot = e.r + e.bot / zoom;
+        if (e.x - hx < worldMinX) worldMinX = e.x - hx;
+        if (e.x + hx > worldMaxX) worldMaxX = e.x + hx;
+        if (e.y - e.r < worldMinY) worldMinY = e.y - e.r;
+        if (e.y + hyBot > worldMaxY) worldMaxY = e.y + hyBot;
+      }
+    } else {
+      for (let i = 0; i < extents.length; i++) {
+        const e = extents[i];
+        const hx = Math.max(e.r, e.hw);
+        const hyBot = e.r + e.bot;
+        if (e.x - hx < worldMinX) worldMinX = e.x - hx;
+        if (e.x + hx > worldMaxX) worldMaxX = e.x + hx;
+        if (e.y - e.r < worldMinY) worldMinY = e.y - e.r;
+        if (e.y + hyBot > worldMaxY) worldMaxY = e.y + hyBot;
+      }
+      const padX = isSide ? 120 : 180;
+      const padY = isSide ? 140 : 180;
+      const spanX = Math.max(200, worldMaxX - worldMinX + padX);
+      const spanY = Math.max(180, worldMaxY - worldMinY + padY);
+      const fillX = isSide ? 0.86 : 0.82;
+      const fillY = isSide ? 0.80 : 0.78;
+      zoom = Math.min(1.35, Math.max(minFitZoom, Math.min((w * fillX) / spanX, (h * fillY) / spanY)));
+    }
+
+    const offsetY = (edgeMarginTop - edgeMarginBot) / (2 * zoom);
     const target = {
-      x: -(minX + maxX) / 2,
-      y: -(minY + maxY) / 2,
+      x: -(worldMinX + worldMaxX) / 2,
+      y: -(worldMinY + worldMaxY) / 2 + offsetY,
       zoom,
     };
 
@@ -1201,8 +1619,20 @@ export class GraphView {
     }
   }
 
+  markCameraInteracting() {
+    if (this.nodes.length <= 1500) return;
+    this._cameraInteracting = true;
+    if (this._interactSettleTimer) clearTimeout(this._interactSettleTimer);
+    this._interactSettleTimer = setTimeout(() => {
+      this._interactSettleTimer = null;
+      this._cameraInteracting = false;
+      if (this.isOpen) this.scheduleDraw();
+    }, 140);
+  }
+
   handleWheel(e) {
     e.preventDefault();
+    this.markCameraInteracting();
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     this.zoomBy(factor, e.clientX, e.clientY);
   }
@@ -1281,6 +1711,7 @@ export class GraphView {
       }
       this.camera.x = this.panOrigin.x + dx;
       this.camera.y = this.panOrigin.y + dy;
+      this.markCameraInteracting();
       this.scheduleDraw();
       return;
     }

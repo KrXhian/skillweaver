@@ -146,8 +146,36 @@ test("FrobblyFabController completes both closures on double-blink and pauses on
     env.win.emit("focus");
     assert.equal(env.pendingCount(), 1);
 
-    // Inactivity past 20s pauses timers until next wake input.
-    env.advanceBy(25000);
+    // Inactivity past 4s pauses timers once the next scheduled check sees >4s elapsed.
+    env.advanceBy(6000);
+    assert.equal(env.pendingCount(), 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test("FrobblyFabController pauses blinking before 6.5s idle settle and resumes on wake input", () => {
+  const env = createFakeEnv();
+  try {
+    Math.random = () => 0;
+    const ctrl = new FrobblyFabController({
+      wrapEl: { hidden: false },
+      btnEl: { addEventListener() {} },
+      frogSvgEl: { classList: createFakeClassList() },
+    });
+    ctrl.updateVisibility();
+    assert.equal(env.pendingCount(), 1);
+
+    // By 6,000ms idle (before a 6.5s settle), no blink timer remains armed.
+    env.advanceBy(6000);
+    assert.equal(env.pendingCount(), 0);
+
+    // Wake input re-arms blinking once.
+    env.doc.emit("pointermove");
+    assert.equal(env.pendingCount(), 1);
+
+    // Stays paused again before 6.5s of renewed inactivity.
+    env.advanceBy(6000);
     assert.equal(env.pendingCount(), 0);
   } finally {
     env.restore();

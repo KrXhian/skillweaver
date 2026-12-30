@@ -879,3 +879,35 @@ fn swg1_binary_ipc_and_hub_only_cap_match_compact_graph() {
     invalidate_vault_cache(&root);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn f26_local_note_graph_caps_busy_hub_at_150_and_preserves_vault_total() {
+    let root = temp_vault("f26_local_hub");
+    create_note(&root, "hub").unwrap();
+    write_note(&root, "hub.md", "# Hub\n").unwrap();
+    for i in 0..170usize {
+        let name = format!("spoke_{i:03}");
+        create_note(&root, &name).unwrap();
+        write_note(&root, &format!("{name}.md"), "[[hub]]\n").unwrap();
+    }
+    let full = build_vault_graph(&root).unwrap();
+    let local = build_note_local_graph(&root, "hub.md", 150).unwrap();
+
+    assert_eq!(local.total_vault_nodes, full.nodes.len());
+    assert_eq!(local.total_neighbor_count, 170);
+    assert_eq!(local.shown_neighbor_count, 150);
+    assert!(local.truncated);
+    assert_eq!(local.nodes.len(), 151);
+
+    let full_hub = full
+        .nodes
+        .iter()
+        .find(|n| n.rel_path.as_deref() == Some("hub.md"))
+        .unwrap();
+    let local_hub = &local.nodes[0];
+    assert_eq!(local_hub.rel_path.as_deref(), Some("hub.md"));
+    assert!((local_hub.pagerank - full_hub.pagerank).abs() < 1e-12);
+
+    invalidate_vault_cache(&root);
+    let _ = fs::remove_dir_all(&root);
+}

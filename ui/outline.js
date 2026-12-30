@@ -38,6 +38,8 @@ export function stripMarkdownForOutline(text) {
     .trim();
 }
 
+const MAX_MINIMAP_TICKS = 42;
+
 /**
  * Extracts visible outline headings synced with Skillweaver's heading fold hierarchy.
  */
@@ -133,12 +135,28 @@ export class DocOutline {
     this._scrollRaf = null;
     this._refreshTimer = null;
     this._closePopoverTimer = null;
+    this._headingOffsets = null;
+    this._headingOffsetsDirty = true;
+    this._resizeObserver = null;
+    if (typeof ResizeObserver === "function" && this.blocksContainerEl) {
+      this._resizeObserver = new ResizeObserver(() => this.invalidateOffsets());
+      this._resizeObserver.observe(this.blocksContainerEl);
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", () => this.invalidateOffsets(), { passive: true });
+    }
 
     this.bindOutlineListHandlers(this.ticksEl, { closePopoverOnJump: false });
     this.bindOutlineListHandlers(this.popoverEl, { closePopoverOnJump: false });
     this.bindOutlineListHandlers(this.panelEl, { closePopoverOnJump: false });
 
     this.toggleBtn?.addEventListener("click", () => this.toggle());
+    this.ticksEl?.addEventListener("mouseenter", () => {
+      this._ticksHovered = true;
+    });
+    this.ticksEl?.addEventListener("mouseleave", () => {
+      this._ticksHovered = false;
+    });
     this.minimapEl?.addEventListener("mouseenter", () => this.openPopover());
     this.minimapEl?.addEventListener("mouseleave", () => this.scheduleClosePopover());
     this.minimapEl?.addEventListener("focusin", () => this.openPopover());
@@ -400,19 +418,49 @@ export class DocOutline {
     this.syncVisibility();
 
     if (this.ticksEl) {
-      this.ticksEl.innerHTML = this.visibleEntries
-        .map((h) => {
-          const isActive = h.id === this.activeHeadingId;
-          return `<button type="button" class="doc-outline-tick${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
-            h.id
-          )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
-            h.text
-          )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
-        })
-        .join("");
+      this._sampledBuckets = null;
+      const total = this.visibleEntries.length;
+      if (total > MAX_MINIMAP_TICKS) {
+        const buckets = [];
+        for (let b = 0; b < MAX_MINIMAP_TICKS; b++) {
+          const startIdx = Math.floor((b * total) / MAX_MINIMAP_TICKS);
+          const nextStart = Math.floor(((b + 1) * total) / MAX_MINIMAP_TICKS);
+          const endIdx = Math.max(startIdx, nextStart - 1);
+          const sampleIdx =
+            b === MAX_MINIMAP_TICKS - 1
+              ? total - 1
+              : b === 0
+                ? 0
+                : Math.floor((startIdx + endIdx) / 2);
+          buckets.push({ entry: this.visibleEntries[sampleIdx], startIdx, endIdx });
+        }
+        this._sampledBuckets = buckets;
+        this.ticksEl.innerHTML = buckets
+          .map((bucket, bIdx) => {
+            const h = bucket.entry;
+            return `<button type="button" class="doc-outline-tick" data-bucket-idx="${bIdx}" data-outline-id="${escapeHtml(
+              h.id
+            )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
+              h.text
+            )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
+          })
+          .join("");
+      } else {
+        this.ticksEl.innerHTML = this.visibleEntries
+          .map((h) => {
+            const isActive = h.id === this.activeHeadingId;
+            return `<button type="button" class="doc-outline-tick${isActive ? " active" : ""}" data-outline-id="${escapeHtml(
+              h.id
+            )}" data-outline-jump="${h.idx}" data-depth="${h.depth}" title="${escapeHtml(
+              h.text
+            )}" aria-label="${escapeHtml(h.text)}"><span class="doc-outline-tick-bar"></span></button>`;
+          })
+          .join("");
+      }
     }
 
     this._popoverDirty = true;
+    this.invalidateOffsets();
     if (this.popoverEl && this.popoverOpen) {
       this.renderPopoverContent();
     }
@@ -450,6 +498,34 @@ export class DocOutline {
     });
   }
 
+  invalidateOffsets() {
+    this._headingOffsetsDirty = true;
+    this._headingOffsets = null;
+  }
+
+  _ensureHeadingOffsets() {
+    if (!this._headingOffsetsDirty && Array.isArray(this._headingOffsets)) {
+      return this._headingOffsets;
+    }
+    this._headingOffsetsDirty = false;
+    if (!this.scrollEl || !this.blocksContainerEl || !this.visibleEntries.length) {
+      this._headingOffsets = [];
+      return this._headingOffsets;
+    }
+    const scrollRect = this.scrollEl.getBoundingClientRect();
+    const baseScrollTop = this.scrollEl.scrollTop || 0;
+    const offsets = [];
+    for (let i = 0; i < this.visibleEntries.length; i++) {
+      const entry = this.visibleEntries[i];
+      const row = this.blocksContainerEl.querySelector(`.block-row[data-id="${CSS.escape(entry.id)}"]`);
+      if (!row) continue;
+      const top = row.getBoundingClientRect().top - scrollRect.top + baseScrollTop;
+      offsets.push({ id: entry.id, top });
+    }
+    this._headingOffsets = offsets;
+    return offsets;
+  }
+
   updateActiveSection() {
     if (!this.visible || !this.visibleEntries.length) return;
     if (!this.scrollEl || !this.blocksContainerEl) return;
@@ -477,16 +553,19 @@ export class DocOutline {
       }
     }
 
-    const scrollTopLine = this.scrollEl.getBoundingClientRect().top + 96;
-
-    for (let i = 0; i < this.visibleEntries.length; i++) {
-      const entry = this.visibleEntries[i];
-      const row = this.blocksContainerEl.querySelector(`.block-row[data-id="${CSS.escape(entry.id)}"]`);
-      if (!row) continue;
-      if (row.getBoundingClientRect().top <= scrollTopLine) {
-        bestId = entry.id;
+    const offsets = this._ensureHeadingOffsets();
+    if (!offsets.length) return;
+    const targetTop = (this.scrollEl.scrollTop || 0) + 96;
+    bestId = offsets[0].id;
+    let lo = 0;
+    let hi = offsets.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid].top <= targetTop) {
+        bestId = offsets[mid].id;
+        lo = mid + 1;
       } else {
-        break;
+        hi = mid - 1;
       }
     }
 
@@ -497,10 +576,33 @@ export class DocOutline {
   }
 
   syncActiveClasses() {
-    for (const root of [this.panelEl, this.ticksEl, this.popoverEl]) {
+    for (const root of [this.panelEl, this.popoverEl]) {
       root?.querySelectorAll("[data-outline-id]").forEach((row) => {
         row.classList.toggle("active", row.dataset.outlineId === this.activeHeadingId);
       });
+    }
+    if (!this.ticksEl) return;
+    if (Array.isArray(this._sampledBuckets) && this._sampledBuckets.length > 0) {
+      const activeEntryIdx = this.visibleEntries.findIndex((e) => e.id === this.activeHeadingId);
+      let activeBucketIdx = -1;
+      if (activeEntryIdx >= 0) {
+        activeBucketIdx = this._sampledBuckets.findIndex(
+          (b) => activeEntryIdx >= b.startIdx && activeEntryIdx <= b.endIdx
+        );
+      }
+      this.ticksEl.querySelectorAll("[data-bucket-idx]").forEach((tick) => {
+        tick.classList.toggle("active", Number(tick.dataset.bucketIdx) === activeBucketIdx);
+      });
+      return;
+    }
+    let activeTick = null;
+    this.ticksEl.querySelectorAll("[data-outline-id]").forEach((tick) => {
+      const isAct = tick.dataset.outlineId === this.activeHeadingId;
+      tick.classList.toggle("active", isAct);
+      if (isAct) activeTick = tick;
+    });
+    if (activeTick && !this._ticksHovered && typeof activeTick.scrollIntoView === "function") {
+      activeTick.scrollIntoView({ block: "nearest" });
     }
   }
 }

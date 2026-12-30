@@ -189,6 +189,148 @@ function chunkPlainRun(rawRun, escape = true) {
   return chunks.join("");
 }
 
+function skipInlineCodeEnd(text, pos, len) {
+  if (text[pos] !== "`" || text[pos + 1] === "`") return pos + 1;
+  const close = text.indexOf("`", pos + 1);
+  if (close === -1) return pos + 1;
+  const nl = text.indexOf("\n", pos + 1);
+  if (nl !== -1 && nl < close) return pos + 1;
+  return close + 1;
+}
+
+function splitEdgeSpaces(str) {
+  const s = String(str || "");
+  let start = 0;
+  let end = s.length;
+  while (start < end) {
+    const c = s.charCodeAt(start);
+    if (c === 32 || c === 9 || c === 160) start += 1;
+    else break;
+  }
+  while (end > start) {
+    const c = s.charCodeAt(end - 1);
+    if (c === 32 || c === 9 || c === 160) end -= 1;
+    else break;
+  }
+  return {
+    lead: s.slice(0, start),
+    core: s.slice(start, end),
+    trail: s.slice(end),
+  };
+}
+
+function findBoldClose(text, startIdx, len) {
+  let j = startIdx;
+  let hasOpenSingle = false;
+  while (j < len && text[j] !== "\n") {
+    const ch = text[j];
+    if (ch === "`") {
+      j = skipInlineCodeEnd(text, j, len);
+      continue;
+    }
+    if (ch !== "*") {
+      j += 1;
+      continue;
+    }
+    let runEnd = j + 1;
+    while (runEnd < len && text[runEnd] === "*") runEnd += 1;
+    const runLen = runEnd - j;
+    const prevCh = j > 0 ? text[j - 1] : " ";
+    const nextCh = runEnd < len ? text[runEnd] : " ";
+    const prevNotSpace = prevCh !== " " && prevCh !== "\t" && prevCh !== "\n";
+    const nextNotSpace = nextCh !== " " && nextCh !== "\t" && nextCh !== "\n";
+    if (runLen === 1) {
+      if (hasOpenSingle && prevNotSpace) {
+        hasOpenSingle = false;
+      } else if (!hasOpenSingle && nextNotSpace) {
+        hasOpenSingle = true;
+      }
+      j = runEnd;
+      continue;
+    }
+    if (runLen === 2) {
+      if (j > startIdx) {
+        return { closeIdx: j, endAfter: runEnd, hadUnclosedSingle: hasOpenSingle, lineEnd: -1 };
+      }
+      j = runEnd;
+      continue;
+    }
+    if (runLen === 3) {
+      if (j > startIdx) {
+        if (hasOpenSingle && prevNotSpace) {
+          return { closeIdx: j + 1, endAfter: runEnd, hadUnclosedSingle: false, lineEnd: -1 };
+        }
+        return { closeIdx: j, endAfter: j + 2, hadUnclosedSingle: hasOpenSingle, lineEnd: -1 };
+      }
+      j = runEnd;
+      continue;
+    }
+    if (j > startIdx) {
+      if (hasOpenSingle && prevNotSpace) {
+        return { closeIdx: j + 1, endAfter: j + 3, hadUnclosedSingle: false, lineEnd: -1 };
+      }
+      return { closeIdx: j, endAfter: j + 2, hadUnclosedSingle: hasOpenSingle, lineEnd: -1 };
+    }
+    j = runEnd;
+  }
+  return { closeIdx: -1, endAfter: -1, hadUnclosedSingle: false, lineEnd: j };
+}
+
+function findItalicClose(text, startIdx, len, insideBold) {
+  let j = startIdx;
+  let openBoldInside = false;
+  let sawTripleOrMore = false;
+  while (j < len && text[j] !== "\n") {
+    const ch = text[j];
+    if (ch === "`") {
+      j = skipInlineCodeEnd(text, j, len);
+      continue;
+    }
+    if (ch !== "*") {
+      j += 1;
+      continue;
+    }
+    let runEnd = j + 1;
+    while (runEnd < len && text[runEnd] === "*") runEnd += 1;
+    const runLen = runEnd - j;
+    const prevCh = j > 0 ? text[j - 1] : " ";
+    const nextCh = runEnd < len ? text[runEnd] : " ";
+    const prevNotSpace = prevCh !== " " && prevCh !== "\t" && prevCh !== "\n";
+    const nextNotSpace = nextCh !== " " && nextCh !== "\t" && nextCh !== "\n";
+    if (runLen === 1) {
+      if (j > startIdx && prevNotSpace) {
+        return { closeIdx: j, lineEnd: -1, sawTripleOrMore };
+      }
+      j = runEnd;
+      continue;
+    }
+    if (runLen === 2) {
+      if (!insideBold) {
+        if (!openBoldInside && nextNotSpace) {
+          openBoldInside = true;
+        } else if (openBoldInside) {
+          openBoldInside = false;
+        }
+      }
+      j = runEnd;
+      continue;
+    }
+    sawTripleOrMore = true;
+    if (j > startIdx && prevNotSpace) {
+      if (!insideBold && openBoldInside) {
+        return {
+          closeIdx: runLen === 3 ? runEnd - 1 : j + 2,
+          lineEnd: -1,
+          sawTripleOrMore,
+        };
+      }
+      return { closeIdx: j, lineEnd: -1, sawTripleOrMore };
+    }
+    j = runEnd;
+  }
+  return { closeIdx: -1, lineEnd: j, sawTripleOrMore };
+}
+
 function tokenizeInline(
   text,
   pageLookup,
@@ -200,6 +342,8 @@ function tokenizeInline(
   const parts = [];
   let i = 0;
   const len = text.length;
+  let noBoldCloseBefore = -1;
+  let noItalicCloseBefore = -1;
 
   while (i < len) {
     const ch = text[i];
@@ -331,15 +475,39 @@ function tokenizeInline(
       }
     }
 
-    // Bold: **...**
+    // Literal runs of 4+ asterisks (never open bold/italic)
+    if (ch === "*" && text[i + 1] === "*" && text[i + 2] === "*" && text[i + 3] === "*") {
+      let starEnd = i + 4;
+      while (starEnd < len && text[starEnd] === "*") starEnd += 1;
+      parts.push(text.slice(i, starEnd));
+      i = starEnd;
+      continue;
+    }
+
+    // Bold: **...** (and triple-star ***...*** disambiguation)
     if (!insideBold && ch === "*" && text[i + 1] === "*") {
-      const close = text.indexOf("**", i + 2);
-      if (close > i + 2) {
-        const inner = text.slice(i + 2, close);
-        if (!inner.includes("\n")) {
-          parts.push(`<strong>${tokenizeInline(inner, pageLookup, true, insideItalic, insideStrike, chunkGiantRuns)}</strong>`);
-          i = close + 2;
-          continue;
+      const openAfter = i + 2 < len ? text[i + 2] : " ";
+      if (openAfter !== " " && openAfter !== "\t" && openAfter !== "\n" && i >= noBoldCloseBefore) {
+        const boldMatch = findBoldClose(text, i + 2, len);
+        if (boldMatch.closeIdx === -1) {
+          noBoldCloseBefore = boldMatch.lineEnd;
+        } else {
+          const isTripleOpener = !insideItalic && text[i + 2] === "*" && text[i + 3] !== "*";
+          if (isTripleOpener && boldMatch.closeIdx > i + 2 && boldMatch.hadUnclosedSingle) {
+            const italicRes = findItalicClose(text, i + 1, len, false);
+            if (italicRes.closeIdx > i + 1) {
+              const inner = text.slice(i + 1, italicRes.closeIdx);
+              parts.push(`<em>${tokenizeInline(inner, pageLookup, insideBold, true, insideStrike, chunkGiantRuns)}</em>`);
+              i = italicRes.closeIdx + 1;
+              continue;
+            }
+          }
+          if (boldMatch.closeIdx > i + 2) {
+            const inner = text.slice(i + 2, boldMatch.closeIdx);
+            parts.push(`<strong>${tokenizeInline(inner, pageLookup, true, insideItalic, insideStrike, chunkGiantRuns)}</strong>`);
+            i = boldMatch.endAfter;
+            continue;
+          }
         }
       }
     }
@@ -347,25 +515,16 @@ function tokenizeInline(
     // Italic: *...*
     if (!insideItalic && ch === "*" && text[i + 1] !== "*" && i + 1 < len) {
       const nextCh = text[i + 1];
-      if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n") {
-        let j = i + 1;
-        let closeIdx = -1;
-        while (j < len && text[j] !== "\n") {
-          if (text[j] === "*") {
-            const prevCh = text[j - 1];
-            const afterCh = text[j + 1];
-            const isClosingTripleInsideBold = insideBold && afterCh === "*" && text[j + 2] !== "*";
-            if (prevCh !== " " && prevCh !== "\t" && (afterCh !== "*" || isClosingTripleInsideBold)) {
-              closeIdx = j;
-              break;
-            }
+      if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && i >= noItalicCloseBefore) {
+        const italicRes = findItalicClose(text, i + 1, len, insideBold);
+        if (italicRes.closeIdx === -1) {
+          if (!italicRes.sawTripleOrMore) {
+            noItalicCloseBefore = italicRes.lineEnd;
           }
-          j += 1;
-        }
-        if (closeIdx > i + 1) {
-          const inner = text.slice(i + 1, closeIdx);
+        } else if (italicRes.closeIdx > i + 1) {
+          const inner = text.slice(i + 1, italicRes.closeIdx);
           parts.push(`<em>${tokenizeInline(inner, pageLookup, insideBold, true, insideStrike, chunkGiantRuns)}</em>`);
-          i = closeIdx + 1;
+          i = italicRes.closeIdx + 1;
           continue;
         }
       }
@@ -551,7 +710,8 @@ function serializeChildNodes(
       if (insideBold) {
         out += inner;
       } else {
-        out += `**${inner}**`;
+        const { lead, core, trail } = splitEdgeSpaces(inner);
+        out += core.length > 0 ? `${lead}**${core}**${trail}` : `${lead}${trail}`;
       }
       continue;
     }
@@ -562,7 +722,8 @@ function serializeChildNodes(
       if (insideItalic) {
         out += inner;
       } else {
-        out += `*${inner}*`;
+        const { lead, core, trail } = splitEdgeSpaces(inner);
+        out += core.length > 0 ? `${lead}*${core}*${trail}` : `${lead}${trail}`;
       }
       continue;
     }

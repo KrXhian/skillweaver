@@ -46,6 +46,7 @@ import {
   AiModelPicker,
   PROVIDER_PRESETS,
   getActiveProfile,
+  getProviderModelPlaceholder,
   syncActiveProfileFields,
 } from "./models.js";
 import { AiSkillsDrawer } from "./skills.js";
@@ -58,6 +59,40 @@ function tauriListen(eventName, handler) {
   const listenFn = window.__TAURI__?.event?.listen;
   if (!listenFn) return Promise.resolve(() => {});
   return listenFn(eventName, handler);
+}
+
+export function resolveAiToolPermissions(prefs, storage) {
+  let vaultTools;
+  let webSearch;
+  let migrated = false;
+
+  if (typeof prefs?.ai_enable_vault_tools === "boolean") {
+    vaultTools = prefs.ai_enable_vault_tools;
+  } else {
+    let raw = null;
+    try {
+      raw = storage?.getItem?.("skillweaver.ai.vaultTools") ?? null;
+    } catch {
+      raw = null;
+    }
+    vaultTools = raw !== "0" && raw !== "false";
+    if (raw !== null) migrated = true;
+  }
+
+  if (typeof prefs?.ai_enable_web_search === "boolean") {
+    webSearch = prefs.ai_enable_web_search;
+  } else {
+    let raw = null;
+    try {
+      raw = storage?.getItem?.("skillweaver.ai.webSearch") ?? null;
+    } catch {
+      raw = null;
+    }
+    webSearch = raw === "1" || raw === "true";
+    if (raw !== null) migrated = true;
+  }
+
+  return { vaultTools, webSearch, migrated };
 }
 
 /**
@@ -129,6 +164,7 @@ export class AiPanel {
       onPromptRenameChat,
       onBeforeOpen,
       onOpenStateChange,
+      onToolPermissionsChange,
     }
   ) {
     this.panelEl = panelEl;
@@ -142,6 +178,7 @@ export class AiPanel {
     this.profileNameInput = profileNameInput;
     this.providerSelect = providerSelect;
     this.apiKeyInput = apiKeyInput;
+    this.toggleKeyVisBtn = toggleKeyVisBtn;
     this.baseUrlInput = baseUrlInput;
     this.modelInput = modelInput;
     this.cancelProfileBtn = cancelProfileBtn;
@@ -174,6 +211,7 @@ export class AiPanel {
     this.onClearEditorSelection = onClearEditorSelection;
     this.onBeforeOpen = onBeforeOpen;
     this.onOpenStateChange = onOpenStateChange;
+    this.onToolPermissionsChange = onToolPermissionsChange || null;
 
     this.openState = false;
     this.prefs = {
@@ -363,6 +401,7 @@ export class AiPanel {
 
     toggleKeyVisBtn.addEventListener("click", () => {
       this.apiKeyInput.type = this.apiKeyInput.type === "password" ? "text" : "password";
+      this.syncKeyVisibilityButton(this.apiKeyInput, this.toggleKeyVisBtn, "API key");
     });
 
     this.addProfileBtn?.addEventListener("click", () => {
@@ -378,6 +417,7 @@ export class AiPanel {
     this.providerSelect.addEventListener("change", () => {
       const nextProvider = this.providerSelect.value;
       const preset = PROVIDER_PRESETS[nextProvider];
+      this.modelInput.placeholder = getProviderModelPlaceholder(nextProvider);
       if (preset) {
         this.baseUrlInput.value = preset.baseUrl;
         const best = this.modelPicker.getBestCachedModel(
@@ -398,6 +438,11 @@ export class AiPanel {
       if (this.webSearchApiKeyInput) {
         this.webSearchApiKeyInput.type =
           this.webSearchApiKeyInput.type === "password" ? "text" : "password";
+        this.syncKeyVisibilityButton(
+          this.webSearchApiKeyInput,
+          this.toggleWebSearchKeyBtn,
+          "search API key"
+        );
       }
     });
     this.testWebSearchBtn?.addEventListener("click", () => this.testWebSearchSettings?.());
@@ -552,6 +597,21 @@ export class AiPanel {
           });
         }
         this.scheduleStreamRender(msg.id);
+      } else if (payload.kind === "edit_proposal") {
+        if (!Array.isArray(msg.toolEditProposals)) msg.toolEditProposals = [];
+        const parsedOps = parseEditOps(payload.text || "");
+        msg.toolEditProposals.push({ rawJson: payload.text || "", ops: parsedOps });
+        this.scheduleStreamRender(msg.id);
+      } else if (payload.kind === "approval_request") {
+        if (!Array.isArray(msg.pendingApprovals)) msg.pendingApprovals = [];
+        msg.pendingApprovals.push({
+          id: payload.approval_id || "",
+          toolName: payload.tool_name || "fetch_url",
+          target: payload.approval_target || "",
+          reason: payload.text || "Allow web request?",
+          status: "pending",
+        });
+        this.scheduleStreamRender(msg.id);
       } else if (payload.kind === "error") {
         this.cancelPendingStreamRender();
         msg.error = payload.text || "Request failed";
@@ -585,7 +645,7 @@ export class AiPanel {
     let startWidth = 340;
 
     this.resizerEl.addEventListener("mousedown", (e) => {
-      if (!this.openState) return;
+      if (!this.openState || this.panelEl.classList.contains("is-overlay")) return;
       dragging = true;
       startX = e.clientX;
       startWidth = this.panelEl.getBoundingClientRect().width;
@@ -619,6 +679,36 @@ export class AiPanel {
     return this.openState;
   }
 
+  handleEscape() {
+    if (this.mentions?.mentionPopoverEl && !this.mentions.mentionPopoverEl.hidden) {
+      this.mentions.close();
+      return true;
+    }
+    if (this.modelPicker?.isOpen?.()) {
+      this.modelPicker.close();
+      return true;
+    }
+    if (this.settingsDrawerEl && !this.settingsDrawerEl.hidden) {
+      if (this.profileFormOpen) {
+        this.profileFormOpen = false;
+        this.editingProfileId = null;
+        this.syncProfileFormVisibility?.();
+      } else {
+        this.toggleSettings?.(false);
+      }
+      return true;
+    }
+    if (this.historyDrawer?.isDrawerOpen?.()) {
+      this.historyDrawer.toggle(false);
+      return true;
+    }
+    if (this.skillsDrawer?.isDrawerOpen?.()) {
+      this.skillsDrawer.toggle(false);
+      return true;
+    }
+    return false;
+  }
+
   async open() {
     this.onBeforeOpen?.();
     this.openState = true;
@@ -641,6 +731,7 @@ export class AiPanel {
 
   close() {
     this.openState = false;
+    this.panelEl.classList?.remove("is-overlay");
     this.panelEl.hidden = true;
     this.resizerEl.hidden = true;
     this.toggleBtn?.classList.remove("active");
@@ -755,6 +846,26 @@ export class AiPanel {
     });
 
     try {
+      const openNotePayload =
+        currentCtx.currentFile && Array.isArray(currentCtx.blocks)
+          ? {
+              rel_path: currentCtx.currentFile,
+              blocks: currentCtx.blocks.map((b) => ({
+                id: b.id,
+                block_id: b.block_id || null,
+                type: b.type || "paragraph",
+                content: typeof b.content === "string" ? b.content : null,
+                raw: typeof b.raw === "string" ? b.raw : null,
+                level: typeof b.level === "number" ? b.level : null,
+                checked: typeof b.checked === "boolean" ? b.checked : null,
+                language: typeof b.language === "string" ? b.language : null,
+                rows: Array.isArray(b.rows) ? b.rows : null,
+                alignments: Array.isArray(b.alignments) ? b.alignments : null,
+                src: typeof b.src === "string" ? b.src : null,
+                alt: typeof b.alt === "string" ? b.alt : null,
+              })),
+            }
+          : null;
       await this.invoke("ai_chat_stream", {
         request: {
           request_id: reqId,
@@ -764,6 +875,7 @@ export class AiPanel {
           enable_vault_tools: useVaultTools,
           enable_web_search: useWebSearch,
           context_paths: Array.isArray(ctxPayload.contextPaths) ? ctxPayload.contextPaths : [],
+          open_note: openNotePayload,
         },
       });
     } catch (err) {
@@ -825,6 +937,19 @@ export class AiPanel {
   }
 
   async handleMessagesClick(e) {
+    const approvalBtn = e.target.closest("[data-approval-decision]");
+    if (approvalBtn) {
+      const approvalId = approvalBtn.dataset.approvalId || "";
+      const approved = approvalBtn.dataset.approvalDecision === "allow";
+      const msg = this.messages.find((m) => m.id === approvalBtn.dataset.approvalMsg);
+      const item = msg?.pendingApprovals?.find((a) => a.id === approvalId);
+      if (item && item.status === "pending") {
+        item.status = approved ? "allowed" : "denied";
+        this.renderMessages(false);
+        this.invoke("ai_resolve_tool_approval", { approvalId, approved }).catch(() => {});
+      }
+      return;
+    }
     const continueBtn = e.target.closest("[data-stream-continue]");
     if (continueBtn) {
       await this.continueFromCutoff();
@@ -919,13 +1044,13 @@ export class AiPanel {
 
     const acceptBtn = e.target.closest(".ai-accept-btn[data-prop]");
     if (acceptBtn) {
-      await this.handleProposalAction(acceptBtn.dataset.msg, Number(acceptBtn.dataset.prop), true);
+      await this.handleProposalAction(acceptBtn.dataset.msg, acceptBtn.dataset.prop, true);
       return;
     }
 
     const rejectBtn = e.target.closest(".ai-reject-btn[data-prop]");
     if (rejectBtn) {
-      await this.handleProposalAction(rejectBtn.dataset.msg, Number(rejectBtn.dataset.prop), false);
+      await this.handleProposalAction(rejectBtn.dataset.msg, rejectBtn.dataset.prop, false);
       return;
     }
 
@@ -1285,32 +1410,44 @@ export class AiPanel {
     this.inputEl?.focus();
   }
 
-  async handleProposalAction(msgId, propIdx, accepted) {
+  async handleProposalAction(msgId, propKey, accepted) {
     if (this._applyingProposal) return;
     const msg = this.messages.find((m) => m.id === msgId);
     if (!msg) return;
 
     if (!accepted) {
-      msg.proposalStates[propIdx] = "rejected";
+      msg.proposalStates[propKey] = "rejected";
       this.renderMessages();
       this.persistActiveChat();
       return;
     }
 
-    const fences = extractEditFences(msg.content);
-    const targetFence = fences[propIdx];
-    if (!targetFence) return;
-
-    const ops = parseEditOps(targetFence.rawJson);
+    let ops = null;
+    if (typeof propKey === "string" && propKey.startsWith("t")) {
+      const tIdx = Number(propKey.slice(1));
+      const tp = msg.toolEditProposals?.[tIdx];
+      ops = Array.isArray(tp?.ops) ? tp.ops : tp?.rawJson ? parseEditOps(tp.rawJson) : null;
+    } else {
+      const fences = extractEditFences(msg.content);
+      const targetFence = fences[Number(propKey)];
+      if (!targetFence) return;
+      ops = parseEditOps(targetFence.rawJson);
+    }
     if (!ops) return;
 
     this._applyingProposal = true;
     try {
       const result = await this.onApplyEdits?.(ops, msg.sourceFile || null);
       if (result === true || result?.ok === true) {
-        msg.proposalStates[propIdx] = "accepted";
+        msg.proposalStates[propKey] = "accepted";
         this.renderMessages();
         this.persistActiveChat();
+      } else if (result?.error && !msg._editRetrySent && !this.isStreaming) {
+        msg._editRetrySent = true;
+        this.onToast?.(`${result.error} Asking Frobbly to fix it once...`, true);
+        await this.send(
+          `The proposed edits could not be applied: ${result.error} Please call read_open_note again and resubmit a corrected propose_edits call.`
+        );
       }
     } finally {
       this._applyingProposal = false;

@@ -24,6 +24,7 @@ import { highlightCode, ensurePrismLoaded, isPrismReady } from "../highlight.js"
 import {
   attachMathInputEnhancements,
   ensureKatexLoaded,
+  getCachedMathHtml,
   isKatexReady,
   renderMathToHtml,
 } from "../math.js";
@@ -32,7 +33,31 @@ import {
   isMermaidLanguage,
   renderMermaidToSvg,
 } from "../mermaid.js";
-import { classifyImageSrc, CODE_LANGUAGES, detectCodeLanguage } from "./helpers.js";
+import { isSvgImageSource } from "../app/image-viewer.js";
+
+const EXPAND_ICON_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 9.2 6.8M6.5 13.5h-4v-4M2.5 13.5l4.3-4.3"/></svg>';
+import {
+  applySvgImageSizing,
+  classifyImageSrc,
+  CODE_LANGUAGES,
+  detectCodeLanguage,
+} from "./helpers.js";
+
+function isReadOnlyEditKey(e) {
+  const mod = e.ctrlKey || e.metaKey;
+  const k = String(e.key || "").toLowerCase();
+  if (mod && !e.altKey && (k === "v" || k === "x" || k === "z" || k === "y" || k === "b" || k === "i" || k === "d")) {
+    return true;
+  }
+  if (!mod && !e.altKey) {
+    if (e.key === "Backspace" || e.key === "Delete" || e.key === "Enter") {
+      return true;
+    }
+    if (e.key && e.key.length === 1) return true;
+  }
+  return false;
+}
 
 /**
  * Specialized block card builders (code, math, frontmatter, raw, image) for BlockEditor.
@@ -42,13 +67,37 @@ export const editorCardMethods = {
     const isMermaid = isMermaidLanguage(block.language);
     const hasMermaidSource = Boolean((block.content || "").trim());
 
-    if (isMermaid && !this.editingMermaidIds.has(block.id) && hasMermaidSource) {
+    if (isMermaid && (this.readOnly || !this.editingMermaidIds.has(block.id)) && hasMermaidSource) {
       const card = document.createElement("div");
       card.className = "block-mermaid-card";
       card.tabIndex = 0;
 
       const actions = document.createElement("div");
       actions.className = "mermaid-card-actions";
+
+      const zoomBtn = document.createElement("button");
+      zoomBtn.type = "button";
+      zoomBtn.className = "math-card-btn mermaid-zoom-btn";
+      zoomBtn.title = "View larger";
+      zoomBtn.setAttribute("aria-label", "View larger");
+      zoomBtn.hidden = true;
+      zoomBtn.innerHTML = EXPAND_ICON_SVG;
+      zoomBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      zoomBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const svgEl = slot.querySelector("svg");
+        if (!svgEl) return;
+        this.onOpenImageViewer?.({
+          kind: "mermaid",
+          svgEl,
+          title: "Mermaid diagram",
+          triggerEl: zoomBtn,
+        });
+      });
 
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
@@ -87,10 +136,12 @@ export const editorCardMethods = {
       });
       editBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (this._guardReadOnly?.()) return;
         this.editingMermaidIds.add(block.id);
         this.render(block.id, "end");
       });
 
+      actions.appendChild(zoomBtn);
       actions.appendChild(copyBtn);
       actions.appendChild(editBtn);
       card.appendChild(actions);
@@ -109,11 +160,13 @@ export const editorCardMethods = {
       display.appendChild(slot);
 
       display.addEventListener("dblclick", () => {
+        if (this._guardReadOnly?.()) return;
         this.editingMermaidIds.add(block.id);
         this.render(block.id, "end");
       });
       display.addEventListener("click", (e) => {
         if (e.target.closest(".sw-mermaid-error")) {
+          if (this._guardReadOnly?.()) return;
           this.editingMermaidIds.add(block.id);
           this.render(block.id, "end");
         }
@@ -125,10 +178,12 @@ export const editorCardMethods = {
         if (curIdx === -1) return;
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
+          if (this._guardReadOnly?.()) return;
           this.editingMermaidIds.add(block.id);
           this.render(block.id, "end");
         } else if (e.key === "Backspace" || e.key === "Delete") {
           e.preventDefault();
+          if (this._guardReadOnly?.()) return;
           this.deleteBlock(curIdx);
         } else if (e.key === "ArrowUp") {
           const prev = this.findPreviousVisibleBlock(curIdx);
@@ -156,6 +211,7 @@ export const editorCardMethods = {
 
     const select = document.createElement("select");
     select.className = "code-lang-select";
+    select.disabled = Boolean(this.readOnly);
     const currentLang = (block.language || "text").trim() || "text";
     const langs = CODE_LANGUAGES.includes(currentLang)
       ? CODE_LANGUAGES
@@ -168,6 +224,10 @@ export const editorCardMethods = {
       select.appendChild(opt);
     }
     select.addEventListener("change", () => {
+      if (this._guardReadOnly?.()) {
+        select.value = currentLang;
+        return;
+      }
       const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const wasMermaid = isMermaidLanguage(b.language);
@@ -243,6 +303,7 @@ export const editorCardMethods = {
 
     const ta = document.createElement("textarea");
     ta.className = "code-textarea";
+    ta.readOnly = Boolean(this.readOnly);
     ta.spellcheck = false;
     ta.placeholder = isMermaid
       ? "graph TD\n  A[Start] --> B[End]"
@@ -337,7 +398,25 @@ export const editorCardMethods = {
       }
     };
 
+    ta.addEventListener("paste", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
+    ta.addEventListener("cut", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
     ta.addEventListener("input", (e) => {
+      if (this.readOnly) {
+        e.preventDefault?.();
+        ta.value = block.content || "";
+        this._guardReadOnly?.();
+        return;
+      }
       const b = this.blocks[this.indexOfBlockId(block.id)];
       if (b) {
         const prev = b.content ?? "";
@@ -375,7 +454,13 @@ export const editorCardMethods = {
     });
 
     ta.addEventListener("keydown", (e) => {
+      if (this.readOnly && isReadOnlyEditKey(e)) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+        return;
+      }
       if (e.key === "Tab") {
+        if (this.readOnly) return;
         e.preventDefault();
         const start = ta.selectionStart;
         const end = ta.selectionEnd;
@@ -457,7 +542,7 @@ export const editorCardMethods = {
 
   createMathCard(block, idx) {
     const cardDocGen = this.docGen;
-    const isEditing = this.editingMathIds.has(block.id);
+    const isEditing = !this.readOnly && this.editingMathIds.has(block.id);
     const card = document.createElement("div");
     card.className = isEditing ? "block-math-card is-editing" : "block-math-card";
     card.tabIndex = isEditing ? -1 : 0;
@@ -501,6 +586,7 @@ export const editorCardMethods = {
       });
       editBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (this._guardReadOnly?.()) return;
         this.editingMathIds.add(block.id);
         this.updateMathCard(block.id, { focusBlockId: block.id, caretMode: "end" });
       });
@@ -517,7 +603,14 @@ export const editorCardMethods = {
         display.dataset.display = "1";
         const slot = document.createElement("div");
         slot.className = "sw-math-render";
-        if (isKatexReady()) {
+        const cachedHtml = isKatexReady()
+          ? getCachedMathHtml(block.content || "", true)
+          : null;
+        if (cachedHtml !== null) {
+          slot.innerHTML = cachedHtml;
+          display.dataset.mathRendered = "1";
+          display.classList.add("is-katex-ready");
+        } else if (isKatexReady() && !this._virt) {
           slot.innerHTML = renderMathToHtml(block.content || "", true);
           display.dataset.mathRendered = "1";
           display.classList.add("is-katex-ready");
@@ -532,6 +625,7 @@ export const editorCardMethods = {
         display.appendChild(ph);
       }
       display.addEventListener("click", () => {
+        if (this._guardReadOnly?.()) return;
         this.editingMathIds.add(block.id);
         this.updateMathCard(block.id, { focusBlockId: block.id, caretMode: "end" });
       });
@@ -542,10 +636,12 @@ export const editorCardMethods = {
         if (curIdx === -1) return;
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
+          if (this._guardReadOnly?.()) return;
           this.editingMathIds.add(block.id);
           this.updateMathCard(block.id, { focusBlockId: block.id, caretMode: "end" });
         } else if (e.key === "Backspace" || e.key === "Delete") {
           e.preventDefault();
+          if (this._guardReadOnly?.()) return;
           this.deleteBlock(curIdx);
         } else if (e.key === "ArrowUp") {
           const prev = this.findPreviousVisibleBlock(curIdx);
@@ -736,7 +832,7 @@ export const editorCardMethods = {
 
   createFrontmatterCard(block) {
     const isCollapsed = this.collapsedFrontmatterIds.has(block.id);
-    const isRaw = this.rawFrontmatterIds.has(block.id);
+    const isRaw = !this.readOnly && this.rawFrontmatterIds.has(block.id);
     const rawStr = String(block.raw || "");
     const entries = parseFrontmatterEntries(rawStr);
 
@@ -773,6 +869,7 @@ export const editorCardMethods = {
       '<svg class="fm-mode-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 4.5L1.8 8l3.4 3.5M10.8 4.5L14.2 8l-3.4 3.5"/></svg>' +
       `<span>${isRaw ? "Properties" : "YAML"}</span>`;
     modeBtn.addEventListener("click", () => {
+      if (this._guardReadOnly?.()) return;
       const b = this.blocks.find((x) => x.id === block.id);
       const latestRaw = String(b ? b.raw : block.raw || "");
       if (this.rawFrontmatterIds.has(block.id)) {
@@ -872,6 +969,7 @@ export const editorCardMethods = {
     rowsEl.className = "fm-rows";
 
     const commitPatch = (entryIdx, nextKey, nextVal, nextType, focusSelector = null) => {
+      if (this._guardReadOnly?.()) return;
       const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const patched = patchFrontmatterProperty(b.raw || "", entryIdx, nextKey, nextVal, nextType);
@@ -907,7 +1005,23 @@ export const editorCardMethods = {
       keyInput.value = entry.key;
       keyInput.spellcheck = false;
       keyInput.setAttribute("aria-label", "Property name");
-      if (entry.complex) {
+      if (this.readOnly) {
+        keyInput.readOnly = true;
+        keyInput.addEventListener("paste", (e) => {
+          e.preventDefault();
+          this._guardReadOnly?.();
+        });
+        keyInput.addEventListener("cut", (e) => {
+          e.preventDefault();
+          this._guardReadOnly?.();
+        });
+        keyInput.addEventListener("keydown", (e) => {
+          if (isReadOnlyEditKey(e)) {
+            e.preventDefault();
+            this._guardReadOnly?.();
+          }
+        });
+      } else if (entry.complex) {
         keyInput.readOnly = true;
         keyInput.title = "Nested YAML key (edit in YAML view)";
       } else {
@@ -958,6 +1072,7 @@ export const editorCardMethods = {
         complexBtn.className = "fm-complex-pill";
         complexBtn.textContent = "Nested YAML - Edit in <> YAML";
         complexBtn.addEventListener("click", () => {
+          if (this._guardReadOnly?.()) return;
           this.rawFrontmatterIds.add(block.id);
           this.collapsedFrontmatterIds.delete(block.id);
           this.render(block.id, "start");
@@ -974,7 +1089,17 @@ export const editorCardMethods = {
         const stateLbl = document.createElement("span");
         stateLbl.className = "fm-bool-label";
         stateLbl.textContent = chk.checked ? "true" : "false";
+        chk.addEventListener("click", (e) => {
+          if (this.readOnly) {
+            e.preventDefault();
+            this._guardReadOnly?.();
+          }
+        });
         chk.addEventListener("change", () => {
+          if (this._guardReadOnly?.()) {
+            chk.checked = Boolean(entry.value);
+            return;
+          }
           commitPatch(
             entryIdx,
             entry.key,
@@ -1002,6 +1127,7 @@ export const editorCardMethods = {
           chipRemove.setAttribute("aria-label", `Remove ${item}`);
           chipRemove.textContent = "×";
           chipRemove.addEventListener("click", () => {
+            if (this._guardReadOnly?.()) return;
             const nextItems = entry.items.filter((_, k) => k !== itemIdx);
             commitPatch(
               entryIdx,
@@ -1022,7 +1148,9 @@ export const editorCardMethods = {
         addChipInput.placeholder = "+ Add";
         addChipInput.spellcheck = false;
         addChipInput.setAttribute("aria-label", `Add item to ${entry.key}`);
+        addChipInput.readOnly = Boolean(this.readOnly);
         const commitAddChip = () => {
+          if (this._guardReadOnly?.()) return;
           const v = addChipInput.value.trim();
           if (!v) return;
           addChipInput.value = "";
@@ -1068,6 +1196,23 @@ export const editorCardMethods = {
         }
         valInput.spellcheck = false;
         valInput.setAttribute("aria-label", entry.key);
+        if (this.readOnly) {
+          valInput.readOnly = true;
+          valInput.addEventListener("paste", (e) => {
+            e.preventDefault();
+            this._guardReadOnly?.();
+          });
+          valInput.addEventListener("cut", (e) => {
+            e.preventDefault();
+            this._guardReadOnly?.();
+          });
+          valInput.addEventListener("keydown", (e) => {
+            if (isReadOnlyEditKey(e)) {
+              e.preventDefault();
+              this._guardReadOnly?.();
+            }
+          });
+        }
 
         const originalStr = valInput.value;
         const commitValue = (focusNextRow = false) => {
@@ -1118,6 +1263,7 @@ export const editorCardMethods = {
       delBtn.setAttribute("aria-label", `Remove ${entry.key}`);
       delBtn.textContent = "×";
       delBtn.addEventListener("click", () => {
+        if (this._guardReadOnly?.()) return;
         const b = this.blocks[this.indexOfBlockId(block.id)];
         if (!b) return;
         const nextRaw = removeFrontmatterProperty(b.raw || "", entryIdx);
@@ -1142,6 +1288,7 @@ export const editorCardMethods = {
     addPropBtn.className = "fm-add-btn";
     addPropBtn.textContent = "+ Add property";
     addPropBtn.addEventListener("click", () => {
+      if (this._guardReadOnly?.()) return;
       const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const existingKeys = new Set(parseFrontmatterEntries(b.raw || "").map((e) => e.key));
@@ -1185,6 +1332,7 @@ export const editorCardMethods = {
 
     const ta = document.createElement("textarea");
     ta.className = "raw-markdown-textarea";
+    ta.readOnly = Boolean(this.readOnly);
     ta.spellcheck = false;
     ta.value = block.raw || "";
     const autoResize = () => {
@@ -1193,7 +1341,24 @@ export const editorCardMethods = {
     };
     requestAnimationFrame(autoResize);
 
+    ta.addEventListener("paste", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
+    ta.addEventListener("cut", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
     ta.addEventListener("input", () => {
+      if (this.readOnly) {
+        ta.value = block.raw || "";
+        this._guardReadOnly?.();
+        return;
+      }
       const b = this.blocks[this.indexOfBlockId(block.id)];
       if (b) {
         const prev = b.raw ?? "";
@@ -1209,6 +1374,11 @@ export const editorCardMethods = {
     });
 
     ta.addEventListener("keydown", (e) => {
+      if (this.readOnly && isReadOnlyEditKey(e)) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         const curIdx = this.blocks.findIndex((x) => x.id === block.id);
@@ -1243,6 +1413,7 @@ export const editorCardMethods = {
   },
 
   openImageCaption(blockId) {
+    if (this._guardReadOnly?.()) return;
     this.flushPendingRender();
     const row = this.containerEl.querySelector(`.block-row[data-id="${CSS.escape(blockId)}"]`);
     const caption = row?.querySelector(".block-image-caption");
@@ -1255,6 +1426,7 @@ export const editorCardMethods = {
   },
 
   clearImageCaption(blockId) {
+    if (this._guardReadOnly?.()) return;
     const curIdx = this.indexOfBlockId(blockId);
     if (curIdx === -1) return;
     const block = this.blocks[curIdx];
@@ -1287,9 +1459,17 @@ export const editorCardMethods = {
     const actionsBar = document.createElement("div");
     actionsBar.className = "image-actions-bar";
 
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "image-action-btn image-zoom-btn";
+    zoomBtn.title = "View larger";
+    zoomBtn.setAttribute("aria-label", "View larger");
+    zoomBtn.hidden = true;
+    zoomBtn.innerHTML = EXPAND_ICON_SVG;
+
     const captionBtn = document.createElement("button");
     captionBtn.type = "button";
-    captionBtn.className = "image-action-btn";
+    captionBtn.className = "image-action-btn image-caption-btn";
     captionBtn.title = block.alt ? "Edit caption" : "Add caption";
     captionBtn.textContent = "Caption";
     captionBtn.addEventListener("mousedown", (e) => {
@@ -1306,10 +1486,12 @@ export const editorCardMethods = {
     delBtn.addEventListener("mousedown", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (this._guardReadOnly?.()) return;
       const curIdx = this.blocks.findIndex((b) => b.id === block.id);
       if (curIdx !== -1) this.deleteBlock(curIdx);
     });
 
+    actionsBar.appendChild(zoomBtn);
     actionsBar.appendChild(captionBtn);
     actionsBar.appendChild(delBtn);
 
@@ -1317,6 +1499,50 @@ export const editorCardMethods = {
     errBox.className = "block-image-error";
     errBox.hidden = true;
     errBox.textContent = `Image not found: ${block.src}`;
+
+    let remoteGateEl = null;
+    let resolvedIsSvg = isSvgImageSource("", block.src);
+    const isImageReadyForZoom = () => {
+      if (img.hidden || !errBox.hidden) return false;
+      if (remoteGateEl && !remoteGateEl.hidden) return false;
+      const activeSrc = img.currentSrc || img.src || "";
+      return Boolean(activeSrc && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+    };
+    const syncImageZoomReady = () => {
+      const ready = isImageReadyForZoom();
+      zoomBtn.hidden = !ready;
+      img.classList.toggle("is-zoomable", ready);
+    };
+    const openImageViewer = (triggerEl) => {
+      if (!isImageReadyForZoom()) return;
+      const activeSrc = img.currentSrc || img.src || "";
+      this.onOpenImageViewer?.({
+        kind: "image",
+        src: activeSrc,
+        alt: img.alt || block.alt || "",
+        naturalWidth: img.naturalWidth,
+        naturalHeight: img.naturalHeight,
+        isSvg: resolvedIsSvg || isSvgImageSource(activeSrc, block.src),
+        triggerEl,
+      });
+    };
+    zoomBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    zoomBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openImageViewer(zoomBtn);
+    });
+    img.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openImageViewer(card);
+    });
+    img.addEventListener("load", () => {
+      syncImageZoomReady();
+    });
 
     const srcInfo = classifyImageSrc(block.src);
     if (srcInfo.kind === "remote") {
@@ -1328,6 +1554,7 @@ export const editorCardMethods = {
         img.hidden = true;
         const gate = document.createElement("div");
         gate.className = "block-image-remote-gate";
+        remoteGateEl = gate;
         const hostLabel = srcInfo.host || "remote host";
         const titleEl = document.createElement("div");
         titleEl.className = "block-image-remote-title";
@@ -1385,10 +1612,12 @@ export const editorCardMethods = {
               }
               this.revokeRemoteImageUrl(startKey);
               this._remoteImageGrants.set(startKey, { blobUrl });
+              resolvedIsSvg = resolvedIsSvg || /^image\/svg/i.test(mime);
               img.src = blobUrl;
               img.hidden = false;
               gate.hidden = true;
               errBox.hidden = true;
+              syncImageZoomReady();
             } catch (err) {
               if (this.docGen !== startGen || !gate.isConnected) return;
               loadBtn.disabled = false;
@@ -1415,6 +1644,7 @@ export const editorCardMethods = {
     } else {
       const cached = this.getCachedImageUrl?.(block.src);
       if (cached) {
+        applySvgImageSizing(img, frame, cached);
         img.src = cached;
       } else if (this.onResolveImageUrl) {
         const startGen = this.docGen;
@@ -1422,6 +1652,7 @@ export const editorCardMethods = {
           .then((url) => {
             if (this.docGen !== startGen) return;
             if (url && img.isConnected) {
+              applySvgImageSizing(img, frame, url);
               img.src = url;
             } else if (!url && errBox.isConnected) {
               img.hidden = true;
@@ -1441,7 +1672,9 @@ export const editorCardMethods = {
     img.addEventListener("error", () => {
       img.hidden = true;
       errBox.hidden = false;
+      syncImageZoomReady();
     });
+    syncImageZoomReady();
 
     frame.appendChild(img);
     frame.appendChild(actionsBar);
@@ -1451,12 +1684,30 @@ export const editorCardMethods = {
     const caption = document.createElement("input");
     caption.type = "text";
     caption.className = "block-image-caption";
+    caption.readOnly = Boolean(this.readOnly);
     caption.placeholder = "Add a caption...";
     caption.value = block.alt || "";
     caption.hidden = !block.alt;
     if (block.alt) caption.classList.add("has-caption");
 
+    caption.addEventListener("paste", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
+    caption.addEventListener("cut", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
     caption.addEventListener("input", () => {
+      if (this.readOnly) {
+        caption.value = block.alt || "";
+        this._guardReadOnly?.();
+        return;
+      }
       const b = this.blocks[this.indexOfBlockId(block.id)];
       if (!b) return;
       const prevAlt = b.alt ?? "";
@@ -1475,6 +1726,11 @@ export const editorCardMethods = {
       }
     });
     caption.addEventListener("keydown", (e) => {
+      if (this.readOnly && isReadOnlyEditKey(e)) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+        return;
+      }
       if (e.key === "Enter") {
         e.preventDefault();
         if (!caption.value.trim()) {
@@ -1509,6 +1765,7 @@ export const editorCardMethods = {
       const cur = this.blocks[curIdx];
 
       if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (this.readOnly) return;
         if (e.shiftKey) {
           if ((Number(cur.indent) || 0) > 0) {
             e.preventDefault();
@@ -1555,9 +1812,11 @@ export const editorCardMethods = {
 
       if (e.key === "Enter") {
         e.preventDefault();
+        if (this._guardReadOnly?.()) return;
         this.insertParagraphAfter(curIdx);
       } else if (e.key === "Backspace" || e.key === "Delete") {
         e.preventDefault();
+        if (this._guardReadOnly?.()) return;
         this.deleteBlock(curIdx);
       } else if (e.key === "ArrowUp") {
         const prev = this.findPreviousVisibleBlock(curIdx);

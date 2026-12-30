@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver Features &amp; Releases (v1.6.5 Changelog &amp; 10k/20k Benchmarks)</title>
+  <title>Skillweaver Features &amp; Releases (v1.7.0 Changelog &amp; 10k/20k Benchmarks)</title>
   <meta
     name="description"
     content="Complete feature catalog, 10,000-note citation-weighted graph &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes for Skillweaver by Frobbly Foundation."
@@ -17,10 +17,10 @@
   <meta property="og:title" content="Skillweaver Features, 10k-Note Benchmarks &amp; Releases" />
   <meta
     property="og:description"
-    content="Every shipped Skillweaver capability through v1.6.5: Time-of-Day Pond themes, unified frameless titlebar, Frobbly rebrand with interactive pond frog and Performance mode, table drag-to-reorder, auto-hiding scrollbars, Settings modal, zero-blur startup optimization, and live 1:1 web demo."
+    content="Every shipped Skillweaver capability through v1.7.0: Markdown-preserving saves, atomic conflict safety and session-scoped crash recovery, Global Read Mode, Workspaces switcher, node-preserving and type-in formatting, callout dropdowns, multi-column table reorder, Morning/Afternoon/Night contrast and Frobbly button polish, 8-tab Settings, system tray pre-warming, opt-in Save power GPU mode, Reduce animations, and Check for Updates."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
-  <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
+  <meta property="og:image" content="https://skillweaver.ai/og-card.png" />
 
   <script>
     (function () {
@@ -53,9 +53,9 @@
       <div class="nav-right">
         <nav id="primary-nav" class="nav-links" aria-label="Primary">
           <a href="../#graph">Graph</a>
-          <a href="../#blocks">Blocks</a>
-          <a href="../#mcp">AI &amp; MCP</a>
-          <a href="../#security">Security</a>
+          <a href="../#blocks">Writing</a>
+          <a href="../#mcp">AI</a>
+          <a href="../#security">Privacy</a>
           <a href="./" class="is-active" aria-current="page">Releases</a>
         </nav>
         <a
@@ -109,44 +109,44 @@
     <section class="page-head">
       <h1>Features, Benchmarks &amp; Release History</h1>
       <p class="page-lead">
-        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.6.5.
+        Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.7.0.
       </p>
-      <div class="hero-meta">Latest: v1.6.5 (2026-12-22) &middot; <a href="../demo/">Live Web Demo</a> &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.6.5">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.7.0 (2026-12-31) &middot; <a href="../demo/">Live Web Demo</a> &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.7.0">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
       <div class="section-heading">
         <h2>Measured 10,000-note vault benchmarks</h2>
         <p>
-          Reproducible Windows v1.6.5 release build test (<code>bench_10k_vault_disk_and_cache</code>, median of 3 runs, 6/6 regression gates passed) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges, packaged into a <code>6.83 MiB</code> single binary. (Optional 20k SimpleWiki notes remain from the earlier historical run.)
+          Measured on the v1.7.0 code on a 22-thread Windows 11 laptop (<code>bench_10k_vault_disk_and_cache</code>, median of 3 runs, 6/6 regression gates passed) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges. Final v1.7.0 binary size: <code>about 7.3 MB</code>. (Optional 20k SimpleWiki notes remain from earlier historical runs.)
         </p>
       </div>
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.74 ms</div>
+          <div class="bench-val">0.44 ms</div>
           <div class="bench-lbl">PageRank Authority Solver</div>
-          <div class="bench-sub">11.75 ms weighted Leiden communities (10k / 49,975 links)</div>
+          <div class="bench-sub">7.04 ms weighted Leiden communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">267.09 ms</div>
+          <div class="bench-val">144.92 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
           <div class="bench-sub">538.73 ms bidirectional BFS path walk on 20k SimpleWiki (historical)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">4.42 ms</div>
+          <div class="bench-val">10.53 ms</div>
           <div class="bench-lbl">10k .swftx v2 Warm Load</div>
-          <div class="bench-sub">4.11 ms 1-edit delta / 10.64 ms watcher-active BM25 search (41.20 ms load on 20k, historical)</div>
+          <div class="bench-sub">2.34 ms 1-edit delta / 4.71 ms watcher-active BM25 search (41.20 ms load on 20k, historical)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">263.00 ms</div>
+          <div class="bench-val">153.07 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">324.29 ms .swidx restart / 331.29 ms 1-edit rebuild</div>
+          <div class="bench-sub">180.12 ms .swidx restart / 170.25 ms 1-edit rebuild</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">601.32 ms</div>
+          <div class="bench-val">376.03 ms</div>
           <div class="bench-lbl">10k Cold Graph Build</div>
-          <div class="bench-sub">0.263 ms combined autosave history lock + capture (gate &lt; 0.50 ms)</div>
+          <div class="bench-sub">0.133 ms combined autosave history lock + capture (gate &lt; 0.50 ms)</div>
         </div>
       </div>
 
@@ -170,9 +170,9 @@
       <div class="matrix-grid">
         <article class="matrix-item">
           <span class="matrix-tag">Block Editor</span>
-          <h3>Structured Markdown &amp; lossless round-tripping</h3>
+          <h3>Structured Markdown &amp; preserving round-tripping</h3>
           <ul>
-            <li>Instant block editing for foldable headings (<code>#</code> to <code>#####</code>), sticky formatting top-bar (<code>Ctrl+Shift+T</code>) with live active-state sync, Default (<code>860px</code>) vs. persistent <code>Wide</code> surface toggle, tight Notion-style list spacing, offline KaTeX math blocks &amp; currency-safe <code>$...$</code> inline math, lossless <code>~~strikethrough~~</code>, lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks.</li>
+            <li>Instant block editing for foldable headings (<code>#</code> to <code>#####</code>), sticky formatting top-bar (<code>Ctrl+Shift+T</code>) with live active-state sync, Default (<code>860px</code>) vs. persistent <code>Wide</code> surface toggle, tight Notion-style list spacing, offline KaTeX math blocks &amp; currency-safe <code>$...$</code> inline math, <code>~~strikethrough~~</code>, lists, checklists, quotes, dividers, resizable GFM tables, images, and code blocks.</li>
             <li>Draggable handles, multi-block selection, <code>Shift+Tab</code> outdenting, 9 semantic colors (<code>Ctrl+Shift+H</code>), and <code>Ctrl+Shift+M</code> raw <code>.md</code> toggle.</li>
             <li>Lazy <code>^block-id</code> anchors preserved across block dragging, reordering, <code>Turn Into</code> conversions, and vault file renames.</li>
             <li>Classified, indexed <code>_assets/</code> storage (<code>images/</code>, <code>audio/</code>, <code>video/</code>, <code>files/</code>; customizable via <code>.skillweaver/config.yml</code>) with legacy <code>assets/</code> fallback and undo-safe session trash (<code>.skillweaver/.trash/</code>).</li>
@@ -196,7 +196,7 @@
           <h3>In-process Vault Tools agent loop, multi-key DPAPI AI &amp; <code>SKILL.md</code></h3>
           <ul>
             <li>Unlimited named profiles for Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, and custom endpoints encrypted via Windows DPAPI.</li>
-            <li>Built-in <strong>Vault Tools</strong> &amp; opt-in <strong>Web Search</strong> loop lets every supported provider invoke all 8 read-only vault and graph tools plus zero-key DuckDuckGo / BYOK search and SSRF-hardened <code>fetch_url</code> (never exposed to <code>--mcp</code>) directly in-process, with Smart Vault Grounding fallback, clickable millisecond pills, and HTTP 400 fallback for unsupported local models.</li>
+            <li>Built-in <strong>Read my notes</strong> &amp; opt-in <strong>Web search</strong> loop lets every supported provider invoke all 8 read-only vault and graph tools plus zero-key DuckDuckGo / BYOK search and SSRF-hardened <code>fetch_url</code> (never exposed to <code>--mcp</code>) directly in-process, with Smart Vault Grounding fallback, clickable millisecond pills, and HTTP 400 fallback for unsupported local models.</li>
             <li>Streaming-safe AI chat Markdown renderer supporting headings, dividers, nested lists, task checkboxes, code fences, blockquotes, GFM tables, <code>[[wikilinks]]</code>, and safe browser links.</li>
             <li>Reusable <code>SKILL.md</code> workflows invoked via <code>@skill</code>, plus <code>@@page</code> and 1-hop graph cluster chips.</li>
             <li>Reviewable <code>skillweaver-edits</code> block diffs with one-click Accept / Reject, <code>&lt;tool_result&gt;</code> prompt-injection delimiters, and BPE-aware token budgets.</li>
@@ -245,6 +245,27 @@
       </div>
 
       <div class="release-list">
+        <article class="release-entry" id="v1-7-0">
+          <div class="release-meta">
+            <span class="release-ver">v1.7.0</span>
+            <span class="release-date">2026-12-31</span>
+            <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.7.0">GitHub Release</a></span>
+          </div>
+          <div class="release-body">
+            <h3>Markdown preservation, atomic conflict &amp; recovery safety, Global Read Mode, Workspaces switcher, formatting &amp; design polish, 8-tab Settings, tray pre-warming, and opt-in Save power GPU mode</h3>
+            <ul>
+              <li><strong>Markdown preservation &amp; raw CRLF Undo:</strong> Keeps untouched Markdown formatting, CRLF/LF/CR endings, mixed endings, and BOM intact during block and raw edits. Raw mode groups continuous typing and deleting in CRLF notes into Undo/Redo entries (breaking on pause, caret move, newline, and paste within the 8 MiB budget).</li>
+              <li><strong>Conflict safety &amp; session-scoped crash recovery:</strong> Atomic create-only <strong>Recreate &amp; Save</strong> (refuses to overwrite reappeared files), version-bound <strong>Keep Mine</strong> (re-checks and backs up disk version; handles typing during save cleanly), automatic failed-save retry backoff, continuous conflict recovery drafts, and separate <strong>Recover as New Note</strong>, <strong>Later</strong> (also Escape/backdrop), and confirmed <strong>Discard</strong> actions. Deferred drafts from earlier sessions survive normal saves and subsequent conflicts via per-session draft IDs alongside legacy draft files.</li>
+              <li><strong>Trash recovery, wide tables &amp; AI approval:</strong> Deleted notes and folders move to <code>.skillweaver/.trash/</code> for restoration and stay excluded from search and graph. Pasting wide Markdown tables preserves extra cells. External AI <code>fetch_url</code> and note-grounded <code>web_search</code> require explicit user approval in Rust before DNS lookup or HTTP requests and re-check cross-origin redirects.</li>
+              <li><strong>Global Read Mode &amp; Workspaces switcher:</strong> Top bar <strong>Read Mode</strong> button and Page menu switch persisted globally in <code>ui.prefs</code> (locks edits, Raw Mode, History restore, and Frobbly AI edits while preserving title alignment and keeping to-do checkboxes, heading/Properties collapse toggles, links, copy, search, and zoom interactive). Sidebar <strong>Workspaces</strong> popover switches saved/recent folders (up to 20, deduplicated across Windows case and <code>\\?\</code> prefixes) with per-workspace last-note memory, safe list removal, and recovery-draft checks on switch.</li>
+              <li><strong>Editor formatting, callouts, tables &amp; SVG sizing:</strong> Node-preserving inline formatting (keeps links, partial wikilinks, math, colors, and nested marks intact in paragraphs and table cells), type-in formatting with a collapsed caret (survives autosave, IME, and Undo without empty markers), nested bold+italic and trailing-space fixes, blur/window-switch cursor preservation, callout icon/label dropdown (Note, Tip, Important, Warning, Caution), multi-column drag-to-reorder (single Undo, preserved selection), Undo scroll-jump fix, per-note scroll restore, Turn into &gt; Divider keeping text, table column shrink fix, viewBox-only local SVG sizing fix, search inside note bodies, and long-note outline ticks.</li>
+              <li><strong>Picture &amp; diagram zoom, Callout in the menus:</strong> Loaded pictures and Mermaid diagrams have a <strong>View larger</strong> button (or double-click a picture) that opens a full-window viewer with 10% to 800% zoom, Fit, drag to pan and keyboard control, also in Read Mode. SVG pictures and diagrams stay sharp. Callout is now in <strong>Turn into</strong> and the <code>/</code> menu (<code>/callout</code>, <code>/note</code>, <code>/tip</code>, <code>/warning</code>).</li>
+              <li><strong>Design, readability, Graph &amp; Settings:</strong> Locked 110% top bar with note-only and terminal zoom (hides vault/folder names before the note name, drops <code>.md</code> before a single <code>&hellip;</code> when tight, and hides the drag pill before anything overlaps), Morning aqua palette, solid-accent Frobbly button with room reserved only while visible, Frobbly speech-bubble notifications (normal, warning, and high-contrast error; plain bottom-right when Frobbly is hidden or covered), auto-width tables spanning their full column width while keeping normal words unbroken and wrapping very long links, code, and words at ~<code>320 px</code>, 12 consistency and wording fixes (removed path under title, hover/focus table <code>+</code> bars, unified <strong>Read my notes</strong> label, plain Graph inspector wording, neutral Conflict buttons, matching status token font, unified shortcut pills, aligned menu items, symmetric top bar <code>/</code>, dark Night unchecked checkboxes, accent keyboard focus), WCAG contrast fixes across Morning, Afternoon, and Night, Graph opening on <strong>This note</strong> with side-panel globe / circle-dot scope toggle (no active highlight, auto-fit on switch), readable folder dots and full-contrast rest labels kept clear of panel edges, dots, and each other in both <strong>This note</strong> and <strong>Whole vault</strong> modes (side panel and fullscreen), normal UI font graph counts in both side panel and fullscreen, plain <code>2 in &middot; 3 out</code> footer with tooltip and theme-accent Frobbly button, narrow-window graph shrinking and overlay fallback (<code>Esc</code>/<code>X</code> closes without moving scroll or cursor), compact narrow format bar and priority-hiding status bar, lazy 2D graph context creation, 8-tab Settings with responsive <code>720x480</code> wrapping, and durable persistence in <code>ui.prefs</code> for all five toggles (<strong>Read my notes</strong>, <strong>Web search</strong>, <strong>Format bar</strong>, <strong>Wide width</strong>, <strong>Reduce animations</strong>).</li>
+              <li><strong>Tray pre-warming, GPU options, animations &amp; updates:</strong> Windows system tray residency with single-instance wake, Close to tray, opt-in launch at login (<code>--tray</code>), opt-in <strong>Save power</strong> GPU preference (<code>low_power</code> with automatic fallback to <code>auto</code>; note integrated graphics shares system memory), renamed <strong>Reduce animations</strong> toggle, and Settings &gt; About <strong>Check for Updates</strong> (opens the GitHub release page; nothing downloads or installs automatically). Isolated 1.7.0 medians (2048x1200, Morning, 60 s settle): <strong>Let Windows decide</strong> <code>117 MB</code> RAM (+ <code>293 MB</code> NVIDIA GPU memory) fresh, <code>169 MB</code> RAM (+ <code>331 MB</code> NVIDIA GPU memory) after heavy notes; <strong>Save power</strong> <code>284 MB</code> RAM fresh, <code>309 MB</code> RAM after heavy notes (<code>0 MB</code> NVIDIA GPU memory); <code>0</code> idle GPU active samples while sitting in the tray. Single portable Windows x64 binary (about <code>7.3 MB</code>; verify official downloads with <code>SHA256SUMS.txt</code>).</li>
+            </ul>
+          </div>
+        </article>
+
         <article class="release-entry" id="v1-6-5">
           <div class="release-meta">
             <span class="release-ver">v1.6.5</span>
@@ -255,7 +276,7 @@
             <h3>Time-of-Day Pond UI, unified frameless titlebar, Frobbly rebrand, table drag-to-reorder, Performance mode, startup optimization, and 1:1 web demo</h3>
             <ul>
               <li><strong>Time-of-Day Pond theme system:</strong> Three handcrafted themes (Morning, Afternoon with sunlit apricot sky and cool teal pond, and Night moonlit dark pond) controlled by the 3-stop pill slider above Settings, plus flat crisp Graph View nodes without outer halos in Night mode.</li>
-              <li><strong>Unified frameless titlebar &amp; Style A canvas:</strong> Merged window controls into the drag header with a subtle drag pill, double-click maximize, <code>F11</code> fullscreen, equal-border rounded canvas when the sidebar is collapsed, History (<code>Alt+H</code>) kept visible on the top bar and in expanded Graph View, Format bar and Wide width switches moved inside <code>&bull;&bull;&bull;</code>, and Settings pinned at the bottom of the sidebar (<code>Ctrl+,</code>) with an About/Version slot for v1.6.6 auto-update.</li>
+              <li><strong>Unified frameless titlebar &amp; Style A canvas:</strong> Merged window controls into the drag header with a subtle drag pill, double-click maximize, <code>F11</code> fullscreen, equal-border rounded canvas when the sidebar is collapsed, History (<code>Alt+H</code>) kept visible on the top bar and in expanded Graph View, Format bar and Wide width switches moved inside <code>&bull;&bull;&bull;</code>, and Settings pinned at the bottom of the sidebar (<code>Ctrl+,</code>) with an About/Version slot.</li>
               <li><strong>Frobbly assistant &amp; pond frog:</strong> Rebranded the AI sidebar to Frobbly with a blinking bottom-right floating action button, runtime provider/model awareness so it never guesses its backing LLM, and an interactive sidebar pond frog paired with a <strong>Performance mode</strong> toggle in both the Page menu and Settings.</li>
               <li><strong>Tables &amp; scrollbars:</strong> Added drag-to-reorder for table columns and body rows using the 6-dot pill handle with strict off-table drop cancellation and preserved Undo/Redo, alignments, and custom widths; column alignment shortcuts <code>Ctrl+L</code> / <code>Ctrl+E</code> / <code>Ctrl+R</code> when a column is selected (keeping <code>Ctrl+E</code> for inline code inside cells); and smooth auto-hiding thin overlay scrollbars honoring reduced motion.</li>
               <li><strong>Startup &amp; web demo:</strong> Replaced blurred first-paint chrome shadows and radial topbar washes with zero-blur layered shadows and lightweight linear highlights, cutting first-paint overhead while keeping the <code>6.83 MiB</code> binary footprint and idle budget intact. Added a 1:1 client-side interactive web demo at <a href="../demo/">skillweaver.ai/demo/</a> synced with the site's Light/Dark toggle.</li>
@@ -594,7 +615,7 @@
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="../assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0 License</span>
+        <span>Skillweaver v1.7.0 &middot; <a href="https://frobbly.org/">Frobbly Foundation</a> (@KrXhian) &middot; Apache-2.0 License</span>
       </div>
       <div class="footer-links">
         <a href="../">Home</a>
@@ -602,6 +623,7 @@
         <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
         <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">CHANGELOG.md</a>
         <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
+        <a href="https://frobbly.org/">frobbly.org</a>
       </div>
     </footer>
   </main>

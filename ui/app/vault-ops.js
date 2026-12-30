@@ -46,8 +46,8 @@ export function createVaultOpsHandlers(ctx) {
       ? ` using template "${templateFileName.replace(/\.md$/i, "")}"`
       : "";
     const input = await ctx.modal.prompt({
-      title: "New Markdown Note",
-      description: `${folderRel ? `Create inside "${folderRel}"` : "Create in folder root"}${tplLabel}`,
+      title: "New note",
+      description: `${folderRel ? `Inside "${folderRel}"` : "Name your note"}${tplLabel}`,
       defaultValue: "",
       placeholder: "e.g. meeting-notes",
       confirmLabel: "Create",
@@ -132,7 +132,7 @@ export function createVaultOpsHandlers(ctx) {
     if (!targetVaultRoot) return;
     const input = await ctx.modal.prompt({
       title: "New Folder",
-      description: parentRel ? `Create inside "${parentRel}"` : "Create in folder root",
+      description: parentRel ? `Inside "${parentRel}"` : "Name your folder",
       defaultValue: "",
       placeholder: "e.g. projects",
       confirmLabel: "Create",
@@ -547,11 +547,31 @@ export function createVaultOpsHandlers(ctx) {
     const targetVaultRoot = currentVaultRoot();
     if (!targetVaultRoot) return;
     const isAsset = !node.is_dir && IMAGE_ASSET_EXT_RE.test(node.rel_path);
+    const displayName =
+      !node.is_dir && !isAsset ? String(node.name || node.rel_path).replace(/\.md$/i, "") : node.name || node.rel_path;
+    let description;
+    if (node.is_dir) {
+      let noteCount = 0;
+      try {
+        noteCount = Number(await ctx.invoke("count_folder_notes", { relPath: node.rel_path })) || 0;
+      } catch {
+        const prefix = `${node.rel_path}/`;
+        noteCount = (ctx.state.vault?.pages || []).filter((p) =>
+          String(p.rel_path || "").startsWith(prefix)
+        ).length;
+      }
+      const countText =
+        noteCount === 1 ? "1 note inside" : `${noteCount} notes inside`;
+      description = `Move folder "${node.rel_path}" (${countText}) to Deleted Notes? You can restore it later.`;
+    } else {
+      description = `Move "${node.rel_path}" to Deleted Notes? You can restore it later.`;
+    }
     const confirmed = await ctx.modal.confirm({
       title: `Delete ${node.is_dir ? "Folder" : isAsset ? "Asset" : "Note"}?`,
-      description: `This permanently deletes "${node.rel_path}" from disk.`,
+      description,
       confirmLabel: "Delete",
       danger: true,
+      focusCancel: true,
     });
     if (!confirmed || ctx.state.activatingVault || currentVaultRoot() !== targetVaultRoot) {
       return;
@@ -573,9 +593,10 @@ export function createVaultOpsHandlers(ctx) {
         const detail = errMsg.replace(/^.*DELETE_MISSING_HISTORY:\s*/i, "");
         const proceed = await ctx.modal.confirm({
           title: "Delete Without Recovery Copy?",
-          description: `${detail} Delete "${node.rel_path}" permanently anyway?`,
+          description: `${detail} Delete "${node.rel_path}" anyway?`,
           confirmLabel: "Delete Permanently",
           danger: true,
+          focusCancel: true,
         });
         if (!proceed || ctx.state.activatingVault || currentVaultRoot() !== targetVaultRoot) {
           return;
@@ -625,12 +646,34 @@ export function createVaultOpsHandlers(ctx) {
       }
 
       const deleteWarnings = Array.isArray(snap?.warnings) ? snap.warnings : [];
+      const trashId = snap?.trash_id || null;
       const snapshotPayload = snap?.vault ?? snap;
       ctx.onHistoryInvalidate?.("Note or folder deleted");
       await ctx.applyVaultSnapshot(snapshotPayload, false);
       ctx.updateViewVisibility();
       if (deleteWarnings.length) {
         ctx.showToast(`Deleted with warning: ${deleteWarnings.join("; ")}`, true);
+      } else if (trashId) {
+        ctx.showToast(`${displayName} deleted`, false, {
+          actionLabel: "Undo",
+          durationMs: 7000,
+          onAction: async () => {
+            if (currentVaultRoot() !== targetVaultRoot) return;
+            const restored = await ctx.invoke("restore_trashed_entry", {
+              trashId,
+              expectedVaultRoot: targetVaultRoot,
+            });
+            if (currentVaultRoot() !== targetVaultRoot) return;
+            await ctx.applyVaultSnapshot(restored.vault, false);
+            if (!restored.is_dir && /\.md$/i.test(restored.restored_rel)) {
+              await ctx.openNote(restored.restored_rel);
+            }
+            ctx.updateViewVisibility();
+            ctx.showToast(`Restored ${restored.restored_rel}`);
+          },
+        });
+      } else {
+        ctx.showToast(`${displayName} deleted`);
       }
     } catch (err) {
       ctx.showToast(`Delete failed: ${err}`, true);

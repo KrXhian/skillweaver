@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Skillweaver: Local-First Desktop Markdown Editor, Knowledge Graph &amp; BYOK AI Workspace</title>
+  <title>Skillweaver: See your thoughts connect. Local-first Markdown notes for Windows</title>
   <meta
     name="description"
-    content="Skillweaver is a fast, local-first Windows desktop Markdown editor by Frobbly Foundation combining structured block editing over plain .md folders, 11.75 ms citation-weighted Leiden topic clustering, strength-coded knowledge graphs, multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, and a built-in MCP server."
+    content="A free, open-source notes app for Windows. Write, link your notes and see how your ideas connect. Everything stays as plain Markdown files in a folder on your PC."
   />
   <meta
     name="keywords"
@@ -19,21 +19,21 @@
 
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Skillweaver" />
-  <meta property="og:title" content="Skillweaver: Local-First Markdown Editor, Weighted Knowledge Graph &amp; BYOK AI" />
+  <meta property="og:title" content="See your thoughts connect. | Skillweaver" />
   <meta
     property="og:description"
-    content="A lightweight Notion and Obsidian alternative built in Rust and Tauri v2 over plain .md folders, featuring live agent hot-reload, multi-key BYOK AI, citation-weighted knowledge graphs with strength-coded arrows, and built-in MCP."
+    content="A free, open-source notes app for Windows. Write, link your notes and see how your ideas connect. Everything stays as plain Markdown files in a folder on your PC."
   />
   <meta property="og:url" content="https://skillweaver.ai/" />
-  <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
+  <meta property="og:image" content="https://skillweaver.ai/og-card.png" />
 
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Skillweaver: Local-First Markdown Editor, Weighted Graph &amp; AI Workspace" />
+  <meta name="twitter:title" content="See your thoughts connect. | Skillweaver" />
   <meta
     name="twitter:description"
-    content="Plain .md folders meet structured blocks, citation-weighted local graphs with strength-coded arrows, multi-key BYOK AI, and zero-dependency MCP."
+    content="A free, open-source notes app for Windows. Write, link your notes and see how your ideas connect. Everything stays as plain Markdown files in a folder on your PC."
   />
-  <meta name="twitter:image" content="https://skillweaver.ai/og-card.svg" />
+  <meta name="twitter:image" content="https://skillweaver.ai/og-card.png" />
 
   <script>
     (function () {
@@ -64,7 +64,7 @@
         "@type": "SoftwareApplication",
         "name": "Skillweaver",
         "alternateName": "Skillweaver Desktop Markdown Editor",
-        "softwareVersion": "1.6.5",
+        "softwareVersion": "1.7.0",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
         "softwareRequirements": "WebView2 Runtime (built into Windows 10/11)",
@@ -73,10 +73,11 @@
         "downloadUrl": "https://skillweaver.ai/download/",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
-        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 11.75 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
+        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 7.04 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
         "author": {
           "@type": "Organization",
-          "name": "Frobbly Foundation (maintained by KrXhian)"
+          "name": "Frobbly Foundation (maintained by KrXhian)",
+          "url": "https://frobbly.org/"
         },
         "offers": {
           "@type": "Offer",
@@ -135,9 +136,9 @@
       <div class="nav-right">
         <nav id="primary-nav" class="nav-links" aria-label="Primary">
           <a href="#graph">Graph</a>
-          <a href="#blocks">Blocks</a>
-          <a href="#mcp">AI &amp; MCP</a>
-          <a href="#security">Security</a>
+          <a href="#blocks">Writing</a>
+          <a href="#mcp">AI</a>
+          <a href="#security">Privacy</a>
           <a href="./releases/">Releases</a>
         </nav>
         <a
@@ -189,125 +190,162 @@
 
   <main class="wrap">
     <section class="hero">
-      <h1>Plain-folder Markdown editor with a Rust graph engine and MCP server.</h1>
+      <h1>See your thoughts connect.</h1>
       <p class="hero-lead">
-        A single <code>6.83 MiB</code> Windows executable built with Rust and WebView2. Edit local <code>.md</code> folders with structured blocks, inspect citation-weighted graphs, use BYOK AI with opt-in web search, and connect agents over a read-only-default stdio MCP server.
+        Skillweaver is a free notes app for Windows. Write things down, link them together, and watch them grow into a map of your ideas. Everything is saved as normal files in a folder on your PC.
       </p>
       <div class="hero-actions">
         <div class="cta-row">
-          <a class="btn-primary" href="./download/">Download Windows .exe</a>
-          <a class="btn-secondary" href="./demo/">Try Live Demo</a>
+          <a class="btn-primary" href="./download/">Download for Windows</a>
+          <a class="btn-secondary" href="./demo/">Try it in your browser</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.6.5 &middot; Windows x64 &amp; ARM64 &middot; Rust + WebView2 &middot; Apache-2.0</div>
+        <div class="hero-meta">v1.7.0 &middot; Free and open source &middot; No account &middot; by the <a href="https://frobbly.org/">Frobbly Foundation</a></div>
       </div>
 
       <figure class="shot-frame shot-hero demo-frame">
         <iframe
           class="demo-iframe"
-          src="./demo/?embed=1"
-          title="Skillweaver v1.6.5 interactive web demo"
+          src="./demo/app.html?embed=1"
+          title="Skillweaver v1.7.0 interactive web demo"
           loading="eager"
           allow="clipboard-read; clipboard-write"
         ></iframe>
         <figcaption class="shot-caption demo-caption">
-          <span><strong>Live browser preview (1:1 v1.6.5 UI):</strong> Edit blocks, drag table rows/columns, switch Morning/Afternoon/Night, click the frog, press <code>Ctrl+G</code> for Graph, or <code>Ctrl+J</code> for Frobbly.</span>
+          <span><strong>Go ahead, click around.</strong> This is the real Skillweaver interface with example notes. Drag a table row, switch from Morning to Night, click the frog, or press <code>Ctrl+G</code> to see the graph.</span>
           <a class="demo-open-link" href="./demo/">Open fullscreen demo &rarr;</a>
         </figcaption>
       </figure>
     </section>
 
-    <section class="strip" aria-label="Measured 10,000-note and 20,000-note benchmarks and runtime highlights">
+    <section class="strip" aria-label="Skillweaver highlights">
       <div class="strip-item">
-        <strong>0.74 ms</strong>
-        <span>Citation-authority PageRank across 10,000 notes and 49,975 links</span>
+        <strong>1 file</strong>
+        <span>About 7.3 MB. Nothing to install.</span>
       </div>
       <div class="strip-item">
-        <strong>4.42 ms</strong>
-        <span>10k .swftx v2 BM25 search load (10.64 ms watcher-active query)</span>
+        <strong>0 accounts</strong>
+        <span>Download it, pick a folder, write.</span>
       </div>
       <div class="strip-item">
-        <strong>11.75 ms</strong>
-        <span>Deterministic Leiden community clustering across 10,000 notes</span>
+        <strong>20,000+ notes</strong>
+        <span>We test the graph with a folder that big.</span>
       </div>
       <div class="strip-item">
-        <strong>6.83 MiB</strong>
-        <span>Single Windows binary: Rust, WebView2, WebGL2 graph, and <code>--mcp</code></span>
+        <strong>Plain .md</strong>
+        <span>Any text editor can open your notes.</span>
       </div>
     </section>
 
-    <section id="graph" class="spotlight spotlight-split">
+    <section id="graph" class="spotlight spotlight-full">
       <div class="spotlight-copy">
-        <h2>Citation-weighted graph and Leiden topic clusters</h2>
+        <h2>Watch your ideas find each other.</h2>
         <p>
-          Repeated <code>[[wikilinks]]</code> increase edge citation weights, while deterministic weighted Leiden clustering groups linked notes in Rust without calling an external model. Press <code>Clusters</code> (<code>B</code>) to separate topic clusters, toggle <code>Ctrl+G</code> to reopen the graph, hide or show <code>Ghosts</code>, and pan across large vaults rendered with WebGL2 and 2D Canvas.
+          Link one note to another and a line appears between them. Link them more often and the connection gets stronger. After a while you start seeing things you forgot you knew.
         </p>
         <ul>
-          <li><strong>Local topic clustering:</strong> Labels top hub communities and exposes <code>top_hubs</code> and <code>bridge_communities</code> through <code>get_vault_graph</code>.</li>
-          <li><strong>Binary disk caches:</strong> Stores note metadata and search state in <code>.swidx</code> and <code>.swftx</code> caches on disk, while cooling drops idle graph physics to 0% CPU.</li>
-          <li><strong>Authority and skill markers:</strong> Computes relative <code>PR</code> scores, breaks label collisions, and plots <code>@skill</code> nodes directly on the canvas.</li>
+          <li><strong>Start small.</strong> See the notes around the one you are reading, then open the whole map.</li>
+          <li><strong>Find the groups.</strong> Press Clusters and notes that belong together gather into topics.</li>
+          <li><strong>Made on your PC.</strong> The map is drawn from your own links. Nothing is uploaded.</li>
         </ul>
       </div>
-      <div class="code-card">
-        <div class="code-card-head">
-          <span>v1.6.5 &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
-          <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
+      <details class="tech-details">
+        <summary>The technical part</summary>
+        <div class="tech-details-body">
+          <p>
+            Repeated <code>[[wikilinks]]</code> increase edge citation weights, while deterministic weighted Leiden clustering groups linked notes in Rust without calling an external model. Press <code>Clusters</code> (<code>B</code>) to separate topic clusters, toggle <code>Ctrl+G</code> to reopen the graph, hide or show <code>Ghosts</code>, and pan across large vaults rendered with WebGL2 and 2D Canvas.
+          </p>
+          <ul>
+            <li><strong>Local topic clustering:</strong> Labels top hub communities and exposes <code>top_hubs</code> and <code>bridge_communities</code> through <code>get_vault_graph</code>.</li>
+            <li><strong>Binary disk caches:</strong> Stores note metadata and search state in <code>.swidx</code> and <code>.swftx</code> caches on disk, while cooling drops idle graph physics to 0% CPU.</li>
+            <li><strong>Authority and skill markers:</strong> Computes relative <code>PR</code> scores, breaks label collisions, and plots <code>@skill</code> nodes directly on the canvas.</li>
+          </ul>
+          <div class="code-card">
+            <div class="code-card-head">
+              <span>v1.7.0 on a 22-thread Windows 11 laptop &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
+              <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
+            </div>
+            <pre id="bench-code" class="code-box"># powershell -ExecutionPolicy Bypass -File scripts/check-perf-regression.ps1 -RunBenchmarks
+pagerank_only_ms        =   0.44 ms  # 10,000 nodes / 49,975 edges
+leiden_only_ms          =   7.04 ms  # weighted multi-level Leiden topics
+cold_graph_ms           = 376.03 ms  # full parallel scan &amp; parse
+warm_restart_swidx_ms   = 180.12 ms  # .swidx binary disk cache reload
+warm_graph_ms           = 153.07 ms  # OnceLock DerivedVaultIndex
+incremental_1edit_ms    = 170.25 ms  # 1-edit incremental graph rebuild
+list_paginated_ms       = 139.98 ms  # paginated degree summaries
+neighborhood_2hop_ms    = 144.92 ms  # depth=2, max_tokens=2000
+warm_swftx_v2_load_ms   =  10.53 ms  # .swftx v2 BM25 load (2.34 ms delta)
+history_combined_ms     =   0.133 ms # autosave lock + capture (gate &lt; 0.50)</pre>
+          </div>
         </div>
-        <pre id="bench-code" class="code-box"># powershell -ExecutionPolicy Bypass -File scripts/check-perf-regression.ps1 -RunBenchmarks
-pagerank_only_ms        =   0.74 ms  # 10,000 nodes / 49,975 edges
-leiden_only_ms          =  11.75 ms  # weighted multi-level Leiden topics
-cold_graph_ms           = 601.32 ms  # full parallel scan &amp; parse
-warm_restart_swidx_ms   = 324.29 ms  # .swidx binary disk cache reload
-warm_graph_ms           = 263.00 ms  # OnceLock DerivedVaultIndex
-incremental_1edit_ms    = 331.29 ms  # 1-edit incremental graph rebuild
-list_paginated_ms       = 250.45 ms  # paginated degree summaries
-neighborhood_2hop_ms    = 267.09 ms  # depth=2, max_tokens=2000
-warm_swftx_v2_load_ms   =   4.42 ms  # .swftx v2 BM25 load (4.11 ms delta)
-history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)</pre>
-      </div>
+      </details>
     </section>
 
     <section id="blocks" class="spotlight spotlight-full">
       <div class="spotlight-copy">
-        <h2>Structured block editor over plain Markdown files</h2>
+        <h2>Write freely. It's all just files on your PC.</h2>
         <p>
-          Notes remain standard <code>.md</code> files on disk, paired with virtualized folder navigation, left-edge outline minimap navigation, opt-in local version history (<code>Alt+H</code>), Default/Wide page width modes, lazy <code>^block-id</code> anchors, and indexed <code>_assets/</code> subfolders.
-        </p>
-      </div>
-      <div class="spotlight-cards">
-        <article class="spotlight-card">
-          <h3>Classified, indexed assets</h3>
-          <p>Saves pasted and dropped media under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (configurable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</p>
-        </article>
-        <article class="spotlight-card">
-          <h3>Lazy block anchors</h3>
-          <p>Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only when linked; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</p>
-        </article>
-        <article class="spotlight-card">
-          <h3>Vault-wide link rewrites</h3>
-          <p>Renaming or moving a note updates incoming <code>[[wikilinks]]</code> and block anchors across the folder.</p>
-        </article>
-      </div>
-    </section>
-
-    <section id="mcp" class="spotlight spotlight-split">
-      <div class="spotlight-copy">
-        <h2>BYOK AI sidebar and read-only-default <code>--mcp</code></h2>
-        <p>
-          Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), run read-only vault tools or opt-in web search from the AI sidebar, or connect external agents over stdio.
+          Headings, lists, tables, pictures, math and diagrams, all on one page. Type <code>/</code> to add something, or drag things where you want them. Underneath, every note is a plain text file, so you can still read it if you ever stop using Skillweaver.
         </p>
         <ul>
-          <li><strong>In-app Vault Tools &amp; opt-in Web Search:</strong> All 6 BYOK providers can call the 8 read-only vault tools and optional <code>Web</code> search (zero-key DuckDuckGo default plus Tavily, Brave Search, Exa, or SearXNG, with SSRF-hardened <code>fetch_url</code> never exposed to <code>--mcp</code>).</li>
-          <li><strong>Token-budgeted traversal:</strong> Inspect vaults using <code>search_vault</code> (<code>target_ref</code>), <code>get_note_outline</code>, <code>graph_neighborhood</code> (<code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs and includes Leiden <code>communities</code>.</li>
-          <li><strong>Read-only default MCP server:</strong> External agents start read-only; pass <code>--allow-writes</code> to enable atomic note creates and <code>expected_hash</code>-checked appends with live conflict detection in open buffers.</li>
+          <li><strong>Look closer.</strong> Open a picture or diagram across the whole window and zoom in.</li>
+          <li><strong>Rename without worry.</strong> When you rename or move a note, the links to it are updated for you.</li>
+          <li><strong>Go back.</strong> Turn on version history and bring back an earlier version of a note.</li>
         </ul>
       </div>
-      <div class="code-card">
-        <div class="code-card-head">
-          <span>mcpServers config (read-only by default)</span>
-          <button type="button" class="copy-btn" data-copy-target="mcp-code">Copy</button>
+      <details class="tech-details">
+        <summary>The technical part</summary>
+        <div class="tech-details-body">
+          <p>
+            Notes remain standard <code>.md</code> files on disk, paired with a sidebar <strong>Workspaces</strong> switcher (per-workspace last-note memory), global top bar <strong>Read Mode</strong>, left-edge outline minimap navigation, opt-in local version history (<code>Alt+H</code>), Default/Wide page width modes, lazy <code>^block-id</code> anchors, and indexed <code>_assets/</code> subfolders.
+          </p>
+          <div class="spotlight-cards">
+            <article class="spotlight-card">
+              <h3>Classified, indexed assets</h3>
+              <p>Saves pasted and dropped media under <code>_assets/images/</code>, <code>audio/</code>, <code>video/</code>, and <code>files/</code> (configurable in <code>.skillweaver/config.yml</code>) with an in-memory <code>AssetIndex</code> and legacy <code>assets/</code> fallback.</p>
+            </article>
+            <article class="spotlight-card">
+              <h3>Lazy block anchors</h3>
+              <p>Press <code>Alt+Shift+L</code> on any block to stamp a 6-character <code>^id</code> only when linked; dragging, reordering, and <code>Turn Into</code> keep <code>[[page#^block-id]]</code> links intact.</p>
+            </article>
+            <article class="spotlight-card">
+              <h3>Vault-wide link rewrites</h3>
+              <p>Renaming or moving a note updates incoming <code>[[wikilinks]]</code> and block anchors across the folder.</p>
+            </article>
+          </div>
         </div>
-        <pre id="mcp-code" class="code-box">{
+      </details>
+    </section>
+
+    <section id="mcp" class="spotlight spotlight-full">
+      <div class="spotlight-copy">
+        <h2>Notes that think back. Only when you ask.</h2>
+        <p>
+          Frobbly is the assistant inside Skillweaver. Ask a question, and it can look through your notes and follow the links between them to find the answer. You choose the AI service and bring your own key, or run a model on your own PC with Ollama.
+        </p>
+        <ul>
+          <li><strong>You choose who sees what.</strong> When you ask something, your question and the notes Frobbly reads go to the AI service you picked. With a model running on your PC and web search off, they stay with you.</li>
+          <li><strong>Web search is off</strong> until you turn it on.</li>
+          <li><strong>Don't want AI?</strong> Don't add a key. Everything else works without it.</li>
+        </ul>
+      </div>
+      <details class="tech-details">
+        <summary>The technical part</summary>
+        <div class="tech-details-body">
+          <p>
+            Store named keys across Gemini, OpenAI, Anthropic, OpenRouter, or Ollama encrypted with Windows DPAPI (<code>CryptProtectData</code>), run read-only vault tools or opt-in web search from the AI sidebar, or connect external agents over stdio.
+          </p>
+          <ul>
+            <li><strong>In-app Read my notes &amp; opt-in Web search:</strong> All 6 BYOK providers can call the 8 read-only vault tools and optional <code>Web search</code> (zero-key DuckDuckGo default plus Tavily, Brave Search, Exa, or SearXNG, with SSRF-hardened <code>fetch_url</code> never exposed to <code>--mcp</code>).</li>
+            <li><strong>Token-budgeted traversal:</strong> Inspect vaults using <code>search_vault</code> (<code>target_ref</code>), <code>get_note_outline</code>, <code>graph_neighborhood</code> (<code>max_tokens</code>), and <code>resolve_block</code>; <code>get_vault_graph</code> caps hubs and includes Leiden <code>communities</code>.</li>
+            <li><strong>Read-only default MCP server:</strong> External agents start read-only; pass <code>--allow-writes</code> to enable atomic note creates and <code>expected_hash</code>-checked appends with live conflict detection in open buffers.</li>
+          </ul>
+          <div class="code-card">
+            <div class="code-card-head">
+              <span>mcpServers config (read-only by default)</span>
+              <button type="button" class="copy-btn" data-copy-target="mcp-code">Copy</button>
+            </div>
+            <pre id="mcp-code" class="code-box">{
   "mcpServers": {
     "skillweaver": {
       "command": "C:\\path\\to\\skillweaver.exe",
@@ -315,43 +353,66 @@ history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)<
     }
   }
 }</pre>
-      </div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section id="security" class="two-col">
       <div>
-        <h2>Security &amp; NTFS path isolation</h2>
+        <h2>Your notes stay yours.</h2>
         <ul>
-          <li><strong>Read-only default:</strong> External MCP clients only see read, search, block-resolve, and graph tools unless <code>--allow-writes</code> is explicitly configured.</li>
-          <li><strong>Path &amp; handle hardening:</strong> Rejects traversal (<code>..</code>), dotfiles (<code>.git</code>, <code>.env</code>), symlinks, NTFS junctions, Windows reserved device names (<code>CON</code>-<code>LPT9</code>), and verifies opened handles via <code>GetFinalPathNameByHandleW</code>.</li>
-          <li><strong>Verified supply chain:</strong> <code>--locked</code> release builds, <code>cargo audit</code> in CI, SHA-256 checksums, and GitHub build provenance attestations.</li>
+          <li><strong>No account and no tracking.</strong> Your notes live in a folder you picked.</li>
+          <li><strong>Online only for what you use:</strong> AI, web search, pictures from the web, links you open, and the update check when you click it.</li>
+          <li><strong>Two versions of the same note?</strong> Skillweaver asks which one to use and keeps a copy of the other.</li>
         </ul>
+        <details class="tech-details">
+          <summary>The technical part</summary>
+          <div class="tech-details-body">
+            <ul>
+              <li><strong>Read-only default:</strong> External MCP clients only see read, search, block-resolve, and graph tools unless <code>--allow-writes</code> is explicitly configured.</li>
+              <li><strong>Path &amp; handle hardening:</strong> Rejects traversal (<code>..</code>), dotfiles (<code>.git</code>, <code>.env</code>), symlinks, NTFS junctions, Windows reserved device names (<code>CON</code>-<code>LPT9</code>), and verifies opened handles via <code>GetFinalPathNameByHandleW</code>.</li>
+              <li><strong>Verified supply chain:</strong> <code>--locked</code> release builds, <code>cargo audit</code> in CI, SHA-256 checksums, and GitHub build provenance attestations.</li>
+            </ul>
+          </div>
+        </details>
       </div>
       <div>
         <h2>Honest tradeoffs</h2>
         <ul>
-          <li><strong>Windows-first:</strong> Native x64 and ARM64 executables ship today; macOS and Linux builds are not packaged yet.</li>
-          <li><strong>Built-in features instead of a plugin runtime:</strong> Structured blocks, weighted graphs, PowerShell terminal, and BYOK AI are compiled in instead of hosting a third-party JS plugin marketplace.</li>
-          <li><strong>Active-session threat model:</strong> DPAPI protects keys from other OS accounts and offline disk reads, not malware running inside your active Windows session.</li>
+          <li><strong>Windows only for now.</strong></li>
+          <li><strong>No plugins.</strong> What you need is built in, and that is on purpose.</li>
+          <li><strong>Windows may show a warning</strong> the first time, because the app is not code-signed yet. The download page shows how to check your file.</li>
         </ul>
+        <details class="tech-details">
+          <summary>The technical part</summary>
+          <div class="tech-details-body">
+            <ul>
+              <li><strong>Windows-first:</strong> Native x64 and ARM64 executables ship today; macOS and Linux builds are not packaged yet.</li>
+              <li><strong>Built-in features instead of a plugin runtime:</strong> Structured blocks, weighted graphs, PowerShell terminal, and BYOK AI are compiled in instead of hosting a third-party JS plugin marketplace.</li>
+              <li><strong>Active-session threat model:</strong> DPAPI protects keys from other OS accounts and offline disk reads, not malware running inside your active Windows session.</li>
+            </ul>
+          </div>
+        </details>
       </div>
     </section>
 
     <section class="cta-band">
       <div>
-        <h2>Download v1.6.5 or build from source</h2>
-        <p>Portable Windows x64 and ARM64 binaries, Apache-2.0 licensed, over your own local Markdown folder.</p>
+        <h2>Start with one note.</h2>
+        <p>Free, open source, and made to last. Download one file, pick a folder, and write.</p>
+        <p>Made by the Frobbly Foundation. Visit us at <a href="https://frobbly.org/">frobbly.org</a>.</p>
       </div>
       <div class="cta-row">
-        <a class="btn-primary" href="./download/">Download Windows .exe</a>
-        <a class="btn-secondary" href="./releases/">10k Benchmarks &amp; Changelog</a>
+        <a class="btn-primary" href="./download/">Download for Windows</a>
+        <a class="btn-secondary" href="./releases/">See what's new</a>
       </div>
     </section>
 
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.6.5 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.7.0 &middot; <a href="https://frobbly.org/">Frobbly Foundation</a> (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>
@@ -359,6 +420,7 @@ history_combined_ms     =   0.263 ms # autosave lock + capture (gate &lt; 0.50)<
         <a href="./llms.txt">llms.txt</a>
         <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
         <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
+        <a href="https://frobbly.org/">frobbly.org</a>
       </div>
     </footer>
   </main>

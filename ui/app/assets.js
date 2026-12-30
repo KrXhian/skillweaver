@@ -13,6 +13,8 @@
 // limitations under the License.
 
 
+import { applySvgImageSizing } from "../editor/helpers.js";
+
 export const IMAGE_ASSET_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
 
 export function computeRelativeAssetRef(assetRelPath, fromNoteRel) {
@@ -104,6 +106,7 @@ export function createAssetHandlers(ctx) {
   function closeAssetPreview() {
     if (!ctx.el.assetPreviewModal) return;
     ctx.el.assetPreviewModal.hidden = true;
+    applySvgImageSizing(ctx.el.assetPreviewImg, null, "");
     ctx.el.assetPreviewImg?.removeAttribute("src");
     activePreviewRelPath = null;
   }
@@ -123,6 +126,7 @@ export function createAssetHandlers(ctx) {
       }
       activePreviewRelPath = relPath;
       ctx.el.assetPreviewTitle.textContent = relPath;
+      applySvgImageSizing(ctx.el.assetPreviewImg, null, dataUrl, { maxHeightPx: 0 });
       ctx.el.assetPreviewImg.src = dataUrl;
       ctx.el.assetPreviewImg.alt = relPath;
       ctx.el.assetPreviewModal.hidden = false;

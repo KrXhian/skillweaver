@@ -146,3 +146,56 @@ test("P1 metrics handles 9 MiB and 16 MiB unbroken runs + TAILmarker without sta
   const plain = computeTextMetrics("alpha beta\ngamma");
   assert.equal(plain.words, 3);
 });
+
+test("P2 regression: extractRawMarkdownMetrics matches full and partial selection metrics consistently", () => {
+  const cases = [
+    {
+      name: "empty",
+      doc: "",
+      partials: [],
+    },
+    {
+      name: "trailing whitespace and blank lines",
+      doc: "hello\n\n",
+      partials: ["hello", "hello\n", "\n\n"],
+    },
+    {
+      name: "only whitespace",
+      doc: "   \n\t\n",
+      partials: ["   ", "\n\t"],
+    },
+    {
+      name: "markdown syntax and metadata",
+      doc: "**bold** *it* [[Other|label]] [link](https://example.com) `code` ~~del~~ ==hl== <!-- comment --> ^blk1\n",
+      partials: ["**bold", "[[Other|", "<!-- comment", "^blk1", "**bold**", "https://example.com"],
+    },
+    {
+      name: "CRLF endings",
+      doc: "alpha\r\nbeta\r\n",
+      partials: ["alpha\r\n", "beta\r\n", "alpha\r\nbeta"],
+    },
+    {
+      name: "LF endings",
+      doc: "alpha\nbeta\n",
+      partials: ["alpha\n", "beta\n", "alpha\nbeta"],
+    },
+    {
+      name: "unicode emoji CJK",
+      doc: "日本語 **テスト** 🚀\n\n",
+      partials: ["日本語", "**テスト", "🚀\n\n"],
+    },
+  ];
+
+  for (const { name, doc, partials } of cases) {
+    const total = extractRawMarkdownMetrics(doc);
+    const fullSel = extractRawMarkdownMetrics(doc);
+    const rawDirect = computeTextMetrics(doc);
+    assert.deepEqual(total, rawDirect, `${name}: total must match computeTextMetrics(doc)`);
+    assert.deepEqual(fullSel, total, `${name}: full selection must match total`);
+    for (const part of partials) {
+      const sel = extractRawMarkdownMetrics(part);
+      assert.ok(sel.chars <= total.chars, `${name}: partial ${JSON.stringify(part)} chars ${sel.chars} > total ${total.chars}`);
+      assert.ok(sel.words <= total.words, `${name}: partial ${JSON.stringify(part)} words ${sel.words} > total ${total.words}`);
+    }
+  }
+});
