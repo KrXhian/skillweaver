@@ -20,7 +20,7 @@
     content="Every shipped Skillweaver capability through v1.7.0: Markdown-preserving saves, atomic conflict safety and session-scoped crash recovery, Global Read Mode, Workspaces switcher, node-preserving and type-in formatting, callout dropdowns, multi-column table reorder, Morning/Afternoon/Night contrast and Frobbly button polish, 8-tab Settings, system tray pre-warming, opt-in Save power GPU mode, Reduce animations, and Check for Updates."
   />
   <meta property="og:url" content="https://skillweaver.ai/releases/" />
-  <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
+  <meta property="og:image" content="https://skillweaver.ai/og-card.png" />
 
   <script>
     (function () {
@@ -111,42 +111,42 @@
       <p class="page-lead">
         Full capability reference, reproducible 10,000-note and 20,000-note citation-authority &amp; traversal benchmarks, MCP security defaults, and version-by-version release notes from v0.1.0 through v1.7.0.
       </p>
-      <div class="hero-meta">Latest: v1.7.0 (&lt;RELEASE DATE&gt;) &middot; <a href="../demo/">Live Web Demo</a> &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.7.0">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
+      <div class="hero-meta">Latest: v1.7.0 (2026-12-31) &middot; <a href="../demo/">Live Web Demo</a> &middot; <a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.7.0">GitHub Release</a> &middot; Windows x64 &amp; ARM64 &middot; Rust + Tauri v2 &middot; Apache-2.0</div>
     </section>
 
     <section id="benchmarks" class="subpage-section">
       <div class="section-heading">
         <h2>Measured 10,000-note vault benchmarks</h2>
         <p>
-          Measured on a pre-release Windows build (<code>bench_10k_vault_disk_and_cache</code>, median of 3 runs, 6/6 regression gates passed) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges. Final v1.7.0 binary size: <code>about 7.3 MB</code>. (Optional 20k SimpleWiki notes remain from earlier historical runs.)
+          Measured on the v1.7.0 code on a 22-thread Windows 11 laptop (<code>bench_10k_vault_disk_and_cache</code>, median of 3 runs, 6/6 regression gates passed) over 10,000 interconnected Markdown notes and 49,975 directed wikilink edges. Final v1.7.0 binary size: <code>about 7.3 MB</code>. (Optional 20k SimpleWiki notes remain from earlier historical runs.)
         </p>
       </div>
 
       <div class="bench-strip">
         <div class="bench-cell">
-          <div class="bench-val">0.48 ms</div>
+          <div class="bench-val">0.44 ms</div>
           <div class="bench-lbl">PageRank Authority Solver</div>
-          <div class="bench-sub">14.04 ms weighted Leiden communities (10k / 49,975 links)</div>
+          <div class="bench-sub">7.04 ms weighted Leiden communities (10k / 49,975 links)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">195.71 ms</div>
+          <div class="bench-val">144.92 ms</div>
           <div class="bench-lbl">2-Hop Neighborhood</div>
           <div class="bench-sub">538.73 ms bidirectional BFS path walk on 20k SimpleWiki (historical)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">3.37 ms</div>
+          <div class="bench-val">10.53 ms</div>
           <div class="bench-lbl">10k .swftx v2 Warm Load</div>
-          <div class="bench-sub">4.87 ms 1-edit delta / 7.49 ms watcher-active BM25 search (41.20 ms load on 20k, historical)</div>
+          <div class="bench-sub">2.34 ms 1-edit delta / 4.71 ms watcher-active BM25 search (41.20 ms load on 20k, historical)</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">202.85 ms</div>
+          <div class="bench-val">153.07 ms</div>
           <div class="bench-lbl">Warm Cached Graph</div>
-          <div class="bench-sub">256.57 ms .swidx restart / 274.85 ms 1-edit rebuild</div>
+          <div class="bench-sub">180.12 ms .swidx restart / 170.25 ms 1-edit rebuild</div>
         </div>
         <div class="bench-cell">
-          <div class="bench-val">587.67 ms</div>
+          <div class="bench-val">376.03 ms</div>
           <div class="bench-lbl">10k Cold Graph Build</div>
-          <div class="bench-sub">0.126 ms combined autosave history lock + capture (gate &lt; 0.50 ms)</div>
+          <div class="bench-sub">0.133 ms combined autosave history lock + capture (gate &lt; 0.50 ms)</div>
         </div>
       </div>
 
@@ -248,7 +248,7 @@
         <article class="release-entry" id="v1-7-0">
           <div class="release-meta">
             <span class="release-ver">v1.7.0</span>
-            <span class="release-date">&lt;RELEASE DATE&gt;</span>
+            <span class="release-date">2026-12-31</span>
             <span class="release-ext"><a href="https://github.com/KrXhian/skillweaver/releases/tag/v1.7.0">GitHub Release</a></span>
           </div>
           <div class="release-body">
@@ -259,6 +259,7 @@
               <li><strong>Trash recovery, wide tables &amp; AI approval:</strong> Deleted notes and folders move to <code>.skillweaver/.trash/</code> for restoration and stay excluded from search and graph. Pasting wide Markdown tables preserves extra cells. External AI <code>fetch_url</code> and note-grounded <code>web_search</code> require explicit user approval in Rust before DNS lookup or HTTP requests and re-check cross-origin redirects.</li>
               <li><strong>Global Read Mode &amp; Workspaces switcher:</strong> Top bar <strong>Read Mode</strong> button and Page menu switch persisted globally in <code>ui.prefs</code> (locks edits, Raw Mode, History restore, and Frobbly AI edits while preserving title alignment and keeping to-do checkboxes, heading/Properties collapse toggles, links, copy, search, and zoom interactive). Sidebar <strong>Workspaces</strong> popover switches saved/recent folders (up to 20, deduplicated across Windows case and <code>\\?\</code> prefixes) with per-workspace last-note memory, safe list removal, and recovery-draft checks on switch.</li>
               <li><strong>Editor formatting, callouts, tables &amp; SVG sizing:</strong> Node-preserving inline formatting (keeps links, partial wikilinks, math, colors, and nested marks intact in paragraphs and table cells), type-in formatting with a collapsed caret (survives autosave, IME, and Undo without empty markers), nested bold+italic and trailing-space fixes, blur/window-switch cursor preservation, callout icon/label dropdown (Note, Tip, Important, Warning, Caution), multi-column drag-to-reorder (single Undo, preserved selection), Undo scroll-jump fix, per-note scroll restore, Turn into &gt; Divider keeping text, table column shrink fix, viewBox-only local SVG sizing fix, search inside note bodies, and long-note outline ticks.</li>
+              <li><strong>Picture &amp; diagram zoom, Callout in the menus:</strong> Loaded pictures and Mermaid diagrams have a <strong>View larger</strong> button (or double-click a picture) that opens a full-window viewer with 10% to 800% zoom, Fit, drag to pan and keyboard control, also in Read Mode. SVG pictures and diagrams stay sharp. Callout is now in <strong>Turn into</strong> and the <code>/</code> menu (<code>/callout</code>, <code>/note</code>, <code>/tip</code>, <code>/warning</code>).</li>
               <li><strong>Design, readability, Graph &amp; Settings:</strong> Locked 110% top bar with note-only and terminal zoom (hides vault/folder names before the note name, drops <code>.md</code> before a single <code>&hellip;</code> when tight, and hides the drag pill before anything overlaps), Morning aqua palette, solid-accent Frobbly button with room reserved only while visible, Frobbly speech-bubble notifications (normal, warning, and high-contrast error; plain bottom-right when Frobbly is hidden or covered), auto-width tables spanning their full column width while keeping normal words unbroken and wrapping very long links, code, and words at ~<code>320 px</code>, 12 consistency and wording fixes (removed path under title, hover/focus table <code>+</code> bars, unified <strong>Read my notes</strong> label, plain Graph inspector wording, neutral Conflict buttons, matching status token font, unified shortcut pills, aligned menu items, symmetric top bar <code>/</code>, dark Night unchecked checkboxes, accent keyboard focus), WCAG contrast fixes across Morning, Afternoon, and Night, Graph opening on <strong>This note</strong> with side-panel globe / circle-dot scope toggle (no active highlight, auto-fit on switch), readable folder dots and full-contrast rest labels kept clear of panel edges, dots, and each other in both <strong>This note</strong> and <strong>Whole vault</strong> modes (side panel and fullscreen), normal UI font graph counts in both side panel and fullscreen, plain <code>2 in &middot; 3 out</code> footer with tooltip and theme-accent Frobbly button, narrow-window graph shrinking and overlay fallback (<code>Esc</code>/<code>X</code> closes without moving scroll or cursor), compact narrow format bar and priority-hiding status bar, lazy 2D graph context creation, 8-tab Settings with responsive <code>720x480</code> wrapping, and durable persistence in <code>ui.prefs</code> for all five toggles (<strong>Read my notes</strong>, <strong>Web search</strong>, <strong>Format bar</strong>, <strong>Wide width</strong>, <strong>Reduce animations</strong>).</li>
               <li><strong>Tray pre-warming, GPU options, animations &amp; updates:</strong> Windows system tray residency with single-instance wake, Close to tray, opt-in launch at login (<code>--tray</code>), opt-in <strong>Save power</strong> GPU preference (<code>low_power</code> with automatic fallback to <code>auto</code>; note integrated graphics shares system memory), renamed <strong>Reduce animations</strong> toggle, and Settings &gt; About <strong>Check for Updates</strong> (opens the GitHub release page; nothing downloads or installs automatically). Isolated 1.7.0 medians (2048x1200, Morning, 60 s settle): <strong>Let Windows decide</strong> <code>117 MB</code> RAM (+ <code>293 MB</code> NVIDIA GPU memory) fresh, <code>169 MB</code> RAM (+ <code>331 MB</code> NVIDIA GPU memory) after heavy notes; <strong>Save power</strong> <code>284 MB</code> RAM fresh, <code>309 MB</code> RAM after heavy notes (<code>0 MB</code> NVIDIA GPU memory); <code>0</code> idle GPU active samples while sitting in the tray. Single portable Windows x64 binary (about <code>7.3 MB</code>; verify official downloads with <code>SHA256SUMS.txt</code>).</li>
             </ul>
@@ -614,7 +615,7 @@
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="../assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0 License</span>
+        <span>Skillweaver v1.7.0 &middot; <a href="https://frobbly.org/">Frobbly Foundation</a> (@KrXhian) &middot; Apache-2.0 License</span>
       </div>
       <div class="footer-links">
         <a href="../">Home</a>
@@ -622,6 +623,7 @@
         <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
         <a href="https://github.com/KrXhian/skillweaver/blob/main/CHANGELOG.md">CHANGELOG.md</a>
         <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
+        <a href="https://frobbly.org/">frobbly.org</a>
       </div>
     </footer>
   </main>

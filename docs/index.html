@@ -25,7 +25,7 @@
     content="A free, open-source notes app for Windows. Write, link your notes and see how your ideas connect. Everything stays as plain Markdown files in a folder on your PC."
   />
   <meta property="og:url" content="https://skillweaver.ai/" />
-  <meta property="og:image" content="https://skillweaver.ai/og-card.svg" />
+  <meta property="og:image" content="https://skillweaver.ai/og-card.png" />
 
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="See your thoughts connect. | Skillweaver" />
@@ -33,7 +33,7 @@
     name="twitter:description"
     content="A free, open-source notes app for Windows. Write, link your notes and see how your ideas connect. Everything stays as plain Markdown files in a folder on your PC."
   />
-  <meta name="twitter:image" content="https://skillweaver.ai/og-card.svg" />
+  <meta name="twitter:image" content="https://skillweaver.ai/og-card.png" />
 
   <script>
     (function () {
@@ -73,10 +73,11 @@
         "downloadUrl": "https://skillweaver.ai/download/",
         "codeRepository": "https://github.com/KrXhian/skillweaver",
         "programmingLanguage": ["Rust", "JavaScript", "HTML", "CSS"],
-        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 14.04 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
+        "description": "Local-first desktop Markdown editor combining Notion-style structured blocks with plain .md folder management, 7.04 ms citation-weighted Leiden community pre-indexing, citation-weighted local knowledge graphs with bidirectional strength-coded relationship arrows, Windows DPAPI multi-key BYOK AI with opt-in web search, reusable SKILL.md workflows, live external agent hot-reloading, and a built-in stdio MCP server.",
         "author": {
           "@type": "Organization",
-          "name": "Frobbly Foundation (maintained by KrXhian)"
+          "name": "Frobbly Foundation (maintained by KrXhian)",
+          "url": "https://frobbly.org/"
         },
         "offers": {
           "@type": "Offer",
@@ -199,7 +200,7 @@
           <a class="btn-secondary" href="./demo/">Try it in your browser</a>
           <a class="btn-secondary" href="https://github.com/KrXhian/skillweaver">View on GitHub</a>
         </div>
-        <div class="hero-meta">v1.7.0 &middot; Free and open source &middot; No account &middot; by the Frobbly Foundation</div>
+        <div class="hero-meta">v1.7.0 &middot; Free and open source &middot; No account &middot; by the <a href="https://frobbly.org/">Frobbly Foundation</a></div>
       </div>
 
       <figure class="shot-frame shot-hero demo-frame">
@@ -261,20 +262,20 @@
           </ul>
           <div class="code-card">
             <div class="code-card-head">
-              <span>Pre-release build &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
+              <span>v1.7.0 on a 22-thread Windows 11 laptop &middot; bench_10k_vault_disk_and_cache (median of 3, --release --locked)</span>
               <button type="button" class="copy-btn" data-copy-target="bench-code">Copy</button>
             </div>
             <pre id="bench-code" class="code-box"># powershell -ExecutionPolicy Bypass -File scripts/check-perf-regression.ps1 -RunBenchmarks
-pagerank_only_ms        =   0.48 ms  # 10,000 nodes / 49,975 edges
-leiden_only_ms          =  14.04 ms  # weighted multi-level Leiden topics
-cold_graph_ms           = 587.67 ms  # full parallel scan &amp; parse
-warm_restart_swidx_ms   = 256.57 ms  # .swidx binary disk cache reload
-warm_graph_ms           = 202.85 ms  # OnceLock DerivedVaultIndex
-incremental_1edit_ms    = 274.85 ms  # 1-edit incremental graph rebuild
-list_paginated_ms       = 155.72 ms  # paginated degree summaries
-neighborhood_2hop_ms    = 195.71 ms  # depth=2, max_tokens=2000
-warm_swftx_v2_load_ms   =   3.37 ms  # .swftx v2 BM25 load (4.87 ms delta)
-history_combined_ms     =   0.126 ms # autosave lock + capture (gate &lt; 0.50)</pre>
+pagerank_only_ms        =   0.44 ms  # 10,000 nodes / 49,975 edges
+leiden_only_ms          =   7.04 ms  # weighted multi-level Leiden topics
+cold_graph_ms           = 376.03 ms  # full parallel scan &amp; parse
+warm_restart_swidx_ms   = 180.12 ms  # .swidx binary disk cache reload
+warm_graph_ms           = 153.07 ms  # OnceLock DerivedVaultIndex
+incremental_1edit_ms    = 170.25 ms  # 1-edit incremental graph rebuild
+list_paginated_ms       = 139.98 ms  # paginated degree summaries
+neighborhood_2hop_ms    = 144.92 ms  # depth=2, max_tokens=2000
+warm_swftx_v2_load_ms   =  10.53 ms  # .swftx v2 BM25 load (2.34 ms delta)
+history_combined_ms     =   0.133 ms # autosave lock + capture (gate &lt; 0.50)</pre>
           </div>
         </div>
       </details>
@@ -400,6 +401,7 @@ history_combined_ms     =   0.126 ms # autosave lock + capture (gate &lt; 0.50)<
       <div>
         <h2>Start with one note.</h2>
         <p>Free, open source, and made to last. Download one file, pick a folder, and write.</p>
+        <p>Made by the Frobbly Foundation. Visit us at <a href="https://frobbly.org/">frobbly.org</a>.</p>
       </div>
       <div class="cta-row">
         <a class="btn-primary" href="./download/">Download for Windows</a>
@@ -410,7 +412,7 @@ history_combined_ms     =   0.126 ms # autosave lock + capture (gate &lt; 0.50)<
     <footer class="site-footer">
       <div class="footer-brand">
         <img src="./assets/frobbly-logo.png" alt="Frobbly Foundation mark" width="20" height="20" />
-        <span>Skillweaver v1.7.0 &middot; Frobbly Foundation (@KrXhian) &middot; Apache-2.0</span>
+        <span>Skillweaver v1.7.0 &middot; <a href="https://frobbly.org/">Frobbly Foundation</a> (@KrXhian) &middot; Apache-2.0</span>
       </div>
       <div class="footer-links">
         <a href="./releases/">Releases</a>
@@ -418,6 +420,7 @@ history_combined_ms     =   0.126 ms # autosave lock + capture (gate &lt; 0.50)<
         <a href="./llms.txt">llms.txt</a>
         <a href="https://github.com/KrXhian/skillweaver/blob/main/SECURITY.md">SECURITY.md</a>
         <a href="https://github.com/KrXhian/skillweaver">GitHub</a>
+        <a href="https://frobbly.org/">frobbly.org</a>
       </div>
     </footer>
   </main>
