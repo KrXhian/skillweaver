@@ -357,6 +357,7 @@ export const SLASH_ITEMS = [
   { id: "numbered_list", label: "Numbered List", hint: "1. List item" },
   { id: "todo", label: "To-do Checklist", hint: "- [ ] Task checkbox" },
   { id: "quote", label: "Quote", hint: "> Blockquote" },
+  { id: "callout", label: "Callout", hint: "Note, tip, or warning box (/callout)" },
   { id: "divider", label: "Divider", hint: "--- Horizontal rule" },
   { id: "code", label: "Code Block", hint: "``` Fenced code" },
   { id: "mermaid", label: "Mermaid Diagram", hint: "Flowchart, sequence, ER diagram (/mermaid)" },
@@ -694,7 +695,7 @@ function resolveGiantPointByOffset(root, target) {
   return { node: textNode, offset: mapCleanOffsetToDom(val, Math.max(0, target - chunkStart)) };
 }
 
-function resolvePointOffsetInText(root, container, offset, fallbackRange = null) {
+export function resolvePointOffsetInText(root, container, offset, fallbackRange = null) {
   if (!root || !container || !root.contains(container)) return null;
   if (root.classList?.contains("is-giant-block") && root.childNodes.length > 0) {
     const children = root.childNodes;
@@ -1368,6 +1369,99 @@ export function classifyImageSrc(src) {
   return { kind: "local", host: "", isHttps: false, isAllowedData: false };
 }
 
+function parseSvgTagAttr(openTag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const m = openTag.match(re);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? "").trim() : "";
+}
+
+function parseSvgPositiveLength(raw) {
+  if (!raw || raw.includes("%")) return null;
+  const m = raw.match(/^([0-9]*\.?[0-9]+)(?:px)?$/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+/**
+ * Inspects a data:image/svg+xml URL's opening <svg> tag to detect viewBox-only
+ * fluid SVGs that would collapse to 0x0 inside shrink-to-fit containers.
+ */
+export function extractSvgIntrinsicBox(dataUrl) {
+  const s = String(dataUrl || "").trim();
+  const match = s.match(/^data:image\/svg\+xml([^,]*),/i);
+  if (!match) return null;
+  const meta = (match[1] || "").toLowerCase();
+  const payload = s.slice(match[0].length);
+  let header = "";
+  try {
+    if (meta.includes(";base64")) {
+      const compact = payload.replace(/\s+/g, "");
+      const sliceLen = Math.floor(Math.min(compact.length, 2048) / 4) * 4;
+      if (sliceLen === 0) return { fluid: true, width: null, height: null };
+      header = atob(compact.slice(0, sliceLen));
+    } else {
+      header = decodeURIComponent(payload.slice(0, 2048));
+    }
+  } catch {
+    return { fluid: true, width: null, height: null };
+  }
+  const tagMatch = header.match(/<svg\b[^>]*>/i);
+  if (!tagMatch) return { fluid: true, width: null, height: null };
+  const openTag = tagMatch[0];
+  const width = parseSvgPositiveLength(parseSvgTagAttr(openTag, "width"));
+  const height = parseSvgPositiveLength(parseSvgTagAttr(openTag, "height"));
+  if (width !== null && height !== null) {
+    return { fluid: false, width, height };
+  }
+  const viewBoxRaw = parseSvgTagAttr(openTag, "viewBox");
+  if (viewBoxRaw) {
+    const parts = viewBoxRaw.split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
+      return { fluid: true, width: parts[2], height: parts[3] };
+    }
+  }
+  return { fluid: true, width: null, height: null };
+}
+
+/**
+ * Gives viewBox-only SVG <img> elements explicit fluid sizing and aspect ratio,
+ * and resets those overrides for explicit-size SVGs and raster images.
+ */
+export function applySvgImageSizing(imgEl, frameEl, dataUrl, { maxHeightPx = 540 } = {}) {
+  if (!imgEl) return null;
+  imgEl.classList?.remove?.("is-svg-fluid");
+  if (imgEl.style) {
+    imgEl.style.aspectRatio = "";
+    imgEl.style.width = "";
+  }
+  if (frameEl) {
+    frameEl.classList?.remove?.("is-svg-fluid");
+    if (frameEl.style) {
+      frameEl.style.maxWidth = "";
+    }
+  }
+  const box = extractSvgIntrinsicBox(dataUrl);
+  if (!box?.fluid) return box;
+  imgEl.classList?.add?.("is-svg-fluid");
+  if (frameEl) frameEl.classList?.add?.("is-svg-fluid");
+  if (box.width > 0 && box.height > 0) {
+    const cappedW =
+      maxHeightPx > 0 && box.height > maxHeightPx
+        ? Math.round(maxHeightPx * (box.width / box.height))
+        : Math.round(box.width);
+    if (frameEl?.style) {
+      frameEl.style.maxWidth = `min(100%, ${cappedW}px)`;
+    } else if (imgEl.style) {
+      imgEl.style.width = `min(100%, ${cappedW}px)`;
+    }
+    if (imgEl.style) {
+      imgEl.style.aspectRatio = `${box.width} / ${box.height}`;
+    }
+  }
+  return box;
+}
+
 export function collectLocalImageSrcs(blocks) {
   const out = new Set();
   for (const b of blocks || []) {
@@ -1473,6 +1567,38 @@ export function getCalloutDisplayBody(block) {
     if (parsed) return parsed.body;
   }
   return String(block?.content ?? "");
+}
+
+export function isEditableHtmlUnchanged(editable, nextHtml) {
+  if (!editable) return false;
+  if (editable.innerHTML === nextHtml) return true;
+  if (typeof document === "undefined") return false;
+  const probe = document.createElement("div");
+  probe.innerHTML = nextHtml;
+  return editable.innerHTML === probe.innerHTML;
+}
+
+export function restoreSelectionOffsetsNoFocus(editable, offsets) {
+  if (!editable || !offsets || typeof window === "undefined") return;
+  const anchor = Math.max(0, Number(offsets.anchor ?? offsets.anchorOffset) || 0);
+  const focus = Math.max(0, Number(offsets.focus ?? offsets.focusOffset) || 0);
+  const start = Math.min(anchor, focus);
+  const end = Math.max(anchor, focus);
+  const range = createRangeAtCharOffsets(editable, start, end);
+  if (!range) return;
+  const sel = window.getSelection();
+  if (!sel) return;
+  sel.removeAllRanges();
+  if (anchor > focus && typeof sel.setBaseAndExtent === "function") {
+    sel.setBaseAndExtent(
+      range.endContainer,
+      range.endOffset,
+      range.startContainer,
+      range.startOffset
+    );
+  } else {
+    sel.addRange(range);
+  }
 }
 
 /**

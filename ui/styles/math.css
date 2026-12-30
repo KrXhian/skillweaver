@@ -20,6 +20,7 @@
   min-width: 0;
   width: 100%;
   margin: 6px 0;
+  contain: layout style;
   position: relative;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
@@ -28,7 +29,7 @@
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
-.block-math-card:hover {
+.block-math-card.is-hovered {
   background: var(--bg-surface);
   border-color: var(--border-subtle);
 }
@@ -55,7 +56,7 @@
   z-index: 2;
 }
 
-.block-math-card:hover .math-card-actions,
+.block-math-card.is-hovered .math-card-actions,
 .block-math-card:focus-within .math-card-actions {
   opacity: 1;
 }
@@ -176,7 +177,7 @@
   font-size: 1.04em;
 }
 
-.sw-inline-math:hover {
+.sw-inline-math.is-hovered {
   background: var(--accent-bg);
 }
 

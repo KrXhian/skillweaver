@@ -46,7 +46,7 @@ test("theme helpers normalize legacy values and default to Morning", () => {
   assert.equal(isLightTheme("afternoon"), true);
   assert.equal(isLightTheme("night"), false);
 
-  assert.equal(themeWindowBgColor("morning"), "#7eaec0");
+  assert.equal(themeWindowBgColor("morning"), "#84d0d4");
   assert.equal(themeWindowBgColor("afternoon"), "#f2c9a2");
   assert.equal(themeWindowBgColor("night"), "#111b2b");
 });

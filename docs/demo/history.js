@@ -127,6 +127,8 @@ export class HistoryModal {
       flushSave,
       hasConflict,
       isDirty = null,
+      isReadMode = null,
+      onReadOnlyBlocked = null,
       showToast,
       onRestored,
     }
@@ -167,6 +169,8 @@ export class HistoryModal {
     this.flushSave = flushSave;
     this.hasConflict = hasConflict;
     this.isDirty = isDirty;
+    this.isReadMode = isReadMode;
+    this.onReadOnlyBlocked = onReadOnlyBlocked;
     this.showToast = showToast;
     this.onRestored = onRestored;
 
@@ -1088,6 +1092,10 @@ export class HistoryModal {
   }
 
   async handleRestore() {
+    if (this.isReadMode?.()) {
+      this.onReadOnlyBlocked?.("Read Mode is on. Turn it off to restore a version.");
+      return;
+    }
     if (this.activeTab === "deleted" && this.selectedTrashedItem) {
       await this.restoreTrashedById(this.selectedTrashedItem.id);
       return;

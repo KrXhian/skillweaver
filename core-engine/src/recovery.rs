@@ -40,6 +40,8 @@ pub struct RecoverySnapshotInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveryDraft {
+    #[serde(default)]
+    pub draft_id: String,
     pub vault_root: String,
     pub rel_path: String,
     pub reason: String,
@@ -91,16 +93,39 @@ fn normalize_vault_key(raw: &str) -> String {
     }
 }
 
-fn draft_filename(vault_root: &str, rel_path: &str) -> String {
+fn normalize_rel_key(raw: &str) -> String {
+    raw.trim().replace('\\', "/").to_lowercase()
+}
+
+fn note_draft_hash(vault_root: &str, rel_path: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     normalize_vault_key(vault_root).hash(&mut hasher);
     "::".hash(&mut hasher);
-    rel_path
-        .trim()
-        .replace('\\', "/")
-        .to_lowercase()
-        .hash(&mut hasher);
-    format!("draft-{:016x}.json", hasher.finish())
+    normalize_rel_key(rel_path).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn legacy_draft_stem(vault_root: &str, rel_path: &str) -> String {
+    format!("draft-{:016x}", note_draft_hash(vault_root, rel_path))
+}
+
+fn is_safe_draft_stem(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.starts_with("draft-")
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn draft_filename(vault_root: &str, rel_path: &str, draft_id: Option<&str>) -> String {
+    let legacy = legacy_draft_stem(vault_root, rel_path);
+    if let Some(raw_id) = draft_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_id == legacy {
+            return format!("{legacy}.json");
+        }
+        return format!("{legacy}-{}.json", sanitize_slug(raw_id, 64));
+    }
+    format!("{legacy}.json")
 }
 
 fn prune_snapshots(
@@ -237,12 +262,20 @@ pub fn save_recovery_draft_in(
     rel_path: &str,
     reason: &str,
     content: &str,
+    draft_id: Option<&str>,
 ) -> Result<(), String> {
     let drafts_dir = base_dir.join("drafts");
     fs::create_dir_all(&drafts_dir)
         .map_err(|e| format!("Failed to create recovery drafts folder: {e}"))?;
-    let path = drafts_dir.join(draft_filename(vault_root, rel_path));
+    let legacy = legacy_draft_stem(vault_root, rel_path);
+    let stored_id = match draft_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw == legacy => legacy.clone(),
+        Some(raw) => sanitize_slug(raw, 64),
+        None => String::new(),
+    };
+    let path = drafts_dir.join(draft_filename(vault_root, rel_path, draft_id));
     let draft = RecoveryDraft {
+        draft_id: stored_id,
         vault_root: vault_root.to_string(),
         rel_path: rel_path.to_string(),
         reason: reason.to_string(),
@@ -260,32 +293,55 @@ pub fn save_recovery_draft(
     rel_path: &str,
     reason: &str,
     content: &str,
+    draft_id: Option<&str>,
 ) -> Result<(), String> {
     let base = recovery_root_dir().ok_or_else(|| {
         "Could not determine user home directory for recovery storage".to_string()
     })?;
-    save_recovery_draft_in(&base, vault_root, rel_path, reason, content)
+    save_recovery_draft_in(&base, vault_root, rel_path, reason, content, draft_id)
 }
 
 pub fn clear_recovery_draft_in(
     base_dir: &Path,
     vault_root: &str,
     rel_path: &str,
+    draft_id: Option<&str>,
 ) -> Result<(), String> {
-    let path = base_dir
-        .join("drafts")
-        .join(draft_filename(vault_root, rel_path));
-    if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("Failed to clear recovery draft: {e}"))?;
+    let drafts_dir = base_dir.join("drafts");
+    let primary = drafts_dir.join(draft_filename(vault_root, rel_path, draft_id));
+    if primary.exists() {
+        fs::remove_file(&primary).map_err(|e| format!("Failed to clear recovery draft: {e}"))?;
+        return Ok(());
+    }
+    if let Some(raw_id) = draft_id.map(str::trim).filter(|s| is_safe_draft_stem(s)) {
+        let legacy_path = drafts_dir.join(format!("{raw_id}.json"));
+        if legacy_path.is_file() {
+            let Ok(raw) = fs::read_to_string(&legacy_path) else {
+                return Ok(());
+            };
+            let Ok(draft) = serde_json::from_str::<RecoveryDraft>(&raw) else {
+                return Ok(());
+            };
+            if normalize_vault_key(&draft.vault_root) == normalize_vault_key(vault_root)
+                && normalize_rel_key(&draft.rel_path) == normalize_rel_key(rel_path)
+            {
+                fs::remove_file(&legacy_path)
+                    .map_err(|e| format!("Failed to clear recovery draft: {e}"))?;
+            }
+        }
     }
     Ok(())
 }
 
-pub fn clear_recovery_draft(vault_root: &str, rel_path: &str) -> Result<(), String> {
+pub fn clear_recovery_draft(
+    vault_root: &str,
+    rel_path: &str,
+    draft_id: Option<&str>,
+) -> Result<(), String> {
     let Some(base) = recovery_root_dir() else {
         return Ok(());
     };
-    clear_recovery_draft_in(&base, vault_root, rel_path)
+    clear_recovery_draft_in(&base, vault_root, rel_path, draft_id)
 }
 
 pub fn list_recovery_drafts_in(
@@ -310,12 +366,17 @@ pub fn list_recovery_drafts_in(
         let Ok(raw) = fs::read_to_string(&p) else {
             continue;
         };
-        let Ok(draft) = serde_json::from_str::<RecoveryDraft>(&raw) else {
+        let Ok(mut draft) = serde_json::from_str::<RecoveryDraft>(&raw) else {
             continue;
         };
         if now_ms.saturating_sub(draft.saved_at_ms) > max_age_ms {
             let _ = fs::remove_file(&p);
             continue;
+        }
+        if draft.draft_id.trim().is_empty() {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                draft.draft_id = stem.to_string();
+            }
         }
         if normalize_vault_key(&draft.vault_root) == want_vault {
             out.push(draft);
@@ -386,15 +447,32 @@ mod tests {
     #[test]
     fn f6_draft_save_list_and_clear_round_trip() {
         let base = temp_base("draft");
-        save_recovery_draft_in(&base, "C:\\VaultA", "T.md", "conflict", "UNSAVED MINE").unwrap();
-        save_recovery_draft_in(&base, "C:\\VaultB", "T.md", "conflict", "OTHER VAULT").unwrap();
+        save_recovery_draft_in(
+            &base,
+            "C:\\VaultA",
+            "T.md",
+            "conflict",
+            "UNSAVED MINE",
+            Some("s-1"),
+        )
+        .unwrap();
+        save_recovery_draft_in(
+            &base,
+            "C:\\VaultB",
+            "T.md",
+            "conflict",
+            "OTHER VAULT",
+            Some("s-2"),
+        )
+        .unwrap();
 
         let a = list_recovery_drafts_in(&base, "C:\\VaultA").unwrap();
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].content, "UNSAVED MINE");
         assert_eq!(a[0].reason, "conflict");
+        assert_eq!(a[0].draft_id, "s-1");
 
-        clear_recovery_draft_in(&base, "C:\\VaultA", "T.md").unwrap();
+        clear_recovery_draft_in(&base, "C:\\VaultA", "T.md", Some("s-1")).unwrap();
         assert!(list_recovery_drafts_in(&base, "C:\\VaultA")
             .unwrap()
             .is_empty());
@@ -402,6 +480,81 @@ mod tests {
             list_recovery_drafts_in(&base, "C:\\VaultB").unwrap().len(),
             1
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p0_multiple_drafts_and_legacy_draft_coexist_and_clear_independently() {
+        let base = temp_base("multi_draft");
+        let drafts_dir = base.join("drafts");
+        fs::create_dir_all(&drafts_dir).unwrap();
+
+        // Simulate legacy old-format draft without draft_id field
+        let legacy_stem = legacy_draft_stem("C:\\VaultA", "T.md");
+        let legacy_json = serde_json::json!({
+            "vault_root": "C:\\VaultA",
+            "rel_path": "T.md",
+            "reason": "conflict",
+            "content": "OLD LEGACY DRAFT",
+            "saved_at_ms": current_unix_ms().saturating_sub(2000),
+        });
+        fs::write(
+            drafts_dir.join(format!("{legacy_stem}.json")),
+            legacy_json.to_string(),
+        )
+        .unwrap();
+
+        // Two new session-scoped drafts for the same note must not overwrite each other or legacy
+        save_recovery_draft_in(
+            &base,
+            "C:\\VaultA",
+            "T.md",
+            "conflict",
+            "NEW DRAFT 1",
+            Some("sess-a-1"),
+        )
+        .unwrap();
+        save_recovery_draft_in(
+            &base,
+            "C:\\VaultA",
+            "T.md",
+            "failed_save",
+            "NEW DRAFT 2",
+            Some("sess-b-1"),
+        )
+        .unwrap();
+
+        let listed = list_recovery_drafts_in(&base, "C:\\VaultA").unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed
+            .iter()
+            .any(|d| d.content == "OLD LEGACY DRAFT" && d.draft_id == legacy_stem));
+        assert!(listed
+            .iter()
+            .any(|d| d.content == "NEW DRAFT 1" && d.draft_id == "sess-a-1"));
+        assert!(listed
+            .iter()
+            .any(|d| d.content == "NEW DRAFT 2" && d.draft_id == "sess-b-1"));
+
+        // Clearing sess-a-1 leaves legacy and sess-b-1 intact
+        clear_recovery_draft_in(&base, "C:\\VaultA", "T.md", Some("sess-a-1")).unwrap();
+        let after_one = list_recovery_drafts_in(&base, "C:\\VaultA").unwrap();
+        assert_eq!(after_one.len(), 2);
+        assert!(after_one.iter().any(|d| d.content == "OLD LEGACY DRAFT"));
+        assert!(after_one.iter().any(|d| d.content == "NEW DRAFT 2"));
+
+        // Clearing legacy by its populated draft_id removes only legacy
+        clear_recovery_draft_in(&base, "C:\\VaultA", "T.md", Some(&legacy_stem)).unwrap();
+        let after_two = list_recovery_drafts_in(&base, "C:\\VaultA").unwrap();
+        assert_eq!(after_two.len(), 1);
+        assert_eq!(after_two[0].draft_id, "sess-b-1");
+
+        // Clearing remaining draft leaves zero
+        clear_recovery_draft_in(&base, "C:\\VaultA", "T.md", Some("sess-b-1")).unwrap();
+        assert!(list_recovery_drafts_in(&base, "C:\\VaultA")
+            .unwrap()
+            .is_empty());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { AiPanel } from "./ai.js";
+import { AiPanel, resolveAiToolPermissions } from "./ai.js";
 import { DiffModal } from "./diff.js";
 import { BlockEditor } from "./editor.js";
 import { EditorFindController } from "./editor/find.js";
@@ -27,6 +27,8 @@ import { clearMermaidCache, refreshMermaidTheme } from "./mermaid.js";
 import { createAssetHandlers } from "./app/assets.js";
 import { createConflictHandlers } from "./app/conflict.js";
 import { FrobblyFabController, PondFrogController } from "./app/frobbly-fab.js";
+import { createImageViewer } from "./app/image-viewer.js";
+import { createToastController } from "./app/toast.js";
 import {
   formatFullDateTime,
   formatRelativeTime,
@@ -38,7 +40,7 @@ import {
   runGuardedNavigation,
 } from "./app/save-queue.js";
 import { initAutoScrollbars } from "./app/scrollbars.js";
-import { SettingsModal } from "./app/settings.js";
+import { SettingsModal, resolveUiDisplayPrefs } from "./app/settings.js";
 import { createStatusHandlers } from "./app/status.js";
 import {
   TimeOfDaySliderController,
@@ -49,7 +51,13 @@ import {
 import { TitlebarController } from "./app/titlebar.js";
 import { RawEditorController } from "./app/raw-window.js";
 import { createOversizedDeleteGuard, utf8ByteLength } from "./app/oversized-delete.js";
+import { offerRecoveryDraftsWith } from "./app/recovery-prompt.js";
 import { createVaultOpsHandlers } from "./app/vault-ops.js";
+import {
+  WorkspaceMenuController,
+  normalizeWorkspacePath,
+  workspaceKey,
+} from "./app/workspaces.js";
 import { DocOutline } from "./outline.js";
 import { ModalDialog, SidebarController } from "./sidebar.js";
 import { TerminalPanel } from "./terminal.js";
@@ -94,6 +102,7 @@ const el = {
   btnToggleFold: document.getElementById("btn-toggle-fold"),
   btnToggleRaw: document.getElementById("btn-toggle-raw"),
   btnHistory: document.getElementById("btn-history"),
+  btnToggleReadMode: document.getElementById("btn-toggle-read-mode"),
   btnToggleGraph: document.getElementById("btn-toggle-graph"),
   btnToggleTerminal: document.getElementById("btn-toggle-terminal"),
   btnToggleAi: document.getElementById("btn-toggle-ai"),
@@ -111,16 +120,21 @@ const el = {
   editorScroll: document.getElementById("editor-scroll"),
   rawEditorView: document.getElementById("raw-editor-view"),
   workspaceBody: document.querySelector(".workspace-body"),
+  titlebar: document.getElementById("titlebar"),
+  canvasFrame: document.querySelector(".canvas-frame"),
   graphResizer: document.getElementById("graph-resizer"),
   graphSideHost: document.getElementById("graph-side-host"),
   graphView: document.getElementById("graph-view"),
+  aiResizer: document.getElementById("ai-resizer"),
+  aiPanel: document.getElementById("ai-panel"),
+  workspace: document.querySelector(".workspace"),
+  statusBar: document.getElementById("status-bar"),
   rawTextarea: document.getElementById("raw-textarea"),
   breadcrumb: document.getElementById("breadcrumb"),
   saveHistoryWrap: document.getElementById("save-history-wrap"),
   saveStatus: document.getElementById("save-status"),
   saveStatusTime: document.getElementById("btn-save-history"),
   docTitle: document.getElementById("doc-title"),
-  docPathHint: document.getElementById("doc-path-hint"),
   blocksContainer: document.getElementById("blocks-container"),
   bottomClickZone: document.getElementById("bottom-click-zone"),
   backlinksSection: document.getElementById("backlinks-section"),
@@ -146,6 +160,7 @@ const el = {
   assetPreviewCopy: document.getElementById("asset-preview-copy"),
   assetPreviewClose: document.getElementById("asset-preview-close"),
   assetPreviewDone: document.getElementById("asset-preview-done"),
+  imageViewerOverlay: document.getElementById("image-viewer-overlay"),
   toast: document.getElementById("toast"),
 };
 
@@ -199,12 +214,22 @@ const state = {
     zoom_schema_version: 1,
     close_to_tray: true,
     launch_at_login: false,
+    ai_enable_vault_tools: null,
+    ai_enable_web_search: null,
+    format_bar_visible: null,
+    editor_width_mode: null,
+    reduce_animations: null,
+    read_mode: false,
+    workspaces: [],
+    last_files_by_workspace: {},
     collapsed_headings: {},
   },
   vault: null,
   currentFile: null,
   currentFolderView: null,
   rawMode: false,
+  readMode: false,
+  readModeHintTimer: null,
   formatBarVisible: loadFormatBarVisible(),
   editorWidthMode: loadEditorWidthMode(),
   performanceMode: loadPerformanceMode(),
@@ -244,62 +269,118 @@ function isGraphFullscreen() {
   return state.graphDisplayMode === "fullscreen";
 }
 
-function setRightDrawerWidth(width) {
-  const clamped = Math.min(560, Math.max(260, Number(width) || 340));
-  if (el.graphSideHost) {
-    el.graphSideHost.style.width = `${clamped}px`;
+const MIN_READABLE_NOTE_PANE_PX = 420;
+const MIN_SIDE_GRAPH_PX = 260;
+const SIDE_GRAPH_RESIZER_PX = 4;
+
+function syncSideGraphLayout() {
+  if (!el.graphSideHost) return;
+  if (!isGraphSide() || !state.vault || el.graphSideHost.hidden) {
+    el.graphSideHost.classList.remove("is-overlay");
+    return;
   }
-  aiPanel.setWidth(clamped);
+  const desired = Math.min(560, Math.max(MIN_SIDE_GRAPH_PX, Number(state.prefs.ai_panel_width) || 340));
+  const frameW =
+    el.canvasFrame?.clientWidth ||
+    (typeof window !== "undefined" ? window.innerWidth : 1180) ||
+    1180;
+  const availForGraph = frameW - MIN_READABLE_NOTE_PANE_PX - SIDE_GRAPH_RESIZER_PX;
+  const wasOverlay = el.graphSideHost.classList.contains("is-overlay");
+  const prevWidth = el.graphSideHost.style.width;
+  if (availForGraph < MIN_SIDE_GRAPH_PX) {
+    const overlayW = Math.min(desired, Math.max(MIN_SIDE_GRAPH_PX, Math.floor(frameW * 0.88)));
+    el.graphSideHost.classList.add("is-overlay");
+    el.graphSideHost.style.width = `${overlayW}px`;
+    if (el.graphResizer) el.graphResizer.hidden = true;
+  } else {
+    const dockedW = Math.min(desired, availForGraph);
+    el.graphSideHost.classList.remove("is-overlay");
+    el.graphSideHost.style.width = `${dockedW}px`;
+    if (el.graphResizer) el.graphResizer.hidden = false;
+  }
+  const nowOverlay = el.graphSideHost.classList.contains("is-overlay");
+  if (
+    typeof graphView !== "undefined" &&
+    graphView.isOpen &&
+    (wasOverlay !== nowOverlay || prevWidth !== el.graphSideHost.style.width)
+  ) {
+    graphView.resizeCanvas();
+    graphView.scheduleDraw();
+  }
 }
 
-function showToast(message, isError = false, opts = null) {
-  el.toast.classList.toggle("error", isError);
-  if (opts && opts.actionLabel && typeof opts.onAction === "function") {
-    el.toast.textContent = "";
-    const msgSpan = document.createElement("span");
-    msgSpan.textContent = message;
-    const actionBtn = document.createElement("button");
-    actionBtn.type = "button";
-    actionBtn.className = "toast-action-btn";
-    actionBtn.textContent = opts.actionLabel;
-    actionBtn.addEventListener("click", async () => {
-      el.toast.hidden = true;
-      clearTimeout(state.toastTimer);
-      try {
-        await opts.onAction();
-      } catch (err) {
-        showToast(String(err), true);
-      }
-    });
-    el.toast.appendChild(msgSpan);
-    el.toast.appendChild(actionBtn);
-  } else {
-    el.toast.textContent = message;
+function syncAiPanelLayout() {
+  if (!el.aiPanel) return;
+  if (typeof aiPanel === "undefined" || !aiPanel.isOpen() || el.aiPanel.hidden) {
+    el.aiPanel.classList.remove("is-overlay");
+    return;
   }
-  el.toast.hidden = false;
-  clearTimeout(state.toastTimer);
-  const timeoutMs = opts?.durationMs || (opts?.actionLabel ? 6500 : 2600);
-  state.toastTimer = setTimeout(() => {
-    el.toast.hidden = true;
-  }, timeoutMs);
+  const desired = Math.min(560, Math.max(MIN_SIDE_GRAPH_PX, Number(state.prefs.ai_panel_width) || 340));
+  const frameW =
+    el.canvasFrame?.clientWidth ||
+    (typeof window !== "undefined" ? window.innerWidth : 1180) ||
+    1180;
+  const availForPanel = frameW - MIN_READABLE_NOTE_PANE_PX - SIDE_GRAPH_RESIZER_PX;
+  if (availForPanel < MIN_SIDE_GRAPH_PX) {
+    const overlayW = Math.min(desired, Math.max(MIN_SIDE_GRAPH_PX, Math.floor(frameW * 0.88)));
+    el.aiPanel.classList.add("is-overlay");
+    el.aiPanel.style.width = `${overlayW}px`;
+    if (el.aiResizer) el.aiResizer.hidden = true;
+  } else {
+    const dockedW = Math.min(desired, availForPanel);
+    el.aiPanel.classList.remove("is-overlay");
+    el.aiPanel.style.width = `${dockedW}px`;
+    if (el.aiResizer) el.aiResizer.hidden = false;
+  }
+  if (typeof toastController !== "undefined" && toastController.isVisible()) {
+    toastController.syncPosition();
+  }
+}
+
+function setRightDrawerWidth(width) {
+  const clamped = Math.min(560, Math.max(MIN_SIDE_GRAPH_PX, Number(width) || 340));
+  if (el.graphSideHost && !isGraphSide()) {
+    el.graphSideHost.style.width = `${clamped}px`;
+  }
+  if (typeof aiPanel !== "undefined" && aiPanel.isOpen()) {
+    syncAiPanelLayout();
+  } else {
+    aiPanel.setWidth(clamped);
+  }
+  if (isGraphSide()) {
+    syncSideGraphLayout();
+  }
+}
+
+const toastController = createToastController({
+  toastEl: el.toast,
+  frobblyWrapEl: el.frobblyWrap,
+  frobblyBtnEl: el.btnToggleAi,
+  workspaceBodyEl: document.querySelector(".workspace-body"),
+  workspaceEl: el.workspace,
+  statusBarEl: el.statusBar,
+  aiPanelEl: el.aiPanel,
+  graphSideHostEl: el.graphSideHost,
+  graphViewEl: el.graphView,
+});
+
+function showToast(message, isError = false, opts = null) {
+  toastController.show(message, isError, opts);
 }
 
 let lastSaveStatusKey = null;
-let saveTimeInterval = null;
-
-function stopSaveTimeTicker() {
-  if (saveTimeInterval !== null) {
-    clearInterval(saveTimeInterval);
-    saveTimeInterval = null;
-  }
-}
+let lastSaveTimeHtml = null;
+let lastSaveTimeTitle = null;
 
 function updateSaveStatusTimestamp() {
   if (!el.saveStatusTime) return;
   if (!state.currentFile || lastSaveStatusKey !== "saved" || !state.lastKnownMtimeMs) {
     el.saveStatusTime.hidden = true;
-    el.saveStatusTime.innerHTML = "";
-    stopSaveTimeTicker();
+    if (lastSaveTimeHtml !== "") {
+      el.saveStatusTime.innerHTML = "";
+      lastSaveTimeHtml = "";
+    }
+    lastSaveTimeTitle = null;
     return;
   }
   const full = formatRelativeTime(state.lastKnownMtimeMs);
@@ -307,23 +388,24 @@ function updateSaveStatusTimestamp() {
   const fullDate = formatFullDateTime(state.lastKnownMtimeMs);
   if (!full) {
     el.saveStatusTime.hidden = true;
-    el.saveStatusTime.innerHTML = "";
-    stopSaveTimeTicker();
+    if (lastSaveTimeHtml !== "") {
+      el.saveStatusTime.innerHTML = "";
+      lastSaveTimeHtml = "";
+    }
+    lastSaveTimeTitle = null;
     return;
   }
-  el.saveStatusTime.innerHTML = `<span class="save-time-full">&middot; ${escapeHtml(full)}</span><span class="save-time-short">&middot; ${escapeHtml(short)}</span>`;
-  el.saveStatusTime.title = fullDate ? `${fullDate} · See older versions (Alt+H)` : "See older versions (Alt+H)";
-  el.saveStatusTime.hidden = false;
-
-  if (!document.hidden && saveTimeInterval === null) {
-    saveTimeInterval = setInterval(() => {
-      if (document.hidden || !state.currentFile || lastSaveStatusKey !== "saved") {
-        stopSaveTimeTicker();
-        return;
-      }
-      updateSaveStatusTimestamp();
-    }, 60000);
+  const nextHtml = `<span class="save-time-full">&middot; ${escapeHtml(full)}</span><span class="save-time-short">&middot; ${escapeHtml(short)}</span>`;
+  const nextTitle = fullDate ? `${fullDate} · See older versions (Alt+H)` : "See older versions (Alt+H)";
+  if (nextHtml !== lastSaveTimeHtml) {
+    el.saveStatusTime.innerHTML = nextHtml;
+    lastSaveTimeHtml = nextHtml;
   }
+  if (nextTitle !== lastSaveTimeTitle) {
+    el.saveStatusTime.title = nextTitle;
+    lastSaveTimeTitle = nextTitle;
+  }
+  el.saveStatusTime.hidden = false;
 }
 
 function setSaveStatus(mode) {
@@ -353,7 +435,6 @@ function setSaveStatus(mode) {
         el.saveStatusTime.innerHTML = "";
       }
     }
-    stopSaveTimeTicker();
     return;
   }
   const setLabel = (text) => {
@@ -454,11 +535,19 @@ function schedulePersistZoom() {
 
 function applyNoteZoomCss(percent) {
   const next = clampZoomPercent(percent);
-  if (typeof document !== "undefined" && document.documentElement?.style?.setProperty) {
-    document.documentElement.style.setProperty("--sw-note-zoom", String(next / 100));
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.style?.setProperty?.("--sw-note-zoom", String(next / 100));
+    if (next === 100) {
+      delete document.documentElement.dataset.noteZoomed;
+    } else {
+      document.documentElement.dataset.noteZoomed = "1";
+    }
   }
   if (typeof editor !== "undefined" && editor?.handleNoteZoomChange) {
     editor.handleNoteZoomChange();
+  }
+  if (typeof docOutline !== "undefined" && docOutline?.invalidateOffsets) {
+    docOutline.invalidateOffsets();
   }
   return next;
 }
@@ -537,6 +626,7 @@ const sidebar = new SidebarController(
     onLoadDirChildren: (relDir) => invoke("list_dir_children", { relDir }),
     onResizeEnd: (width) => {
       state.prefs.sidebar_width = width;
+      status.fitBreadcrumb?.();
       persistPrefs();
     },
   }
@@ -572,6 +662,11 @@ const folderView = new FolderView(
     onShowToast: (msg, isError) => showToast(msg, isError),
   }
 );
+
+const imageViewer = createImageViewer({
+  overlayEl: el.imageViewerOverlay,
+  scrollContainerEl: el.editorScroll,
+});
 
 const editor = new BlockEditor(
   {
@@ -771,6 +866,8 @@ const editor = new BlockEditor(
       activatingVault: Boolean(state.activatingVault),
       hasConflict: Boolean(state.externalConflict),
     }),
+    onReadOnlyBlocked: (msg) => notifyReadModeBlocked(msg || undefined),
+    onOpenImageViewer: (payload) => imageViewer.open(payload),
     onContinueInlineAiInSidebar: (payload) => aiPanel.continueFromInlineAi(payload),
     isAiSidebarStreaming: () => aiPanel.isStreaming,
     onAskAiBlock: (block) => aiPanel.attachBlock(block),
@@ -803,6 +900,7 @@ const rawEditor = new RawEditorController({
   prevBtn: document.getElementById("raw-window-prev"),
   nextBtn: document.getElementById("raw-window-next"),
   onGuardReject: () => !state.rawMode || state.activatingVault,
+  onReadOnlyBlocked: (msg) => notifyReadModeBlocked(msg || undefined),
   onConfirmOversizedDelete: (info) => confirmOversizedDelete(info),
   onToast: (msg, isErr) => showToast(msg, isErr),
   writeClipboardText: async (text) => {
@@ -924,6 +1022,10 @@ const aiPanel = new AiPanel(
       persistPrefs();
     },
     onApplyEdits: async (ops, sourceFile = null) => {
+      if (state.readMode) {
+        notifyReadModeBlocked("Read Mode is on. Frobbly cannot edit this note until you turn Read Mode off.");
+        return { ok: false, blocked: true };
+      }
       const targetVault = state.vault?.root_path || "";
       if (state.activatingVault) {
         return { ok: false, cancelled: true };
@@ -989,6 +1091,10 @@ const aiPanel = new AiPanel(
       return res;
     },
     onInsertMarkdown: async (md) => {
+      if (state.readMode) {
+        notifyReadModeBlocked("Read Mode is on. Frobbly cannot edit this note until you turn Read Mode off.");
+        return { ok: false, blocked: true };
+      }
       const targetVault = state.vault?.root_path || "";
       const targetFile = state.currentFile || null;
       if (!targetFile || state.rawMode) {
@@ -1066,8 +1172,20 @@ const aiPanel = new AiPanel(
         state.prefs.ai_panel_open = Boolean(isOpen);
         persistPrefs();
       }
+      syncAiPanelLayout();
       if (typeof frobblyFab !== "undefined") {
         frobblyFab.updateVisibility();
+      }
+      if (toastController.isVisible()) {
+        toastController.syncPosition();
+      }
+    },
+    onToolPermissionsChange: ({ enableVaultTools, enableWebSearch }) => {
+      state.prefs.ai_enable_vault_tools = Boolean(enableVaultTools);
+      state.prefs.ai_enable_web_search = Boolean(enableWebSearch);
+      persistPrefs();
+      if (typeof settingsModal !== "undefined") {
+        settingsModal.syncState();
       }
     },
   }
@@ -1190,7 +1308,6 @@ const diffModal = new DiffModal(
   {
     backdropEl: document.getElementById("diff-modal"),
     subtitleEl: document.getElementById("diff-modal-subtitle"),
-    statsEl: document.getElementById("diff-modal-stats"),
     bodyEl: document.getElementById("diff-modal-body"),
     closeBtn: document.getElementById("diff-modal-close"),
     cancelBtn: document.getElementById("diff-btn-cancel"),
@@ -1242,6 +1359,8 @@ const historyModal = new HistoryModal(
     flushSave: (...args) => flushSave(...args),
     hasConflict: () => Boolean(state.externalConflict),
     isDirty: () => saveCoordinator.isDirty(),
+    isReadMode: () => Boolean(state.readMode),
+    onReadOnlyBlocked: (msg) => notifyReadModeBlocked(msg || undefined),
     showToast,
     onRestored: async (outcome) => {
       if (outcome.created_new) {
@@ -1304,6 +1423,33 @@ const status = createStatusHandlers({
   openNote: (...args) => openNote(...args),
 });
 
+const SESSION_DRAFT_PREFIX = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+let sessionDraftSeq = 0;
+const sessionRecoveryDraftIds = new Map();
+
+function sessionDraftKey(vaultRoot, relPath) {
+  return `${vaultRoot}\0${relPath}`;
+}
+
+function getOrCreateSessionDraftId(vaultRoot, relPath) {
+  const key = sessionDraftKey(vaultRoot, relPath);
+  let draftId = sessionRecoveryDraftIds.get(key);
+  if (!draftId) {
+    sessionDraftSeq += 1;
+    draftId = `${SESSION_DRAFT_PREFIX}-${sessionDraftSeq}`;
+    sessionRecoveryDraftIds.set(key, draftId);
+  }
+  return draftId;
+}
+
+function clearSessionRecoveryDraft(vaultRoot, relPath) {
+  const key = sessionDraftKey(vaultRoot, relPath);
+  const draftId = sessionRecoveryDraftIds.get(key);
+  if (!draftId) return null;
+  sessionRecoveryDraftIds.delete(key);
+  return invoke("clear_recovery_draft", { vaultRoot, relPath, draftId }).catch(() => {});
+}
+
 const conflict = createConflictHandlers({
   invoke,
   el,
@@ -1320,6 +1466,9 @@ const conflict = createConflictHandlers({
   graphView,
   diffModal,
   flushSave: (...args) => flushSave(...args),
+  resumePendingSave: () => saveCoordinator.resumePendingSave(),
+  getOrCreateSessionDraftId,
+  clearSessionRecoveryDraft,
   markDirty: () => saveCoordinator.markDirty(),
   resetDirty: () => saveCoordinator.resetForNote(state.vault?.root_path || "", state.currentFile),
   clearAutoSaveTimer: () => saveCoordinator.clearAutosaveTimer(),
@@ -1334,6 +1483,7 @@ const conflict = createConflictHandlers({
   applyVaultSnapshot: (...args) => applyVaultSnapshot(...args),
   handleRefreshVault: (...args) => handleRefreshVault(...args),
   onHistoryInvalidate: (reason) => historyModal.invalidatePreview(reason),
+  closeImageViewer: () => imageViewer.close({ restoreFocus: false, restoreScroll: false }),
 });
 
 const vaultOps = createVaultOpsHandlers({
@@ -1390,6 +1540,7 @@ const saveCoordinator = createSaveCoordinator({
     rawMd,
     blocks,
     expectedHash,
+    expectAbsent,
     force,
     saveTrigger,
     requireRollback,
@@ -1400,23 +1551,30 @@ const saveCoordinator = createSaveCoordinator({
         relPath,
         rawMd,
         expectedHash,
+        expectAbsent: Boolean(expectAbsent),
         force,
         expectedVaultRoot,
         saveTrigger,
         requireRollback: Boolean(requireRollback),
       });
     }
+    const useMineBase = Boolean(
+      (force || expectAbsent || (expectedHash && expectedHash !== state.lastKnownDiskHash)) &&
+        typeof state.lastKnownDiskMd === "string"
+    );
     return invoke("save_note_blocks", {
       relPath,
       blocks,
       expectedHash,
+      expectAbsent: Boolean(expectAbsent),
       force,
       expectedVaultRoot,
       saveTrigger,
       requireRollback: Boolean(requireRollback),
-      baseMd: force && typeof state.lastKnownDiskMd === "string" ? state.lastKnownDiskMd : null,
+      baseMd: useMineBase ? state.lastKnownDiskMd : null,
     });
   },
+  onConflictEdit: () => conflict.scheduleConflictDraftSave({ reason: "conflict" }),
   onConflict: async ({ relPath, res }) => {
     if (res.disk_deleted) {
       conflict.showConflictBanner({
@@ -1447,8 +1605,8 @@ const saveCoordinator = createSaveCoordinator({
     }
   },
   onSaved: ({ vaultPath, relPath, mode, res }) => {
-    if (vaultPath && relPath) {
-      invoke("clear_recovery_draft", { vaultRoot: vaultPath, relPath }).catch(() => {});
+    if (!state.externalConflict && vaultPath && relPath) {
+      clearSessionRecoveryDraft(vaultPath, relPath);
     }
     const prevLinkSig = extractLinkSignature(state.lastKnownDiskMd || "");
     state.lastKnownDiskHash = res.disk_hash || state.lastKnownDiskHash;
@@ -1490,18 +1648,22 @@ const saveCoordinator = createSaveCoordinator({
   },
   onSaveError: ({ vaultPath, relPath, err, isFirstFailure }) => {
     if (vaultPath && relPath) {
+      const key = sessionDraftKey(vaultPath, relPath);
+      const draftId = getOrCreateSessionDraftId(vaultPath, relPath);
       const draftPromise = state.rawMode
         ? Promise.resolve(rawEditor.getValue())
         : serializeActiveBlocks(editor.getBlocks());
       draftPromise
-        .then((content) =>
-          invoke("save_recovery_draft", {
+        .then((content) => {
+          if (sessionRecoveryDraftIds.get(key) !== draftId) return null;
+          return invoke("save_recovery_draft", {
             vaultRoot: vaultPath,
             relPath,
             reason: "failed_save",
             content,
-          })
-        )
+            draftId,
+          });
+        })
         .catch(() => {});
     }
     if (isFirstFailure) {
@@ -1563,7 +1725,10 @@ const confirmOversizedDelete = createOversizedDeleteGuard({
 const closeGuard = createCloseGuard({
   saveCoordinator,
   hasConflict: () => Boolean(state.externalConflict),
-  onConflictBlocked: () => showToast("Resolve the disk conflict before closing", true),
+  onConflictBlocked: () => {
+    conflict.flushConflictDraftSave();
+    showToast("Resolve the disk conflict before closing", true);
+  },
   onCloseBlocked: () =>
     showToast("Could not save changes before closing; window kept open", true),
   onFlushPrefs: () => {
@@ -1591,6 +1756,7 @@ function syncPageMenuState() {
   titlebar.syncPageMenu({
     hasFile,
     rawMode: Boolean(state.rawMode),
+    readMode: Boolean(state.readMode),
     showFullGraph,
     showFolder,
     formatBarVisible: Boolean(state.formatBarVisible),
@@ -1598,6 +1764,82 @@ function syncPageMenuState() {
     performanceMode: Boolean(state.performanceMode),
     terminalOpen: typeof terminal !== "undefined" && terminal.isOpen(),
   });
+}
+
+function highlightReadModeButton() {
+  const btn = el.btnToggleReadMode;
+  if (!btn) return;
+  btn.classList.add("is-read-mode-hint");
+  clearTimeout(state.readModeHintTimer);
+  state.readModeHintTimer = setTimeout(() => {
+    state.readModeHintTimer = null;
+    btn.classList.remove("is-read-mode-hint");
+  }, 1600);
+}
+
+function notifyReadModeBlocked(message = "Read Mode is on. Turn it off to edit.") {
+  highlightReadModeButton();
+  showToast(message, false, {
+    tone: "warning",
+    actionLabel: "Turn off",
+    onAction: () => setReadMode(false),
+    durationMs: 3600,
+  });
+}
+
+function applyReadMode(enabled, { persist = false, toast = false } = {}) {
+  const next = Boolean(enabled);
+  const changed = state.readMode !== next;
+  if (next && saveCoordinator.isDirty() && !state.externalConflict && state.currentFile) {
+    flushSave({ drainNewer: false, trigger: "auto" }).catch(() => {});
+  }
+  state.readMode = next;
+  state.prefs.read_mode = next;
+  if (next) {
+    document.documentElement.dataset.readMode = "1";
+  } else {
+    delete document.documentElement.dataset.readMode;
+  }
+  if (el.btnToggleReadMode) {
+    el.btnToggleReadMode.classList.toggle("active", next);
+    if (!next) {
+      clearTimeout(state.readModeHintTimer);
+      state.readModeHintTimer = null;
+      el.btnToggleReadMode.classList.remove("is-read-mode-hint");
+    }
+    el.btnToggleReadMode.setAttribute("aria-pressed", next ? "true" : "false");
+    el.btnToggleReadMode.title = next
+      ? "Read Mode is on (click to edit)"
+      : "Read Mode (lock note for reading)";
+    el.btnToggleReadMode.setAttribute(
+      "aria-label",
+      next ? "Turn off Read Mode" : "Turn on Read Mode"
+    );
+  }
+  editor.setReadOnly(next);
+  rawEditor.setReadOnly(next);
+  applyFormatBarVisibility();
+  syncPageMenuState();
+  status.updateStatusBarMetrics();
+  status.fitBreadcrumb?.();
+  if (persist) {
+    persistPrefs();
+  }
+  if (toast && changed) {
+    if (next) {
+      showToast("Read Mode is on. This note is locked.", false, { tone: "warning" });
+    } else {
+      showToast("Read Mode is off. You can edit again.");
+    }
+  }
+}
+
+function setReadMode(enabled) {
+  applyReadMode(enabled, { persist: true, toast: true });
+}
+
+function toggleReadMode() {
+  setReadMode(!state.readMode);
 }
 
 function applyToolbarVisibility() {
@@ -1619,6 +1861,7 @@ function applyPerformanceMode() {
 
 function togglePerformanceMode() {
   state.performanceMode = !state.performanceMode;
+  state.prefs.reduce_animations = state.performanceMode;
   try {
     const val = state.performanceMode ? "true" : "false";
     localStorage.setItem(REDUCE_ANIMATIONS_STORAGE_KEY, val);
@@ -1627,6 +1870,7 @@ function togglePerformanceMode() {
     // Ignore storage error
   }
   applyPerformanceMode();
+  persistPrefs();
   showToast(state.performanceMode ? "Reduce animations on" : "Reduce animations off");
 }
 
@@ -1640,20 +1884,27 @@ function applyFormatBarVisibility() {
     const hasFile = Boolean(state.currentFile);
     const showFullGraph = isGraphFullscreen() && Boolean(state.vault);
     const showFolder = state.currentFolderView !== null && Boolean(state.vault) && !showFullGraph;
-    el.editorFormatBar.hidden = !showBar || !hasFile || state.rawMode || showFullGraph || showFolder;
+    el.editorFormatBar.hidden =
+      Boolean(state.readMode) || !showBar || !hasFile || state.rawMode || showFullGraph || showFolder;
   }
   syncPageMenuState();
   if (typeof settingsModal !== "undefined") settingsModal.syncState();
 }
 
 function toggleFormatBar() {
+  if (state.readMode) {
+    notifyReadModeBlocked("Read Mode is on. Turn it off to show the format bar.");
+    return;
+  }
   state.formatBarVisible = !state.formatBarVisible;
+  state.prefs.format_bar_visible = state.formatBarVisible;
   try {
     localStorage.setItem(FORMAT_BAR_STORAGE_KEY, state.formatBarVisible ? "true" : "false");
   } catch {
     // Ignore storage error
   }
   applyFormatBarVisibility();
+  persistPrefs();
 }
 
 function applyEditorWidthMode() {
@@ -1670,12 +1921,14 @@ function applyEditorWidthMode() {
 
 function toggleEditorWidthMode() {
   state.editorWidthMode = state.editorWidthMode === "wide" ? "default" : "wide";
+  state.prefs.editor_width_mode = state.editorWidthMode;
   try {
     localStorage.setItem(EDITOR_WIDTH_STORAGE_KEY, state.editorWidthMode);
   } catch {
     // Ignore storage error
   }
   applyEditorWidthMode();
+  persistPrefs();
 }
 
 function updateViewVisibility() {
@@ -1741,14 +1994,19 @@ function updateViewVisibility() {
     if (el.graphResizer) el.graphResizer.hidden = false;
     if (el.graphSideHost) el.graphSideHost.hidden = false;
     el.graphView.hidden = false;
+    syncSideGraphLayout();
     graphView.setDisplayMode("side");
     graphView.setVisible(true);
   } else {
     if (el.graphResizer) el.graphResizer.hidden = true;
-    if (el.graphSideHost) el.graphSideHost.hidden = true;
+    if (el.graphSideHost) {
+      el.graphSideHost.classList.remove("is-overlay");
+      el.graphSideHost.hidden = true;
+    }
     el.graphView.hidden = true;
     graphView.setVisible(false);
   }
+  status.fitBreadcrumb?.();
 
   if (showFolder) {
     editorFind.close(false);
@@ -1856,12 +2114,76 @@ async function navigateHistoryStep(delta) {
   }
 }
 
+/* Per-note scroll position memory (keyed by vault + relative path) */
+const MAX_NOTE_SCROLL_ENTRIES = 200;
+const noteScrollPositions = new Map();
+
+function noteScrollKey(vaultRoot, relPath) {
+  return `${vaultRoot || ""}\0${relPath || ""}`;
+}
+
+function rememberActiveNoteScroll() {
+  const vaultRoot = state.vault?.root_path || "";
+  const relPath = state.currentFile || "";
+  if (!vaultRoot || !relPath) return;
+  const key = noteScrollKey(vaultRoot, relPath);
+  if (noteScrollPositions.has(key)) noteScrollPositions.delete(key);
+  noteScrollPositions.set(key, {
+    block: el.editorScroll?.scrollTop || 0,
+    raw: el.rawTextarea?.scrollTop || 0,
+  });
+  while (noteScrollPositions.size > MAX_NOTE_SCROLL_ENTRIES) {
+    noteScrollPositions.delete(noteScrollPositions.keys().next().value);
+  }
+}
+
+function rememberWorkspaceInPrefs(folderPath, fileRel = undefined) {
+  const cleaned = normalizeWorkspacePath(folderPath);
+  const key = workspaceKey(cleaned);
+  if (!key) return;
+  const list = Array.isArray(state.prefs.workspaces) ? state.prefs.workspaces.slice() : [];
+  const existingIdx = list.findIndex((p) => workspaceKey(p) === key);
+  if (existingIdx !== -1) {
+    list[existingIdx] = cleaned;
+  } else {
+    list.unshift(cleaned);
+  }
+  if (list.length > 20) {
+    list.length = 20;
+  }
+  state.prefs.workspaces = list;
+  if (!state.prefs.last_files_by_workspace || typeof state.prefs.last_files_by_workspace !== "object") {
+    state.prefs.last_files_by_workspace = {};
+  }
+  if (typeof fileRel === "string" && fileRel.trim()) {
+    state.prefs.last_files_by_workspace[key] = fileRel.trim();
+  }
+}
+
+function removeWorkspaceFromPrefs(folderPath) {
+  const key = workspaceKey(folderPath);
+  if (!key) return;
+  if (workspaceKey(state.vault?.root_path || "") === key) {
+    showToast("Cannot remove the currently open workspace", false);
+    return;
+  }
+  const list = Array.isArray(state.prefs.workspaces) ? state.prefs.workspaces : [];
+  state.prefs.workspaces = list.filter((p) => workspaceKey(p) !== key);
+  if (state.prefs.last_files_by_workspace && typeof state.prefs.last_files_by_workspace === "object") {
+    delete state.prefs.last_files_by_workspace[key];
+  }
+  persistPrefs();
+}
+
 function applyOpenedNotePayload(payload) {
+  imageViewer.close({ restoreFocus: false, restoreScroll: false });
+  rememberActiveNoteScroll();
   historyModal.invalidatePreview("Active note switched. Refresh to view the current note's history.");
   conflict.clearConflictBanner();
   state.currentFolderView = null;
   state.currentFile = payload.rel_path;
   state.prefs.last_file = payload.rel_path;
+  rememberWorkspaceInPrefs(state.vault?.root_path, payload.rel_path);
   pushNavEntry("note", payload.rel_path);
   if (isGraphFullscreen()) {
     state.graphDisplayMode = "side";
@@ -1874,16 +2196,31 @@ function applyOpenedNotePayload(payload) {
   state.lastKnownDiskMd = payload.raw_md ?? "";
 
   el.docTitle.textContent = payload.title;
-  el.docPathHint.textContent = payload.rel_path;
+  const savedScroll = noteScrollPositions.get(
+    noteScrollKey(state.vault?.root_path || "", payload.rel_path)
+  );
   rawEditor.setValue(state.rawMode ? (payload.raw_md ?? "") : "");
   editorFind.close(false);
 
   const collapsedIndices = state.prefs.collapsed_headings[foldKey(payload.rel_path)] || [];
-  editor.loadDocument(payload.blocks, collapsedIndices);
+  editor.loadDocument(payload.blocks, collapsedIndices, {
+    scrollTop: savedScroll?.block || 0,
+  });
   status.renderBacklinks(payload.backlinks || []);
   sidebar.setActiveFile(payload.rel_path);
   setSaveStatus("saved");
   updateViewVisibility();
+  if (el.rawTextarea) {
+    el.rawTextarea.scrollTop = savedScroll?.raw || 0;
+  }
+  if (!state.rawMode && el.editorScroll) {
+    if ((savedScroll?.block || 0) === 0) {
+      el.editorScroll.scrollTop = 0;
+    } else {
+      const maxS = Math.max(0, el.editorScroll.scrollHeight - el.editorScroll.clientHeight);
+      el.editorScroll.scrollTop = Math.min(savedScroll.block, maxS);
+    }
+  }
   status.loadBacklinksAsync(payload.rel_path);
   if (isGraphOpen()) {
     graphView.handleActiveFileChanged(payload.rel_path);
@@ -1919,6 +2256,8 @@ async function openFolderView(folderRel = "") {
     onConflictBlocked: () => showToast("Resolve the disk conflict before switching folders", true),
     load: () => invoke("get_folder_overview", { folderRel: normalized }),
     apply: (overview) => {
+      imageViewer.close({ restoreFocus: false, restoreScroll: false });
+      rememberActiveNoteScroll();
       historyModal.close();
       conflict.clearConflictBanner();
       state.currentFile = null;
@@ -1945,9 +2284,15 @@ async function openFolderView(folderRel = "") {
 }
 
 async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitialNote = null) {
+  const prevRoot = state.vault?.root_path || "";
+  const nextRoot = snapshot?.root_path || "";
+  if (prevRoot !== nextRoot || !snapshot) {
+    imageViewer.close({ restoreFocus: false, restoreScroll: false });
+  }
   state.vault = snapshot;
   if (!snapshot) {
     navTracker.invalidate();
+    noteScrollPositions.clear();
     state.currentFile = null;
     state.currentFolderView = null;
     saveCoordinator.resetForNote("", null);
@@ -1962,8 +2307,9 @@ async function applyVaultSnapshot(snapshot, openInitial = true, preloadedInitial
   }
 
   state.prefs.last_folder = snapshot.root_path;
+  rememberWorkspaceInPrefs(snapshot.root_path, undefined);
   el.vaultName.textContent = snapshot.root_name;
-  el.vaultName.parentElement.title = snapshot.root_path;
+  el.vaultName.parentElement.title = `${snapshot.root_path} (click to switch workspace)`;
   status.updateGitBranchUi(snapshot.git_branch || null);
   sidebar.setAssetsDir(snapshot.assets_dir || "_assets");
   sidebar.setTree(snapshot.tree, state.currentFile);
@@ -2035,7 +2381,7 @@ function setVaultActivationLocked(locked) {
     }
   }
   if (el.rawTextarea) {
-    el.rawTextarea.readOnly = active;
+    el.rawTextarea.readOnly = active || Boolean(state.readMode);
     el.rawTextarea.disabled = active;
   }
 }
@@ -2047,24 +2393,29 @@ function dismissTransientDialogs() {
   quickSwitcher.close();
   assets.closeAssetPreview();
   sidebar.closeContextMenu();
+  workspaceMenu?.close?.();
 }
 
-async function handleOpenFolder() {
-  if (state.activatingVault) return;
+async function activateWorkspacePath(folderPath, { fromSavedList = false } = {}) {
+  if (!folderPath || state.activatingVault) return;
+  if (fromSavedList && workspaceKey(folderPath) === workspaceKey(state.vault?.root_path || "")) {
+    return;
+  }
   await runGuardedNavigation({
     navTracker,
     saveCoordinator,
     hasConflict: () => Boolean(state.externalConflict),
     onConflictBlocked: () => showToast("Resolve the disk conflict before opening another folder", true),
-    load: () => invoke("pick_folder_path"),
-    apply: async (folderPath) => {
+    load: () => Promise.resolve(folderPath),
+    apply: async (targetPath) => {
       saveCoordinator.clearAutosaveTimer();
       dismissTransientDialogs();
       let snapshot = null;
       setVaultActivationLocked(true);
       try {
-        snapshot = await invoke("open_folder", { folderPath });
+        snapshot = await invoke("open_folder", { folderPath: targetPath });
         navTracker.invalidate();
+        noteScrollPositions.clear();
         resetNavHistory();
         conflict.clearConflictBanner();
         sidebar.entryClipboard = null;
@@ -2084,10 +2435,45 @@ async function handleOpenFolder() {
         graphView.clearData();
         state.prefs.last_folder = snapshot.root_path;
         state.prefs.last_file = snapshot.initial_file || null;
+        rememberWorkspaceInPrefs(snapshot.root_path, snapshot.initial_file || undefined);
       } finally {
         setVaultActivationLocked(false);
       }
       await applyVaultSnapshot(snapshot, true);
+      if (snapshot?.root_path) {
+        offerRecoveryDrafts(snapshot.root_path).catch(() => {});
+      }
+    },
+    onError: (err) => {
+      const msg = String(err || "");
+      if (fromSavedList && /does not exist|not found/i.test(msg)) {
+        showToast(`Workspace folder not found: ${folderPath}`, true, {
+          actionLabel: "Remove",
+          onAction: () => removeWorkspaceFromPrefs(folderPath),
+          durationMs: 6500,
+        });
+        return;
+      }
+      showToast(`Failed to open folder: ${err}`, true);
+    },
+  });
+}
+
+async function handleSwitchWorkspace(folderPath) {
+  await activateWorkspacePath(folderPath, { fromSavedList: true });
+}
+
+async function handleOpenFolder() {
+  if (state.activatingVault) return;
+  await runGuardedNavigation({
+    navTracker,
+    saveCoordinator,
+    hasConflict: () => Boolean(state.externalConflict),
+    onConflictBlocked: () => showToast("Resolve the disk conflict before opening another folder", true),
+    load: () => invoke("pick_folder_path"),
+    apply: async (folderPath) => {
+      if (!folderPath) return;
+      await activateWorkspacePath(folderPath, { fromSavedList: false });
     },
     onError: (err) => showToast(`Failed to open folder: ${err}`, true),
   });
@@ -2178,6 +2564,11 @@ function toggleSidebar() {
   if (!state.prefs.sidebar_collapsed && typeof todSlider !== "undefined") {
     requestAnimationFrame(() => todSlider.refreshLayout());
   }
+  requestAnimationFrame(() => {
+    syncSideGraphLayout();
+    syncAiPanelLayout();
+    status.fitBreadcrumb?.();
+  });
   persistPrefs();
 }
 
@@ -2188,7 +2579,7 @@ function initGraphResizer() {
   let startWidth = 340;
 
   el.graphResizer.addEventListener("mousedown", (e) => {
-    if (!isGraphSide()) return;
+    if (!isGraphSide() || el.graphSideHost.classList.contains("is-overlay")) return;
     dragging = true;
     startX = e.clientX;
     startWidth = el.graphSideHost.getBoundingClientRect().width;
@@ -2234,10 +2625,74 @@ async function setGraphDisplayMode(mode) {
     aiPanel.close();
   }
   const wasOpen = isGraphOpen();
+  const capturedFile = state.currentFile;
+  const prevScrollTop = el.editorScroll ? el.editorScroll.scrollTop : null;
+  const prevRawScrollTop = el.rawTextarea ? el.rawTextarea.scrollTop : null;
+  const activeEl = document.activeElement;
+  const hadEditorFocus = Boolean(
+    !state.rawMode && activeEl && el.blocksContainer?.contains?.(activeEl)
+  );
+  const hadRawFocus = Boolean(state.rawMode && activeEl === el.rawTextarea);
+  const prevSel = hadEditorFocus ? editor.captureSelState?.() || null : null;
+  const prevRawSel = hadRawFocus
+    ? {
+        start: el.rawTextarea.selectionStart,
+        end: el.rawTextarea.selectionEnd,
+        dir: el.rawTextarea.selectionDirection || "none",
+      }
+    : null;
+
   state.graphDisplayMode = mode;
   updateViewVisibility();
+
+  const restoreScrollAndCursor = () => {
+    if (state.currentFile !== capturedFile || isGraphFullscreen()) return;
+    if (el.editorScroll && prevScrollTop !== null && !state.rawMode) {
+      el.editorScroll.scrollTop = prevScrollTop;
+    }
+    if (el.rawTextarea && prevRawScrollTop !== null && state.rawMode) {
+      el.rawTextarea.scrollTop = prevRawScrollTop;
+    }
+    if (prevSel && !state.rawMode) {
+      editor.restoreSelState?.(prevSel);
+    } else if (prevRawSel && state.rawMode && el.rawTextarea) {
+      el.rawTextarea.focus({ preventScroll: true });
+      try {
+        el.rawTextarea.setSelectionRange(prevRawSel.start, prevRawSel.end, prevRawSel.dir);
+      } catch {
+        // Ignore selection restore errors
+      }
+    }
+  };
+  restoreScrollAndCursor();
+  requestAnimationFrame(restoreScrollAndCursor);
+
   if (mode === "closed" && wasOpen) {
     invoke("notify_graph_closed").catch(() => {});
+  }
+}
+
+function initResponsiveLayoutObservers() {
+  let layoutRaf = null;
+  const schedule = () => {
+    if (layoutRaf !== null) return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = null;
+      syncSideGraphLayout();
+      syncAiPanelLayout();
+      status.fitBreadcrumb?.();
+    });
+  };
+  window.addEventListener("resize", schedule);
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(schedule);
+    if (el.canvasFrame) ro.observe(el.canvasFrame);
+    if (el.titlebar) ro.observe(el.titlebar);
+    if (el.breadcrumb) ro.observe(el.breadcrumb);
+    const topbarRight = document.querySelector?.(".topbar-right");
+    if (topbarRight) ro.observe(topbarRight);
+    const sidebarSlot = document.querySelector?.(".topbar-sidebar-slot");
+    if (sidebarSlot) ro.observe(sidebarSlot);
   }
 }
 
@@ -2254,6 +2709,7 @@ function toggleGraphMode() {
 }
 
 initGraphResizer();
+initResponsiveLayoutObservers();
 initAutoScrollbars();
 
 const todSlider = new TimeOfDaySliderController(
@@ -2280,6 +2736,7 @@ const titlebar = new TitlebarController(
     winCloseBtn: document.getElementById("btn-win-close"),
     pageMenuBtn: document.getElementById("btn-page-menu"),
     pageMenuEl: document.getElementById("page-menu"),
+    readModeSwitch: document.getElementById("menu-toggle-read-mode"),
     formatBarSwitch: document.getElementById("menu-toggle-format-bar"),
     wideWidthSwitch: document.getElementById("menu-toggle-wide-width"),
     performanceModeSwitch: document.getElementById("menu-toggle-performance-mode"),
@@ -2289,6 +2746,7 @@ const titlebar = new TitlebarController(
     terminalBtn: document.getElementById("menu-toggle-terminal"),
   },
   {
+    onToggleReadMode: () => toggleReadMode(),
     onToggleFormatBar: () => toggleFormatBar(),
     onToggleWideWidth: () => toggleEditorWidthMode(),
     onTogglePerformanceMode: () => togglePerformanceMode(),
@@ -2313,6 +2771,7 @@ const frobblyFab = new FrobblyFabController(
   {
     onActivate: () => aiPanel.toggle(),
     shouldHide: () => aiPanel.isOpen() || isGraphOpen(),
+    onVisibilityChange: () => toastController.syncPosition(),
     isPerformanceMode: () => Boolean(state.performanceMode),
   }
 );
@@ -2421,20 +2880,24 @@ const settingsModal = new SettingsModal(
     },
     onToggleVaultTools: () => {
       aiPanel.enableVaultTools = !aiPanel.enableVaultTools;
+      state.prefs.ai_enable_vault_tools = aiPanel.enableVaultTools;
       try {
         localStorage.setItem("skillweaver.ai.vaultTools", aiPanel.enableVaultTools ? "1" : "0");
       } catch {
         // Ignore storage error
       }
+      persistPrefs();
       aiPanel.renderChips?.();
     },
     onToggleWebSearch: () => {
       aiPanel.enableWebSearch = !aiPanel.enableWebSearch;
+      state.prefs.ai_enable_web_search = aiPanel.enableWebSearch;
       try {
         localStorage.setItem("skillweaver.ai.webSearch", aiPanel.enableWebSearch ? "1" : "0");
       } catch {
         // Ignore storage error
       }
+      persistPrefs();
       aiPanel.renderChips?.();
     },
     onOpenHistoryModal: () => historyModal.open(),
@@ -2443,10 +2906,23 @@ const settingsModal = new SettingsModal(
 );
 
 /* Wire UI Controls */
+const workspaceMenu = new WorkspaceMenuController(
+  {
+    triggerBtn: el.btnVaultName,
+    menuEl: document.getElementById("workspace-menu"),
+  },
+  {
+    getWorkspaces: () => (Array.isArray(state.prefs.workspaces) ? state.prefs.workspaces : []),
+    getActivePath: () => state.vault?.root_path || state.prefs.last_folder || "",
+    onSelectWorkspace: (folderPath) => handleSwitchWorkspace(folderPath),
+    onRemoveWorkspace: (folderPath) => removeWorkspaceFromPrefs(folderPath),
+    onOpenFolder: () => handleOpenFolder(),
+  }
+);
+
 el.btnConflictDiff.addEventListener("click", conflict.openConflictDiff);
 el.btnConflictKeep.addEventListener("click", conflict.resolveConflictKeepMine);
 el.btnConflictReload.addEventListener("click", conflict.resolveConflictReload);
-el.btnVaultName.addEventListener("click", handleOpenFolder);
 el.btnOpenFolder.addEventListener("click", handleOpenFolder);
 async function handleStartWriting() {
   if (state.activatingVault) return;
@@ -2454,6 +2930,9 @@ async function handleStartWriting() {
   try {
     const snap = await invoke("create_default_notes_folder");
     state.currentFolderView = null;
+    if (snap?.root_path) {
+      rememberWorkspaceInPrefs(snap.root_path, snap.initial_file || undefined);
+    }
     await applyVaultSnapshot(snap, false);
     if (snap?.initial_file) {
       await openNote(snap.initial_file);
@@ -2488,6 +2967,7 @@ el.btnToggleFold?.addEventListener("click", () => editor.toggleCollapseAll());
 el.btnToggleRaw?.addEventListener("click", toggleRawMode);
 el.btnHistory?.addEventListener("click", () => historyModal.open());
 el.saveStatusTime?.addEventListener("click", () => historyModal.open());
+el.btnToggleReadMode?.addEventListener("click", toggleReadMode);
 el.btnToggleGraph?.addEventListener("click", toggleGraphMode);
 el.btnToggleTerminal?.addEventListener("click", () => terminal.toggle());
 el.btnToggleTheme?.addEventListener("click", () => {
@@ -2499,12 +2979,20 @@ el.btnToggleTheme?.addEventListener("click", () => {
 
 el.docTitle.addEventListener("dblclick", () => {
   if (!state.currentFile) return;
+  if (state.readMode) {
+    notifyReadModeBlocked("Read Mode is on. Turn it off to rename this note.");
+    return;
+  }
   vaultOps.promptRenameEntry({ rel_path: state.currentFile, is_dir: false });
 });
 
 el.bottomClickZone.addEventListener("click", () => {
   if (editor.consumeSuppressedBottomClick()) return;
   if (state.currentFile && !state.rawMode) {
+    if (state.readMode) {
+      notifyReadModeBlocked();
+      return;
+    }
     editor.focusBottomOrCreate();
   }
 });
@@ -2515,9 +3003,9 @@ el.backlinksToggle.addEventListener("click", () => {
   el.backlinksList.hidden = expanded;
 });
 
-el.rawTextarea.addEventListener("select", () => status.scheduleStatusSelectionUpdate(40));
-el.rawTextarea.addEventListener("keyup", () => status.scheduleStatusSelectionUpdate(60));
-el.rawTextarea.addEventListener("mouseup", () => status.scheduleStatusSelectionUpdate(60));
+el.rawTextarea.addEventListener("select", () => status.scheduleStatusSelectionUpdate(32));
+el.rawTextarea.addEventListener("keyup", () => status.scheduleStatusSelectionUpdate(32));
+el.rawTextarea.addEventListener("mouseup", () => status.scheduleStatusSelectionUpdate(32));
 
 el.statusGitBranch?.addEventListener("click", () => terminal.toggle());
 el.statusModeBtn?.addEventListener("click", () => {
@@ -2529,8 +3017,8 @@ el.statusModeBtn?.addEventListener("click", () => {
 });
 
 document.addEventListener("selectionchange", () => {
-  if (state.currentFile && !state.rawMode && !isGraphFullscreen()) {
-    status.scheduleStatusSelectionUpdate(60);
+  if (state.currentFile && !isGraphFullscreen()) {
+    status.scheduleStatusSelectionUpdate(32);
   }
 });
 
@@ -2538,6 +3026,7 @@ document.addEventListener("selectionchange", () => {
 window.addEventListener(
   "keydown",
   (e) => {
+    if (imageViewer.isOpen()) return;
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
 
     const isZoomIn =
@@ -2580,8 +3069,23 @@ document.addEventListener(
   true
 );
 
+document.addEventListener("paste", (e) => {
+  if (state.activatingVault || !state.readMode || imageViewer.isOpen()) return;
+  if (!state.currentFile || isGraphFullscreen() || state.currentFolderView !== null) return;
+  const modalHidden = document.getElementById("input-modal")?.hidden !== false;
+  if (!modalHidden || quickSwitcher.isOpen()) return;
+  const activeEl = document.activeElement;
+  const target = e.target;
+  const inExternal =
+    target?.closest?.(".sidebar, .ai-panel, .modal-card, .graph-view, .terminal-panel, .editor-find-bar") ||
+    activeEl?.closest?.(".sidebar, .ai-panel, .modal-card, .graph-view, .terminal-panel, .editor-find-bar");
+  if (inExternal) return;
+  e.preventDefault();
+  notifyReadModeBlocked();
+});
+
 document.addEventListener("cut", (e) => {
-  if (state.activatingVault) return;
+  if (state.activatingVault || imageViewer.isOpen()) return;
   const activeEl = document.activeElement;
   const isTypingField =
     activeEl?.tagName === "INPUT" ||
@@ -2590,6 +3094,19 @@ document.addEventListener("cut", (e) => {
   const isEditorTypingField = Boolean(activeEl && el.blocksContainer?.contains?.(activeEl));
   const isExternalTypingField = isTypingField && !isEditorTypingField;
   const modalHidden = document.getElementById("input-modal")?.hidden !== false;
+  if (
+    state.readMode &&
+    !isGraphFullscreen() &&
+    state.currentFile &&
+    state.currentFolderView === null &&
+    modalHidden &&
+    !quickSwitcher.isOpen() &&
+    (!isExternalTypingField || activeEl === el.rawTextarea)
+  ) {
+    e.preventDefault();
+    notifyReadModeBlocked();
+    return;
+  }
   if (
     !state.rawMode &&
     !isGraphFullscreen() &&
@@ -2647,6 +3164,12 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  if (e.key === "Escape" && workspaceMenu.isOpen()) {
+    e.preventDefault();
+    workspaceMenu.close({ restoreFocus: true });
+    return;
+  }
+
   if (e.key === "Escape" && titlebar.isPageMenuOpen()) {
     e.preventDefault();
     titlebar.closePageMenu();
@@ -2688,6 +3211,47 @@ document.addEventListener("keydown", (e) => {
     }
   }
 
+  if (
+    e.key === "Escape" &&
+    isGraphSide() &&
+    el.graphSideHost?.classList.contains("is-overlay") &&
+    !quickSwitcher.isOpen() &&
+    !settingsModal.isOpen() &&
+    !historyModal.isOpen() &&
+    !diffModal.isOpen()
+  ) {
+    const modalEl = document.getElementById("input-modal");
+    if (!modalEl || modalEl.hidden) {
+      e.preventDefault();
+      if (!graphView.handleEscape()) {
+        setGraphDisplayMode("closed");
+      }
+      return;
+    }
+  }
+
+  if (
+    e.key === "Escape" &&
+    aiPanel.isOpen() &&
+    !quickSwitcher.isOpen() &&
+    !settingsModal.isOpen() &&
+    !historyModal.isOpen() &&
+    !diffModal.isOpen()
+  ) {
+    const modalEl = document.getElementById("input-modal");
+    if (!modalEl || modalEl.hidden) {
+      if (aiPanel.handleEscape()) {
+        e.preventDefault();
+        return;
+      }
+      if (el.aiPanel?.classList.contains("is-overlay")) {
+        e.preventDefault();
+        aiPanel.close();
+        return;
+      }
+    }
+  }
+
   const activeEl = document.activeElement;
   const isTypingField =
     activeEl?.tagName === "INPUT" ||
@@ -2701,6 +3265,49 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     editorFind.close(true);
     return;
+  }
+
+  if (
+    state.readMode &&
+    !isGraphFullscreen() &&
+    state.currentFile &&
+    state.currentFolderView === null &&
+    modalHidden &&
+    !quickSwitcher.isOpen() &&
+    (!isExternalTypingField || activeEl === el.rawTextarea) &&
+    !settingsModal.isOpen() &&
+    !historyModal.isOpen() &&
+    !diffModal.isOpen() &&
+    !imageViewer.isOpen() &&
+    !(el.assetPreviewModal && !el.assetPreviewModal.hidden)
+  ) {
+    const modKey = e.ctrlKey || e.metaKey;
+    const lowKey = String(e.key || "").toLowerCase();
+    const isReadModeEditMod =
+      modKey &&
+      !e.altKey &&
+      ((!e.shiftKey && ["b", "i", "e", "d", "z", "y", "x", "v"].includes(lowKey)) ||
+        (e.shiftKey && ["x", "h"].includes(lowKey)));
+    const isInteractiveToggle = Boolean(
+      activeEl?.tagName === "BUTTON" ||
+        activeEl?.tagName === "A" ||
+        (activeEl?.tagName === "INPUT" && activeEl.type === "checkbox") ||
+        activeEl?.closest?.(".fm-toggle-pill, .heading-toggle, .collapsed-badge")
+    );
+    const isReadModeEditBare =
+      !modKey &&
+      !e.altKey &&
+      (e.key === "Backspace" ||
+        e.key === "Delete" ||
+        (e.key === "Enter" && !isInteractiveToggle) ||
+        (e.key &&
+          e.key.length === 1 &&
+          (e.key !== " " || activeEl === el.rawTextarea)));
+    if (isReadModeEditMod || isReadModeEditBare) {
+      e.preventDefault();
+      notifyReadModeBlocked();
+      return;
+    }
   }
 
   if (
@@ -2723,6 +3330,7 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (state.readMode) return;
       e.preventDefault();
       editor.outdentSelectedBlocks(e.shiftKey ? 1 : -1);
       return;
@@ -2755,6 +3363,53 @@ document.addEventListener("keydown", (e) => {
   if (!mod) return;
 
   const key = e.key.toLowerCase();
+
+  if (
+    !e.defaultPrevented &&
+    !e.altKey &&
+    !state.rawMode &&
+    !isGraphFullscreen() &&
+    state.currentFile &&
+    modalHidden &&
+    !quickSwitcher.isOpen() &&
+    !isExternalTypingField
+  ) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+      const r = sel.getRangeAt(0);
+      const startEl =
+        r.startContainer.nodeType === Node.ELEMENT_NODE
+          ? r.startContainer
+          : r.startContainer.parentElement;
+      const editable = startEl?.closest?.(".block-editable, .table-cell-editable");
+      if (editable && el.blocksContainer?.contains?.(editable) && editable.contains(r.endContainer)) {
+        if (key === "b" && !e.shiftKey) {
+          e.preventDefault();
+          editor.toggleInlineTag("STRONG");
+          return;
+        }
+        if (key === "i" && !e.shiftKey) {
+          e.preventDefault();
+          editor.toggleInlineTag("EM");
+          return;
+        }
+        if (key === "x" && e.shiftKey) {
+          e.preventDefault();
+          editor.toggleInlineTag("DEL");
+          return;
+        }
+        if (key === "e" && !e.shiftKey) {
+          const isColAligned =
+            !editor.tableMenuEl?.hidden && editor.activeTableSelection?.type === "col";
+          if (!isColAligned) {
+            e.preventDefault();
+            editor.toggleInlineTag("CODE");
+            return;
+          }
+        }
+      }
+    }
+  }
 
   if (key === "f" && !e.shiftKey) {
     if (!isGraphFullscreen() && state.currentFile && state.currentFolderView === null && !quickSwitcher.isOpen()) {
@@ -2870,6 +3525,9 @@ document.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("beforeunload", (e) => {
+  if (state.externalConflict) {
+    conflict.flushConflictDraftSave();
+  }
   closeGuard.handleBeforeUnload(e);
 });
 
@@ -2950,17 +3608,25 @@ async function init() {
   document.documentElement.classList.toggle("window-hidden", Boolean(document.hidden));
   document.addEventListener("visibilitychange", () => {
     document.documentElement.classList.toggle("window-hidden", Boolean(document.hidden));
-    if (document.hidden) {
-      stopSaveTimeTicker();
-    } else if (state.currentFile && lastSaveStatusKey === "saved") {
+    if (!document.hidden && state.currentFile && lastSaveStatusKey === "saved") {
       updateSaveStatusTimestamp();
     }
   });
   window.addEventListener("focus", () => {
     if (!document.hidden) {
       document.documentElement.classList.remove("window-hidden");
+      if (state.currentFile && lastSaveStatusKey === "saved") {
+        updateSaveStatusTimestamp();
+      }
     }
   });
+  const refreshSaveTimeOnInteract = () => {
+    if (state.currentFile && lastSaveStatusKey === "saved") {
+      updateSaveStatusTimestamp();
+    }
+  };
+  el.saveHistoryWrap?.addEventListener("pointerenter", refreshSaveTimeOnInteract);
+  el.saveStatusTime?.addEventListener("focus", refreshSaveTimeOnInteract);
   const startupPromise = invoke("get_startup_state");
 
   await tauriListen("app:close-requested", () => {
@@ -2997,14 +3663,57 @@ async function init() {
   try {
     const startup = await startupPromise;
     state.prefs = { ...state.prefs, ...(startup.prefs || {}) };
+    const toolPerms = resolveAiToolPermissions(state.prefs, localStorage);
+    aiPanel.enableVaultTools = toolPerms.vaultTools;
+    aiPanel.enableWebSearch = toolPerms.webSearch;
+    state.prefs.ai_enable_vault_tools = toolPerms.vaultTools;
+    state.prefs.ai_enable_web_search = toolPerms.webSearch;
+    const displayPrefs = resolveUiDisplayPrefs(state.prefs, localStorage);
+    state.formatBarVisible = displayPrefs.formatBarVisible;
+    state.editorWidthMode = displayPrefs.editorWidthMode;
+    state.performanceMode = displayPrefs.performanceMode;
+    state.prefs.format_bar_visible = displayPrefs.formatBarVisible;
+    state.prefs.editor_width_mode = displayPrefs.editorWidthMode;
+    state.prefs.reduce_animations = displayPrefs.performanceMode;
+    try {
+      localStorage.setItem("skillweaver.ai.vaultTools", toolPerms.vaultTools ? "1" : "0");
+      localStorage.setItem("skillweaver.ai.webSearch", toolPerms.webSearch ? "1" : "0");
+      localStorage.setItem(FORMAT_BAR_STORAGE_KEY, displayPrefs.formatBarVisible ? "true" : "false");
+      localStorage.setItem(EDITOR_WIDTH_STORAGE_KEY, displayPrefs.editorWidthMode);
+      const reduceVal = displayPrefs.performanceMode ? "true" : "false";
+      localStorage.setItem(REDUCE_ANIMATIONS_STORAGE_KEY, reduceVal);
+      localStorage.setItem(LEGACY_PERFORMANCE_MODE_STORAGE_KEY, reduceVal);
+    } catch {
+      // Ignore storage access errors
+    }
+    aiPanel.renderChips?.();
+    if (typeof settingsModal !== "undefined") {
+      settingsModal.syncState();
+    }
+    if (toolPerms.migrated || displayPrefs.migrated) {
+      persistPrefs();
+    }
     if (!state.prefs.collapsed_headings) {
       state.prefs.collapsed_headings = {};
+    }
+    if (!Array.isArray(state.prefs.workspaces)) {
+      state.prefs.workspaces = [];
+    }
+    if (!state.prefs.last_files_by_workspace || typeof state.prefs.last_files_by_workspace !== "object") {
+      state.prefs.last_files_by_workspace = {};
+    }
+    if (startup.vault?.root_path) {
+      rememberWorkspaceInPrefs(
+        startup.vault.root_path,
+        startup.initial_note?.rel_path || startup.vault.initial_file || undefined
+      );
     }
     state.prefs.zoom_percent = clampZoomPercent(state.prefs.zoom_percent);
     applyNoteZoomCss(state.prefs.zoom_percent);
     // Native zoom and window background color are already applied in Rust setup().
     applyPerformanceMode();
     applyToolbarVisibility();
+    applyReadMode(Boolean(state.prefs.read_mode), { persist: false, toast: false });
     applyTheme(state.prefs.theme, { syncNativeBg: false });
     sidebar.setWidth(state.prefs.sidebar_width);
     sidebar.setCollapsed(state.prefs.sidebar_collapsed);
@@ -3032,44 +3741,17 @@ async function offerRecoveryDrafts(vaultRoot) {
   if (!vaultRoot) return;
   const drafts = await invoke("list_recovery_drafts", { vaultRoot });
   if (!Array.isArray(drafts) || !drafts.length) return;
-  for (const draft of drafts) {
-    if ((state.vault?.root_path || "") !== vaultRoot) return;
-    const when = draft.saved_at_ms ? new Date(draft.saved_at_ms).toLocaleString() : "recently";
-    const reasonLabel =
-      draft.reason === "conflict" ? "an unresolved conflict" : "a failed save";
-    const recover = await modal.confirm({
-      title: "Recover Unsaved Text?",
-      description: `Unsaved edits for "${draft.rel_path}" were saved during ${reasonLabel} (${when}). Recover them into a new note?`,
-      confirmLabel: "Recover as New Note",
-      danger: false,
-      focusCancel: false,
-    });
-    if (recover) {
-      const stem = draft.rel_path.replace(/\.md$/i, "");
-      const backupRel = `${stem} (recovered ${Date.now().toString(36)}).md`;
-      try {
-        const created = await invoke("create_note", {
-          relPath: backupRel,
-          initialMd: draft.content,
-          expectedVaultRoot: vaultRoot,
-        });
-        await applyVaultSnapshot(created.vault, false);
-        await openNote(created.rel_path);
-        await invoke("clear_recovery_draft", {
-          vaultRoot,
-          relPath: draft.rel_path,
-        }).catch(() => {});
-        showToast(`Recovered unsaved text to "${created.rel_path}"`);
-      } catch (err) {
-        showToast(`Recovery failed: ${err}`, true);
-      }
-    } else {
-      await invoke("clear_recovery_draft", {
-        vaultRoot,
-        relPath: draft.rel_path,
-      }).catch(() => {});
-    }
-  }
+  await offerRecoveryDraftsWith({
+    drafts,
+    vaultRoot,
+    isCurrentVault: (vr) => (state.vault?.root_path || "") === vr,
+    modal,
+    createNote: (args) => invoke("create_note", args),
+    applyVaultSnapshot,
+    openNote,
+    clearDraft: (args) => invoke("clear_recovery_draft", args),
+    showToast,
+  });
 }
 
 init();

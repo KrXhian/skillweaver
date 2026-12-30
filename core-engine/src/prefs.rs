@@ -24,6 +24,7 @@ pub const ZOOM_BASE_SCALE: f64 = 0.90;
 pub const ZOOM_SCHEMA_VERSION: u32 = 1;
 pub const GRAPHICS_MODE_AUTO: &str = "auto";
 pub const GRAPHICS_MODE_LOW_POWER: &str = "low_power";
+pub const MAX_WORKSPACES: usize = 20;
 
 /// Normalizes persisted or requested graphics mode into `auto` or `low_power`.
 pub fn normalize_graphics_mode(raw: &str) -> &'static str {
@@ -35,6 +36,14 @@ pub fn normalize_graphics_mode(raw: &str) -> &'static str {
 
 fn default_graphics_mode() -> String {
     GRAPHICS_MODE_AUTO.to_string()
+}
+
+/// Normalizes persisted or requested editor width mode into `default` or `wide`.
+pub fn normalize_editor_width_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wide" => "wide",
+        _ => "default",
+    }
 }
 
 /// Normalizes persisted or legacy theme names into the 3 Time-of-Day Pond themes.
@@ -103,6 +112,22 @@ pub struct UiPrefs {
     pub show_token_count: bool,
     #[serde(default)]
     pub show_code_math_toolbar: bool,
+    #[serde(default)]
+    pub ai_enable_vault_tools: Option<bool>,
+    #[serde(default)]
+    pub ai_enable_web_search: Option<bool>,
+    #[serde(default)]
+    pub format_bar_visible: Option<bool>,
+    #[serde(default)]
+    pub editor_width_mode: Option<String>,
+    #[serde(default)]
+    pub reduce_animations: Option<bool>,
+    #[serde(default)]
+    pub read_mode: bool,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    #[serde(default)]
+    pub last_files_by_workspace: HashMap<String, String>,
     pub collapsed_headings: HashMap<String, Vec<usize>>,
 }
 
@@ -124,9 +149,107 @@ impl Default for UiPrefs {
             graphics_mode: default_graphics_mode(),
             show_token_count: false,
             show_code_math_toolbar: false,
+            ai_enable_vault_tools: None,
+            ai_enable_web_search: None,
+            format_bar_visible: None,
+            editor_width_mode: None,
+            reduce_animations: None,
+            read_mode: false,
+            workspaces: Vec::new(),
+            last_files_by_workspace: HashMap::new(),
             collapsed_headings: HashMap::new(),
         }
     }
+}
+
+/// Returns a canonical deduplication key for a workspace folder path.
+pub fn workspace_key(raw: &str) -> String {
+    let cleaned = clean_folder_path(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    #[cfg(windows)]
+    {
+        let mut s = cleaned.replace('/', "\\");
+        let is_drive_root = s.len() == 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && s.as_bytes()[2] == b'\\';
+        if !is_drive_root {
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            if s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+                s.push('\\');
+            }
+        }
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = cleaned;
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+}
+
+/// Cleans, deduplicates, optionally seeds with `active_folder`, and caps saved workspaces.
+pub fn sanitize_workspaces(list: Vec<String>, active_folder: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+
+    for raw in list {
+        let cleaned = clean_folder_path(&raw);
+        let key = workspace_key(&cleaned);
+        if key.is_empty() || keys.contains(&key) {
+            continue;
+        }
+        keys.push(key);
+        out.push(cleaned);
+    }
+
+    if let Some(active_raw) = active_folder {
+        let active = clean_folder_path(active_raw);
+        let active_key = workspace_key(&active);
+        if !active_key.is_empty() {
+            if let Some(pos) = keys.iter().position(|k| k == &active_key) {
+                out[pos] = active;
+            } else {
+                keys.insert(0, active_key);
+                out.insert(0, active);
+            }
+        }
+    }
+
+    if out.len() > MAX_WORKSPACES {
+        out.truncate(MAX_WORKSPACES);
+    }
+    out
+}
+
+/// Updates an existing workspace display path in place or prepends a newly opened workspace.
+pub fn touch_workspace(prefs: &mut UiPrefs, folder: &str) {
+    let cleaned = clean_folder_path(folder);
+    let key = workspace_key(&cleaned);
+    if key.is_empty() {
+        return;
+    }
+    prefs.workspaces = sanitize_workspaces(std::mem::take(&mut prefs.workspaces), Some(&cleaned));
+}
+
+/// Normalizes keys and drops empty entries in `last_files_by_workspace`.
+pub fn sanitize_last_files_by_workspace(map: HashMap<String, String>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (k, v) in map {
+        let nk = workspace_key(&k);
+        let nv = v.trim().to_string();
+        if !nk.is_empty() && !nv.is_empty() {
+            out.insert(nk, nv);
+        }
+    }
+    out
 }
 
 /// Strips Windows `\\?\` / `\\?\UNC\` extended-length path prefixes for clean storage.
@@ -227,6 +350,10 @@ pub fn load_prefs_from_with_migration(path: &Path) -> (UiPrefs, bool) {
                 }
                 prefs.theme = normalize_theme(&prefs.theme).to_string();
                 prefs.graphics_mode = normalize_graphics_mode(&prefs.graphics_mode).to_string();
+                prefs.editor_width_mode = prefs
+                    .editor_width_mode
+                    .as_deref()
+                    .map(|raw| normalize_editor_width_mode(raw).to_string());
                 prefs.sidebar_width = prefs.sidebar_width.clamp(160, 480);
                 prefs.terminal_height = prefs.terminal_height.clamp(120, 600);
                 prefs.ai_panel_width = prefs.ai_panel_width.clamp(260, 560);
@@ -234,6 +361,13 @@ pub fn load_prefs_from_with_migration(path: &Path) -> (UiPrefs, bool) {
                     .last_folder
                     .map(|f| clean_folder_path(&f))
                     .filter(|f| !f.is_empty());
+                prefs.workspaces = sanitize_workspaces(
+                    std::mem::take(&mut prefs.workspaces),
+                    prefs.last_folder.as_deref(),
+                );
+                prefs.last_files_by_workspace = sanitize_last_files_by_workspace(std::mem::take(
+                    &mut prefs.last_files_by_workspace,
+                ));
 
                 let migrated = !has_marker;
                 if migrated {
@@ -351,6 +485,17 @@ mod tests {
             graphics_mode: GRAPHICS_MODE_LOW_POWER.to_string(),
             show_token_count: true,
             show_code_math_toolbar: true,
+            ai_enable_vault_tools: None,
+            ai_enable_web_search: None,
+            format_bar_visible: Some(false),
+            editor_width_mode: Some("wide".to_string()),
+            reduce_animations: Some(true),
+            read_mode: true,
+            workspaces: vec!["C:/vault".to_string(), "C:/other".to_string()],
+            last_files_by_workspace: HashMap::from([(
+                workspace_key("C:/vault"),
+                "hero.md".to_string(),
+            )]),
             collapsed_headings: collapsed,
         };
 
@@ -649,6 +794,148 @@ mod tests {
         let reloaded = load_prefs_from(&explicit_off);
         assert!(!reloaded.show_token_count);
         assert!(!reloaded.show_code_math_toolbar);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f2_ai_tool_permissions_round_trip_and_legacy_none() {
+        let dir = temp_dir("f2_ai_perms");
+        let legacy_file = dir.join("legacy.prefs");
+        fs::write(
+            &legacy_file,
+            r#"{"last_folder":"C:\\Notes","theme":"morning"}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs_from(&legacy_file);
+        assert_eq!(legacy.ai_enable_vault_tools, None);
+        assert_eq!(legacy.ai_enable_web_search, None);
+
+        let prefs_file = dir.join("ui.prefs");
+        let prefs = UiPrefs {
+            ai_enable_vault_tools: Some(false),
+            ai_enable_web_search: Some(true),
+            ..UiPrefs::default()
+        };
+        save_prefs_to(&prefs_file, &prefs).unwrap();
+        let reloaded = load_prefs_from(&prefs_file);
+        assert_eq!(reloaded.ai_enable_vault_tools, Some(false));
+        assert_eq!(reloaded.ai_enable_web_search, Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_mode_defaults_false_for_legacy_and_round_trips() {
+        assert!(!UiPrefs::default().read_mode);
+
+        let dir = temp_dir("read_mode");
+        let legacy_file = dir.join("legacy.prefs");
+        fs::write(
+            &legacy_file,
+            r#"{"last_folder":"C:\\Notes","theme":"morning"}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs_from(&legacy_file);
+        assert!(!legacy.read_mode);
+
+        let prefs_file = dir.join("ui.prefs");
+        let prefs = UiPrefs {
+            read_mode: true,
+            ..UiPrefs::default()
+        };
+        save_prefs_to(&prefs_file, &prefs).unwrap();
+        let reloaded = load_prefs_from(&prefs_file);
+        assert!(reloaded.read_mode);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspaces_sanitize_dedupe_cap_and_round_trip() {
+        let dir = temp_dir("workspaces");
+        let legacy_file = dir.join("legacy.prefs");
+        fs::write(
+            &legacy_file,
+            r#"{"last_folder":"C:\\Notes\\Main","theme":"morning"}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs_from(&legacy_file);
+        assert_eq!(legacy.workspaces, vec![r"C:\Notes\Main".to_string()]);
+
+        // Case-insensitive and \\?\ prefix dedupe keeps original slot stable
+        let mut prefs = UiPrefs {
+            workspaces: vec![r"C:\Alpha".to_string(), r"C:\Beta".to_string()],
+            ..UiPrefs::default()
+        };
+        touch_workspace(&mut prefs, r"\\?\c:\beta\");
+        assert_eq!(
+            prefs.workspaces,
+            vec![r"C:\Alpha".to_string(), r"c:\beta\".to_string()]
+        );
+        // Wait: clean_folder_path preserves trailing slash only in display; dedupe key still matches.
+        touch_workspace(&mut prefs, r"C:\Gamma");
+        assert_eq!(prefs.workspaces[0], r"C:\Gamma");
+        assert_eq!(prefs.workspaces.len(), 3);
+
+        // Cap at MAX_WORKSPACES
+        for i in 0..(MAX_WORKSPACES + 5) {
+            touch_workspace(&mut prefs, &format!(r"C:\Vault_{i}"));
+        }
+        assert_eq!(prefs.workspaces.len(), MAX_WORKSPACES);
+
+        // Round trip with last_files_by_workspace
+        prefs
+            .last_files_by_workspace
+            .insert(r"C:\Vault_24".to_string(), "index.md".to_string());
+        prefs.last_files_by_workspace =
+            sanitize_last_files_by_workspace(prefs.last_files_by_workspace);
+        let prefs_file = dir.join("ui.prefs");
+        save_prefs_to(&prefs_file, &prefs).unwrap();
+        let reloaded = load_prefs_from(&prefs_file);
+        assert_eq!(reloaded.workspaces.len(), MAX_WORKSPACES);
+        assert_eq!(
+            reloaded
+                .last_files_by_workspace
+                .get(&workspace_key(r"c:\vault_24"))
+                .map(String::as_str),
+            Some("index.md")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_prefs_round_trip_legacy_none_and_normalize_width() {
+        let dir = temp_dir("display_prefs");
+        let legacy_file = dir.join("legacy.prefs");
+        fs::write(
+            &legacy_file,
+            r#"{"last_folder":"C:\\Notes","theme":"morning"}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs_from(&legacy_file);
+        assert_eq!(legacy.format_bar_visible, None);
+        assert_eq!(legacy.editor_width_mode, None);
+        assert_eq!(legacy.reduce_animations, None);
+
+        let prefs_file = dir.join("ui.prefs");
+        let prefs = UiPrefs {
+            format_bar_visible: Some(false),
+            editor_width_mode: Some("  WIDE ".to_string()),
+            reduce_animations: Some(true),
+            ..UiPrefs::default()
+        };
+        save_prefs_to(&prefs_file, &prefs).unwrap();
+        let reloaded = load_prefs_from(&prefs_file);
+        assert_eq!(reloaded.format_bar_visible, Some(false));
+        assert_eq!(reloaded.editor_width_mode.as_deref(), Some("wide"));
+        assert_eq!(reloaded.reduce_animations, Some(true));
+
+        let invalid_file = dir.join("invalid.prefs");
+        fs::write(&invalid_file, r#"{"editor_width_mode":"ultra-bogus"}"#).unwrap();
+        let normalized = load_prefs_from(&invalid_file);
+        assert_eq!(normalized.editor_width_mode.as_deref(), Some("default"));
 
         let _ = fs::remove_dir_all(&dir);
     }

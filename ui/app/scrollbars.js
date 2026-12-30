@@ -14,6 +14,22 @@
 
 const SCROLL_HIDE_DELAY_MS = 850;
 const EDGE_HOVER_PX = 14;
+const SCROLLABLE_SELECTOR = [
+  ".file-tree",
+  ".editor-scroll",
+  ".raw-textarea",
+  ".ai-messages",
+  ".doc-outline-list",
+  ".settings-body",
+  ".popover",
+  ".page-menu-popover",
+  ".block-table-scroll",
+  ".folder-view",
+  ".welcome-view",
+  ".terminal-scroll",
+  ".history-rev-list",
+  ".history-preview-body",
+].join(", ");
 
 /**
  * Delegated auto-hiding overlay scrollbar controller.
@@ -36,7 +52,9 @@ export function initAutoScrollbars() {
   const onScroll = (e) => {
     const target = e.target;
     if (!(target instanceof Element)) return;
-    target.classList.add("is-scrolling");
+    if (!target.classList.contains("is-scrolling")) {
+      target.classList.add("is-scrolling");
+    }
     const prev = timers.get(target);
     if (prev !== undefined) clearTimeout(prev);
     const id = setTimeout(() => {
@@ -47,28 +65,12 @@ export function initAutoScrollbars() {
   };
 
   const isScrollableEdgeHit = (el, clientX, clientY) => {
-    const canScrollY = el.scrollHeight > el.clientHeight + 1;
-    const canScrollX = el.scrollWidth > el.clientWidth + 1;
-    if (!canScrollY && !canScrollX) return false;
     const rect = el.getBoundingClientRect();
-    if (
-      canScrollY &&
-      clientX >= rect.right - EDGE_HOVER_PX &&
-      clientX <= rect.right + 2 &&
-      clientY >= rect.top &&
-      clientY <= rect.bottom
-    ) {
-      return true;
-    }
-    if (
-      canScrollX &&
-      clientY >= rect.bottom - EDGE_HOVER_PX &&
-      clientY <= rect.bottom + 2 &&
-      clientX >= rect.left &&
-      clientX <= rect.right
-    ) {
-      return true;
-    }
+    const nearRight = clientX >= rect.right - EDGE_HOVER_PX && clientX <= rect.right + 2 && clientY >= rect.top && clientY <= rect.bottom;
+    const nearBottom = clientY >= rect.bottom - EDGE_HOVER_PX && clientY <= rect.bottom + 2 && clientX >= rect.left && clientX <= rect.right;
+    if (!nearRight && !nearBottom) return false;
+    if (nearRight && el.scrollHeight > el.clientHeight + 1) return true;
+    if (nearBottom && el.scrollWidth > el.clientWidth + 1) return true;
     return false;
   };
 
@@ -80,30 +82,9 @@ export function initAutoScrollbars() {
     const e = lastMoveEvent;
     lastMoveEvent = null;
     if (!e || e.buttons !== 0) return;
-    let cur = e.target instanceof Element ? e.target : null;
-    let found = null;
-    let depth = 0;
-    while (cur && depth < 12) {
-      if (cur === document.body || cur === document.documentElement) break;
-      if (isScrollableEdgeHit(cur, e.clientX, e.clientY)) {
-        const style = getComputedStyle(cur);
-        const oy = style.overflowY;
-        const ox = style.overflowX;
-        if (
-          oy === "auto" ||
-          oy === "scroll" ||
-          oy === "overlay" ||
-          ox === "auto" ||
-          ox === "scroll" ||
-          ox === "overlay"
-        ) {
-          found = cur;
-          break;
-        }
-      }
-      cur = cur.parentElement;
-      depth += 1;
-    }
+    const target = e.target instanceof Element ? e.target : null;
+    const candidate = target?.closest?.(SCROLLABLE_SELECTOR) || null;
+    const found = candidate && isScrollableEdgeHit(candidate, e.clientX, e.clientY) ? candidate : null;
     if (found !== hoveredEl) {
       clearHovered();
       if (found) {

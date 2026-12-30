@@ -21,7 +21,7 @@
     return;
   }
 
-  var APP_VERSION = "1.6.6";
+  var APP_VERSION = "1.7.0";
   var VAULT_ROOT = "/skillweaver-demo";
   var VAULT_NAME = "skillweaver-demo";
   var IS_EMBED = /[?&]embed=1\b/.test(location.search);
@@ -683,18 +683,20 @@
   addSeedNote("Roadmap.md", [
     "# Roadmap",
     "",
-    "## v1.6.5 (Current Preview)",
+    "## v1.7.0 (Current Preview)",
     "",
-    "- [x] Unified frameless titlebar with drag pill & `F11` fullscreen",
-    "- [x] 3-stop Time-of-Day Pond system (Morning, Afternoon, Night)",
-    "- [x] Interactive pond frog & Performance mode toggle",
-    "- [x] Table column/row drag-to-reorder & `Ctrl+L` / `Ctrl+E` / `Ctrl+R`",
-    "- [x] Frobbly rebrand with blinking floating action button",
+    "- [x] Markdown-preserving saves, atomic conflict safety & session-scoped crash recovery",
+    "- [x] Global Read Mode, Workspaces switcher & per-workspace last-note memory",
+    "- [x] Callout type dropdown, node-preserving formatting & type-in-bold/italic",
+    "- [x] Multi-column table reorder, scroll-safe Undo & viewBox-only SVG sizing",
+    "- [x] Fixed top bar with note-only zoom, Morning aqua palette & 8-tab Settings",
+    "- [x] Knowledge Graph defaulting to This note, system tray pre-warming & Save power option",
     "",
-    "## v1.6.6 (Planned)",
+    "## v1.7.1 (Planned)",
     "",
-    "- [ ] Signed 1-click \"Update & Restart\" auto-update slot in Settings > About",
-    "- [ ] Continued performance tuning on giant single-block files",
+    "- [ ] AI hardening and permission audit",
+    "- [ ] Signed auto-updater (safe save + path handling)",
+    "- [ ] Lower AI token cost",
     "",
     "Return to [[Welcome]] or browse [[guides/Block Editor & Tables|Block Editor & Tables]].",
   ].join("\n"), 600);
@@ -773,8 +775,14 @@
     close_to_tray: true,
     launch_at_login: false,
     graphics_mode: "auto",
+    read_mode: false,
+    workspaces: [VAULT_ROOT],
+    last_files_by_workspace: { [VAULT_ROOT]: "Welcome.md" },
     show_token_count: false,
     show_code_math_toolbar: false,
+    format_bar_visible: null,
+    editor_width_mode: null,
+    reduce_animations: null,
     collapsed_headings: {},
   };
 
@@ -1300,12 +1308,33 @@
         }
         case "save_recovery_snapshot":
           return Promise.resolve("demo-recovery-" + Date.now());
-        case "save_recovery_draft":
-          recoveryDrafts.push({ rel_path: args.relPath || "", content: args.content || "", reason: args.reason || "" });
+        case "save_recovery_draft": {
+          var dId = args.draftId || args.draft_id || "";
+          var rel = args.relPath || "";
+          var nextDraft = {
+            draft_id: dId,
+            rel_path: rel,
+            content: args.content || "",
+            reason: args.reason || "",
+            saved_at_ms: Date.now(),
+          };
+          var idx = recoveryDrafts.findIndex(function (d) {
+            return d.rel_path === rel && (d.draft_id || "") === dId;
+          });
+          if (idx >= 0) recoveryDrafts[idx] = nextDraft;
+          else recoveryDrafts.push(nextDraft);
           return Promise.resolve(null);
-        case "clear_recovery_draft":
-          recoveryDrafts = recoveryDrafts.filter(function (d) { return d.rel_path !== (args.relPath || ""); });
+        }
+        case "clear_recovery_draft": {
+          var cId = args.draftId || args.draft_id || "";
+          var cRel = args.relPath || "";
+          recoveryDrafts = recoveryDrafts.filter(function (d) {
+            if (d.rel_path !== cRel) return true;
+            if (cId) return (d.draft_id || "") !== cId;
+            return false;
+          });
           return Promise.resolve(null);
+        }
         case "list_recovery_drafts":
           return Promise.resolve(recoveryDrafts.slice());
         case "ai_resolve_tool_approval":

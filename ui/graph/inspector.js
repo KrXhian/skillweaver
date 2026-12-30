@@ -14,7 +14,7 @@
 
 
 import { escapeHtml } from "../inline.js";
-import { formatPageRankBadge, formatTokens, normalizeNodeId } from "./utils.js";
+import { formatTokens, normalizeNodeId } from "./utils.js";
 
 /**
  * Graph neighborhood relevance, legend, footer, and node inspector panel methods for GraphView.
@@ -285,14 +285,14 @@ export const graphInspectorMethods = {
       node.in_degree ?? (nIdx >= 0 ? this.inOffsets[nIdx + 1] - this.inOffsets[nIdx] : 0);
     const outCount =
       node.out_degree ?? (nIdx >= 0 ? this.outOffsets[nIdx + 1] - this.outOffsets[nIdx] : 0);
-    const showRank = !this.localMode && this.viewEl?.dataset?.mode !== "side";
-    const totalCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
-    const prBadgeText =
-      showRank && node.exists ? formatPageRankBadge(node.pagerank, totalCount) : "";
-    const prBadge = prBadgeText ? ` &middot; ${escapeHtml(prBadgeText)}` : "";
     const metaText = node.exists
-      ? `&larr;${inCount} &rarr;${outCount} &middot; ${formatTokens(node.est_tokens)}${prBadge}`
-      : `&larr;${inCount} unresolved`;
+      ? `${inCount} in &middot; ${outCount} out`
+      : `${inCount} in &middot; unresolved`;
+    const inWord = inCount === 1 ? "note links" : "notes link";
+    const outWord = outCount === 1 ? "link goes" : "links go";
+    const metaTitle = node.exists
+      ? `${inCount} ${inWord} here, ${outCount} ${outWord} out · ${formatTokens(node.est_tokens)} tokens`
+      : `${inCount} ${inWord} here (not created yet)`;
 
     this.sideFooterEl.innerHTML = `
       <button type="button" class="graph-side-footer-node" data-side-locate="1" title="Center camera on ${escapeHtml(
@@ -302,7 +302,7 @@ export const graphInspectorMethods = {
         <span class="graph-side-footer-title">${escapeHtml(node.label)}</span>
       </button>
       <div class="graph-side-footer-right">
-        <span class="graph-side-footer-meta">${metaText}</span>
+        <span class="graph-side-footer-meta" title="${escapeHtml(metaTitle)}">${metaText}</span>
         ${
           node.exists
             ? '<button type="button" class="graph-side-footer-ai" data-side-ai="1" title="Ask Frobbly about this node (replaces Side Graph with Frobbly)">&#10022; Frobbly</button>'
@@ -396,9 +396,6 @@ export const graphInspectorMethods = {
       };
       return scoreNeighbor(b) - scoreNeighbor(a) || (b.degree || 0) - (a.degree || 0);
     });
-    const clusterTokens =
-      (node.est_tokens || 0) +
-      existingNeighbors.reduce((acc, n) => acc + (n.est_tokens || 0), 0);
 
     let badgeLabel = "Markdown Note";
     let badgeClass = "";
@@ -437,38 +434,30 @@ export const graphInspectorMethods = {
         })
         .join("");
 
-    const showRank = !this.localMode && this.viewEl?.dataset?.mode !== "side";
-    const totalCount = Math.max(1, this.vaultNodeCount || this.rawNodes.length);
-    const prBadgeText =
-      showRank && node.exists ? formatPageRankBadge(node.pagerank, totalCount) : "";
-    const prHtml = prBadgeText ? `<span>&middot;</span><span>${escapeHtml(prBadgeText)}</span>` : "";
+    const inCount = node.in_degree ?? inNodes.length;
+    const outCount = node.out_degree ?? outNodes.length;
     const topicHtml =
       node.exists && node.community_label
         ? `<span>&middot;</span><span title="Citation-weighted Leiden topic">${escapeHtml(node.community_label)}</span>`
         : "";
     const metricsHtml = node.exists
       ? `
-        <span>&larr; ${node.in_degree ?? inNodes.length} in</span>
+        <span>&larr; ${inCount} ${inCount === 1 ? "link" : "links"} in</span>
         <span>&middot;</span>
-        <span>&rarr; ${node.out_degree ?? outNodes.length} out</span>
+        <span>&rarr; ${outCount} ${outCount === 1 ? "link" : "links"} out</span>
         <span>&middot;</span>
         <span>${formatTokens(node.est_tokens)} tok</span>
-        ${prHtml}
         ${topicHtml}
-        ${
-          existingNeighbors.length > 0
-            ? `<span>&middot; 1-hop ${formatTokens(clusterTokens)}</span>`
-            : ""
-        }
       `
       : `<span>&larr; ${inNodes.length} incoming link${inNodes.length === 1 ? "" : "s"}</span>`;
 
+    const nLinked = existingNeighbors.length;
     const aiActionsHtml = node.exists
       ? `
-        <button type="button" class="graph-inspector-btn is-ai" data-act="ai-node" title="Attach this node to Frobbly composer">&#10022; Ask Frobbly (Node)</button>
+        <button type="button" class="graph-inspector-btn is-ai" data-act="ai-node" title="Attach this note to Frobbly">&#10022; Ask about this note</button>
         ${
-          existingNeighbors.length > 0
-            ? `<button type="button" class="graph-inspector-btn is-ai" data-act="ai-cluster" title="Attach this node + ${existingNeighbors.length} linked neighbors to Frobbly">&#10022; Ask Frobbly (${existingNeighbors.length + 1})</button>`
+          nLinked > 0
+            ? `<button type="button" class="graph-inspector-btn is-ai" data-act="ai-cluster" title="Attach this note and ${nLinked} linked ${nLinked === 1 ? "note" : "notes"} to Frobbly">&#10022; Ask about this and ${nLinked} linked ${nLinked === 1 ? "note" : "notes"}</button>`
             : ""
         }
       `
@@ -490,7 +479,7 @@ export const graphInspectorMethods = {
           node.exists ? "Open Note" : "Create Note"
         }</button>
         <button type="button" class="graph-inspector-btn" data-act="focus">${
-          isLocalCentered ? "Show Full Graph" : "Focus 1-Hop"
+          isLocalCentered ? "Show Full Graph" : "Show only linked notes"
         }</button>
         ${aiActionsHtml}
       </div>

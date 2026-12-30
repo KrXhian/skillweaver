@@ -19,12 +19,15 @@
 
 const MAX_MATH_CACHE_CHARS = 1_048_576; // ~2 MiB UTF-16 ceiling for rendered KaTeX HTML
 const FONT_LOAD_TIMEOUT_MS = 350;
-const VISIBLE_FRAME_BUDGET_MS = 8;
-const IDLE_FRAME_BUDGET_MS = 4;
+const VISIBLE_FRAME_BUDGET_MS = 3;
+const IDLE_FRAME_BUDGET_MS = 2;
 
 let katexLoadPromise = null;
 let katexAssetsReady = false;
 const ownerStates = new Map();
+let warmupGen = 0;
+let warmupHandle = null;
+let warmupIsTimeout = false;
 
 const mathHtmlCache = new Map();
 let mathCacheChars = 0;
@@ -54,7 +57,92 @@ function rememberMathHtml(key, html) {
   }
 }
 
+export function getCachedMathHtml(latex, displayMode = false) {
+  const raw = String(latex || "");
+  if (!raw.trim()) return "";
+  const key = `${displayMode ? "1" : "0"}\0${raw}`;
+  const cached = mathHtmlCache.get(key);
+  if (cached === undefined) return null;
+  mathHtmlCache.delete(key);
+  mathHtmlCache.set(key, cached);
+  return cached;
+}
+
+export function cancelMathCacheWarmup() {
+  warmupGen += 1;
+  if (warmupHandle !== null) {
+    if (!warmupIsTimeout && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(warmupHandle);
+    } else {
+      clearTimeout(warmupHandle);
+    }
+    warmupHandle = null;
+    warmupIsTimeout = false;
+  }
+}
+
+/**
+ * Incrementally warms the in-memory KaTeX HTML cache using <= 2 ms idle slices
+ * with zero DOM mutations, stopping completely once all items are cached.
+ */
+export function scheduleMathCacheWarmup(items, { shouldContinue = null } = {}) {
+  cancelMathCacheWarmup();
+  if (!Array.isArray(items) || items.length === 0) return;
+  const gen = warmupGen;
+  let idx = 0;
+
+  const scheduleNext = () => {
+    if (gen !== warmupGen || idx >= items.length) return;
+    if (typeof requestIdleCallback === "function") {
+      warmupIsTimeout = false;
+      warmupHandle = requestIdleCallback(runSlice, { timeout: 250 });
+    } else {
+      warmupIsTimeout = true;
+      warmupHandle = setTimeout(runSlice, 16);
+    }
+  };
+
+  const runSlice = () => {
+    warmupHandle = null;
+    warmupIsTimeout = false;
+    if (gen !== warmupGen || !isKatexReady()) return;
+    if (shouldContinue && !shouldContinue()) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    const nowMs =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    const start = nowMs;
+    while (idx < items.length) {
+      const item = items[idx++];
+      if (!item || !item.latex) continue;
+      if (getCachedMathHtml(item.latex, item.displayMode) === null) {
+        renderMathToHtml(item.latex, item.displayMode);
+        const elapsed =
+          (typeof performance !== "undefined" && typeof performance.now === "function"
+            ? performance.now()
+            : Date.now()) - start;
+        if (elapsed >= IDLE_FRAME_BUDGET_MS) {
+          scheduleNext();
+          return;
+        }
+      }
+    }
+  };
+
+  if (isKatexReady()) {
+    scheduleNext();
+  } else {
+    ensureKatexLoaded()
+      .then(() => {
+        if (gen === warmupGen) scheduleNext();
+      })
+      .catch(() => {});
+  }
+}
+
 export function clearMathCache() {
+  cancelMathCacheWarmup();
   mathHtmlCache.clear();
   mathCacheChars = 0;
 }
@@ -264,6 +352,7 @@ function getOrCreateOwnerState(ownerKey, scrollRoot) {
 
 export function cancelMathHydration(owner = null) {
   if (owner === null) {
+    cancelMathCacheWarmup();
     for (const [key, state] of ownerStates.entries()) {
       state.gen += 1;
       clearOwnerScheduledHydration(state);
@@ -393,7 +482,7 @@ export async function hydrateMathElements(container, { scrollRoot, owner = null 
             ownerState.frameHandle = scheduleFrame(drainPriority);
           }
         },
-        { root: ownerState.scrollRoot || null, rootMargin: "300px 0px" }
+        { root: ownerState.scrollRoot || null, rootMargin: "600px 0px" }
       );
     }
     for (const el of targets) {

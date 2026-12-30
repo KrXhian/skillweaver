@@ -290,6 +290,10 @@ export async function hydrateMermaidElements(container, { force = false } = {}) 
         res.error || "Invalid Mermaid syntax"
       )}</div><pre class="code-highlight"><code>${highlighted}</code></pre>`;
     }
+    const cardZoomBtn = el.closest?.(".block-mermaid-card")?.querySelector?.(".mermaid-zoom-btn");
+    if (cardZoomBtn) {
+      cardZoomBtn.hidden = !(res.ok && slot.querySelector("svg"));
+    }
     el.dataset.mermaidRendered = theme;
   }
 }

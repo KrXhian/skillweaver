@@ -21,9 +21,15 @@ import {
   freshClipboardBlocks,
   genBlockId,
   getSubtreeIndices,
+  isCalloutBlock,
   supportsBlockIndent,
   tauriInvoke,
 } from "./helpers.js";
+
+function getTurnIntoType(block) {
+  if (!block) return "";
+  return isCalloutBlock(block) ? "callout" : block.type || "";
+}
 
 const TURN_INTO_OPTIONS = [
   { type: "paragraph", label: "Text", icon: "T" },
@@ -36,6 +42,7 @@ const TURN_INTO_OPTIONS = [
   { type: "numbered_list", label: "Numbered List", icon: "1." },
   { type: "todo", label: "To-do List", icon: "☐" },
   { type: "quote", label: "Quote", icon: "”" },
+  { type: "callout", label: "Callout", icon: "!" },
   { type: "divider", label: "Divider", icon: "―" },
   { type: "code", label: "Code Block", icon: "<>" },
   { type: "math", label: "Math Block", icon: "∑" },
@@ -227,7 +234,7 @@ export const editorSelectionMethods = {
       this.pointerDrag?.started ||
       this.marquee?.active
     ) {
-      bar.hidden = true;
+      if (!bar.hidden) bar.hidden = true;
       return;
     }
 
@@ -507,6 +514,7 @@ export const editorSelectionMethods = {
   },
 
   deleteSelectedBlocks() {
+    if (this._guardReadOnly?.()) return;
     if (this.selectedBlockIds.size === 0) return;
     this.syncAllEditableFromDom();
     const { hiddenCounts } = this.computeVisibility();
@@ -590,6 +598,7 @@ export const editorSelectionMethods = {
   },
 
   duplicateSelectedBlocks() {
+    if (this._guardReadOnly?.()) return;
     const selected = this.getSelectedBlocks();
     if (!selected.length) return;
 
@@ -613,6 +622,7 @@ export const editorSelectionMethods = {
   },
 
   outdentSelectedBlocks(delta) {
+    if (this._guardReadOnly?.()) return;
     const selected = this.getSelectedBlocks();
     if (!selected.length) return;
     const { depths } = this.computeVisibility();
@@ -679,12 +689,14 @@ export const editorSelectionMethods = {
   },
 
   async cutSelectedBlocks() {
+    if (this._guardReadOnly?.()) return false;
     if (this.selectedBlockIds.size === 0) return false;
     const firstId = Array.from(this.selectedBlockIds)[0];
     return this.cutBlocksToClipboard(firstId);
   },
 
   async cutBlocksToClipboard(blockId) {
+    if (this._guardReadOnly?.()) return false;
     this.syncAllEditableFromDom();
     const isMulti = this.selectedBlockIds.size > 0 && this.selectedBlockIds.has(blockId);
     const indices = [];
@@ -760,6 +772,7 @@ export const editorSelectionMethods = {
   },
 
   async pasteBlocksAfter(blockId) {
+    if (this._guardReadOnly?.()) return;
     let incoming = this.blockClipboard;
     if (!incoming?.length) {
       let text = "";
@@ -788,6 +801,7 @@ export const editorSelectionMethods = {
   },
 
   openBlockMenu(blockId, x, y) {
+    if (this._guardReadOnly?.()) return;
     this.syncAllEditableFromDom();
     const idx = this.indexOfBlockId(blockId);
     if (idx === -1) return;
@@ -810,9 +824,12 @@ export const editorSelectionMethods = {
       const count = this.selectedBlockIds.size;
       const selectedBlocks = this.blocks.filter((b) => this.selectedBlockIds.has(b.id));
       const allConvertible = selectedBlocks.some((b) => b.type !== "image" && b.type !== "frontmatter");
-      const firstType = selectedBlocks[0]?.type || "";
+      const firstType = getTurnIntoType(selectedBlocks[0]);
       const firstLevel = selectedBlocks[0]?.level || 1;
-      const sharedType = selectedBlocks.every((b) => b.type === firstType && (b.type !== "heading" || b.level === firstLevel))
+      const sharedType = selectedBlocks.every((b) => {
+        const t = getTurnIntoType(b);
+        return t === firstType && (t !== "heading" || b.level === firstLevel);
+      })
         ? firstType
         : "";
       const sharedLevel = sharedType === "heading" ? firstLevel : 0;
@@ -1064,7 +1081,7 @@ export const editorSelectionMethods = {
       const curBlock = this.blocks.find((b) => b.id === blockId) || block;
       this.openTurnIntoSubmenu({
         triggerBtn,
-        activeType: curBlock?.type || "",
+        activeType: getTurnIntoType(curBlock),
         activeLevel: curBlock?.level || 1,
         focusFirst,
         onPick: (opt) => {

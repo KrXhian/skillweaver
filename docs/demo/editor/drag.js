@@ -93,6 +93,10 @@ export const editorDragMethods = {
   },
 
   handlePointerMove(e) {
+    if (this.readOnly) {
+      this.cleanupPointerDrag();
+      return;
+    }
     const drag = this.pointerDrag;
     if (!drag) return;
 

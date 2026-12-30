@@ -46,6 +46,7 @@ import {
   AiModelPicker,
   PROVIDER_PRESETS,
   getActiveProfile,
+  getProviderModelPlaceholder,
   syncActiveProfileFields,
 } from "./models.js";
 import { AiSkillsDrawer } from "./skills.js";
@@ -58,6 +59,40 @@ function tauriListen(eventName, handler) {
   const listenFn = window.__TAURI__?.event?.listen;
   if (!listenFn) return Promise.resolve(() => {});
   return listenFn(eventName, handler);
+}
+
+export function resolveAiToolPermissions(prefs, storage) {
+  let vaultTools;
+  let webSearch;
+  let migrated = false;
+
+  if (typeof prefs?.ai_enable_vault_tools === "boolean") {
+    vaultTools = prefs.ai_enable_vault_tools;
+  } else {
+    let raw = null;
+    try {
+      raw = storage?.getItem?.("skillweaver.ai.vaultTools") ?? null;
+    } catch {
+      raw = null;
+    }
+    vaultTools = raw !== "0" && raw !== "false";
+    if (raw !== null) migrated = true;
+  }
+
+  if (typeof prefs?.ai_enable_web_search === "boolean") {
+    webSearch = prefs.ai_enable_web_search;
+  } else {
+    let raw = null;
+    try {
+      raw = storage?.getItem?.("skillweaver.ai.webSearch") ?? null;
+    } catch {
+      raw = null;
+    }
+    webSearch = raw === "1" || raw === "true";
+    if (raw !== null) migrated = true;
+  }
+
+  return { vaultTools, webSearch, migrated };
 }
 
 /**
@@ -129,6 +164,7 @@ export class AiPanel {
       onPromptRenameChat,
       onBeforeOpen,
       onOpenStateChange,
+      onToolPermissionsChange,
     }
   ) {
     this.panelEl = panelEl;
@@ -142,6 +178,7 @@ export class AiPanel {
     this.profileNameInput = profileNameInput;
     this.providerSelect = providerSelect;
     this.apiKeyInput = apiKeyInput;
+    this.toggleKeyVisBtn = toggleKeyVisBtn;
     this.baseUrlInput = baseUrlInput;
     this.modelInput = modelInput;
     this.cancelProfileBtn = cancelProfileBtn;
@@ -174,6 +211,7 @@ export class AiPanel {
     this.onClearEditorSelection = onClearEditorSelection;
     this.onBeforeOpen = onBeforeOpen;
     this.onOpenStateChange = onOpenStateChange;
+    this.onToolPermissionsChange = onToolPermissionsChange || null;
 
     this.openState = false;
     this.prefs = {
@@ -363,6 +401,7 @@ export class AiPanel {
 
     toggleKeyVisBtn.addEventListener("click", () => {
       this.apiKeyInput.type = this.apiKeyInput.type === "password" ? "text" : "password";
+      this.syncKeyVisibilityButton(this.apiKeyInput, this.toggleKeyVisBtn, "API key");
     });
 
     this.addProfileBtn?.addEventListener("click", () => {
@@ -378,6 +417,7 @@ export class AiPanel {
     this.providerSelect.addEventListener("change", () => {
       const nextProvider = this.providerSelect.value;
       const preset = PROVIDER_PRESETS[nextProvider];
+      this.modelInput.placeholder = getProviderModelPlaceholder(nextProvider);
       if (preset) {
         this.baseUrlInput.value = preset.baseUrl;
         const best = this.modelPicker.getBestCachedModel(
@@ -398,6 +438,11 @@ export class AiPanel {
       if (this.webSearchApiKeyInput) {
         this.webSearchApiKeyInput.type =
           this.webSearchApiKeyInput.type === "password" ? "text" : "password";
+        this.syncKeyVisibilityButton(
+          this.webSearchApiKeyInput,
+          this.toggleWebSearchKeyBtn,
+          "search API key"
+        );
       }
     });
     this.testWebSearchBtn?.addEventListener("click", () => this.testWebSearchSettings?.());
@@ -600,7 +645,7 @@ export class AiPanel {
     let startWidth = 340;
 
     this.resizerEl.addEventListener("mousedown", (e) => {
-      if (!this.openState) return;
+      if (!this.openState || this.panelEl.classList.contains("is-overlay")) return;
       dragging = true;
       startX = e.clientX;
       startWidth = this.panelEl.getBoundingClientRect().width;
@@ -634,6 +679,36 @@ export class AiPanel {
     return this.openState;
   }
 
+  handleEscape() {
+    if (this.mentions?.mentionPopoverEl && !this.mentions.mentionPopoverEl.hidden) {
+      this.mentions.close();
+      return true;
+    }
+    if (this.modelPicker?.isOpen?.()) {
+      this.modelPicker.close();
+      return true;
+    }
+    if (this.settingsDrawerEl && !this.settingsDrawerEl.hidden) {
+      if (this.profileFormOpen) {
+        this.profileFormOpen = false;
+        this.editingProfileId = null;
+        this.syncProfileFormVisibility?.();
+      } else {
+        this.toggleSettings?.(false);
+      }
+      return true;
+    }
+    if (this.historyDrawer?.isDrawerOpen?.()) {
+      this.historyDrawer.toggle(false);
+      return true;
+    }
+    if (this.skillsDrawer?.isDrawerOpen?.()) {
+      this.skillsDrawer.toggle(false);
+      return true;
+    }
+    return false;
+  }
+
   async open() {
     this.onBeforeOpen?.();
     this.openState = true;
@@ -656,6 +731,7 @@ export class AiPanel {
 
   close() {
     this.openState = false;
+    this.panelEl.classList?.remove("is-overlay");
     this.panelEl.hidden = true;
     this.resizerEl.hidden = true;
     this.toggleBtn?.classList.remove("active");

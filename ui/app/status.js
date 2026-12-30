@@ -27,6 +27,63 @@ import {
 export function createStatusHandlers(ctx) {
   const incMetrics = new IncrementalBlockMetrics();
   let pendingDirtyMeta = null;
+  let selectionMetricsVisible = false;
+  let selectionRafId = null;
+
+  const setText = (node, val) => {
+    if (node && node.textContent !== val) node.textContent = val;
+  };
+  const setTitle = (node, val) => {
+    if (node && node.title !== val) node.title = val;
+  };
+  const setHidden = (node, hidden) => {
+    const next = Boolean(hidden);
+    if (node && node.hidden !== next) node.hidden = next;
+  };
+
+  function clearPendingSelectionUpdate() {
+    if (selectionRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(selectionRafId);
+      }
+      selectionRafId = null;
+    }
+    if (ctx.state.statusSelectionTimer !== null && ctx.state.statusSelectionTimer !== undefined) {
+      clearTimeout(ctx.state.statusSelectionTimer);
+      ctx.state.statusSelectionTimer = null;
+    }
+  }
+
+  function hasNonCollapsedSelection() {
+    if (!ctx.state.currentFile || ctx.isGraphFullscreen()) return false;
+    if (ctx.state.rawMode) {
+      const isFullRawSel =
+        typeof ctx.rawEditor?.isSelectAllFull === "function"
+          ? ctx.rawEditor.isSelectAllFull()
+          : Boolean(ctx.rawEditor?._windowed && ctx.rawEditor?._selectAllFull);
+      if (isFullRawSel) {
+        return Boolean(ctx.rawEditor.getValue?.().length);
+      }
+      const ta = ctx.el.rawTextarea;
+      if (ta) {
+        return (ta.selectionEnd ?? 0) > (ta.selectionStart ?? 0);
+      }
+      if (ctx.rawEditor?.getSelectedText) {
+        return Boolean(ctx.rawEditor.getSelectedText());
+      }
+      return false;
+    }
+    if (ctx.editor?.selectedBlockIds?.size > 0) return true;
+    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+    if (ctx.el.blocksContainer && typeof sel.getRangeAt === "function") {
+      const range = sel.getRangeAt(0);
+      if (range && !ctx.el.blocksContainer.contains(range.commonAncestorContainer)) {
+        return false;
+      }
+    }
+    return true;
+  }
   function syncFoldButton() {
     if (!ctx.el.btnToggleFold) return;
     const allCollapsed = ctx.editor.areVisibleHeadingsCollapsed();
@@ -66,10 +123,24 @@ export function createStatusHandlers(ctx) {
     }
   }
 
-  function getActiveSelectionMetrics() {
+  function getActiveSelectionMetrics(tot = null) {
     if (!ctx.state.currentFile || ctx.isGraphFullscreen()) return null;
 
     if (ctx.state.rawMode) {
+      const isFullRawSel =
+        typeof ctx.rawEditor?.isSelectAllFull === "function"
+          ? ctx.rawEditor.isSelectAllFull()
+          : Boolean(ctx.rawEditor?._windowed && ctx.rawEditor?._selectAllFull);
+      if (isFullRawSel && tot) {
+        if (tot.chars === 0 && tot.words === 0) return null;
+        return {
+          label: "Selection",
+          words: tot.words,
+          chars: tot.chars,
+          tokens: tot.tokens,
+          readMins: tot.readMins,
+        };
+      }
       const slice = ctx.rawEditor
         ? ctx.rawEditor.getSelectedText()
         : (() => {
@@ -79,14 +150,56 @@ export function createStatusHandlers(ctx) {
             const end = ta.selectionEnd ?? 0;
             return end > start ? ta.value.slice(start, end) : "";
           })();
-      if (!slice || !slice.replace(/\u200B/g, "")) return null;
+      if (!slice) return null;
+      const m = extractRawMarkdownMetrics(slice);
+      if (m.chars === 0 && m.words === 0) return null;
       return {
         label: "Selection",
-        ...computeTextMetrics(slice),
+        ...m,
       };
     }
 
     if (ctx.editor.selectedBlockIds?.size > 0) {
+      const selIds = ctx.editor.selectedBlockIds;
+      const blocks = ctx.editor.getBlocksReadOnly?.();
+      if (Array.isArray(blocks) && blocks.length > 0) {
+        const count = selIds.size;
+        const label = `${count} block${count === 1 ? "" : "s"}`;
+        if (count === blocks.length && tot) {
+          return {
+            label,
+            words: tot.words,
+            chars: tot.chars,
+            tokens: tot.tokens,
+            readMins: tot.readMins,
+          };
+        }
+        if (incMetrics.byId.size === blocks.length) {
+          let totalWords = 0;
+          let totalProseChars = 0;
+          let nonEmptyProse = 0;
+          let totalTokens = 0;
+          let allHit = true;
+          for (const id of selIds) {
+            const m = incMetrics.byId.get(id);
+            if (!m) {
+              allHit = false;
+              break;
+            }
+            totalWords += m.words;
+            totalProseChars += m.proseChars;
+            nonEmptyProse += m.hasProse;
+            totalTokens += m.tokens;
+          }
+          if (allHit) {
+            const words = Math.max(0, totalWords);
+            const chars = Math.max(0, totalProseChars + Math.max(0, nonEmptyProse - 1));
+            const tokens = Math.max(0, totalTokens);
+            const readMins = words === 0 ? 0 : Math.max(1, Math.round(words / 225));
+            return { label, words, chars, tokens, readMins };
+          }
+        }
+      }
       const selectedBlocks = ctx.editor.getSelectedBlocks();
       if (selectedBlocks.length > 0) {
         const m = extractBlocksMetrics(selectedBlocks.map((s) => s.block || s));
@@ -120,6 +233,7 @@ export function createStatusHandlers(ctx) {
   }
 
   function updateStatusBarMetrics() {
+    clearPendingSelectionUpdate();
     if (!ctx.el.statusWords || !ctx.el.statusChars || !ctx.el.statusTokens) return;
 
     const hasVault = Boolean(ctx.state.vault);
@@ -127,26 +241,38 @@ export function createStatusHandlers(ctx) {
 
     if (ctx.el.statusModeBtn) {
       if (ctx.isGraphFullscreen() && hasVault) {
-        ctx.el.statusModeBtn.textContent = "Graph";
-        ctx.el.statusModeBtn.title = "Dock Graph to Side Panel";
-        ctx.el.statusModeBtn.hidden = false;
+        setText(ctx.el.statusModeBtn, "Graph");
+        setTitle(ctx.el.statusModeBtn, "Dock Graph to Side Panel");
+        setHidden(ctx.el.statusModeBtn, false);
       } else if (showFolder) {
-        ctx.el.statusModeBtn.textContent = "Folder";
-        ctx.el.statusModeBtn.title = ctx.state.currentFolderView
-          ? `Folder Explorer: ${ctx.state.currentFolderView}`
-          : "Folder Explorer: Vault Root";
-        ctx.el.statusModeBtn.hidden = false;
+        setText(ctx.el.statusModeBtn, "Folder");
+        setTitle(
+          ctx.el.statusModeBtn,
+          ctx.state.currentFolderView
+            ? `Folder Explorer: ${ctx.state.currentFolderView}`
+            : "Folder Explorer: Vault Root"
+        );
+        setHidden(ctx.el.statusModeBtn, false);
       } else if (ctx.state.currentFile) {
-        ctx.el.statusModeBtn.textContent = ctx.state.rawMode ? "Raw Markdown" : "Block Editor";
-        ctx.el.statusModeBtn.title = "Toggle Block / Raw Markdown (Ctrl+Shift+M)";
-        ctx.el.statusModeBtn.hidden = false;
+        if (ctx.state.readMode) {
+          setText(ctx.el.statusModeBtn, ctx.state.rawMode ? "Read Mode (Raw)" : "Read Mode");
+          setTitle(
+            ctx.el.statusModeBtn,
+            "Read Mode is on · Click to toggle Block / Raw Markdown (Ctrl+Shift+M)"
+          );
+        } else {
+          setText(ctx.el.statusModeBtn, ctx.state.rawMode ? "Raw Markdown" : "Block Editor");
+          setTitle(ctx.el.statusModeBtn, "Toggle Block / Raw Markdown (Ctrl+Shift+M)");
+        }
+        setHidden(ctx.el.statusModeBtn, false);
       } else {
-        ctx.el.statusModeBtn.hidden = true;
+        setHidden(ctx.el.statusModeBtn, true);
       }
     }
 
     if (showFolder) {
-      if (ctx.el.statusSelectionBadge) ctx.el.statusSelectionBadge.hidden = true;
+      selectionMetricsVisible = false;
+      setHidden(ctx.el.statusSelectionBadge, true);
       const entries = ctx.folderView.overview?.entries || [];
       let noteCount = 0;
       let dirCount = 0;
@@ -154,20 +280,24 @@ export function createStatusHandlers(ctx) {
         if (item.kind === "dir") dirCount++;
         else if (item.kind === "note") noteCount++;
       }
-      ctx.el.statusWords.textContent = `${noteCount} ${noteCount === 1 ? "note" : "notes"} · ${dirCount} ${dirCount === 1 ? "folder" : "folders"}`;
-      ctx.el.statusWords.hidden = false;
-      ctx.el.statusChars.hidden = true;
-      ctx.el.statusTokens.hidden = true;
-      if (ctx.el.statusReadtime) ctx.el.statusReadtime.hidden = true;
+      setText(
+        ctx.el.statusWords,
+        `${noteCount} ${noteCount === 1 ? "note" : "notes"} · ${dirCount} ${dirCount === 1 ? "folder" : "folders"}`
+      );
+      setHidden(ctx.el.statusWords, false);
+      setHidden(ctx.el.statusChars, true);
+      setHidden(ctx.el.statusTokens, true);
+      setHidden(ctx.el.statusReadtime, true);
       return;
     }
 
     if (!ctx.state.currentFile || ctx.isGraphFullscreen()) {
-      if (ctx.el.statusSelectionBadge) ctx.el.statusSelectionBadge.hidden = true;
-      ctx.el.statusWords.hidden = true;
-      ctx.el.statusChars.hidden = true;
-      ctx.el.statusTokens.hidden = true;
-      if (ctx.el.statusReadtime) ctx.el.statusReadtime.hidden = true;
+      selectionMetricsVisible = false;
+      setHidden(ctx.el.statusSelectionBadge, true);
+      setHidden(ctx.el.statusWords, true);
+      setHidden(ctx.el.statusChars, true);
+      setHidden(ctx.el.statusTokens, true);
+      setHidden(ctx.el.statusReadtime, true);
       return;
     }
 
@@ -191,36 +321,39 @@ export function createStatusHandlers(ctx) {
       ctx.state.docMetricsDirty = false;
     }
     const tot = ctx.state.cachedDocMetrics;
-    const sel = getActiveSelectionMetrics();
+    const sel = getActiveSelectionMetrics(tot);
 
-    ctx.el.statusWords.hidden = false;
-    ctx.el.statusChars.hidden = false;
-    ctx.el.statusTokens.hidden = !ctx.state.prefs?.show_token_count;
+    setHidden(ctx.el.statusWords, false);
+    setHidden(ctx.el.statusChars, false);
+    setHidden(ctx.el.statusTokens, !ctx.state.prefs?.show_token_count);
 
     if (sel) {
-      if (ctx.el.statusSelectionBadge) {
-        ctx.el.statusSelectionBadge.textContent = sel.label;
-        ctx.el.statusSelectionBadge.hidden = false;
-      }
-      ctx.el.statusWords.textContent = `${sel.words.toLocaleString()} / ${tot.words.toLocaleString()} words`;
-      ctx.el.statusChars.textContent = `${sel.chars.toLocaleString()} / ${tot.chars.toLocaleString()} chars`;
-      ctx.el.statusTokens.textContent = `~${sel.tokens.toLocaleString()} / ~${tot.tokens.toLocaleString()} tokens`;
-      ctx.el.statusTokens.title = `Selected ~${sel.tokens.toLocaleString()} tokens · Full note ~${tot.tokens.toLocaleString()} tokens`;
+      selectionMetricsVisible = true;
+      setText(ctx.el.statusSelectionBadge, sel.label);
+      setHidden(ctx.el.statusSelectionBadge, false);
+      setText(ctx.el.statusWords, `${sel.words.toLocaleString()} / ${tot.words.toLocaleString()} words`);
+      setText(ctx.el.statusChars, `${sel.chars.toLocaleString()} / ${tot.chars.toLocaleString()} chars`);
+      setText(ctx.el.statusTokens, `~${sel.tokens.toLocaleString()} / ~${tot.tokens.toLocaleString()} tokens`);
+      setTitle(
+        ctx.el.statusTokens,
+        `Selected ~${sel.tokens.toLocaleString()} tokens · Full note ~${tot.tokens.toLocaleString()} tokens`
+      );
     } else {
-      if (ctx.el.statusSelectionBadge) ctx.el.statusSelectionBadge.hidden = true;
-      ctx.el.statusWords.textContent = `${tot.words.toLocaleString()} words`;
-      ctx.el.statusChars.textContent = `${tot.chars.toLocaleString()} chars`;
-      ctx.el.statusTokens.textContent = `~${tot.tokens.toLocaleString()} tokens`;
+      selectionMetricsVisible = false;
+      setHidden(ctx.el.statusSelectionBadge, true);
+      setText(ctx.el.statusWords, `${tot.words.toLocaleString()} words`);
+      setText(ctx.el.statusChars, `${tot.chars.toLocaleString()} chars`);
+      setText(ctx.el.statusTokens, `~${tot.tokens.toLocaleString()} tokens`);
       const blockNote = typeof tot.blockCount === "number" ? ` across ${tot.blockCount} blocks` : "";
-      ctx.el.statusTokens.title = `Estimated LLM input tokens (~${tot.tokens.toLocaleString()}${blockNote})`;
+      setTitle(ctx.el.statusTokens, `Estimated LLM input tokens (~${tot.tokens.toLocaleString()}${blockNote})`);
     }
 
     if (ctx.el.statusReadtime) {
       if (tot.words > 0) {
-        ctx.el.statusReadtime.textContent = `${tot.readMins} min read`;
-        ctx.el.statusReadtime.hidden = false;
+        setText(ctx.el.statusReadtime, `${tot.readMins} min read`);
+        setHidden(ctx.el.statusReadtime, false);
       } else {
-        ctx.el.statusReadtime.hidden = true;
+        setHidden(ctx.el.statusReadtime, true);
       }
     }
   }
@@ -245,28 +378,139 @@ export function createStatusHandlers(ctx) {
     }, delayMs);
   }
 
-  function scheduleStatusSelectionUpdate(delayMs = 60) {
-    clearTimeout(ctx.state.statusSelectionTimer);
+  function scheduleStatusSelectionUpdate(delayMs = 32) {
+    const hasSel = hasNonCollapsedSelection();
+    if (!selectionMetricsVisible && !hasSel) {
+      clearPendingSelectionUpdate();
+      return;
+    }
+    if (selectionMetricsVisible !== hasSel) {
+      if (selectionRafId !== null) return;
+      if (ctx.state.statusSelectionTimer !== null && ctx.state.statusSelectionTimer !== undefined) {
+        clearTimeout(ctx.state.statusSelectionTimer);
+        ctx.state.statusSelectionTimer = null;
+      }
+      if (
+        typeof requestAnimationFrame === "function" &&
+        (typeof document === "undefined" || !document.hidden)
+      ) {
+        selectionRafId = requestAnimationFrame(() => {
+          selectionRafId = null;
+          updateStatusBarMetrics();
+        });
+      } else {
+        ctx.state.statusSelectionTimer = setTimeout(() => {
+          ctx.state.statusSelectionTimer = null;
+          updateStatusBarMetrics();
+        }, 0);
+      }
+      return;
+    }
+    if (selectionRafId !== null || ctx.state.statusSelectionTimer !== null) {
+      return;
+    }
+    const clampedDelay = Math.max(16, Math.min(40, Number(delayMs) || 32));
     ctx.state.statusSelectionTimer = setTimeout(() => {
       ctx.state.statusSelectionTimer = null;
       updateStatusBarMetrics();
-    }, delayMs);
+    }, clampedDelay);
+  }
+
+  function fitBreadcrumb() {
+    const bc = ctx.el.breadcrumb;
+    if (!bc) return;
+    const titlebar = ctx.el.titlebar || bc.closest?.(".topbar") || null;
+    const ancestors = Array.from(bc.querySelectorAll?.(".breadcrumb-ancestor") || []);
+    const seps = Array.from(bc.querySelectorAll?.(".breadcrumb-ancestor-sep") || []);
+    const currentEl = bc.querySelector?.(".breadcrumb-current") || null;
+
+    titlebar?.classList?.remove?.("is-topbar-compact-1", "is-topbar-compact-2");
+    for (const el of ancestors) el.hidden = false;
+    for (const el of seps) el.hidden = false;
+    if (currentEl?.dataset?.fullLeaf) {
+      currentEl.textContent = currentEl.dataset.fullLeaf;
+    }
+
+    const hasContainerWidth = () => Boolean(bc.clientWidth > 0 || (titlebar && titlebar.clientWidth > 0));
+    if (!hasContainerWidth()) return;
+    const isCurrentTextOverflowing = () => {
+      if (!currentEl) return false;
+      if (currentEl.scrollWidth > currentEl.clientWidth) return true;
+      if (
+        typeof document !== "undefined" &&
+        typeof document.createRange === "function" &&
+        typeof currentEl.getBoundingClientRect === "function" &&
+        currentEl.firstChild
+      ) {
+        const boxW = currentEl.getBoundingClientRect().width;
+        if (boxW > 0) {
+          const range = document.createRange();
+          range.selectNodeContents(currentEl);
+          const textW = range.getBoundingClientRect().width;
+          if (textW > boxW + 0.05) return true;
+        }
+      }
+      return false;
+    };
+    const isOverflowing = () => {
+      if (bc.clientWidth === 0) return true;
+      if (bc.scrollWidth > bc.clientWidth) return true;
+      if (isCurrentTextOverflowing()) return true;
+      return false;
+    };
+
+    const fitLeafAndAncestors = () => {
+      for (const el of ancestors) el.hidden = false;
+      for (const el of seps) el.hidden = false;
+      if (currentEl?.dataset?.fullLeaf) {
+        currentEl.textContent = currentEl.dataset.fullLeaf;
+      }
+      for (let i = 0; i < ancestors.length && isOverflowing(); i++) {
+        ancestors[i].hidden = true;
+        const g = ancestors[i].dataset?.bcGroup;
+        const sep = g !== undefined ? seps.find((s) => s.dataset?.bcGroup === g) : seps[i];
+        if (sep) sep.hidden = true;
+      }
+      if (currentEl?.dataset?.stemLeaf && isOverflowing()) {
+        currentEl.textContent = currentEl.dataset.stemLeaf;
+      }
+    };
+
+    fitLeafAndAncestors();
+
+    // Progressive topbar compaction when wide sidebar + Read Mode squeeze #breadcrumb below usable width
+    if (
+      titlebar?.classList &&
+      (bc.clientWidth < 56 || (currentEl && isCurrentTextOverflowing() && bc.clientWidth < 80))
+    ) {
+      titlebar.classList.add("is-topbar-compact-1");
+      fitLeafAndAncestors();
+    }
+    if (titlebar?.classList && bc.clientWidth < 56) {
+      titlebar.classList.add("is-topbar-compact-2");
+      fitLeafAndAncestors();
+    }
   }
 
   function renderBreadcrumb(folderRel = "", fileRel = null) {
     if (!ctx.el.breadcrumb) return;
     if (!ctx.state.vault) {
       ctx.el.breadcrumb.textContent = "Skillweaver";
+      ctx.el.breadcrumb.title = "Skillweaver";
       return;
     }
 
     const rootName = ctx.state.vault.root_name || "Vault";
     const parts = folderRel ? folderRel.split("/").filter(Boolean) : [];
+    const leaf = fileRel ? (fileRel.split("/").pop() || fileRel) : null;
+    const fullPath = [rootName, ...parts, ...(leaf ? [leaf] : [])].join(" / ");
     const frag = document.createDocumentFragment();
+    let groupIdx = 0;
 
-    const addSep = () => {
+    const addSep = (bcGroup = null) => {
       const sep = document.createElement("span");
-      sep.className = "breadcrumb-sep";
+      sep.className = bcGroup !== null ? "breadcrumb-sep breadcrumb-ancestor-sep" : "breadcrumb-sep";
+      if (bcGroup !== null) sep.dataset.bcGroup = String(bcGroup);
       sep.textContent = "/";
       frag.appendChild(sep);
     };
@@ -276,50 +520,62 @@ export function createStatusHandlers(ctx) {
       rootBtn.type = "button";
       rootBtn.className = "breadcrumb-link breadcrumb-current";
       rootBtn.textContent = rootName;
-      rootBtn.title = "Open Root Folder Explorer";
+      rootBtn.title = fullPath;
       rootBtn.addEventListener("click", () => ctx.openFolderView(""));
       frag.appendChild(rootBtn);
     } else {
+      const g = groupIdx++;
       const rootBtn = document.createElement("button");
       rootBtn.type = "button";
-      rootBtn.className = "breadcrumb-link";
+      rootBtn.className = "breadcrumb-link breadcrumb-ancestor";
+      rootBtn.dataset.bcGroup = String(g);
       rootBtn.textContent = rootName;
-      rootBtn.title = "Open Root Folder Explorer";
+      rootBtn.title = `Open Root Folder Explorer (${rootName})`;
       rootBtn.addEventListener("click", () => ctx.openFolderView(""));
       frag.appendChild(rootBtn);
+      addSep(g);
     }
 
     for (let i = 0; i < parts.length; i++) {
-      addSep();
       const prefix = parts.slice(0, i + 1).join("/");
       const isLastFolder = i === parts.length - 1 && !fileRel;
       if (isLastFolder) {
         const span = document.createElement("span");
         span.className = "breadcrumb-current";
         span.textContent = parts[i];
+        span.title = fullPath;
         frag.appendChild(span);
       } else {
+        const g = groupIdx++;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "breadcrumb-link";
+        btn.className = "breadcrumb-link breadcrumb-ancestor";
+        btn.dataset.bcGroup = String(g);
         btn.textContent = parts[i];
         btn.title = `Open Folder "${prefix}"`;
         btn.addEventListener("click", () => ctx.openFolderView(prefix));
         frag.appendChild(btn);
+        addSep(g);
       }
     }
 
-    if (fileRel) {
-      addSep();
-      const leaf = fileRel.split("/").pop() || fileRel;
+    if (leaf) {
       const span = document.createElement("span");
       span.className = "breadcrumb-current";
       span.textContent = leaf;
+      span.dataset.fullLeaf = leaf;
+      const stem = leaf.replace(/\.md$/i, "");
+      if (stem && stem !== leaf) {
+        span.dataset.stemLeaf = stem;
+      }
+      span.title = fullPath;
       frag.appendChild(span);
     }
 
     ctx.el.breadcrumb.innerHTML = "";
+    ctx.el.breadcrumb.title = fullPath;
     ctx.el.breadcrumb.appendChild(frag);
+    fitBreadcrumb();
   }
 
   function renderBacklinks(backlinks = []) {
@@ -372,6 +628,7 @@ export function createStatusHandlers(ctx) {
     updateStatusBarMetrics,
     scheduleStatusMetricsUpdate,
     scheduleStatusSelectionUpdate,
+    fitBreadcrumb,
     renderBreadcrumb,
     renderBacklinks,
     loadBacklinksAsync,

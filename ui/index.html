@@ -81,6 +81,14 @@
           </svg>
         </button>
 
+        <button id="btn-toggle-read-mode" class="icon-btn topbar-read-mode-btn" type="button" title="Read Mode (lock note for reading)" aria-label="Read Mode" aria-pressed="false">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H10a2 2 0 0 1 2 2v14a2 2 0 0 0-2-2H4.5A2.5 2.5 0 0 1 2 14.5z"></path>
+            <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H14a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h5.5A2.5 2.5 0 0 0 22 14.5z"></path>
+          </svg>
+          <span class="read-mode-label">Read</span>
+        </button>
+
         <button id="btn-toggle-graph" class="icon-btn" type="button" title="Knowledge Graph (Ctrl+G)" aria-label="Graph View">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="6" cy="7" r="2.5"></circle>
@@ -102,6 +110,12 @@
           </button>
           <div id="page-menu" class="page-menu-popover" role="menu" aria-label="Page menu" hidden>
             <div class="page-menu-section-label">Page view</div>
+            <button id="menu-toggle-read-mode" class="page-menu-item" type="button" role="switch" aria-checked="false">
+              <span class="page-menu-item-left">
+                <span>Read Mode</span>
+              </span>
+              <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+            </button>
             <button id="menu-toggle-format-bar" class="page-menu-item" type="button" role="switch" aria-checked="true">
               <span class="page-menu-item-left">
                 <span>Format bar</span>
@@ -132,17 +146,21 @@
             <div class="popover-divider"></div>
             <button id="menu-toggle-raw" class="page-menu-item" type="button" role="menuitem">
               <span class="page-menu-item-left">
-                <span class="page-menu-check" aria-hidden="true"></span>
                 <span>Raw Markdown</span>
               </span>
-              <kbd class="page-menu-kbd">Ctrl+Shift+M</kbd>
+              <span class="page-menu-item-right">
+                <span class="page-menu-check" aria-hidden="true"></span>
+                <kbd class="page-menu-kbd">Ctrl+Shift+M</kbd>
+              </span>
             </button>
             <button id="menu-toggle-terminal" class="page-menu-item" type="button" role="menuitem">
               <span class="page-menu-item-left">
-                <span class="page-menu-check" aria-hidden="true"></span>
                 <span>Terminal</span>
               </span>
-              <kbd class="page-menu-kbd">Ctrl+`</kbd>
+              <span class="page-menu-item-right">
+                <span class="page-menu-check" aria-hidden="true"></span>
+                <kbd class="page-menu-kbd">Ctrl+`</kbd>
+              </span>
             </button>
           </div>
         </div>
@@ -167,12 +185,18 @@
       <!-- Left Sidebar -->
       <aside id="sidebar" class="sidebar" aria-label="Folder explorer">
         <div class="sidebar-header">
-          <button id="btn-vault-name" class="vault-title-btn" type="button" title="Open another folder (Ctrl+O)">
-            <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-              <path d="M1.5 3.5h4.2l1.4 1.5h7.4v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/>
-            </svg>
-            <span id="vault-name" class="vault-name">No Folder</span>
-          </button>
+          <div class="workspace-menu-wrap">
+            <button id="btn-vault-name" class="vault-title-btn" type="button" title="Switch workspace" aria-haspopup="menu" aria-expanded="false">
+              <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                <path d="M1.5 3.5h4.2l1.4 1.5h7.4v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/>
+              </svg>
+              <span id="vault-name" class="vault-name">No Folder</span>
+              <svg class="workspace-chevron" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4.2L6 7.7L9.5 4.2"/>
+              </svg>
+            </button>
+            <div id="workspace-menu" class="workspace-menu-popover" role="menu" aria-label="Workspaces" hidden></div>
+          </div>
           <div class="sidebar-actions">
             <button id="btn-open-folder" class="icon-btn" type="button" title="Open Folder (Ctrl+O)" aria-label="Open Folder">
               <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
@@ -310,7 +334,7 @@
               </svg>
               <span>Settings</span>
             </span>
-            <span class="sidebar-settings-kbd">Ctrl+,</span>
+            <kbd class="sidebar-settings-kbd">Ctrl+,</kbd>
           </button>
         </div>
       </aside>
@@ -331,9 +355,9 @@
             <span id="conflict-banner-text" class="conflict-banner-text"></span>
           </div>
           <div class="conflict-banner-actions">
-            <button id="btn-conflict-diff" class="conflict-btn" type="button">View Diff</button>
+            <button id="btn-conflict-diff" class="conflict-btn" type="button">Compare</button>
             <button id="btn-conflict-keep" class="conflict-btn" type="button">Keep Mine</button>
-            <button id="btn-conflict-reload" class="conflict-btn conflict-btn-primary" type="button">Reload</button>
+            <button id="btn-conflict-reload" class="conflict-btn" type="button">Use saved file</button>
           </div>
         </div>
 
@@ -431,7 +455,6 @@
               <div class="document-sheet">
                 <div id="doc-header" class="doc-header">
                   <h1 id="doc-title" class="doc-title" title="Double-click to rename file"></h1>
-                  <div id="doc-path-hint" class="doc-path-hint"></div>
                 </div>
 
                 <div id="blocks-container" class="blocks-container"></div>
@@ -472,13 +495,14 @@
           <div class="graph-side-header">
             <div class="graph-side-header-left">
               <span class="graph-side-title">GRAPH</span>
-              <span id="graph-side-stats" class="graph-side-stats">0 notes · 0 links</span>
+              <span id="graph-side-stats" class="graph-side-stats" title="0 notes · 0 links">0 notes</span>
             </div>
             <div class="graph-side-actions">
-              <button id="graph-side-local-toggle" class="icon-btn active" type="button" title="Switch: This note / Whole vault (L)" aria-label="Switch between This note and Whole vault">
-                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-                  <circle cx="8" cy="8" r="5"/>
-                  <circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/>
+              <button id="graph-side-local-toggle" class="icon-btn" type="button" title="Show whole vault (L)" aria-label="Show whole vault (L)">
+                <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="8" cy="8" r="5.5"/>
+                  <path d="M2.6 8h10.8"/>
+                  <ellipse cx="8" cy="8" rx="2.6" ry="5.5"/>
                 </svg>
               </button>
               <button id="graph-side-cluster-toggle" class="icon-btn" type="button" title="Cluster by Topic Communities (B)" aria-label="Cluster by Topic Communities">
@@ -581,12 +605,12 @@
           </div>
           <button id="btn-toggle-ai" class="frobbly-fab" type="button" aria-label="Ask Frobbly (Ctrl+J)" title="Ask Frobbly (Ctrl+J)">
             <svg id="frobbly-frog-svg" class="frog-svg" width="30" height="30" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-              <path d="M15 28 C12.5 23, 14 14.5, 22 14.5 C26.5 14.5, 29 17.5, 29.8 19.8 C31.2 19.2, 32.8 19.2, 34.2 19.8 C35 17.5, 37.5 14.5, 42 14.5 C50 14.5, 51.5 23, 49 28 C53.5 31.5, 54.5 38.5, 50.5 43.5 C46.2 49, 39.5 51, 32 51 C24.5 51, 17.8 49, 13.5 43.5 C9.5 38.5, 10.5 31.5, 15 28 Z" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
-              <circle class="frog-eye" cx="22.5" cy="24.5" r="3.2" fill="currentColor" />
-              <circle class="frog-eye" cx="41.5" cy="24.5" r="3.2" fill="currentColor" />
-              <path class="frog-mouth-closed" d="M25.5 37.5 Q32 42.5 38.5 37.5" stroke="currentColor" stroke-width="3.1" stroke-linecap="round" fill="none" />
+              <path d="M15 28 C12.5 23, 14 14.5, 22 14.5 C26.5 14.5, 29 17.5, 29.8 19.8 C31.2 19.2, 32.8 19.2, 34.2 19.8 C35 17.5, 37.5 14.5, 42 14.5 C50 14.5, 51.5 23, 49 28 C53.5 31.5, 54.5 38.5, 50.5 43.5 C46.2 49, 39.5 51, 32 51 C24.5 51, 17.8 49, 13.5 43.5 C9.5 38.5, 10.5 31.5, 15 28 Z" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" />
+              <circle class="frog-eye" cx="22.5" cy="24.5" r="3.4" fill="currentColor" />
+              <circle class="frog-eye" cx="41.5" cy="24.5" r="3.4" fill="currentColor" />
+              <path class="frog-mouth-closed" d="M25.5 37.5 Q32 42.5 38.5 37.5" stroke="currentColor" stroke-width="3.3" stroke-linecap="round" fill="none" />
               <g class="frog-mouth-open">
-                <path d="M24 36.5 Q32 48.5 40 36.5 Q32 38.2 24 36.5 Z" fill="var(--sw-mouth-fill)" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round" />
+                <path d="M24 36.5 Q32 48.5 40 36.5 Q32 38.2 24 36.5 Z" fill="var(--sw-fab-mouth-fill, var(--sw-mouth-fill))" stroke="currentColor" stroke-width="2.7" stroke-linejoin="round" />
               </g>
             </svg>
           </button>
@@ -715,7 +739,7 @@
         <div id="ai-profile-form" class="ai-profile-form" hidden>
           <label class="ai-field">
             <span>Key Label</span>
-            <input id="ai-profile-name" type="text" placeholder="e.g. Google API Key 1" autocomplete="off" />
+            <input id="ai-profile-name" type="text" placeholder="My AI key" autocomplete="off" />
           </label>
           <label class="ai-field">
             <span>Provider</span>
@@ -729,16 +753,16 @@
             </select>
           </label>
           <label class="ai-field">
-            <span>API Key <small>(encrypted in ~/.skillweaver/ai.prefs)</small></span>
+            <span>API Key <small>(stored encrypted on this PC)</small></span>
             <div class="ai-key-row">
               <input id="ai-api-key" type="password" placeholder="Paste your API key..." autocomplete="off" />
-              <button id="ai-toggle-key" class="top-text-btn" type="button" title="Show/Hide Key">Eye</button>
+              <button id="ai-toggle-key" class="top-text-btn" type="button" title="Show API key" aria-label="Show API key" aria-pressed="false">Show</button>
             </div>
           </label>
           <label class="ai-field">
             <span>Model</span>
             <div class="ai-model-row">
-              <input id="ai-model" type="text" placeholder="e.g. gemini-3.5-flash-lite" autocomplete="off" />
+              <input id="ai-model" type="text" placeholder="e.g. gpt-4o-mini" autocomplete="off" />
               <button id="ai-btn-pick-model" class="top-text-btn ai-model-icon-btn" type="button" title="Show available models">▾</button>
               <button id="ai-btn-fetch-models" class="top-text-btn ai-model-icon-btn" type="button" title="Fetch live models from provider">↻</button>
             </div>
@@ -755,7 +779,7 @@
 
         <div id="ai-web-search-section" class="ai-web-search-section">
           <div class="ai-profiles-header">
-            <span class="ai-profiles-title">Web Search (Opt-In)</span>
+            <span class="ai-profiles-title">Web Search</span>
           </div>
           <label class="ai-field">
             <span>Search Backend</span>
@@ -768,10 +792,10 @@
             </select>
           </label>
           <label id="ai-web-search-key-field" class="ai-field" hidden>
-            <span>Search API Key <small>(encrypted in ~/.skillweaver/ai.prefs)</small></span>
+            <span>Search API Key <small>(stored encrypted on this PC)</small></span>
             <div class="ai-key-row">
               <input id="ai-web-search-api-key" type="password" placeholder="Paste search API key..." autocomplete="off" />
-              <button id="ai-toggle-web-search-key" class="top-text-btn" type="button" title="Show/Hide Search Key">Eye</button>
+              <button id="ai-toggle-web-search-key" class="top-text-btn" type="button" title="Show search API key" aria-label="Show search API key" aria-pressed="false">Show</button>
             </div>
           </label>
           <label id="ai-web-search-url-field" class="ai-field" hidden>
@@ -902,16 +926,39 @@
     </div>
   </div>
 
+  <!-- Full-window Picture & Diagram Zoom Viewer -->
+  <div id="image-viewer-overlay" class="image-viewer-overlay modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="Image viewer">
+    <div class="image-viewer-toolbar" role="toolbar" aria-label="Image zoom controls">
+      <button id="image-viewer-zoom-out" class="image-viewer-btn" type="button" title="Zoom out (-)" aria-label="Zoom out">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <path d="M3.5 8h9"/>
+        </svg>
+      </button>
+      <span id="image-viewer-percent" class="image-viewer-percent" aria-live="polite">100%</span>
+      <button id="image-viewer-zoom-in" class="image-viewer-btn" type="button" title="Zoom in (+)" aria-label="Zoom in">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 3.5v9M3.5 8h9"/>
+        </svg>
+      </button>
+      <button id="image-viewer-fit" class="image-viewer-btn image-viewer-fit-btn" type="button" title="Fit to window (0)" aria-label="Fit to window">Fit</button>
+      <button id="image-viewer-close" class="image-viewer-btn" type="button" title="Close (Esc)" aria-label="Close viewer">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8"/>
+        </svg>
+      </button>
+    </div>
+    <div class="image-viewer-stage"></div>
+  </div>
+
   <!-- Disk Conflict Diff Modal -->
   <div id="diff-modal" class="modal-backdrop diff-modal-backdrop" hidden>
     <div class="modal-panel diff-modal-panel" role="dialog" aria-modal="true" aria-labelledby="diff-modal-title">
       <div class="diff-modal-header">
         <div class="diff-modal-heading">
-          <h2 id="diff-modal-title" class="diff-modal-title">External Changes on Disk</h2>
+          <h2 id="diff-modal-title" class="diff-modal-title">This note changed outside Skillweaver</h2>
           <span id="diff-modal-subtitle" class="diff-modal-subtitle"></span>
         </div>
         <div class="diff-modal-header-right">
-          <span id="diff-modal-stats" class="diff-modal-stats"></span>
           <button id="diff-modal-close" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close Diff">
             <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
               <path d="M4 4l8 8M12 4l-8 8"/>
@@ -920,14 +967,14 @@
         </div>
       </div>
       <div class="diff-modal-legend">
-        <span class="diff-legend-item diff-legend-del">− Only in your unsaved buffer</span>
-        <span class="diff-legend-item diff-legend-add">+ On disk</span>
+        <span class="diff-legend-item diff-legend-del">− Only in your version</span>
+        <span class="diff-legend-item diff-legend-add">+ Only in the saved file</span>
       </div>
       <div id="diff-modal-body" class="diff-modal-body"></div>
       <div class="diff-modal-footer">
         <button id="diff-btn-cancel" class="secondary-btn" type="button">Close</button>
         <button id="diff-btn-keep" class="secondary-btn" type="button">Keep Mine</button>
-        <button id="diff-btn-reload" class="primary-btn" type="button">Reload from Disk</button>
+        <button id="diff-btn-reload" class="secondary-btn" type="button">Use saved file</button>
       </div>
     </div>
   </div>
@@ -1031,6 +1078,8 @@
       <div class="settings-modal-body">
         <nav class="settings-nav" role="tablist" aria-label="Settings categories">
           <button class="settings-nav-btn active" type="button" role="tab" aria-selected="true" data-settings-tab="appearance">Appearance</button>
+          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="editor">Editor</button>
+          <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="performance">Performance</button>
           <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="startup">Starting and closing</button>
           <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="frobbly">Frobbly AI</button>
           <button class="settings-nav-btn" type="button" role="tab" aria-selected="false" data-settings-tab="history">History &amp; Storage</button>
@@ -1052,7 +1101,7 @@
               </div>
             </div>
             <div>
-              <div class="settings-section-label">Time-of-Day Pond Theme</div>
+              <div class="settings-section-label">Theme</div>
               <div class="settings-theme-grid">
                 <button class="settings-theme-card active" type="button" data-settings-theme="morning" aria-pressed="true">
                   <span class="settings-theme-swatch is-morning" aria-hidden="true"></span>
@@ -1071,6 +1120,10 @@
                 </button>
               </div>
             </div>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="editor" role="tabpanel" hidden>
+            <h3 class="settings-panel-title">Editor</h3>
             <div class="settings-row">
               <div class="settings-row-info">
                 <span class="settings-row-title">Format bar</span>
@@ -1091,8 +1144,30 @@
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
+                <span class="settings-row-title">Show code and math buttons in toolbar</span>
+                <span class="settings-row-desc">Keep Inline Code, Inline Math, Code Block, and Math Block visible instead of inside &hellip;</span>
+              </div>
+              <button id="settings-switch-code-math-toolbar" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle code and math toolbar buttons">
+                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+              </button>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Show token count in status bar</span>
+                <span class="settings-row-desc">Show estimated AI token count beside word and character counts.</span>
+              </div>
+              <button id="settings-switch-token-count" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle token count in status bar">
+                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-panel" data-settings-panel="performance" role="tabpanel" hidden>
+            <h3 class="settings-panel-title">Performance</h3>
+            <div class="settings-row">
+              <div class="settings-row-info">
                 <span class="settings-row-title">Graphics</span>
-                <span class="settings-row-desc">Applies after a restart. Save power asks Windows to use your integrated GPU on dual-GPU laptops. If you change Windows Display &gt; Graphics manually, pick msedgewebview2.exe (note: this affects other WebView2 apps too).</span>
+                <span class="settings-row-desc">On laptops with two graphics chips, Save power asks Windows to use the integrated graphics chip. Shows higher RAM use, because integrated graphics shares your computer's memory. Restart Skillweaver to apply.</span>
               </div>
               <select id="settings-graphics-mode" class="settings-select" aria-label="Graphics mode">
                 <option value="auto">Let Windows decide</option>
@@ -1143,16 +1218,16 @@
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Search my notes</span>
+                <span class="settings-row-title">Read my notes</span>
                 <span class="settings-row-desc">Let Frobbly search and read your notes when answering questions.</span>
               </div>
-              <button id="settings-switch-vault-tools" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Toggle Search my notes">
+              <button id="settings-switch-vault-tools" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Toggle Read my notes">
                 <span class="sw-switch is-on"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Web search (opt-in)</span>
+                <span class="settings-row-title">Web search</span>
                 <span class="settings-row-desc">Let Frobbly look up public web results when you turn it on.</span>
               </div>
               <button id="settings-switch-web-search" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Web search">
@@ -1187,34 +1262,18 @@
               <button id="settings-history-purge-note" class="secondary-btn history-danger-btn" type="button" hidden>Delete old versions of this note</button>
               <button id="settings-history-purge-vault" class="secondary-btn history-danger-btn" type="button" hidden>Delete all old versions</button>
             </div>
-            <div class="settings-section-label" style="margin-top:16px;">Advanced</div>
-            <div class="settings-row">
-              <div class="settings-row-info">
-                <span class="settings-row-title">Share history in Git</span>
-                <span class="settings-row-desc">Updates .skillweaver/history/.gitignore only.</span>
+            <details class="settings-advanced">
+              <summary class="settings-section-label settings-advanced-summary">Advanced</summary>
+              <div class="settings-row">
+                <div class="settings-row-info">
+                  <span class="settings-row-title">Share history in Git</span>
+                  <span class="settings-row-desc">Updates .skillweaver/history/.gitignore only.</span>
+                </div>
+                <button id="settings-switch-history-git" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Share history in Git">
+                  <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
+                </button>
               </div>
-              <button id="settings-switch-history-git" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle Share history in Git">
-                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
-              </button>
-            </div>
-            <div class="settings-row">
-              <div class="settings-row-info">
-                <span class="settings-row-title">Show token count in status bar</span>
-                <span class="settings-row-desc">Show estimated AI token count beside word and character counts.</span>
-              </div>
-              <button id="settings-switch-token-count" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle token count in status bar">
-                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
-              </button>
-            </div>
-            <div class="settings-row">
-              <div class="settings-row-info">
-                <span class="settings-row-title">Show code and math buttons in toolbar</span>
-                <span class="settings-row-desc">Keep Inline Code, Inline Math, Code Block, and Math Block visible instead of inside &hellip;</span>
-              </div>
-              <button id="settings-switch-code-math-toolbar" class="settings-switch-btn" type="button" role="switch" aria-checked="false" aria-label="Toggle code and math toolbar buttons">
-                <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
-              </button>
-            </div>
+            </details>
           </section>
 
           <section class="settings-panel" data-settings-panel="shortcuts" role="tabpanel" hidden>
@@ -1236,7 +1295,7 @@
               <div class="settings-about-meta">
                 <div class="settings-about-name">
                   <span>Skillweaver</span>
-                  <span id="settings-about-version" class="settings-version-pill">v1.6.6</span>
+                  <span id="settings-about-version" class="settings-version-pill">v1.7.0</span>
                 </div>
                 <span class="settings-row-desc">Maintained by Frobbly Foundation · Apache-2.0 License</span>
                 <span class="settings-row-desc">Local-first block Markdown editor over plain .md folders.</span>

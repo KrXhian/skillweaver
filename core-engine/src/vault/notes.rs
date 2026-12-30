@@ -275,6 +275,7 @@ fn verify_expected_destination_for_publish(
 
 struct WriteWithHistoryOpts<'a> {
     expected_hash: Option<&'a str>,
+    expect_absent: bool,
     force: bool,
     trigger: HistoryTrigger,
     requirement: HistoryRequirement,
@@ -300,11 +301,64 @@ fn write_note_with_history_locked_hooked(
 ) -> Result<CheckedWriteOutcome, String> {
     let WriteWithHistoryOpts {
         expected_hash,
+        expect_absent,
         force,
         trigger,
         requirement,
     } = opts;
     let full = resolve_vault_path(canon_root, norm_rel)?;
+    let new_hash = content_hash(content);
+
+    if expect_absent {
+        if let Some(parent) = full.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create parent folder for {norm_rel}: {e}"))?;
+        }
+        let publish_outcome = match crate::fs_util::create_file_atomic_durable(
+            &full,
+            content.as_bytes(),
+        ) {
+            Ok(outcome) => outcome,
+            Err(crate::fs_util::ExclusiveCreateError::AlreadyExists) => {
+                return match read_note(canon_root, norm_rel) {
+                    Ok(disk_md) => {
+                        let disk_hash = content_hash(&disk_md);
+                        let mtime_ms = read_note_mtime_ms(canon_root, norm_rel);
+                        Ok(CheckedWriteOutcome::ModifiedOnDisk {
+                            disk_md,
+                            disk_hash,
+                            mtime_ms,
+                        })
+                    }
+                    Err(err) if err.is_not_found() => Ok(CheckedWriteOutcome::DeletedOnDisk),
+                    Err(err) => Err(format!(
+                        "File reappeared at {norm_rel} and could not be read: {err}"
+                    )),
+                };
+            }
+            Err(crate::fs_util::ExclusiveCreateError::UnsupportedPublication(io_err)) => {
+                return Err(format!(
+                        "Safe atomic note recreation is not supported on this filesystem for {norm_rel}: {io_err}"
+                    ));
+            }
+            Err(crate::fs_util::ExclusiveCreateError::Io(io_err)) => {
+                return Err(format!("Failed to recreate {norm_rel}: {io_err}"));
+            }
+        };
+        invalidate_vault_structure_and_entry(canon_root, norm_rel);
+        let mtime_ms = read_note_mtime_ms(canon_root, norm_rel);
+        let sidecar_error =
+            super::blocks::sync_note_block_sidecar_from_markdown(canon_root, norm_rel, content)
+                .err();
+        return Ok(CheckedWriteOutcome::Saved {
+            content_hash: new_hash,
+            mtime_ms,
+            sidecar_error,
+            publish_warning: publish_outcome.combined_warning(),
+            history_warning: None,
+        });
+    }
+
     let mut verified_disk_hash: Option<String> = None;
 
     if !force {
@@ -339,7 +393,6 @@ fn write_note_with_history_locked_hooked(
         }
     }
 
-    let new_hash = content_hash(content);
     let mut history_warning: Option<String> = None;
     let mut fast_coalesced_pending_update = false;
 
@@ -505,6 +558,30 @@ pub fn write_note_with_history(
     trigger: HistoryTrigger,
     requirement: HistoryRequirement,
 ) -> Result<CheckedWriteOutcome, String> {
+    write_note_with_history_checked(
+        root,
+        rel_path,
+        content,
+        expected_hash,
+        false,
+        force,
+        trigger,
+        requirement,
+    )
+}
+
+/// Variant of `write_note_with_history` supporting atomic create-only recreation (`expect_absent`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_note_with_history_checked(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    expect_absent: bool,
+    force: bool,
+    trigger: HistoryTrigger,
+    requirement: HistoryRequirement,
+) -> Result<CheckedWriteOutcome, String> {
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let norm_rel = normalize_rel_path(rel_path)?;
@@ -516,6 +593,7 @@ pub fn write_note_with_history(
         content,
         WriteWithHistoryOpts {
             expected_hash,
+            expect_absent,
             force,
             trigger,
             requirement,
@@ -550,6 +628,7 @@ where
         content,
         WriteWithHistoryOpts {
             expected_hash,
+            expect_absent: false,
             force,
             trigger,
             requirement,
@@ -628,6 +707,7 @@ fn append_to_note_with_history_impl(
         &next_content,
         WriteWithHistoryOpts {
             expected_hash: Some(&actual_hash),
+            expect_absent: false,
             force: false,
             trigger: HistoryTrigger::McpWrite,
             requirement: HistoryRequirement::BestEffort,
@@ -777,6 +857,7 @@ fn rewrite_links_across_vault_batch_locked(
                 &current,
                 WriteWithHistoryOpts {
                     expected_hash: None,
+                    expect_absent: false,
                     force: true,
                     trigger: HistoryTrigger::WikilinkRewrite,
                     requirement: HistoryRequirement::BestEffort,
@@ -1478,6 +1559,133 @@ mod tests {
             }
         ));
         assert_eq!(read_note(&root, "n.md").unwrap(), "v2");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p0_recreate_expect_absent_creates_when_missing_and_blocks_if_file_reappears() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_notes_expect_absent_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+
+        // Missing file succeeds and writes exact bytes.
+        let created = write_note_with_history_checked(
+            &root,
+            "recreate.md",
+            "MY_UNSAVED_TEXT",
+            None,
+            true,
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        assert!(matches!(created, CheckedWriteOutcome::Saved { .. }));
+        assert_eq!(read_note(&root, "recreate.md").unwrap(), "MY_UNSAVED_TEXT");
+
+        // Delete and simulate another program recreating the file with newer text.
+        fs::remove_file(root.join("recreate.md")).unwrap();
+        fs::write(root.join("recreate.md"), "NEWER_EXTERNAL").unwrap();
+
+        // expect_absent must refuse to overwrite and return ModifiedOnDisk with NEWER_EXTERNAL.
+        let blocked = write_note_with_history_checked(
+            &root,
+            "recreate.md",
+            "STALE_RECREATE",
+            None,
+            true,
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        match blocked {
+            CheckedWriteOutcome::ModifiedOnDisk {
+                disk_md, disk_hash, ..
+            } => {
+                assert_eq!(disk_md, "NEWER_EXTERNAL");
+                assert_eq!(disk_hash, content_hash("NEWER_EXTERNAL"));
+            }
+            other => panic!("expected ModifiedOnDisk, got {other:?}"),
+        }
+        assert_eq!(read_note(&root, "recreate.md").unwrap(), "NEWER_EXTERNAL");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p0_keep_mine_expected_hash_aborts_on_intervening_write_before_publish() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_notes_keep_mine_race_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let path = root.join("keep.md");
+        create_note_with_content(&root, "keep.md", "BACKED_UP_DISK").unwrap();
+        let backed_up_hash = content_hash("BACKED_UP_DISK");
+
+        // Simulate a concurrent external write happening between backup check and publication.
+        let read_guard = fs::OpenOptions::new().read(true).open(&path).unwrap();
+        let mut injected = false;
+        let out = write_note_with_history_with_retry_hook(
+            &root,
+            "keep.md",
+            "MINE_TEXT",
+            Some(&backed_up_hash),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+            |attempt| {
+                if attempt == 0 && !injected {
+                    injected = true;
+                    let _ = fs::write(&path, "INTERVENING_EXTERNAL");
+                }
+            },
+        );
+        drop(read_guard);
+
+        match out {
+            Ok(CheckedWriteOutcome::ModifiedOnDisk { disk_md, .. }) => {
+                assert_eq!(disk_md, "INTERVENING_EXTERNAL");
+                assert_eq!(read_note(&root, "keep.md").unwrap(), "INTERVENING_EXTERNAL");
+            }
+            Ok(CheckedWriteOutcome::Saved { .. }) => {
+                // On filesystems where replacing an open read handle succeeds immediately,
+                // verify directly that a stale expected_hash always refuses to overwrite.
+                fs::write(&path, "INTERVENING_EXTERNAL").unwrap();
+                let second = write_note_with_history_checked(
+                    &root,
+                    "keep.md",
+                    "MINE_TEXT",
+                    Some(&backed_up_hash),
+                    false,
+                    false,
+                    HistoryTrigger::ManualSave,
+                    HistoryRequirement::BestEffort,
+                )
+                .unwrap();
+                assert!(matches!(
+                    second,
+                    CheckedWriteOutcome::ModifiedOnDisk { ref disk_md, .. }
+                        if disk_md == "INTERVENING_EXTERNAL"
+                ));
+                assert_eq!(read_note(&root, "keep.md").unwrap(), "INTERVENING_EXTERNAL");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

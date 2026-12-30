@@ -24,10 +24,14 @@ import {
   TABLE_COL_GRIP_SVG,
   TABLE_MENU_ICONS,
   TABLE_ROW_GRIP_SVG,
+  createRangeAtCharOffsets,
   extractClipboardImage,
   getCaretOffsetInText,
+  getSelectionCharOffsets,
   getTotalTextLength,
   insertPastedInlineMarkdown,
+  isEditableHtmlUnchanged,
+  restoreSelectionOffsetsNoFocus,
 } from "./helpers.js";
 import {
   TABLE_COL_DRAG_STEP_PX,
@@ -175,7 +179,7 @@ export const editorTableMethods = {
 
         const cellEditable = document.createElement("div");
         cellEditable.className = "table-cell-editable";
-        cellEditable.contentEditable = "true";
+        cellEditable.contentEditable = this.readOnly ? "false" : "true";
         cellEditable.spellcheck = false;
         cellEditable.setAttribute("spellcheck", "false");
         cellEditable.dataset.row = String(r);
@@ -311,6 +315,7 @@ export const editorTableMethods = {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      if (this._guardReadOnly?.()) return;
       this.closeTableMenu();
       this.closeBlockMenu();
       this.closeSlashMenu();
@@ -362,6 +367,7 @@ export const editorTableMethods = {
     resizerEl.addEventListener("dblclick", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (this._guardReadOnly?.()) return;
       this.cleanupTableColResize(false);
       this.autoFitTableColumn(blockId, colIdx);
     });
@@ -554,6 +560,7 @@ export const editorTableMethods = {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      if (this._guardReadOnly?.()) return;
       this.closeTableMenu();
       this.closeBlockMenu();
       this.closeSlashMenu();
@@ -988,6 +995,7 @@ export const editorTableMethods = {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      if (this._guardReadOnly?.()) return;
       this.closeSlashMenu();
       this.linkAutocomplete.close();
       this.hideSelectionToolbar();
@@ -1061,6 +1069,7 @@ export const editorTableMethods = {
       e.preventDefault();
       e.stopPropagation();
       if (e.detail !== 0) return;
+      if (this._guardReadOnly?.()) return;
       if (type === "col") this.openTableColumnMenu(blockId, index, handleEl);
       else this.openTableRowMenu(blockId, index, handleEl);
     });
@@ -1563,6 +1572,7 @@ export const editorTableMethods = {
   },
 
   openTableColumnMenu(blockId, colOrCols, anchorEl, { anchorIndex = null } = {}) {
+    if (this._guardReadOnly?.()) return;
     this.syncAllEditableFromDom();
     const block = this.blocks.find((b) => b.id === blockId);
     if (!block || block.type !== "table") return;
@@ -1670,6 +1680,7 @@ export const editorTableMethods = {
   },
 
   openTableRowMenu(blockId, rowIdx, anchorEl) {
+    if (this._guardReadOnly?.()) return;
     if (
       !this.tableMenuEl.hidden &&
       this.activeTableSelection?.type === "row" &&
@@ -1817,6 +1828,7 @@ export const editorTableMethods = {
       if (mathSpan) {
         e.preventDefault();
         e.stopPropagation();
+        if (this._guardReadOnly?.()) return;
         this.openMathPopoverForElement(mathSpan);
         return;
       }
@@ -1829,7 +1841,19 @@ export const editorTableMethods = {
       }
     });
 
+    cellEl.addEventListener("cut", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+      }
+    });
+
     cellEl.addEventListener("paste", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+        return;
+      }
       const imgFile = extractClipboardImage(e.clipboardData);
       if (imgFile) {
         e.preventDefault();
@@ -1865,7 +1889,30 @@ export const editorTableMethods = {
 
     let tableComposing = false;
     let tableComposeBefore = null;
+    let tableComposePendingMarks = null;
+    cellEl.addEventListener("beforeinput", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly?.();
+        return;
+      }
+      if (e.isComposing || tableComposing) return;
+      this._handlePendingMarksBeforeInput?.(cellEl, blockId, e);
+    });
     cellEl.addEventListener("compositionstart", () => {
+      if (this.readOnly) {
+        this._guardReadOnly?.();
+        return;
+      }
+      if (this._pendingInlineMarks?.editable === cellEl) {
+        tableComposePendingMarks = {
+          marks: { ...this._pendingInlineMarks.marks },
+          startOffset: getCaretOffsetInText(cellEl),
+        };
+        this._pendingInlineMarks = null;
+      } else {
+        tableComposePendingMarks = null;
+      }
       tableComposing = true;
       this._isComposing = true;
       this._composingBlockId = blockId;
@@ -1875,23 +1922,47 @@ export const editorTableMethods = {
       const c = Number(cellEl.dataset.col);
       tableComposeBefore = idx !== -1 ? this.blocks[idx]?.rows?.[r]?.[c] ?? "" : "";
     });
-    cellEl.addEventListener("compositionend", () => {
+    cellEl.addEventListener("compositionend", (e) => {
       tableComposing = false;
       this._isComposing = false;
       this._composingBlockId = null;
+      const pendingMarks = tableComposePendingMarks;
+      tableComposePendingMarks = null;
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const r = Number(cellEl.dataset.row);
       const c = Number(cellEl.dataset.col);
       const prevCell = tableComposeBefore !== null ? tableComposeBefore : this.blocks[idx]?.rows?.[r]?.[c] ?? "";
       tableComposeBefore = null;
+      if (pendingMarks && typeof e?.data === "string" && e.data.length > 0) {
+        const endOffset = pendingMarks.startOffset + e.data.length;
+        const committedRange = createRangeAtCharOffsets(
+          cellEl,
+          pendingMarks.startOffset,
+          endOffset
+        );
+        if (committedRange) {
+          this._applyingPendingMarks = true;
+          try {
+            this._applyTargetMarksToRange(cellEl, committedRange, pendingMarks.marks);
+          } finally {
+            this._applyingPendingMarks = false;
+          }
+        }
+      }
       this.syncEditableElToBlock(cellEl, idx);
       const nextCell = this.blocks[idx]?.rows?.[r]?.[c] ?? "";
       this.recordTableCellUndo(blockId, r, c, prevCell, nextCell, { coalesce: false });
       this.onDirty("auto", { blockId, structural: false, headingChanged: false });
+      this.syncFormatBarState();
     });
 
     cellEl.addEventListener("input", (e) => {
+      if (this.readOnly) {
+        e.preventDefault?.();
+        this._guardReadOnly?.();
+        return;
+      }
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
 
@@ -1918,10 +1989,19 @@ export const editorTableMethods = {
       cellEl.setAttribute("spellcheck", "true");
     });
 
-    cellEl.addEventListener("blur", () => {
+    cellEl.addEventListener("blur", (e) => {
       this.resetTypingUndoGroup();
+      const isWindowBlur =
+        !e?.relatedTarget &&
+        (document.activeElement === cellEl ||
+          (typeof document.hasFocus === "function" && !document.hasFocus()));
+      if (!isWindowBlur && this._pendingInlineMarks?.editable === cellEl) {
+        this._clearPendingInlineMarks({ syncBar: true });
+      }
+      const wasComposing = tableComposing;
       tableComposing = false;
       tableComposeBefore = null;
+      tableComposePendingMarks = null;
       if (this._composingBlockId === blockId) {
         this._isComposing = false;
         this._composingBlockId = null;
@@ -1933,11 +2013,31 @@ export const editorTableMethods = {
       if (idx === -1 || this.blocks[idx]?.type !== "table") return;
       const rawMd = domToInlineMarkdown(cellEl);
       this.syncEditableElToBlock(cellEl, idx);
-      cellEl.innerHTML = inlineMarkdownToHtml(rawMd, this.getPageLookup());
+      if (isWindowBlur && !wasComposing) {
+        // Keep the live cell DOM and caret untouched across window switches so trailing
+        // spaces and pending inline formatting survive until the next real blur.
+        return;
+      }
+      const nextHtml = inlineMarkdownToHtml(rawMd, this.getPageLookup());
+      if (isEditableHtmlUnchanged(cellEl, nextHtml)) {
+        return;
+      }
+      cellEl.innerHTML = nextHtml;
       hydrateMathElements(cellEl);
     });
 
     cellEl.addEventListener("keydown", (e) => {
+      if (this.readOnly) {
+        const mod = e.ctrlKey || e.metaKey;
+        const k = String(e.key || "").toLowerCase();
+        const isEditMod = mod && !e.altKey && (k === "b" || k === "i" || k === "e" || k === "v" || k === "x" || k === "z" || k === "y" || k === "d" || (e.shiftKey && k === "x"));
+        const isEditBare = !mod && !e.altKey && (e.key === "Backspace" || e.key === "Delete" || e.key === "Enter" || (e.key && e.key.length === 1 && e.key !== " "));
+        if (isEditMod || isEditBare) {
+          e.preventDefault();
+          this._guardReadOnly?.();
+        }
+        return;
+      }
       if (e.isComposing || e.keyCode === 229 || tableComposing) return;
       if (this.linkAutocomplete.handleKeyDown(e)) return;
 
@@ -1999,6 +2099,9 @@ export const editorTableMethods = {
       }
 
       if (e.key === "Enter") {
+        if (this._pendingInlineMarks?.editable === cellEl) {
+          this._clearPendingInlineMarks({ syncBar: true });
+        }
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
           this.insertParagraphAfter(idx);

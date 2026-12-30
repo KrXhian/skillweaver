@@ -15,7 +15,7 @@
 import { escapeHtml } from "../inline.js";
 import { normalizeTheme } from "./theme.js";
 
-const FALLBACK_VERSION = "1.6.6";
+const FALLBACK_VERSION = "1.7.0";
 
 const SHORTCUT_SECTIONS = [
   {
@@ -75,6 +75,63 @@ const SHORTCUT_SECTIONS = [
     ],
   },
 ];
+
+export function normalizeEditorWidthMode(raw) {
+  return String(raw || "").trim().toLowerCase() === "wide" ? "wide" : "default";
+}
+
+/**
+ * Resolves crash-safe display preferences from durable `ui.prefs`, migrating
+ * legacy `localStorage` values once when `ui.prefs` fields are null/missing.
+ * Durable `ui.prefs` values always win over `localStorage`.
+ */
+export function resolveUiDisplayPrefs(prefs, storage) {
+  const safeGet = (key) => {
+    try {
+      return storage && typeof storage.getItem === "function" ? storage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  };
+  let migrated = false;
+
+  let formatBarVisible;
+  if (typeof prefs?.format_bar_visible === "boolean") {
+    formatBarVisible = prefs.format_bar_visible;
+  } else {
+    const legacy = safeGet("skillweaver.formatBarVisible");
+    formatBarVisible = legacy !== "false";
+    if (legacy !== null) migrated = true;
+  }
+
+  let editorWidthMode;
+  if (typeof prefs?.editor_width_mode === "string") {
+    editorWidthMode = normalizeEditorWidthMode(prefs.editor_width_mode);
+  } else {
+    const legacy = safeGet("skillweaver.editorWidthMode");
+    editorWidthMode = legacy === "wide" ? "wide" : "default";
+    if (legacy !== null) migrated = true;
+  }
+
+  let performanceMode;
+  if (typeof prefs?.reduce_animations === "boolean") {
+    performanceMode = prefs.reduce_animations;
+  } else {
+    const legacyNext = safeGet("skillweaver.reduceAnimations");
+    const legacyOld = safeGet("skillweaver.performanceMode");
+    if (legacyNext !== null) {
+      performanceMode = legacyNext === "true";
+      migrated = true;
+    } else if (legacyOld !== null) {
+      performanceMode = legacyOld === "true";
+      migrated = true;
+    } else {
+      performanceMode = false;
+    }
+  }
+
+  return { formatBarVisible, editorWidthMode, performanceMode, migrated };
+}
 
 /**
  * Unified Settings modal anchored to the pinned sidebar Settings row (Ctrl+,).

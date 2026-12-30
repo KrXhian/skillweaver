@@ -375,10 +375,38 @@ fn unix_now_ms() -> u64 {
         .max(1)
 }
 
+#[cfg(any(windows, test))]
+fn compute_minimize_visibility_transition(
+    currently_hidden_for_min: bool,
+    minimized: bool,
+    window_visible: bool,
+) -> (bool, Option<bool>) {
+    if minimized {
+        if !currently_hidden_for_min {
+            (true, Some(false))
+        } else {
+            (true, None)
+        }
+    } else if currently_hidden_for_min {
+        if window_visible {
+            (false, Some(true))
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    }
+}
+
 #[cfg(not(test))]
 fn restore_main_window(app: &tauri::AppHandle) {
     #[cfg(windows)]
-    set_webview_visible(app, true);
+    {
+        app.state::<AppState>()
+            .minimized_hidden
+            .store(false, Ordering::SeqCst);
+        set_webview_visible(app, true);
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -406,8 +434,17 @@ fn request_app_quit(app: &tauri::AppHandle) {
     }
 }
 
-#[cfg(all(not(test), windows))]
-const BASE_BROWSER_ARGS: &str = "--disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter";
+#[cfg(any(windows, test))]
+pub(crate) const BASE_BROWSER_ARGS: &str = "--disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter";
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_browser_args(use_low_power: bool) -> String {
+    if use_low_power {
+        format!("{BASE_BROWSER_ARGS} --force_low_power_gpu")
+    } else {
+        BASE_BROWSER_ARGS.to_string()
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -448,7 +485,7 @@ pub fn run_with_options(start_in_tray: bool) {
                 let bg = match prefs::normalize_theme(&saved.theme) {
                     "afternoon" => tauri::window::Color(242, 201, 162, 255),
                     "night" => tauri::window::Color(17, 27, 43, 255),
-                    _ => tauri::window::Color(126, 174, 192, 255),
+                    _ => tauri::window::Color(132, 208, 212, 255),
                 };
 
                 let build_main_window = |use_low_power: bool| {
@@ -470,11 +507,7 @@ pub fn run_with_options(start_in_tray: bool) {
 
                     #[cfg(windows)]
                     {
-                        let args = if use_low_power {
-                            format!("{BASE_BROWSER_ARGS} --force_low_power_gpu")
-                        } else {
-                            BASE_BROWSER_ARGS.to_string()
-                        };
+                        let args = build_browser_args(use_low_power);
                         win_builder = win_builder.additional_browser_args(&args);
                     }
                     #[cfg(not(windows))]
@@ -765,7 +798,19 @@ pub fn run_with_options(start_in_tray: bool) {
                 #[cfg(windows)]
                 tauri::WindowEvent::Focused(focused) => {
                     let minimized = window.is_minimized().unwrap_or(false);
-                    let (ctrl, _) = &*window.app_handle().state::<(
+                    let visible = window.is_visible().unwrap_or(true);
+                    let app_handle = window.app_handle();
+                    if *focused && !minimized {
+                        let state = app_handle.state::<AppState>();
+                        let was_min_hidden = state.minimized_hidden.load(Ordering::SeqCst);
+                        let (next_hidden, set_vis) =
+                            compute_minimize_visibility_transition(was_min_hidden, false, visible);
+                        state.minimized_hidden.store(next_hidden, Ordering::SeqCst);
+                        if let Some(vis) = set_vis {
+                            set_webview_visible(app_handle, vis);
+                        }
+                    }
+                    let (ctrl, _) = &*app_handle.state::<(
                         memory_hint::MemoryHintController,
                         std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
                     )>();
@@ -774,7 +819,19 @@ pub fn run_with_options(start_in_tray: bool) {
                 #[cfg(windows)]
                 tauri::WindowEvent::Resized(_) => {
                     let minimized = window.is_minimized().unwrap_or(false);
-                    let (ctrl, _) = &*window.app_handle().state::<(
+                    let visible = window.is_visible().unwrap_or(true);
+                    let app_handle = window.app_handle();
+                    let state = app_handle.state::<AppState>();
+                    let was_min_hidden = state.minimized_hidden.load(Ordering::SeqCst);
+                    let (next_hidden, set_vis) =
+                        compute_minimize_visibility_transition(was_min_hidden, minimized, visible);
+                    if next_hidden != was_min_hidden {
+                        state.minimized_hidden.store(next_hidden, Ordering::SeqCst);
+                    }
+                    if let Some(vis) = set_vis {
+                        set_webview_visible(app_handle, vis);
+                    }
+                    let (ctrl, _) = &*app_handle.state::<(
                         memory_hint::MemoryHintController,
                         std::sync::Arc<std::sync::OnceLock<tauri::AppHandle>>,
                     )>();
@@ -793,5 +850,87 @@ pub fn run_with_options(start_in_tray: bool) {
     #[cfg(test)]
     {
         let _ = start_in_tray;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimize_visibility_transitions_preserve_tray_hidden_state() {
+        // Active visible window -> minimize hides WebView once.
+        assert_eq!(
+            compute_minimize_visibility_transition(false, true, true),
+            (true, Some(false))
+        );
+        // Repeated Resized while already minimized does not spam SetIsVisible.
+        assert_eq!(
+            compute_minimize_visibility_transition(true, true, true),
+            (true, None)
+        );
+        // Unminimize while window is visible restores WebView.
+        assert_eq!(
+            compute_minimize_visibility_transition(true, false, true),
+            (false, Some(true))
+        );
+        // Unminimize/event while hidden to tray must never reveal WebView.
+        assert_eq!(
+            compute_minimize_visibility_transition(true, false, false),
+            (false, None)
+        );
+        assert_eq!(
+            compute_minimize_visibility_transition(false, false, false),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn browser_args_keep_single_disable_features_list_and_mode_flag() {
+        for use_low_power in [false, true] {
+            let args = build_browser_args(use_low_power);
+            let tokens: Vec<&str> = args.split_whitespace().collect();
+            let disable_flags: Vec<&&str> = tokens
+                .iter()
+                .filter(|t| t.starts_with("--disable-features="))
+                .collect();
+            assert_eq!(
+                disable_flags.len(),
+                1,
+                "expected exactly one --disable-features flag"
+            );
+
+            let disabled_list: Vec<&str> = disable_flags[0]
+                .strip_prefix("--disable-features=")
+                .unwrap()
+                .split(',')
+                .collect();
+            for feature in [
+                "msWebOOUI",
+                "msPdfOOUI",
+                "msSmartScreenProtection",
+                "Translate",
+                "OptimizationHints",
+                "MediaRouter",
+            ] {
+                assert!(
+                    disabled_list.contains(&feature),
+                    "missing disabled feature {feature} in {args}"
+                );
+            }
+            for base_flag in [
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-extensions",
+                "--disable-sync",
+            ] {
+                assert!(tokens.contains(&base_flag), "missing base flag {base_flag}");
+            }
+            assert_eq!(
+                tokens.contains(&"--force_low_power_gpu"),
+                use_low_power,
+                "low power flag mismatch for use_low_power={use_low_power}"
+            );
+        }
     }
 }

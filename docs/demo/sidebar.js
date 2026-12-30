@@ -227,7 +227,12 @@ export class ModalDialog {
       this.fieldEl.placeholder = placeholder;
       this.confirmBtn.textContent = confirmLabel;
       this.confirmBtn.style.background = "";
-      if (this.altBtn) this.altBtn.hidden = true;
+      this.confirmBtn.classList.remove("is-danger");
+      this.cancelBtn.textContent = "Cancel";
+      if (this.altBtn) {
+        this.altBtn.hidden = true;
+        this.altBtn.classList.remove("history-danger-btn");
+      }
       this.backdropEl.hidden = false;
       this.fieldEl.focus();
       this.fieldEl.select();
@@ -238,7 +243,9 @@ export class ModalDialog {
     title,
     description = "",
     confirmLabel = "Delete",
+    cancelLabel = "Cancel",
     altLabel = "",
+    altDanger = false,
     danger = false,
     focusCancel = false,
   }) {
@@ -258,16 +265,20 @@ export class ModalDialog {
         this.panelEl?.removeAttribute("aria-describedby");
       }
       this.fieldEl.hidden = true;
+      this.cancelBtn.textContent = cancelLabel || "Cancel";
       if (this.altBtn) {
         if (altLabel) {
           this.altBtn.textContent = altLabel;
           this.altBtn.hidden = false;
+          this.altBtn.classList.toggle("history-danger-btn", Boolean(altDanger));
         } else {
           this.altBtn.hidden = true;
+          this.altBtn.classList.remove("history-danger-btn");
         }
       }
       this.confirmBtn.textContent = confirmLabel;
-      this.confirmBtn.style.background = danger ? "var(--danger)" : "";
+      this.confirmBtn.style.background = "";
+      this.confirmBtn.classList.toggle("is-danger", Boolean(danger));
       this.backdropEl.hidden = false;
       if (focusCancel || danger) {
         this.cancelBtn.focus();

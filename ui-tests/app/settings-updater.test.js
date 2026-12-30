@@ -23,9 +23,9 @@ test("F1: update available opens the release page and installs nothing", async (
     if (cmd === "check_for_updates") {
       return {
         update_available: true,
-        latest_version: "1.6.7",
-        current_version: "1.6.6",
-        release_url: "https://github.com/KrXhian/skillweaver/releases/tag/v1.6.7",
+        latest_version: "1.7.1",
+        current_version: "1.7.0",
+        release_url: "https://github.com/KrXhian/skillweaver/releases/tag/v1.7.1",
       };
     }
     return null;
@@ -35,8 +35,8 @@ test("F1: update available opens the release page and installs nothing", async (
     calls.map((c) => c[0]),
     ["check_for_updates", "open_external_url"]
   );
-  assert.equal(calls[1][1].url, "https://github.com/KrXhian/skillweaver/releases/tag/v1.6.7");
-  assert.match(status.textContent, /Update available: v1\.6\.7/);
+  assert.equal(calls[1][1].url, "https://github.com/KrXhian/skillweaver/releases/tag/v1.7.1");
+  assert.match(status.textContent, /Update available: v1\.7\.1/);
   assert.equal(btn.disabled, false);
 });
 
@@ -44,7 +44,7 @@ test("F1: up to date does not open a page", async () => {
   const calls = [];
   const { modal, status } = makeModal(async (cmd) => {
     calls.push(cmd);
-    return { update_available: false, current_version: "1.6.6", latest_version: "1.6.6" };
+    return { update_available: false, current_version: "1.7.0", latest_version: "1.7.0" };
   });
   await modal._checkForUpdates();
   assert.deepEqual(calls, ["check_for_updates"]);

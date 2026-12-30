@@ -22,7 +22,12 @@ import {
   tryAutoFormatInline,
 } from "./inline.js";
 import { LinkAutocomplete } from "./links.js";
-import { cancelMathHydration, hydrateMathElements } from "./math.js";
+import {
+  cancelMathCacheWarmup,
+  cancelMathHydration,
+  hydrateMathElements,
+  scheduleMathCacheWarmup,
+} from "./math.js";
 import { hydrateMermaidElements } from "./mermaid.js";
 import { normalizeBareMermaidBlocks, shouldParseMarkdownPaste } from "./paste.js";
 import { editorCardMethods } from "./editor/cards.js";
@@ -55,6 +60,7 @@ import {
   getSubtreeIndices,
   getTotalTextLength,
   insertPastedInlineMarkdown,
+  isEditableHtmlUnchanged,
   isLocalAssetImageSrc,
   joinCalloutContent,
   loadLastUsedColor,
@@ -62,6 +68,8 @@ import {
   parseCalloutContent,
   readFileAsDataUrl,
   replaceCalloutType,
+  resolvePointOffsetInText,
+  restoreSelectionOffsetsNoFocus,
   scrollRangeIntoContainer,
   setCaretAtCharOffset,
   setCaretAtEdge,
@@ -72,6 +80,7 @@ import { editorSlashMethods } from "./editor/slash.js";
 import { editorTableMethods } from "./editor/table.js";
 import {
   HeightFenwick,
+  HYSTERESIS_MARGIN_PX,
   OVERSCAN_PX,
   VIRTUALIZE_THRESHOLD,
   estimateBlockHeight,
@@ -86,6 +95,7 @@ import {
 
 const MAX_HISTORY_ENTRIES = 100;
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB combined undo/redo budget
+const MAX_VIRT_ROW_POOL = 40;
 const GIANT_BLOCK_CHAR_THRESHOLD = 100000;
 
 function estimateValueBytes(val) {
@@ -333,6 +343,8 @@ export class BlockEditor {
       ensureBulkAiRollbackReady = null,
       onConfirmOversizedDelete = null,
       getDocContext = null,
+      onReadOnlyBlocked = null,
+      onOpenImageViewer = null,
     }
   ) {
     this.containerEl = containerEl;
@@ -407,6 +419,9 @@ export class BlockEditor {
     this.ensureBulkAiRollbackReady = ensureBulkAiRollbackReady;
     this.onConfirmOversizedDelete = onConfirmOversizedDelete;
     this.getDocContext = getDocContext;
+    this.onReadOnlyBlocked = onReadOnlyBlocked;
+    this.onOpenImageViewer = onOpenImageViewer;
+    this.readOnly = false;
     this._spaceInlineAiDismissedId = null;
 
     this.blocks = [];
@@ -415,6 +430,9 @@ export class BlockEditor {
     this._dirtyGiantIds = new Set();
     this._isComposing = false;
     this._composingBlockId = null;
+    this._pendingInlineMarks = null;
+    this._applyingPendingMarks = false;
+    this._lastEditableSelection = null;
     this.docGen = 0;
     this._docRevision = 0;
     this.isRendering = false;
@@ -451,14 +469,22 @@ export class BlockEditor {
     this._cachedPageLookup = null;
     this._virt = null;
     this._mountedRows = new Map();
+    this._virtRowPool = new Map();
     this._measuredHeights = new Map();
     this._visCache = null;
     this._virtScrollEl = null;
     this._virtScrollRaf = null;
+    this._isScrolling = false;
+    this._scrollEndTimer = null;
+    this._scrollPointerStart = null;
+    this._hoveredEls = new Set();
     this._virtResizeObserver = null;
     this._virtTopSpacer = null;
     this._virtBottomSpacer = null;
     this._virtOnScroll = null;
+    this._virtOnWheel = null;
+    this._virtOnPointerDown = null;
+    this._virtOnPointerMove = null;
     this._virtGapSpacers = [];
     this._virtFirstWindowIdx = 0;
     this._virtDocGen = 0;
@@ -466,6 +492,10 @@ export class BlockEditor {
     this._lastVirtDpr = 1;
     this._virtRowMarginPx = null;
     this._virtAnchor = null;
+    this._virtContainerOffsetPx = null;
+    this._cachedNoteZoom = null;
+    this._lastVirtWin = null;
+    this._lastVirtPinnedSig = null;
     this._revealSeq = 0;
     this._pendingReveal = null;
     this._virtCancelReveal = null;
@@ -822,10 +852,79 @@ export class BlockEditor {
     });
 
     document.addEventListener("selectionchange", () => {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        let r = sel.getRangeAt(0);
+        let startEl =
+          r.startContainer.nodeType === Node.ELEMENT_NODE
+            ? r.startContainer
+            : r.startContainer.parentElement;
+        const activeEd = startEl?.closest?.(".block-editable, .table-cell-editable");
+        if (activeEd && this.containerEl.contains(activeEd) && activeEd.contains(r.endContainer)) {
+          if (!r.collapsed && !this._normalizingAtomicSelection) {
+            const endEl =
+              r.endContainer.nodeType === Node.ELEMENT_NODE
+                ? r.endContainer
+                : r.endContainer.parentElement;
+            const startAtomic = startEl?.closest?.(".page-link, .sw-inline-math");
+            const endAtomic = endEl?.closest?.(".page-link, .sw-inline-math");
+            if (startAtomic && startAtomic === endAtomic && activeEd.contains(startAtomic)) {
+              this._normalizingAtomicSelection = true;
+              try {
+                const expanded = document.createRange();
+                expanded.setStartBefore(startAtomic);
+                expanded.setEndAfter(startAtomic);
+                sel.removeAllRanges();
+                sel.addRange(expanded);
+                r = expanded;
+                startEl =
+                  r.startContainer.nodeType === Node.ELEMENT_NODE
+                    ? r.startContainer
+                    : r.startContainer.parentElement;
+              } finally {
+                this._normalizingAtomicSelection = false;
+              }
+            }
+          }
+          this._lastEditableSelection = {
+            editable: activeEd,
+            anchorNode: sel.anchorNode || r.startContainer,
+            anchorOffset: sel.anchorNode ? sel.anchorOffset : r.startOffset,
+            focusNode: sel.focusNode || r.endContainer,
+            focusOffset: sel.focusNode ? sel.focusOffset : r.endOffset,
+          };
+        }
+        if (this._pendingInlineMarks && !this._applyingPendingMarks && !this._isComposing) {
+          if (!activeEd || !this._isPendingMarksValid(activeEd, r)) {
+            this._clearPendingInlineMarks({ syncBar: true });
+          }
+        }
+      } else if (this._pendingInlineMarks && !this._applyingPendingMarks && !this._isComposing) {
+        this._clearPendingInlineMarks({ syncBar: true });
+      }
       this.updateSelectionToolbar();
       this.scheduleFormatBarSync();
     });
 
+    this.containerEl.addEventListener("pointerenter", (e) => {
+      this.containerEl.classList.add("is-pointer-inside");
+      if (!this._isScrolling) {
+        this._updateHoverTarget(e?.target);
+      }
+    });
+    this.containerEl.addEventListener(
+      "pointermove",
+      (e) => {
+        if (!this._isScrolling) {
+          this._updateHoverTarget(e?.target);
+        }
+      },
+      { passive: true }
+    );
+    this.containerEl.addEventListener("pointerleave", () => {
+      this.containerEl.classList.remove("is-pointer-inside");
+      this._clearHoveredEls();
+    });
     this.containerEl.addEventListener("focusin", (e) => {
       const row = e.target?.closest?.(".block-row");
       if (row?.dataset?.id) {
@@ -939,6 +1038,7 @@ export class BlockEditor {
       const imgFile = extractClipboardImage(e.clipboardData);
       if (!imgFile) return;
       e.preventDefault();
+      if (this._guardReadOnly()) return;
       const activeImageRow = document.activeElement?.closest?.(".block-row");
       this.insertImageFromFile(imgFile, activeImageRow?.dataset?.id || null);
     });
@@ -954,6 +1054,7 @@ export class BlockEditor {
         const imgFile = extractClipboardImage(e.dataTransfer);
         if (!imgFile) return;
         e.preventDefault();
+        if (this._guardReadOnly()) return;
         const row = e.target?.closest?.(".block-row");
         this.insertImageFromFile(imgFile, row?.dataset?.id || null);
       });
@@ -974,6 +1075,7 @@ export class BlockEditor {
         }
       }, { passive: true });
       scrollEl.addEventListener("pointerdown", (e) => {
+        if (this.readOnly) return;
         if (
           e.button !== 0 ||
           pointerOnScrollbar(e) ||
@@ -1100,12 +1202,88 @@ export class BlockEditor {
     );
   }
 
+  _clearHoveredEls() {
+    if (!this._hoveredEls || this._hoveredEls.size === 0) return;
+    for (const el of this._hoveredEls) {
+      el?.classList?.remove?.("is-hovered");
+    }
+    this._hoveredEls.clear();
+  }
+
+  _updateHoverTarget(target) {
+    if (!this._hoveredEls) this._hoveredEls = new Set();
+    const next = new Set();
+    const row = target?.closest?.(".block-row");
+    if (row && (!this.containerEl?.contains || this.containerEl.contains(row))) {
+      next.add(row);
+      const fmRow = target.closest?.(".fm-row");
+      if (fmRow) next.add(fmRow);
+      const mathCard = target.closest?.(".block-math-card");
+      if (mathCard) next.add(mathCard);
+      const inlineMath = target.closest?.(".sw-inline-math");
+      if (inlineMath) next.add(inlineMath);
+      const mermaidCard = target.closest?.(".block-mermaid-card");
+      if (mermaidCard) next.add(mermaidCard);
+      const imgFrame = target.closest?.(".block-image-frame");
+      if (imgFrame) next.add(imgFrame);
+      const tblWrap = target.closest?.(".block-table-wrap");
+      if (tblWrap) {
+        next.add(tblWrap);
+        const tr = target.closest?.("tr");
+        if (tr) next.add(tr);
+        const cell = target.closest?.(".table-cell");
+        if (cell) next.add(cell);
+      }
+    }
+    for (const el of this._hoveredEls) {
+      if (!next.has(el)) {
+        el?.classList?.remove?.("is-hovered");
+      }
+    }
+    for (const el of next) {
+      if (!this._hoveredEls.has(el)) {
+        el?.classList?.add?.("is-hovered");
+      }
+    }
+    this._hoveredEls = next;
+  }
+
   cancelPendingRender() {
+    this._clearScrollingState();
+    this._clearHoveredEls();
     if (this._virtScrollRaf) {
       cancelAnimationFrame(this._virtScrollRaf);
       this._virtScrollRaf = null;
     }
     cancelMathHydration(this.containerEl);
+    cancelMathCacheWarmup();
+  }
+
+  _markScrolling() {
+    if (!this._isScrolling) {
+      this._isScrolling = true;
+      this.containerEl?.classList?.add?.("is-scrolling");
+    }
+    this._clearHoveredEls();
+    if (this._scrollEndTimer) clearTimeout(this._scrollEndTimer);
+    this._scrollEndTimer = setTimeout(() => {
+      this._scrollEndTimer = null;
+      this._isScrolling = false;
+      this._scrollPointerStart = null;
+      this.containerEl?.classList?.remove?.("is-scrolling");
+    }, 140);
+  }
+
+  _clearScrollingState() {
+    if (this._scrollEndTimer) {
+      clearTimeout(this._scrollEndTimer);
+      this._scrollEndTimer = null;
+    }
+    this._scrollPointerStart = null;
+    if (this._isScrolling) {
+      this._isScrolling = false;
+      this.containerEl?.classList?.remove?.("is-scrolling");
+    }
   }
 
   flushPendingRender() {}
@@ -1124,6 +1302,8 @@ export class BlockEditor {
 
   disposeVirtualizer() {
     this._cancelPendingReveal();
+    this._clearScrollingState();
+    this._clearHoveredEls();
     if (this._virtScrollRaf) {
       cancelAnimationFrame(this._virtScrollRaf);
       this._virtScrollRaf = null;
@@ -1136,16 +1316,27 @@ export class BlockEditor {
       if (this._virtOnScroll) {
         this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
       }
+      if (this._virtOnWheel) {
+        this._virtScrollEl.removeEventListener?.("wheel", this._virtOnWheel);
+      }
+      if (this._virtOnPointerDown) {
+        this._virtScrollEl.removeEventListener?.("pointerdown", this._virtOnPointerDown);
+      }
+      if (this._virtOnPointerMove) {
+        this._virtScrollEl.removeEventListener?.("pointermove", this._virtOnPointerMove);
+      }
       if (this._virtCancelReveal) {
-        this._virtScrollEl.removeEventListener?.("wheel", this._virtCancelReveal);
-        this._virtScrollEl.removeEventListener?.("pointerdown", this._virtCancelReveal);
         this._virtScrollEl.removeEventListener?.("touchstart", this._virtCancelReveal);
       }
     }
     this._virtScrollEl = null;
     this._virtOnScroll = null;
+    this._virtOnWheel = null;
+    this._virtOnPointerDown = null;
+    this._virtOnPointerMove = null;
     this._virtCancelReveal = null;
     this._mountedRows?.clear();
+    this._virtRowPool?.clear?.();
     this._virtTopSpacer = null;
     this._virtBottomSpacer = null;
     this._virtGapSpacers = [];
@@ -1154,6 +1345,9 @@ export class BlockEditor {
     this._lastVirtDpr = 1;
     this._virtRowMarginPx = null;
     this._virtAnchor = null;
+    this._virtContainerOffsetPx = null;
+    this._lastVirtWin = null;
+    this._lastVirtPinnedSig = null;
     this.containerEl?.classList?.remove?.("is-virtualized");
   }
 
@@ -1300,6 +1494,19 @@ export class BlockEditor {
     return true;
   }
 
+  getTopVisibleBlockIndex() {
+    if (!this._virt) return -1;
+    const scrollEl = this._getVirtScrollEl();
+    if (!scrollEl) return -1;
+    const cOff = this._getContainerOffsetInScroll(scrollEl);
+    const localOffset = Math.max(0, (scrollEl.scrollTop || 0) - cOff + 96);
+    const found = this._virt.findRowAtOffset(localOffset);
+    if (found >= 0) return found;
+    return this.blocks.length > 0 && localOffset >= this._virt.totalHeight()
+      ? this.blocks.length - 1
+      : -1;
+  }
+
   _getVirtContainerWidth() {
     const cr = typeof this.containerEl?.getBoundingClientRect === "function"
       ? this.containerEl.getBoundingClientRect()
@@ -1308,27 +1515,40 @@ export class BlockEditor {
     return this.containerEl?.clientWidth || this._getVirtScrollEl()?.clientWidth || 760;
   }
 
-  _getContainerOffsetInScroll(scrollEl) {
+  _getContainerOffsetInScroll(scrollEl, { fresh = false } = {}) {
     if (!scrollEl || !this.containerEl) return 0;
+    if (!fresh && typeof this._virtContainerOffsetPx === "number") {
+      return this._virtContainerOffsetPx;
+    }
     if (
       typeof scrollEl.getBoundingClientRect !== "function" ||
       typeof this.containerEl.getBoundingClientRect !== "function"
     ) {
+      this._virtContainerOffsetPx = 0;
       return 0;
     }
     const sr = scrollEl.getBoundingClientRect();
     const cr = this.containerEl.getBoundingClientRect();
-    return Math.max(0, cr.top - sr.top + (scrollEl.scrollTop || 0));
+    const offset = Math.max(0, cr.top - sr.top + (scrollEl.scrollTop || 0));
+    this._virtContainerOffsetPx = offset;
+    return offset;
   }
 
   _getNoteZoom() {
+    if (typeof this._cachedNoteZoom === "number" && this._cachedNoteZoom > 0) {
+      return this._cachedNoteZoom;
+    }
     if (typeof document === "undefined" || typeof getComputedStyle !== "function") return 1;
     const raw = getComputedStyle(document.documentElement).getPropertyValue("--sw-note-zoom");
     const z = parseFloat(raw);
-    return Number.isFinite(z) && z > 0 ? z : 1;
+    const resolved = Number.isFinite(z) && z > 0 ? z : 1;
+    this._cachedNoteZoom = resolved;
+    return resolved;
   }
 
   handleNoteZoomChange() {
+    this._cachedNoteZoom = null;
+    this._virtContainerOffsetPx = null;
     if (!this._virt || !this._visCache) return;
     const curDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
     this._rebuildVirtForReflow(this._getVirtContainerWidth(), curDpr);
@@ -1433,6 +1653,10 @@ export class BlockEditor {
     this._lastVirtContainerWidth = newWidth;
     this._lastVirtDpr = newDpr;
     this._virtRowMarginPx = null;
+    this._virtContainerOffsetPx = null;
+    this._virtRowPool?.clear?.();
+    this._lastVirtWin = null;
+    this._lastVirtPinnedSig = null;
     this._measuredHeights.clear();
 
     const z = this._getNoteZoom();
@@ -1489,26 +1713,59 @@ export class BlockEditor {
         if (this._virtOnScroll) {
           this._virtScrollEl.removeEventListener?.("scroll", this._virtOnScroll);
         }
+        if (this._virtOnWheel) {
+          this._virtScrollEl.removeEventListener?.("wheel", this._virtOnWheel);
+        }
+        if (this._virtOnPointerDown) {
+          this._virtScrollEl.removeEventListener?.("pointerdown", this._virtOnPointerDown);
+        }
+        if (this._virtOnPointerMove) {
+          this._virtScrollEl.removeEventListener?.("pointermove", this._virtOnPointerMove);
+        }
         if (this._virtCancelReveal) {
-          this._virtScrollEl.removeEventListener?.("wheel", this._virtCancelReveal);
-          this._virtScrollEl.removeEventListener?.("pointerdown", this._virtCancelReveal);
           this._virtScrollEl.removeEventListener?.("touchstart", this._virtCancelReveal);
         }
       }
       this._virtScrollEl = scrollEl;
       this._virtOnScroll = () => {
-        if (this.docGen !== this._virtDocGen || !this._virt || this._virtScrollRaf) return;
+        if (this.docGen !== this._virtDocGen || !this._virt) return;
+        this._markScrolling();
+        if (this._virtScrollRaf) return;
         this._virtScrollRaf = requestAnimationFrame(() => {
           this._virtScrollRaf = null;
           if (this.docGen === this._virtDocGen && this._virt) this._applyVirtWindow();
         });
       };
+      this._virtOnWheel = () => {
+        if (this.docGen !== this._virtDocGen) return;
+        this._markScrolling();
+        if (this._pendingReveal) this._cancelPendingReveal();
+      };
+      this._virtOnPointerDown = () => {
+        this._clearScrollingState();
+        if (this._pendingReveal) this._cancelPendingReveal();
+      };
+      this._virtOnPointerMove = (e) => {
+        if (!this._isScrolling) return;
+        const x = Number(e?.clientX);
+        const y = Number(e?.clientY);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        if (!this._scrollPointerStart) {
+          this._scrollPointerStart = { x, y };
+          return;
+        }
+        if (Math.hypot(x - this._scrollPointerStart.x, y - this._scrollPointerStart.y) > 2) {
+          this._clearScrollingState();
+          this._updateHoverTarget(e?.target);
+        }
+      };
       this._virtCancelReveal = () => {
         if (this._pendingReveal) this._cancelPendingReveal();
       };
       scrollEl.addEventListener?.("scroll", this._virtOnScroll, { passive: true });
-      scrollEl.addEventListener?.("wheel", this._virtCancelReveal, { passive: true });
-      scrollEl.addEventListener?.("pointerdown", this._virtCancelReveal, { passive: true });
+      scrollEl.addEventListener?.("wheel", this._virtOnWheel, { passive: true });
+      scrollEl.addEventListener?.("pointerdown", this._virtOnPointerDown, { passive: true });
+      scrollEl.addEventListener?.("pointermove", this._virtOnPointerMove, { passive: true });
       scrollEl.addEventListener?.("touchstart", this._virtCancelReveal, { passive: true });
     }
     this._lastVirtContainerWidth = this._getVirtContainerWidth();
@@ -1537,7 +1794,28 @@ export class BlockEditor {
           if (!id) continue;
           const idx = this.indexOfBlockId(id);
           if (idx === -1) continue;
-          const h = this._measureRowExtent(target);
+          const bbSize = entry.borderBoxSize?.[0]?.blockSize;
+          let h = 0;
+          if (typeof bbSize === "number" && bbSize > 0) {
+            const z = this._getNoteZoom();
+            const isPlain =
+              !target.classList?.contains?.("block-heading") &&
+              !target.classList?.contains?.("block-divider");
+            let margin = 0;
+            if (isPlain) {
+              if (this._virtRowMarginPx === null && typeof getComputedStyle === "function" && target.nodeType === 1) {
+                const cs = getComputedStyle(target);
+                this._virtRowMarginPx = ((parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0)) * z;
+              }
+              margin = this._virtRowMarginPx ?? 0;
+            } else if (typeof getComputedStyle === "function" && target.nodeType === 1) {
+              const cs = getComputedStyle(target);
+              margin = ((parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0)) * z;
+            }
+            h = Math.max(1, bbSize * z + margin);
+          } else {
+            h = this._measureRowExtent(target);
+          }
           if (h > 0) rowUpdates.push([id, idx, h]);
         }
 
@@ -1547,7 +1825,13 @@ export class BlockEditor {
         }
 
         if (!rowUpdates.length) return;
-        const anchor = !this._pendingReveal ? this._findFirstVisibleMountedRow(sEl) : null;
+        const cOff = this._getContainerOffsetInScroll(sEl);
+        const firstVisibleIdx = this._virt.findRowAtOffset(Math.max(0, (sEl?.scrollTop || 0) - cOff));
+        const affectsAboveViewport =
+          firstVisibleIdx >= 0 && rowUpdates.some(([, idx]) => idx < firstVisibleIdx);
+        const anchor = !this._pendingReveal && affectsAboveViewport
+          ? this._findFirstVisibleMountedRow(sEl)
+          : null;
         let anchorBeforeTop = null;
         if (anchor && sEl && typeof sEl.getBoundingClientRect === "function") {
           const aRow = this._mountedRows.get(anchor.id);
@@ -1584,10 +1868,21 @@ export class BlockEditor {
     }
   }
 
-  _retireVirtRow(id, row) {
+  _retireVirtRow(id, row, poolEntry = null) {
     this._virtResizeObserver?.unobserve?.(row);
     row.remove?.();
     this._mountedRows.delete(id);
+    if (poolEntry && row && !this._dirtyDomIds?.has(id) && !row.querySelector?.(".is-giant-block")) {
+      if (!this._virtRowPool) this._virtRowPool = new Map();
+      if (this._virtRowPool.has(id)) {
+        this._virtRowPool.delete(id);
+      }
+      this._virtRowPool.set(id, { row, ...poolEntry });
+      while (this._virtRowPool.size > MAX_VIRT_ROW_POOL) {
+        const oldestKey = this._virtRowPool.keys().next().value;
+        this._virtRowPool.delete(oldestKey);
+      }
+    }
   }
 
   _syncVirtSpacers(mountedIndices) {
@@ -1596,8 +1891,14 @@ export class BlockEditor {
     const totalPx = this._virt.totalHeight();
     const topPx = this._virt.prefixSum(mountedIndices[0]);
     const botPx = Math.max(0, totalPx - this._virt.prefixSum(mountedIndices[mountedIndices.length - 1] + 1));
-    if (this._virtTopSpacer) this._virtTopSpacer.style.height = `${topPx / z}px`;
-    if (this._virtBottomSpacer) this._virtBottomSpacer.style.height = `${botPx / z}px`;
+    const topH = `${topPx / z}px`;
+    const botH = `${botPx / z}px`;
+    if (this._virtTopSpacer && this._virtTopSpacer.style.height !== topH) {
+      this._virtTopSpacer.style.height = topH;
+    }
+    if (this._virtBottomSpacer && this._virtBottomSpacer.style.height !== botH) {
+      this._virtBottomSpacer.style.height = botH;
+    }
   }
 
   _makeSpacer(h = 0, cls = "editor-virt-spacer") {
@@ -1645,9 +1946,16 @@ export class BlockEditor {
     }
   }
 
-  loadDocument(blocks, collapsedIndices = []) {
+  loadDocument(blocks, collapsedIndices = [], { scrollTop = 0 } = {}) {
     this.cancelPendingRender();
     this.disposeVirtualizer();
+    const scrollEl = this._getVirtScrollEl();
+    const targetScroll = Number.isFinite(Number(scrollTop)) && Number(scrollTop) > 0
+      ? Number(scrollTop)
+      : 0;
+    if (scrollEl) {
+      scrollEl.scrollTop = targetScroll;
+    }
     this._dirtyGiantIds?.clear();
     this._measuredHeights?.clear();
     this.revokeAllRemoteImageUrls();
@@ -1660,6 +1968,8 @@ export class BlockEditor {
     this._dirtyDomIds.clear();
     this._isComposing = false;
     this._composingBlockId = null;
+    this._pendingInlineMarks = null;
+    this._lastEditableSelection = null;
     this.autoDetectedCodeIds = new Set();
     this.editingMathIds = new Set();
     this.editingMermaidIds = new Set();
@@ -1701,6 +2011,14 @@ export class BlockEditor {
     this.linkAutocomplete.close();
     this.hideSelectionToolbar();
     this.render();
+    if (scrollEl) {
+      if (targetScroll === 0) {
+        scrollEl.scrollTop = 0;
+      } else {
+        const maxScroll = Math.max(0, (scrollEl.scrollHeight || targetScroll) - (scrollEl.clientHeight || 0));
+        scrollEl.scrollTop = Math.min(targetScroll, maxScroll);
+      }
+    }
     this.notifyBlockSelectionChange();
     this.updateBlockSelectionBar();
     this.scheduleFormatBarSync();
@@ -2941,8 +3259,59 @@ export class BlockEditor {
     this.scheduleFormatBarSync();
   }
 
+  _guardReadOnly(message = null) {
+    if (!this.readOnly) return false;
+    this.onReadOnlyBlocked?.(message);
+    return true;
+  }
+
+  setReadOnly(enabled) {
+    const next = Boolean(enabled);
+    if (this.readOnly === next) {
+      this.containerEl?.classList?.toggle?.("is-read-mode", next);
+      return;
+    }
+    if (next) {
+      this.syncAllEditableFromDom();
+    }
+    this.readOnly = next;
+    this.containerEl?.classList?.toggle?.("is-read-mode", next);
+    if (next) {
+      this.closeSlashMenu?.();
+      this.closeBlockMenu?.();
+      this.closeTableMenu?.();
+      this.closeColorPopover?.();
+      this.closeFormatPopover?.();
+      this.closeMathPopover?.();
+      this.closeCalloutMenu?.();
+      this.closeInlineAi?.(false);
+      this.linkAutocomplete?.close?.();
+      this.hideSelectionToolbar?.();
+      this.cleanupPointerDrag?.();
+      this.cleanupTableResizeDrag?.();
+      this.cleanupTableColResize?.(false);
+      this.cleanupTableReorderDrag?.();
+      this.cleanupMarquee?.();
+      this.clearBlockSelection?.();
+      this._pendingInlineMarks = null;
+      this.editingMathIds?.clear?.();
+      this.editingMermaidIds?.clear?.();
+      this.rawFrontmatterIds?.clear?.();
+    }
+    const scrollEl = this.containerEl?.closest?.(".editor-scroll") || null;
+    const prevScrollTop = scrollEl ? scrollEl.scrollTop : null;
+    this._virtRowPool?.clear?.();
+    this.render(null);
+    if (scrollEl && typeof prevScrollTop === "number") {
+      scrollEl.scrollTop = prevScrollTop;
+    }
+    this.scheduleFormatBarSync?.();
+  }
+
   undo() {
+    if (this._guardReadOnly()) return false;
     if (!this.undoStack.length) return false;
+    this._pendingInlineMarks = null;
     this.closeTableMenu?.();
     this.closeCalloutMenu?.();
     this._cancelPendingCaretReveal();
@@ -2956,7 +3325,9 @@ export class BlockEditor {
   }
 
   redo() {
+    if (this._guardReadOnly()) return false;
     if (!this.redoStack.length) return false;
+    this._pendingInlineMarks = null;
     this.closeTableMenu?.();
     this.closeCalloutMenu?.();
     this._cancelPendingCaretReveal();
@@ -3030,6 +3401,7 @@ export class BlockEditor {
   }
 
   openCalloutMenu(blockId, triggerBtn, { focusMenu = false } = {}) {
+    if (this._guardReadOnly()) return false;
     if (this._calloutMenuState?.blockId === blockId && this.calloutMenuEl && !this.calloutMenuEl.hidden) {
       this.closeCalloutMenu({ restoreFocus: focusMenu });
       return;
@@ -3109,6 +3481,7 @@ export class BlockEditor {
   }
 
   setCalloutType(blockId, nextType, { restoreBtnFocus = false } = {}) {
+    if (this._guardReadOnly()) return false;
     this.closeCalloutMenu();
     this.syncAllEditableFromDom();
     const idx = this.indexOfBlockId(blockId);
@@ -3379,10 +3752,17 @@ export class BlockEditor {
 
   _applyVirtWindow(forceFull = false, extraPinned = []) {
     if (!this._virt || !this._visCache) return;
+    if (!this._virtRowPool) this._virtRowPool = new Map();
+    if (forceFull) {
+      this._virtRowPool.clear();
+      this._lastVirtWin = null;
+      this._lastVirtPinnedSig = null;
+      this._virtContainerOffsetPx = null;
+    }
     const genSnapshot = this.docGen;
     const scrollEl = this._getVirtScrollEl();
     const scrollTop = scrollEl?.scrollTop || 0;
-    const containerOffset = this._getContainerOffsetInScroll(scrollEl);
+    const containerOffset = this._getContainerOffsetInScroll(scrollEl, { fresh: forceFull });
     const virtScrollTop = Math.max(0, scrollTop - containerOffset);
     const vh = scrollEl?.clientHeight || 720;
     const pinned = [];
@@ -3399,37 +3779,115 @@ export class BlockEditor {
         if (typeof ep === "number" && ep >= 0 && ep < this.blocks.length) pinned.push(ep);
       }
     }
+    const pinnedSig = pinned.join(",");
+
+    if (
+      !forceFull &&
+      (!extraPinned || extraPinned.length === 0) &&
+      this._lastVirtWin &&
+      this._lastVirtPinnedSig === pinnedSig &&
+      this._lastVirtWin.mountedIndices?.length > 0 &&
+      this._lastVirtWin.startIdx >= 0 &&
+      this._lastVirtWin.endIdx >= this._lastVirtWin.startIdx
+    ) {
+      const bandTopPx = this._virt.prefixSum(this._lastVirtWin.startIdx);
+      const bandBottomPx = this._virt.prefixSum(this._lastVirtWin.endIdx + 1);
+      const totalPx = this._virt.totalHeight();
+      const needTop = bandTopPx > 0.5 && (virtScrollTop - bandTopPx) < HYSTERESIS_MARGIN_PX;
+      const needBottom = bandBottomPx < totalPx - 0.5 && (bandBottomPx - (virtScrollTop + vh)) < HYSTERESIS_MARGIN_PX;
+      if (!needTop && !needBottom) {
+        return;
+      }
+    }
+
     const win = this._virt.computeWindow(virtScrollTop, vh, OVERSCAN_PX, pinned);
+    if (!forceFull && this._lastVirtWin && this._lastVirtPinnedSig === pinnedSig) {
+      const prevM = this._lastVirtWin.mountedIndices;
+      const nextM = win.mountedIndices;
+      if (prevM && prevM.length === nextM.length) {
+        let same = true;
+        for (let k = 0; k < nextM.length; k++) {
+          if (prevM[k] !== nextM[k]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          this._lastVirtWin = win;
+          return;
+        }
+      }
+    }
+
     this._lastVirtWin = win;
+    this._lastVirtPinnedSig = pinnedSig;
     this._virtFirstWindowIdx = win.startIdx;
 
+    const lookup = this.getPageLookup();
+    const { hiddenCounts, depths, numberedSeq } = this._visCache;
+
     const wantedIds = new Set();
+    const reusableFromPool = new Map();
     for (const idx of win.mountedIndices) {
       const id = this.blocks[idx]?.id;
-      if (id) wantedIds.add(id);
+      if (!id) continue;
+      wantedIds.add(id);
+      if (!forceFull && !this._mountedRows.has(id) && this._virtRowPool.has(id)) {
+        reusableFromPool.set(id, this._virtRowPool.get(id));
+        this._virtRowPool.delete(id);
+      }
     }
 
     for (const [id, row] of Array.from(this._mountedRows.entries())) {
       if (forceFull || !wantedIds.has(id)) {
-        this._retireVirtRow(id, row);
+        if (!forceFull) {
+          const oldIdx = this.indexOfBlockId(id);
+          const oldBlock = oldIdx !== -1 ? this.blocks[oldIdx] : null;
+          if (oldBlock) {
+            this._retireVirtRow(id, row, {
+              idx: oldIdx,
+              docRevision: this._docRevision,
+              blockRef: oldBlock,
+              content: oldBlock.content,
+              type: oldBlock.type,
+              checked: oldBlock.checked,
+              color: oldBlock.color,
+              bg: oldBlock.bg,
+              hiddenCount: hiddenCounts[oldIdx],
+              depth: depths[oldIdx],
+              numberedSeq: numberedSeq[oldIdx],
+              pageLookupRef: lookup,
+              editingMath: Boolean(this.editingMathIds?.has(id)),
+              editingMermaid: Boolean(this.editingMermaidIds?.has(id)),
+              fmCollapsed: Boolean(this.collapsedFrontmatterIds?.has(id)),
+              fmRaw: Boolean(this.rawFrontmatterIds?.has(id)),
+              readOnly: Boolean(this.readOnly),
+            });
+          } else {
+            this._retireVirtRow(id, row, null);
+          }
+        } else {
+          this._retireVirtRow(id, row, null);
+        }
       }
     }
     for (const sp of this._virtGapSpacers) sp.remove?.();
     this._virtGapSpacers = [];
 
     const spacerZoom = this._getNoteZoom();
+    const topH = `${win.topSpacerPx / spacerZoom}px`;
+    const botH = `${win.bottomSpacerPx / spacerZoom}px`;
     if (!this._virtTopSpacer) this._virtTopSpacer = this._makeSpacer(win.topSpacerPx, "editor-virt-spacer-top");
-    else this._virtTopSpacer.style.height = `${win.topSpacerPx / spacerZoom}px`;
+    else if (this._virtTopSpacer.style.height !== topH) this._virtTopSpacer.style.height = topH;
     if (!this._virtBottomSpacer) this._virtBottomSpacer = this._makeSpacer(win.bottomSpacerPx, "editor-virt-spacer-bottom");
-    else this._virtBottomSpacer.style.height = `${win.bottomSpacerPx / spacerZoom}px`;
+    else if (this._virtBottomSpacer.style.height !== botH) this._virtBottomSpacer.style.height = botH;
 
-    const lookup = this.getPageLookup();
-    const { hiddenCounts, depths, numberedSeq } = this._visCache;
     const gapMap = new Map();
     for (const g of win.gaps) gapMap.set(g.beforeMountedPos, g.heightPx);
 
     const desiredChildren = [this._virtTopSpacer];
     const newlyMounted = [];
+    const needsMeasure = [];
     this.isRendering = true;
     try {
       for (let k = 0; k < win.mountedIndices.length; k++) {
@@ -3443,10 +3901,48 @@ export class BlockEditor {
         const block = this.blocks[i];
         let row = this._mountedRows.get(block.id);
         if (!row) {
-          row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq[i]);
-          this._mountedRows.set(block.id, row);
-          this._virtResizeObserver?.observe?.(row);
-          newlyMounted.push(row);
+          const pooled = !forceFull
+            ? (reusableFromPool.get(block.id) || this._virtRowPool.get(block.id))
+            : null;
+          if (
+            pooled &&
+            pooled.idx === i &&
+            pooled.docRevision === this._docRevision &&
+            pooled.blockRef === block &&
+            pooled.content === block.content &&
+            pooled.type === block.type &&
+            pooled.checked === block.checked &&
+            pooled.color === block.color &&
+            pooled.bg === block.bg &&
+            pooled.hiddenCount === hiddenCounts[i] &&
+            pooled.depth === depths[i] &&
+            pooled.numberedSeq === numberedSeq[i] &&
+            pooled.pageLookupRef === lookup &&
+            pooled.editingMath === Boolean(this.editingMathIds?.has(block.id)) &&
+            pooled.editingMermaid === Boolean(this.editingMermaidIds?.has(block.id)) &&
+            pooled.fmCollapsed === Boolean(this.collapsedFrontmatterIds?.has(block.id)) &&
+            pooled.fmRaw === Boolean(this.rawFrontmatterIds?.has(block.id)) &&
+            pooled.readOnly === Boolean(this.readOnly) &&
+            !this._dirtyDomIds?.has(block.id)
+          ) {
+            reusableFromPool.delete(block.id);
+            this._virtRowPool.delete(block.id);
+            row = pooled.row;
+            row.dataset.idx = String(i);
+            this._mountedRows.set(block.id, row);
+            this._virtResizeObserver?.observe?.(row);
+            if (!this._measuredHeights?.has(block.id)) {
+              needsMeasure.push(row);
+            }
+          } else {
+            reusableFromPool.delete(block.id);
+            this._virtRowPool.delete(block.id);
+            row = this.createBlockRow(block, i, hiddenCounts[i], depths[i], lookup, numberedSeq[i]);
+            this._mountedRows.set(block.id, row);
+            this._virtResizeObserver?.observe?.(row);
+            newlyMounted.push(row);
+            needsMeasure.push(row);
+          }
         } else {
           row.dataset.idx = String(i);
         }
@@ -3484,12 +3980,20 @@ export class BlockEditor {
 
       if (newlyMounted.length) {
         for (const row of newlyMounted) {
-          hydrateMathElements(row, { scrollRoot: scrollEl, owner: this.containerEl });
-          hydrateMermaidElements(row);
+          if (row.querySelector?.("[data-latex]:not([data-math-rendered='1'])")) {
+            hydrateMathElements(row, { scrollRoot: scrollEl, owner: this.containerEl });
+          }
+          if (row.querySelector?.("[data-mermaid]")) {
+            hydrateMermaidElements(row);
+          }
         }
-        this._measureMountedRowsBatch(newlyMounted);
       }
-      this._updateVirtAnchor(scrollEl);
+      if (needsMeasure.length && (forceFull || extraPinned?.length || !this._virtResizeObserver)) {
+        this._measureMountedRowsBatch(needsMeasure);
+      }
+      if (forceFull || extraPinned?.length || !this._virtResizeObserver) {
+        this._updateVirtAnchor(scrollEl);
+      }
     } finally {
       this.isRendering = false;
     }
@@ -3500,6 +4004,7 @@ export class BlockEditor {
   }
 
   render(focusBlockId = null, caretMode = "end", charOffset = null) {
+    this._pendingInlineMarks = null;
     this.cancelPendingRender();
     this._cancelPendingCaretReveal();
     this.rebuildIndexMap();
@@ -3515,6 +4020,10 @@ export class BlockEditor {
       if (this._virt) this.disposeVirtualizer();
       else {
         this._mountedRows.clear();
+        this._virtRowPool?.clear?.();
+        this._virtContainerOffsetPx = null;
+        this._lastVirtWin = null;
+        this._lastVirtPinnedSig = null;
         this.containerEl?.classList?.remove?.("is-virtualized");
       }
 
@@ -3578,6 +4087,19 @@ export class BlockEditor {
       }
     }
     this._applyVirtWindow(true);
+    const mathWarmItems = [];
+    for (let i = 0; i < this.blocks.length; i++) {
+      const b = this.blocks[i];
+      if (b.type === "math" && (b.content || "").trim()) {
+        mathWarmItems.push({ latex: b.content, displayMode: true });
+      }
+    }
+    if (mathWarmItems.length > 0) {
+      const warmGen = this.docGen;
+      scheduleMathCacheWarmup(mathWarmItems, {
+        shouldContinue: () => this.docGen === warmGen && Boolean(this._virt),
+      });
+    }
     if (focusBlockId) this.focusBlock(focusBlockId, caretMode, charOffset);
     this.scheduleFormatBarSync();
   }
@@ -3805,6 +4327,7 @@ export class BlockEditor {
   }
 
   focusBottomOrCreate() {
+    if (this._guardReadOnly()) return;
     if (!this.blocks.length) {
       this.blocks.push({ id: genBlockId(), type: "paragraph", content: "" });
       this.render(this.blocks[0].id, "end");
@@ -3880,6 +4403,7 @@ export class BlockEditor {
     addBtn.textContent = "+";
     addBtn.addEventListener("mousedown", (e) => {
       e.preventDefault();
+      if (this._guardReadOnly()) return;
       if (e.altKey) {
         this.insertParagraphBefore(idx);
       } else {
@@ -3896,6 +4420,7 @@ export class BlockEditor {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      if (this._guardReadOnly()) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (document.activeElement && this.containerEl.contains(document.activeElement)) {
           document.activeElement.blur();
@@ -3991,9 +4516,11 @@ export class BlockEditor {
         if (curIdx === -1) return;
         if (e.key === "Backspace" || e.key === "Delete") {
           e.preventDefault();
+          if (this._guardReadOnly()) return;
           this.deleteBlock(curIdx);
         } else if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
+          if (this._guardReadOnly()) return;
           this.insertParagraphAfter(curIdx);
         } else if (e.key === "ArrowUp") {
           const prev = this.findPreviousVisibleBlock(curIdx);
@@ -4060,7 +4587,7 @@ export class BlockEditor {
 
       const editable = document.createElement("div");
       editable.className = "block-editable";
-      editable.contentEditable = "true";
+      editable.contentEditable = this.readOnly ? "false" : "true";
       editable.spellcheck = false;
       editable.setAttribute("spellcheck", "false");
       editable.dataset.placeholder =
@@ -4098,6 +4625,7 @@ export class BlockEditor {
   }
 
   async insertImageFromFile(file, anchorBlockId = null) {
+    if (this._guardReadOnly()) return;
     if (!file || !this.onSavePastedImage) return;
     let dataUrl;
     try {
@@ -4199,6 +4727,7 @@ export class BlockEditor {
   }
 
   adjustBlockIndent(idx, delta) {
+    if (this._guardReadOnly()) return;
     const block = this.blocks[idx];
     if (!block || block.type === "heading") return;
     const current = Math.max(0, Number(block.indent) || 0);
@@ -4226,6 +4755,7 @@ export class BlockEditor {
       if (mathSpan) {
         e.preventDefault();
         e.stopPropagation();
+        if (this._guardReadOnly()) return;
         this.openMathPopoverForElement(mathSpan);
         return;
       }
@@ -4240,7 +4770,20 @@ export class BlockEditor {
 
     let pendingGiantEdit = null;
     let pendingBeforeSel = null;
+    editable.addEventListener("cut", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly();
+        return;
+      }
+    });
+
     editable.addEventListener("paste", async (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly();
+        return;
+      }
       pendingGiantEdit = null;
       pendingBeforeSel = null;
       if (editable._swGiantChunks?.dirty) this._flushGiantChunkContent(editable);
@@ -4546,12 +5089,26 @@ export class BlockEditor {
 
     let localComposing = false;
     let composeSession = null;
+    let composePendingMarks = null;
     let suppressNextCompositionInput = false;
     editable.addEventListener("compositionstart", () => {
+      if (this.readOnly) {
+        this._guardReadOnly();
+        return;
+      }
       if (this._caretRevealRaf !== null || this._caretRevealCleanup) this._cancelPendingCaretReveal();
       pendingGiantEdit = null;
       pendingBeforeSel = null;
       if (editable._swGiantChunks?.dirty) this._flushGiantChunkContent(editable);
+      if (this._pendingInlineMarks?.editable === editable) {
+        composePendingMarks = {
+          marks: { ...this._pendingInlineMarks.marks },
+          startOffset: getCaretOffsetInText(editable),
+        };
+        this._pendingInlineMarks = null;
+      } else {
+        composePendingMarks = null;
+      }
       localComposing = true;
       this._isComposing = true;
       this._composingBlockId = blockId;
@@ -4582,6 +5139,8 @@ export class BlockEditor {
       });
       const session = composeSession;
       composeSession = null;
+      const pendingMarksForCompose = composePendingMarks;
+      composePendingMarks = null;
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
       const block = this.blocks[idx];
@@ -4600,7 +5159,24 @@ export class BlockEditor {
         this._renderEditableHtml(editable, prevVal);
         hydrateMathElements(editable);
         setCaretAtCharOffset(editable, session?.startSnap?.caretStartOffset ?? 0, true);
+        this.syncFormatBarState();
         return;
+      }
+      if (pendingMarksForCompose && typeof e?.data === "string" && e.data.length > 0) {
+        const endOffset = pendingMarksForCompose.startOffset + e.data.length;
+        const committedRange = createRangeAtCharOffsets(
+          editable,
+          pendingMarksForCompose.startOffset,
+          endOffset
+        );
+        if (committedRange) {
+          this._applyingPendingMarks = true;
+          try {
+            this._applyTargetMarksToRange(editable, committedRange, pendingMarksForCompose.marks);
+          } finally {
+            this._applyingPendingMarks = false;
+          }
+        }
       }
       const nextVal = this._readBlockContentFromEditable(editable, block);
       if (nextVal === prevVal) return;
@@ -4643,9 +5219,15 @@ export class BlockEditor {
         structural: false,
         headingChanged: block.type === "heading",
       });
+      this.syncFormatBarState();
     });
 
     editable.addEventListener("input", (e) => {
+      if (this.readOnly) {
+        e.preventDefault?.();
+        this._guardReadOnly();
+        return;
+      }
       if (this._caretRevealRaf !== null || this._caretRevealCleanup) this._cancelPendingCaretReveal();
       const idx = this.indexOfBlockId(blockId);
       if (idx === -1) return;
@@ -5094,14 +5676,22 @@ export class BlockEditor {
       editable.setAttribute("spellcheck", String(enableSpell));
     });
 
-    editable.addEventListener("blur", () => {
+    editable.addEventListener("blur", (e) => {
       pendingGiantEdit = null;
       pendingBeforeSel = null;
       this.resetTypingUndoGroup();
+      const isWindowBlur =
+        !e?.relatedTarget &&
+        (document.activeElement === editable ||
+          (typeof document.hasFocus === "function" && !document.hasFocus()));
+      if (!isWindowBlur && this._pendingInlineMarks?.editable === editable) {
+        this._clearPendingInlineMarks({ syncBar: true });
+      }
       const wasComposing = localComposing;
       const prevSession = composeSession;
       localComposing = false;
       composeSession = null;
+      composePendingMarks = null;
       composeBeforeContent = null;
       composeBeforeSel = null;
       if (this._composingBlockId === blockId) {
@@ -5144,17 +5734,38 @@ export class BlockEditor {
         editable.classList.contains("is-giant-block") &&
         Boolean(editable.querySelector(".sw-giant-chunk"));
       cur.content = rawMd;
+      if (isWindowBlur) {
+        // Keep the live DOM and caret untouched across window switches so trailing
+        // spaces and pending inline formatting survive until the next real blur.
+        return;
+      }
       if (!unchangedGiant) {
-        this._renderEditableHtml(editable, rawMd, undefined, cur);
+        const callout = cur.type === "quote" ? parseCalloutContent(rawMd) : null;
+        const pageLookup = this.getPageLookup();
+        const nextHtml = callout
+          ? inlineMarkdownToHtml(callout.body, pageLookup, { chunkGiantRuns: false })
+          : inlineMarkdownToHtml(rawMd, pageLookup, {
+              chunkGiantRuns: typeof rawMd === "string" && rawMd.length > GIANT_BLOCK_CHAR_THRESHOLD,
+            });
+        if (isEditableHtmlUnchanged(editable, nextHtml)) {
+          return;
+        }
+        this._renderEditableHtml(editable, rawMd, pageLookup, cur);
         hydrateMathElements(editable);
       }
     });
 
     editable.addEventListener("beforeinput", (e) => {
+      if (this.readOnly) {
+        e.preventDefault();
+        this._guardReadOnly();
+        return;
+      }
       if (this._caretRevealRaf !== null || this._caretRevealCleanup) this._cancelPendingCaretReveal();
       pendingGiantEdit = null;
       pendingBeforeSel = null;
       if (e.isComposing || localComposing) return;
+      if (this._handlePendingMarksBeforeInput(editable, blockId, e)) return;
       const inputType = String(e.inputType || "");
       if (this.hasBlockSelection() && inputType.startsWith("delete")) {
         e.preventDefault();
@@ -5413,6 +6024,7 @@ export class BlockEditor {
         block.type === "paragraph" &&
         !this.slashState.active &&
         !this.linkAutocomplete.isOpen() &&
+        !this._pendingInlineMarks &&
         this.inlineAi?.hasReadyProfile() &&
         this._spaceInlineAiDismissedId !== block.id &&
         domToInlineMarkdown(editable) === "" &&
@@ -5470,6 +6082,7 @@ export class BlockEditor {
 
       // Tab / Shift+Tab -> Nested list indent/unindent, or heading outdent/re-indent
       if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (this.readOnly) return;
         if (block.type !== "heading") {
           const isListBlock =
             block.type === "bullet_list" ||
@@ -5526,6 +6139,9 @@ export class BlockEditor {
 
       // Enter key
       if (e.key === "Enter") {
+        if (this._pendingInlineMarks?.editable === editable) {
+          this._clearPendingInlineMarks({ syncBar: true });
+        }
         const isShift = Boolean(e.shiftKey);
         if (isShift) {
           const shiftOv = this.getOversizedEditableEditInfo(editable, block, { insertStr: "\n" });
@@ -6036,12 +6652,15 @@ export class BlockEditor {
     } else {
       this.collapsedIds.add(blockId);
     }
-    this.syncAllEditableFromDom();
+    if (!this.readOnly) {
+      this.syncAllEditableFromDom();
+    }
     this.render();
     this.onCollapseChange(this.getCollapsedIndices());
   }
 
   openInlineAi(opts = {}) {
+    if (this._guardReadOnly("Read Mode is on. Turn it off to use inline AI editing.")) return;
     if (!this.inlineAi) return;
     this.closeSlashMenu();
     this.closeBlockMenu();
@@ -6111,6 +6730,9 @@ export class BlockEditor {
     afterMd = "",
     markdown = "",
   } = {}) {
+    if (this._guardReadOnly("Read Mode is on. Frobbly cannot edit this note until you turn Read Mode off.")) {
+      return { ok: false, blocked: true };
+    }
     const rawMd = String(markdown || "").trim();
     if (!rawMd) return { ok: false };
 
@@ -6323,6 +6945,7 @@ export class BlockEditor {
   }
 
   insertParagraphBefore(idx) {
+    if (this._guardReadOnly()) return;
     this.syncAllEditableFromDom();
     const target = this.blocks[idx];
     const nb = { id: genBlockId(), type: "paragraph", content: "" };
@@ -6338,6 +6961,7 @@ export class BlockEditor {
   }
 
   insertParagraphAfter(idx) {
+    if (this._guardReadOnly()) return;
     this.syncAllEditableFromDom();
     const block = this.blocks[idx];
     const np = { id: genBlockId(), type: "paragraph", content: "" };
@@ -6361,6 +6985,7 @@ export class BlockEditor {
     const block = this.blocks[idx];
     if (!block) return null;
     if (block.block_id) return block.block_id;
+    if (this._guardReadOnly()) return null;
     const bid = genAnchorBlockId(this.blocks);
     block.block_id = bid;
     this.onDirty();
@@ -6368,6 +6993,7 @@ export class BlockEditor {
   }
 
   duplicateBlock(idx) {
+    if (this._guardReadOnly()) return;
     this.syncAllEditableFromDom();
     const src = this.blocks[idx];
     if (!src) return;
@@ -6845,6 +7471,20 @@ export class BlockEditor {
     editable._swGiantChunks = { chunks, texts, bit, totalLen, content, dirty: false };
   }
 
+  _resolveLastEditableSelectionOffsets(editable) {
+    const last = this._lastEditableSelection;
+    if (!last || last.editable !== editable) return null;
+    if (!last.anchorNode || !last.focusNode) return null;
+    if (!editable.contains(last.anchorNode) || !editable.contains(last.focusNode)) return null;
+    const anchor = resolvePointOffsetInText(editable, last.anchorNode, last.anchorOffset, null);
+    const focus =
+      last.anchorNode === last.focusNode && last.anchorOffset === last.focusOffset
+        ? anchor
+        : resolvePointOffsetInText(editable, last.focusNode, last.focusOffset, null);
+    if (anchor === null || focus === null) return null;
+    return { anchor, focus };
+  }
+
   _renderEditableHtml(editable, content, pageLookup = this.getPageLookup(), blockOverride = null) {
     let block = blockOverride;
     if (!block) {
@@ -7015,6 +7655,7 @@ export class BlockEditor {
   }
 
   moveBlock(idx, delta) {
+    if (this._guardReadOnly()) return;
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= this.blocks.length) return;
     const sel0 = this.captureSelState();
@@ -7031,6 +7672,7 @@ export class BlockEditor {
   }
 
   deleteBlock(idx) {
+    if (this._guardReadOnly()) return;
     const removed = this.blocks[idx];
     if (!removed) return;
     const execute = () => {

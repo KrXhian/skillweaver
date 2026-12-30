@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { checkDemoSync } from "../scripts/check-demo-sync.mjs";
+import { checkDemoSync, extractInvokedCommands } from "../scripts/check-demo-sync.mjs";
 
 test("F22: checkDemoSync passes on the synced repository", () => {
   const res = checkDemoSync();
@@ -37,17 +37,36 @@ test("F22: checkDemoSync fails on an unsynced UI file", () => {
     fs.mkdirSync(path.join(tmp, "core-engine"), { recursive: true });
     fs.mkdirSync(path.join(tmp, "ui"), { recursive: true });
     fs.mkdirSync(path.join(tmp, "docs", "demo"), { recursive: true });
-    fs.writeFileSync(path.join(tmp, "core-engine", "Cargo.toml"), '[package]\nversion = "1.6.6"\n');
+    fs.writeFileSync(path.join(tmp, "core-engine", "Cargo.toml"), '[package]\nversion = "1.7.0"\n');
     fs.writeFileSync(path.join(tmp, "ui", "index.html"), "<title>Skillweaver</title><script type=\"module\" src=\"app.js\"></script>");
     fs.writeFileSync(path.join(tmp, "ui", "app.js"), "console.log('new');\n");
     fs.writeFileSync(path.join(tmp, "docs", "demo", "index.html"), "<html>wrapper</html>");
     fs.writeFileSync(path.join(tmp, "docs", "demo", "app.html"), "<title>Skillweaver - Interactive Web Demo</title><script src=\"./demo-shim.js\"></script>\n  <script type=\"module\" src=\"app.js\"></script>");
     fs.writeFileSync(path.join(tmp, "docs", "demo", "app.js"), "console.log('old');\n");
-    fs.writeFileSync(path.join(tmp, "docs", "demo", "demo-shim.js"), 'var APP_VERSION = "1.6.6";\n');
+    fs.writeFileSync(path.join(tmp, "docs", "demo", "demo-shim.js"), 'var APP_VERSION = "1.7.0";\n');
 
     const res = checkDemoSync(tmp);
     assert.equal(res.ok, false);
     assert.ok(res.errors.some((e) => e.includes("Out of sync: ui/app.js")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P2: extractInvokedCommands detects double-quoted, single-quoted, and backtick commands", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sw-demo-quotes-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "ui"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "ui", "sample.js"),
+      [
+        'invoke("cmd_double", {});',
+        "ctx.invoke('cmd_single', {});",
+        "tauriInvoke(`cmd_backtick`);",
+      ].join("\n")
+    );
+    const found = extractInvokedCommands(tmp);
+    assert.deepEqual(found, ["cmd_backtick", "cmd_double", "cmd_single"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

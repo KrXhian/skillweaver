@@ -16,6 +16,7 @@
 import {
   createInlineMathElement,
   createPageLinkElement,
+  domToInlineMarkdown,
   escapeHtml,
   isValidColorName,
 } from "../inline.js";
@@ -29,7 +30,9 @@ import {
   COLOR_OPTIONS,
   LAST_COLOR_STORAGE_KEY,
   createInlineColorSpan,
+  createRangeAtCharOffsets,
   genBlockId,
+  getCaretOffsetInText,
   getColorDisplayLabel,
   isCalloutBlock,
   stripCalloutPrefix,
@@ -37,75 +40,715 @@ import {
 } from "./helpers.js";
 import { serializeTableFallbackText } from "./table-utils.js";
 
+const INLINE_ATOMIC_SELECTOR = ".page-link, .sw-inline-math";
+const INLINE_WRAPPER_PRUNE_SELECTOR =
+  "strong, b, em, i, del, s, strike, mark, code, span.sw-inline-color";
+const PENDING_MARK_ORDER = ["STRONG", "EM", "DEL", "MARK", "CODE"];
+const PENDING_UNWRAP_ORDER = ["CODE", "MARK", "DEL", "EM", "STRONG"];
+
+const INLINE_TAG_CONFIG = {
+  STRONG: { matchSelector: "strong, b", tag: "strong", className: "" },
+  EM: { matchSelector: "em, i", tag: "em", className: "" },
+  DEL: { matchSelector: "del, s, strike", tag: "del", className: "" },
+  MARK: { matchSelector: "mark", tag: "mark", className: "inline-highlight" },
+  CODE: { matchSelector: "code", tag: "code", className: "inline-code", noSpell: true },
+};
+
+function getChildIndex(node) {
+  let idx = 0;
+  let cur = node?.previousSibling;
+  while (cur) {
+    idx += 1;
+    cur = cur.previousSibling;
+  }
+  return idx;
+}
+
+function getAtomicAncestor(editable, node) {
+  const el = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+  if (!el || el === editable) return null;
+  const atomic = el.closest?.(INLINE_ATOMIC_SELECTOR);
+  return atomic && editable.contains(atomic) && atomic !== editable ? atomic : null;
+}
+
+function expandRangeOverAtomicUnits(editable, range) {
+  const next = range.cloneRange();
+  const startAtomic = getAtomicAncestor(editable, next.startContainer);
+  if (startAtomic) {
+    next.setStartBefore(startAtomic);
+  } else if (next.startContainer.nodeType === Node.ELEMENT_NODE) {
+    const child = next.startContainer.childNodes[next.startOffset];
+    const childAtomic = child ? getAtomicAncestor(editable, child) : null;
+    if (childAtomic) next.setStartBefore(childAtomic);
+  }
+  const endAtomic = getAtomicAncestor(editable, next.endContainer);
+  if (endAtomic) {
+    next.setEndAfter(endAtomic);
+  } else if (next.endContainer.nodeType === Node.ELEMENT_NODE && next.endOffset > 0) {
+    const child = next.endContainer.childNodes[next.endOffset - 1];
+    const childAtomic = child ? getAtomicAncestor(editable, child) : null;
+    if (childAtomic) next.setEndAfter(childAtomic);
+  }
+  return next;
+}
+
+function getOutermostMatchingAncestor(editable, matchSelector, node) {
+  let el = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+  let outermost = null;
+  while (el && el !== editable) {
+    if (el.matches?.(matchSelector)) outermost = el;
+    el = el.parentElement;
+  }
+  return outermost;
+}
+
+function hasMatchingAncestor(editable, matchSelector, node) {
+  return Boolean(getOutermostMatchingAncestor(editable, matchSelector, node));
+}
+
+function rangeFragmentHasContent(frag) {
+  if (!frag) return false;
+  if (frag.querySelector?.(INLINE_ATOMIC_SELECTOR + ", br, img")) return true;
+  const txt = (frag.textContent || "").replace(/\u200B/g, "");
+  return txt.length > 0;
+}
+
+function hasContentBeforeIn(root, container, offset) {
+  const r = document.createRange();
+  r.setStart(root, 0);
+  r.setEnd(container, offset);
+  return rangeFragmentHasContent(r.cloneContents());
+}
+
+function hasContentAfterIn(root, container, offset) {
+  const r = document.createRange();
+  r.setStart(container, offset);
+  r.setEnd(root, root.childNodes.length);
+  return rangeFragmentHasContent(r.cloneContents());
+}
+
+function splitOutermostMatchingAtPoint(editable, matchSelector, container, offset) {
+  const outer = getOutermostMatchingAncestor(editable, matchSelector, container);
+  if (!outer) return { container, offset };
+  const parent = outer.parentNode;
+  if (!parent) return { container, offset };
+  if (!hasContentBeforeIn(outer, container, offset)) {
+    return { container: parent, offset: getChildIndex(outer) };
+  }
+  if (!hasContentAfterIn(outer, container, offset)) {
+    return { container: parent, offset: getChildIndex(outer) + 1 };
+  }
+  const tailRange = document.createRange();
+  tailRange.setStart(container, offset);
+  tailRange.setEnd(outer, outer.childNodes.length);
+  const tailFrag = tailRange.extractContents();
+  const rightOuter = outer.cloneNode(false);
+  rightOuter.appendChild(tailFrag);
+  parent.insertBefore(rightOuter, outer.nextSibling);
+  return { container: parent, offset: getChildIndex(rightOuter) };
+}
+
+function unwrapMatchingInFragment(frag, matchSelector) {
+  const matches = Array.from(frag.querySelectorAll(matchSelector)).reverse();
+  for (const el of matches) {
+    const parent = el.parentNode;
+    if (!parent) continue;
+    while (el.firstChild) {
+      parent.insertBefore(el.firstChild, el);
+    }
+    parent.removeChild(el);
+  }
+}
+
+function pruneEmptyInlineWrappers(root) {
+  if (!root?.querySelectorAll) return;
+  let removed = true;
+  while (removed) {
+    removed = false;
+    const candidates = Array.from(root.querySelectorAll(INLINE_WRAPPER_PRUNE_SELECTOR));
+    for (const el of candidates) {
+      if (el.matches?.(INLINE_ATOMIC_SELECTOR)) continue;
+      if (el.querySelector?.("br, img, " + INLINE_ATOMIC_SELECTOR)) continue;
+      const txt = el.textContent || "";
+      if (txt.length === 0) {
+        el.parentNode?.removeChild(el);
+        removed = true;
+      }
+    }
+  }
+}
+
+function isNodeInsideRange(range, node) {
+  const nodeRange = document.createRange();
+  nodeRange.selectNode(node);
+  return (
+    range.compareBoundaryPoints(Range.END_TO_START, nodeRange) < 0 &&
+    range.compareBoundaryPoints(Range.START_TO_END, nodeRange) > 0
+  );
+}
+
+function isRangeFullyCoveredByTag(editable, range, matchSelector) {
+  let nonWsCount = 0;
+  let nonWsAllCovered = true;
+  let wsCount = 0;
+  let wsAllCovered = true;
+
+  const walker = document.createTreeWalker(
+    editable,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          if (node.matches?.(INLINE_ATOMIC_SELECTOR)) {
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+        const parentAtomic = getAtomicAncestor(editable, node);
+        if (parentAtomic) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    }
+  );
+
+  let cur = walker.nextNode();
+  while (cur) {
+    if (cur.nodeType === Node.ELEMENT_NODE) {
+      if (isNodeInsideRange(range, cur)) {
+        nonWsCount += 1;
+        if (!hasMatchingAncestor(editable, matchSelector, cur)) {
+          nonWsAllCovered = false;
+          break;
+        }
+      }
+    } else if (cur.nodeType === Node.TEXT_NODE && cur.nodeValue) {
+      if (isNodeInsideRange(range, cur)) {
+        const start = cur === range.startContainer ? range.startOffset : 0;
+        const end = cur === range.endContainer ? range.endOffset : cur.nodeValue.length;
+        const slice = cur.nodeValue.slice(start, end).replace(/\u200B/g, "");
+        if (slice.length > 0) {
+          const covered = hasMatchingAncestor(editable, matchSelector, cur);
+          if (/^[\s\u00A0]+$/.test(slice)) {
+            wsCount += 1;
+            if (!covered) wsAllCovered = false;
+          } else {
+            nonWsCount += 1;
+            if (!covered) {
+              nonWsAllCovered = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+    cur = walker.nextNode();
+  }
+
+  if (nonWsCount > 0) return nonWsAllCovered;
+  return wsCount > 0 && wsAllCovered;
+}
+
+function trimBoundaryWhitespaceFromFragment(frag) {
+  let leadingWs = null;
+  let trailingWs = null;
+  const first = frag?.firstChild;
+  if (first?.nodeType === Node.TEXT_NODE && first.nodeValue) {
+    const m = first.nodeValue.match(/^([\s\u00A0]+)([\s\S]*)$/);
+    if (m) {
+      leadingWs = document.createTextNode(m[1]);
+      if (m[2].length > 0) {
+        first.nodeValue = m[2];
+      } else {
+        frag.removeChild(first);
+      }
+    }
+  }
+  const last = frag?.lastChild;
+  if (last?.nodeType === Node.TEXT_NODE && last.nodeValue) {
+    const m = last.nodeValue.match(/^([\s\S]*?)([\s\u00A0]+)$/);
+    if (m && m[2]) {
+      trailingWs = document.createTextNode(m[2]);
+      if (m[1].length > 0) {
+        last.nodeValue = m[1];
+      } else {
+        frag.removeChild(last);
+      }
+    }
+  }
+  return { leadingWs, trailingWs };
+}
+
+function mergeAdjacentEquivalentTag(wrapper, cfg) {
+  if (!wrapper?.parentNode) return;
+  const isSame = (node) =>
+    node?.nodeType === Node.ELEMENT_NODE &&
+    node.matches?.(cfg.matchSelector) &&
+    (node.className || "") === (cfg.className || "");
+  const isWsText = (node) =>
+    node?.nodeType === Node.TEXT_NODE && /^[\s\u00A0]+$/.test(node.nodeValue || "");
+
+  // Left merge (same parent only)
+  const prev = wrapper.previousSibling;
+  if (isSame(prev)) {
+    while (prev.lastChild) {
+      wrapper.insertBefore(prev.lastChild, wrapper.firstChild);
+    }
+    prev.parentNode?.removeChild(prev);
+  } else if (isWsText(prev) && isSame(prev.previousSibling)) {
+    const prevEl = prev.previousSibling;
+    wrapper.insertBefore(prev, wrapper.firstChild);
+    while (prevEl.lastChild) {
+      wrapper.insertBefore(prevEl.lastChild, wrapper.firstChild);
+    }
+    prevEl.parentNode?.removeChild(prevEl);
+  }
+
+  // Right merge (same parent only)
+  const next = wrapper.nextSibling;
+  if (isSame(next)) {
+    while (next.firstChild) {
+      wrapper.appendChild(next.firstChild);
+    }
+    next.parentNode?.removeChild(next);
+  } else if (isWsText(next) && isSame(next.nextSibling)) {
+    const nextEl = next.nextSibling;
+    wrapper.appendChild(next);
+    while (nextEl.firstChild) {
+      wrapper.appendChild(nextEl.firstChild);
+    }
+    nextEl.parentNode?.removeChild(nextEl);
+  }
+}
+
+function createInlineTagElement(tagName) {
+  const cfg = INLINE_TAG_CONFIG[tagName];
+  const el = document.createElement(cfg.tag);
+  if (cfg.className) el.className = cfg.className;
+  if (cfg.noSpell) {
+    el.spellcheck = false;
+    el.setAttribute("spellcheck", "false");
+  }
+  return el;
+}
+
+function selectInsertedNodes(sel, insertedNodes) {
+  const nodes = insertedNodes.filter((n) => n && n.isConnected);
+  if (!nodes.length) return;
+  const first = nodes[0];
+  const last = nodes[nodes.length - 1];
+  const nextRange = document.createRange();
+  if (first.nodeType === Node.TEXT_NODE) {
+    nextRange.setStart(first, 0);
+  } else {
+    nextRange.setStartBefore(first);
+  }
+  if (last.nodeType === Node.TEXT_NODE) {
+    nextRange.setEnd(last, last.length);
+  } else {
+    nextRange.setEndAfter(last);
+  }
+  sel.removeAllRanges();
+  sel.addRange(nextRange);
+}
+
 /**
  * Selection toolbar, sticky formatting bar, color popover, and inline math popover methods.
  */
 export const editorFormatBarMethods = {
-  toggleInlineTag(tagName) {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return;
-    const range = sel.getRangeAt(0);
-    const editable =
-      (range.startContainer.nodeType === Node.ELEMENT_NODE
-        ? range.startContainer
-        : range.startContainer.parentElement
-      )?.closest(".block-editable, .table-cell-editable");
-    if (!editable || !editable.contains(range.endContainer)) return;
-    const matchSelector =
-      tagName === "EM"
-        ? "em, i"
-        : tagName === "STRONG"
-          ? "strong, b"
-          : tagName === "DEL"
-            ? "del, s, strike"
-            : tagName;
-    const startAncestor = (
+  _getCollapsedDomMarks(editable, range) {
+    const marks = { STRONG: false, EM: false, DEL: false, MARK: false, CODE: false };
+    let el =
       range.startContainer.nodeType === Node.ELEMENT_NODE
         ? range.startContainer
-        : range.startContainer.parentElement
-    )?.closest(matchSelector);
-    const endAncestor = (
-      range.endContainer.nodeType === Node.ELEMENT_NODE
-        ? range.endContainer
-        : range.endContainer.parentElement
-    )?.closest(matchSelector);
-
-    if (range.collapsed && !(startAncestor && editable.contains(startAncestor))) {
-      return;
+        : range.startContainer.parentElement;
+    while (el && el !== editable) {
+      const tag = el.tagName?.toUpperCase();
+      if (tag === "STRONG" || tag === "B") marks.STRONG = true;
+      else if (tag === "EM" || tag === "I") marks.EM = true;
+      else if (tag === "DEL" || tag === "S" || tag === "STRIKE") marks.DEL = true;
+      else if (tag === "MARK") marks.MARK = true;
+      else if (tag === "CODE") marks.CODE = true;
+      el = el.parentElement;
     }
+    return marks;
+  },
+
+  _isPendingMarksValid(editable, range) {
+    const p = this._pendingInlineMarks;
+    if (!p || p.editable !== editable || !range || !range.collapsed) return false;
+    if (range.startContainer === p.anchorNode && range.startOffset === p.anchorOffset) {
+      return true;
+    }
+    if (!editable.contains(p.anchorNode)) return false;
+    return getCaretOffsetInText(editable) === p.charOffset;
+  },
+
+  _clearPendingInlineMarks({ syncBar = false } = {}) {
+    if (!this._pendingInlineMarks) return;
+    this._pendingInlineMarks = null;
+    if (syncBar) this.syncFormatBarState();
+  },
+
+  _togglePendingInlineMark(editable, blockId, range, tagName) {
+    const domMarks = this._getCollapsedDomMarks(editable, range);
+    const baseMarks = this._isPendingMarksValid(editable, range)
+      ? { ...this._pendingInlineMarks.marks }
+      : { ...domMarks };
+    baseMarks[tagName] = !baseMarks[tagName];
+    const matchesDom = PENDING_MARK_ORDER.every((k) => Boolean(baseMarks[k]) === Boolean(domMarks[k]));
+    if (matchesDom) {
+      this._pendingInlineMarks = null;
+    } else {
+      this._pendingInlineMarks = {
+        editable,
+        blockId,
+        anchorNode: range.startContainer,
+        anchorOffset: range.startOffset,
+        charOffset: getCaretOffsetInText(editable),
+        marks: baseMarks,
+      };
+    }
+    this.syncFormatBarState();
+  },
+
+  _applyTargetMarksToRange(editable, range, targetMarks) {
+    let workRange = expandRangeOverAtomicUnits(editable, range);
+    const sel = window.getSelection();
+    if (!sel) return false;
+
+    const unwrapOne = (tagKey) => {
+      const cfg = INLINE_TAG_CONFIG[tagKey];
+      const endPt = splitOutermostMatchingAtPoint(
+        editable,
+        cfg.matchSelector,
+        workRange.endContainer,
+        workRange.endOffset
+      );
+      const endMarker = document.createComment("sw-mark-end");
+      const endR = document.createRange();
+      endR.setStart(endPt.container, endPt.offset);
+      endR.collapse(true);
+      endR.insertNode(endMarker);
+
+      const startPt = splitOutermostMatchingAtPoint(
+        editable,
+        cfg.matchSelector,
+        workRange.startContainer,
+        workRange.startOffset
+      );
+      const startMarker = document.createComment("sw-mark-start");
+      const startR = document.createRange();
+      startR.setStart(startPt.container, startPt.offset);
+      startR.collapse(true);
+      startR.insertNode(startMarker);
+
+      const spanR = document.createRange();
+      spanR.setStartAfter(startMarker);
+      spanR.setEndBefore(endMarker);
+      const frag = spanR.extractContents();
+      unwrapMatchingInFragment(frag, cfg.matchSelector);
+      const inserted = Array.from(frag.childNodes);
+      startMarker.parentNode?.removeChild(startMarker);
+      if (inserted.length) {
+        endMarker.parentNode?.insertBefore(frag, endMarker);
+        const first = inserted[0];
+        const last = inserted[inserted.length - 1];
+        workRange = document.createRange();
+        workRange.setStartBefore(first);
+        workRange.setEndAfter(last);
+      }
+      endMarker.parentNode?.removeChild(endMarker);
+      pruneEmptyInlineWrappers(editable);
+    };
+
+    for (const tagKey of PENDING_UNWRAP_ORDER) {
+      if (targetMarks[tagKey] === false) {
+        const cfg = INLINE_TAG_CONFIG[tagKey];
+        if (
+          hasMatchingAncestor(editable, cfg.matchSelector, workRange.startContainer) ||
+          hasMatchingAncestor(editable, cfg.matchSelector, workRange.endContainer) ||
+          isRangeFullyCoveredByTag(editable, workRange, cfg.matchSelector)
+        ) {
+          unwrapOne(tagKey);
+        }
+      }
+    }
+
+    for (const tagKey of PENDING_MARK_ORDER) {
+      if (targetMarks[tagKey] === true) {
+        const cfg = INLINE_TAG_CONFIG[tagKey];
+        if (isRangeFullyCoveredByTag(editable, workRange, cfg.matchSelector)) continue;
+        const frag = workRange.extractContents();
+        if (tagKey === "CODE") {
+          const temp = document.createElement("div");
+          temp.appendChild(frag);
+          const literalMd = domToInlineMarkdown(temp);
+          if (!literalMd) continue;
+          const wrapper = createInlineTagElement("CODE");
+          wrapper.textContent = literalMd;
+          workRange.insertNode(wrapper);
+          workRange = document.createRange();
+          workRange.selectNode(wrapper);
+        } else {
+          unwrapMatchingInFragment(frag, cfg.matchSelector);
+          const wrapper = createInlineTagElement(tagKey);
+          wrapper.appendChild(frag);
+          workRange.insertNode(wrapper);
+          workRange = document.createRange();
+          workRange.selectNode(wrapper);
+        }
+        pruneEmptyInlineWrappers(editable);
+      }
+    }
+
+    const endCaret = document.createRange();
+    endCaret.setStart(workRange.endContainer, workRange.endOffset);
+    endCaret.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(endCaret);
+    return true;
+  },
+
+  _insertTextWithTargetMarks(editable, range, text, targetMarks) {
+    let pt = { container: range.startContainer, offset: range.startOffset };
+    for (const tagKey of PENDING_UNWRAP_ORDER) {
+      if (targetMarks[tagKey] === false) {
+        const cfg = INLINE_TAG_CONFIG[tagKey];
+        if (hasMatchingAncestor(editable, cfg.matchSelector, pt.container)) {
+          pt = splitOutermostMatchingAtPoint(editable, cfg.matchSelector, pt.container, pt.offset);
+        }
+      }
+    }
+
+    const textNode = document.createTextNode(text);
+    let payload = textNode;
+    for (let i = PENDING_MARK_ORDER.length - 1; i >= 0; i -= 1) {
+      const tagKey = PENDING_MARK_ORDER[i];
+      if (!targetMarks[tagKey]) continue;
+      const cfg = INLINE_TAG_CONFIG[tagKey];
+      if (hasMatchingAncestor(editable, cfg.matchSelector, pt.container)) continue;
+      const wrapper = createInlineTagElement(tagKey);
+      wrapper.appendChild(payload);
+      payload = wrapper;
+    }
+
+    const insertRange = document.createRange();
+    insertRange.setStart(pt.container, pt.offset);
+    insertRange.collapse(true);
+    insertRange.insertNode(payload);
+    pruneEmptyInlineWrappers(editable);
+
+    const sel = window.getSelection();
+    if (sel) {
+      const nextCaret = document.createRange();
+      nextCaret.setStart(textNode, textNode.length);
+      nextCaret.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(nextCaret);
+    }
+    return textNode;
+  },
+
+  _handlePendingMarksBeforeInput(editable, blockId, e) {
+    const pending = this._pendingInlineMarks;
+    if (!pending || pending.editable !== editable) return false;
+    if (e?.isComposing) return false;
+    const inputType = String(e?.inputType || "");
+    if (inputType !== "insertText" && inputType !== "insertReplacementText") return false;
+    const insertStr = typeof e?.data === "string" ? e.data : "";
+    if (!insertStr) return false;
+
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) {
+      this._clearPendingInlineMarks({ syncBar: true });
+      return false;
+    }
+    const range = sel.getRangeAt(0);
+    if (!this._isPendingMarksValid(editable, range)) {
+      this._clearPendingInlineMarks({ syncBar: true });
+      return false;
+    }
+
+    const idx = this.indexOfBlockId(blockId);
+    if (idx === -1) {
+      this._clearPendingInlineMarks();
+      return false;
+    }
+    const block = this.blocks[idx];
+    const isTableCell = editable.classList?.contains("table-cell-editable");
+    const rowIdx = isTableCell ? Number(editable.dataset.row) : -1;
+    const colIdx = isTableCell ? Number(editable.dataset.col) : -1;
+    const prevValue = isTableCell
+      ? (block?.rows?.[rowIdx]?.[colIdx] ?? "")
+      : String(block?.content ?? "");
+    const beforeSel = this.captureSelState();
+
+    e.preventDefault();
+    this._applyingPendingMarks = true;
+    try {
+      this._pendingInlineMarks = null;
+      if (editable._swGiantChunks) {
+        if (editable._swGiantChunks.dirty) this._flushGiantChunkContent(editable, block);
+        this._invalidateGiantChunkState(editable);
+      }
+      this._insertTextWithTargetMarks(editable, range, insertStr, pending.marks);
+      this.syncEditableElToBlock(editable, idx);
+      if (isTableCell) {
+        const nextCell = this.blocks[idx]?.rows?.[rowIdx]?.[colIdx] ?? "";
+        this.recordTableCellUndo(blockId, rowIdx, colIdx, prevValue, nextCell, { coalesce: true });
+      } else {
+        const nextContent = String(this.blocks[idx]?.content ?? "");
+        this._syncGiantBlockClass(editable, nextContent);
+        this.recordTextUndo(blockId, "content", prevValue, nextContent, {
+          coalesce: true,
+          beforeSel,
+        });
+      }
+      if (this.linkAutocomplete?.active || insertStr.includes("@")) {
+        this.linkAutocomplete.inspectCaret(editable);
+      }
+      this.onDirty("auto", {
+        blockId,
+        structural: false,
+        headingChanged: !isTableCell && block?.type === "heading",
+      });
+      this.syncFormatBarState();
+    } finally {
+      this._applyingPendingMarks = false;
+    }
+    return true;
+  },
+
+  toggleInlineTag(tagName) {
+    if (this._guardReadOnly?.()) return;
+    const cfg = INLINE_TAG_CONFIG[tagName];
+    if (!cfg) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const rawRange = sel.getRangeAt(0);
+    const editable = (
+      rawRange.startContainer.nodeType === Node.ELEMENT_NODE
+        ? rawRange.startContainer
+        : rawRange.startContainer.parentElement
+    )?.closest(".block-editable, .table-cell-editable");
+    if (!editable || !editable.contains(rawRange.endContainer)) return;
 
     const row = editable.closest?.(".block-row");
     const idx = row?.dataset?.id ? this.indexOfBlockId(row.dataset.id) : -1;
     const blockId = idx !== -1 ? this.blocks[idx]?.id : row?.dataset?.id;
 
+    if (rawRange.collapsed) {
+      this._togglePendingInlineMark(editable, blockId, rawRange, tagName);
+      return;
+    }
+
+    this._pendingInlineMarks = null;
+    const range = expandRangeOverAtomicUnits(editable, rawRange);
+    const allCovered = isRangeFullyCoveredByTag(editable, range, cfg.matchSelector);
+
     const applyToggleDom = () => {
-      if (startAncestor && startAncestor === endAncestor && editable.contains(startAncestor)) {
-        const parent = startAncestor.parentNode;
-        const text = document.createTextNode(startAncestor.textContent || "");
-        parent.replaceChild(text, startAncestor);
-        const nextRange = document.createRange();
-        nextRange.selectNodeContents(text);
-        sel.removeAllRanges();
-        sel.addRange(nextRange);
-      } else {
-        const selectedText = range.toString();
-        if (!selectedText) return false;
-        const wrapper = document.createElement(tagName.toLowerCase());
-        if (tagName === "CODE") {
-          wrapper.className = "inline-code";
-          wrapper.spellcheck = false;
-          wrapper.setAttribute("spellcheck", "false");
-        } else if (tagName === "MARK") {
-          wrapper.className = "inline-highlight";
+      if (editable._swGiantChunks) {
+        if (editable._swGiantChunks.dirty) {
+          this._flushGiantChunkContent(editable, idx !== -1 ? this.blocks[idx] : undefined);
         }
-        wrapper.textContent = selectedText;
-        range.deleteContents();
-        range.insertNode(wrapper);
-        const nextRange = document.createRange();
-        nextRange.selectNodeContents(wrapper);
+        this._invalidateGiantChunkState(editable);
+      }
+
+      if (allCovered) {
+        const endPt = splitOutermostMatchingAtPoint(
+          editable,
+          cfg.matchSelector,
+          range.endContainer,
+          range.endOffset
+        );
+        const endMarker = document.createComment("sw-toggle-end");
+        const endR = document.createRange();
+        endR.setStart(endPt.container, endPt.offset);
+        endR.collapse(true);
+        endR.insertNode(endMarker);
+
+        const startPt = splitOutermostMatchingAtPoint(
+          editable,
+          cfg.matchSelector,
+          range.startContainer,
+          range.startOffset
+        );
+        const startMarker = document.createComment("sw-toggle-start");
+        const startR = document.createRange();
+        startR.setStart(startPt.container, startPt.offset);
+        startR.collapse(true);
+        startR.insertNode(startMarker);
+
+        const workRange = document.createRange();
+        workRange.setStartAfter(startMarker);
+        workRange.setEndBefore(endMarker);
+        const frag = workRange.extractContents();
+        unwrapMatchingInFragment(frag, cfg.matchSelector);
+        const insertedNodes = Array.from(frag.childNodes);
+        if (!insertedNodes.length) {
+          startMarker.parentNode?.removeChild(startMarker);
+          endMarker.parentNode?.removeChild(endMarker);
+          return false;
+        }
+        startMarker.parentNode?.removeChild(startMarker);
+        endMarker.parentNode?.insertBefore(frag, endMarker);
+        endMarker.parentNode?.removeChild(endMarker);
+        pruneEmptyInlineWrappers(editable);
+        selectInsertedNodes(sel, insertedNodes);
+      } else {
+        const frag = range.extractContents();
+        if (tagName === "CODE") {
+          const temp = document.createElement("div");
+          temp.appendChild(frag);
+          const literalMd = domToInlineMarkdown(temp);
+          if (!literalMd) return false;
+          const wrapper = createInlineTagElement("CODE");
+          wrapper.textContent = literalMd;
+          range.insertNode(wrapper);
+          pruneEmptyInlineWrappers(editable);
+          const nextRange = document.createRange();
+          nextRange.selectNodeContents(wrapper);
+          sel.removeAllRanges();
+          sel.addRange(nextRange);
+        } else {
+          unwrapMatchingInFragment(frag, cfg.matchSelector);
+          const { leadingWs, trailingWs } = trimBoundaryWhitespaceFromFragment(frag);
+          if (!rangeFragmentHasContent(frag)) {
+            if (leadingWs || trailingWs) {
+              const restoreFrag = document.createDocumentFragment();
+              if (leadingWs) restoreFrag.appendChild(leadingWs);
+              if (trailingWs) restoreFrag.appendChild(trailingWs);
+              range.insertNode(restoreFrag);
+            }
+            return false;
+          }
+          const origInnerNodes = Array.from(frag.childNodes);
+          const wrapper = createInlineTagElement(tagName);
+          wrapper.appendChild(frag);
+          const insertFrag = document.createDocumentFragment();
+          if (leadingWs) insertFrag.appendChild(leadingWs);
+          insertFrag.appendChild(wrapper);
+          if (trailingWs) insertFrag.appendChild(trailingWs);
+          range.insertNode(insertFrag);
+          mergeAdjacentEquivalentTag(wrapper, cfg);
+          pruneEmptyInlineWrappers(editable);
+          const selNodes = [leadingWs, ...origInnerNodes, trailingWs].filter(Boolean);
+          selectInsertedNodes(sel, selNodes);
+        }
+      }
+
+      if (
+        typeof document !== "undefined" &&
+        document.activeElement !== editable &&
+        typeof editable.focus === "function" &&
+        sel.rangeCount > 0
+      ) {
+        const nextRange = sel.getRangeAt(0).cloneRange();
+        editable.focus({ preventScroll: true });
         sel.removeAllRanges();
         sel.addRange(nextRange);
       }
+
       if (idx !== -1) this.syncEditableElToBlock(editable, idx);
       return true;
     };
@@ -121,13 +764,21 @@ export const editorFormatBarMethods = {
     }
     this.onDirty("auto", { blockId, structural: false, headingChanged: false });
     this.updateSelectionToolbar();
-    this.scheduleFormatBarSync();
+    this.syncFormatBarState();
   },
 
   updateSelectionToolbar() {
+    if (this.readOnly) {
+      if (this.selectionToolbarEl && !this.selectionToolbarEl.hidden) {
+        this.hideSelectionToolbar();
+      }
+      return;
+    }
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
-      this.hideSelectionToolbar();
+      if (this.selectionToolbarEl && !this.selectionToolbarEl.hidden) {
+        this.hideSelectionToolbar();
+      }
       return;
     }
     const range = sel.getRangeAt(0);
@@ -310,6 +961,7 @@ export const editorFormatBarMethods = {
   },
 
   applyColorToBlocks(blockIds, kind, value) {
+    if (this._guardReadOnly?.()) return;
     if (!Array.isArray(blockIds) || !blockIds.length) return;
     this.syncAllEditableFromDom();
     const idSet = new Set(blockIds);
@@ -357,6 +1009,7 @@ export const editorFormatBarMethods = {
   },
 
   applyInlineColor(kind, value) {
+    if (this._guardReadOnly?.()) return false;
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
     const range = sel.getRangeAt(0);
@@ -491,6 +1144,7 @@ export const editorFormatBarMethods = {
   },
 
   applyLastUsedColor() {
+    if (this._guardReadOnly?.()) return false;
     const last = this.lastUsedColor || { kind: "bg", value: "yellow" };
     if (this.applyInlineColor(last.kind, last.value)) {
       return true;
@@ -552,6 +1206,7 @@ export const editorFormatBarMethods = {
   },
 
   openMathPopoverForElement(mathSpan) {
+    if (this._guardReadOnly?.()) return;
     if (!this.mathPopoverEl || !this.mathPopoverInput || !mathSpan) return;
     const editable = mathSpan.closest(".block-editable, .table-cell-editable");
     if (!editable || !this.containerEl.contains(editable)) return;
@@ -571,6 +1226,7 @@ export const editorFormatBarMethods = {
   },
 
   openMathPopoverForInsertion(editable, range, anchorRect) {
+    if (this._guardReadOnly?.()) return;
     if (!this.mathPopoverEl || !this.mathPopoverInput || !editable || !range) return;
     this._mathPopoverCtx = {
       mode: "insert",
@@ -687,6 +1343,7 @@ export const editorFormatBarMethods = {
   },
 
   triggerInlineMathFromBar() {
+    if (this._guardReadOnly?.()) return;
     const sel = window.getSelection();
     if (sel && sel.rangeCount > 0) {
       const range = sel.getRangeAt(0);
@@ -752,6 +1409,7 @@ export const editorFormatBarMethods = {
   },
 
   triggerLinkFromBar() {
+    if (this._guardReadOnly?.()) return;
     const sel = window.getSelection();
     if (sel && sel.rangeCount > 0) {
       const range = sel.getRangeAt(0);
@@ -976,6 +1634,7 @@ export const editorFormatBarMethods = {
   },
 
   openHeadingDropdownPopover() {
+    if (this._guardReadOnly?.()) return;
     if (!this.formatPopoverEl || !this.fmtHeadingBtn) return;
     const active = this.getActiveOrFallbackBlock();
     const curType = active?.block?.type || "paragraph";
@@ -1203,6 +1862,7 @@ export const editorFormatBarMethods = {
   },
 
   toggleBlockComponent(type) {
+    if (this._guardReadOnly?.()) return;
     if (type === "frontmatter") {
       this.ensureOrFocusFrontmatter(-1);
       return;
@@ -1259,6 +1919,18 @@ export const editorFormatBarMethods = {
     inspectElementChain(range.startContainer);
     if (!range.collapsed && range.endContainer !== range.startContainer) {
       inspectElementChain(range.endContainer);
+    }
+    if (range.collapsed && this._pendingInlineMarks?.editable === editable) {
+      if (this._isPendingMarksValid(editable, range)) {
+        const m = this._pendingInlineMarks.marks;
+        result.bold = Boolean(m.STRONG);
+        result.italic = Boolean(m.EM);
+        result.strike = Boolean(m.DEL);
+        result.highlight = Boolean(m.MARK);
+        result.code = Boolean(m.CODE);
+      } else {
+        this._pendingInlineMarks = null;
+      }
     }
     return result;
   },
@@ -1325,11 +1997,17 @@ export const editorFormatBarMethods = {
     setActive(this.fmtMathBtn, inlineMarks.math);
 
     if (this.fmtColorBtn) {
-      if (isValidColorName(inlineMarks.color)) this.fmtColorBtn.dataset.color = inlineMarks.color;
-      else delete this.fmtColorBtn.dataset.color;
-      if (isValidColorName(inlineMarks.bg)) this.fmtColorBtn.dataset.bg = inlineMarks.bg;
-      else delete this.fmtColorBtn.dataset.bg;
-      setActive(this.fmtColorBtn, Boolean(inlineMarks.color || inlineMarks.bg));
+      const nextColor = isValidColorName(inlineMarks.color) ? inlineMarks.color : "";
+      if ((this.fmtColorBtn.dataset.color || "") !== nextColor) {
+        if (nextColor) this.fmtColorBtn.dataset.color = nextColor;
+        else delete this.fmtColorBtn.dataset.color;
+      }
+      const nextBg = isValidColorName(inlineMarks.bg) ? inlineMarks.bg : "";
+      if ((this.fmtColorBtn.dataset.bg || "") !== nextBg) {
+        if (nextBg) this.fmtColorBtn.dataset.bg = nextBg;
+        else delete this.fmtColorBtn.dataset.bg;
+      }
+      setActive(this.fmtColorBtn, Boolean(nextColor || nextBg));
     }
 
     // 2. Block & nested list active states
@@ -1420,7 +2098,7 @@ export const editorFormatBarMethods = {
       }
     }
 
-    if (this.fmtHeadingLabel) {
+    if (this.fmtHeadingLabel && this.fmtHeadingLabel.textContent !== headingLabel) {
       this.fmtHeadingLabel.textContent = headingLabel;
     }
     setActive(this.fmtHeadingBtn, headingActive);

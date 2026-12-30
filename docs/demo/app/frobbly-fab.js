@@ -12,22 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const IDLE_PAUSE_MS = 20000;
+const IDLE_PAUSE_MS = 4000;
 const ACTIVITY_THROTTLE_MS = 1000;
 
 /**
  * Controls the bottom-right Frobbly circular floating action button and its periodic eye blink.
- * Strictly pauses all timers when hidden, blurred, inactive (>20s), or when prefers-reduced-motion
+ * Strictly pauses all timers when hidden, blurred, inactive (>4s), or when prefers-reduced-motion
  * is active so the idle CPU/GPU budget remains at baseline.
  */
 export class FrobblyFabController {
-  constructor({ wrapEl, btnEl, frogSvgEl }, { onActivate, shouldHide, isPerformanceMode } = {}) {
+  constructor({ wrapEl, btnEl, frogSvgEl }, { onActivate, shouldHide, isPerformanceMode, onVisibilityChange } = {}) {
     this.wrapEl = wrapEl;
     this.btnEl = btnEl;
     this.frogSvgEl = frogSvgEl;
     this.onActivate = onActivate || (() => {});
     this.shouldHide = shouldHide || (() => false);
     this.isPerformanceMode = isPerformanceMode || (() => false);
+    this.onVisibilityChange = onVisibilityChange || null;
 
     this._blinkTimer = null;
     this._subTimers = new Set();
@@ -206,7 +207,11 @@ export class FrobblyFabController {
     if (!this.wrapEl) return;
     const hide = Boolean(this.shouldHide());
     this.wrapEl.hidden = hide;
+    if (typeof document !== "undefined" && document.documentElement?.classList) {
+      document.documentElement.classList.toggle("sw-fab-visible", !hide);
+    }
     this._syncBlinkState();
+    this.onVisibilityChange?.(!hide);
   }
 }
 

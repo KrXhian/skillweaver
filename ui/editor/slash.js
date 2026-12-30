@@ -91,6 +91,7 @@ export function classifyAiEditOps(ops, existingBlocks = []) {
 
 export const editorSlashMethods = {
   openSlashMenu(blockId, editableEl, query) {
+    if (this._guardReadOnly?.()) return;
     const q = query.trim().toLowerCase();
     let filtered = SLASH_ITEMS.filter(
       (item) => item.label.toLowerCase().includes(q) || item.hint.toLowerCase().includes(q)
@@ -216,6 +217,8 @@ export const editorSlashMethods = {
         };
       } else if (item.id === "bullet_list" || item.id === "numbered_list" || item.id === "quote") {
         this.blocks[blockIdx] = { id: blockId, type: item.id, content: "" };
+      } else if (item.id === "callout") {
+        this.blocks[blockIdx] = { id: blockId, type: "quote", content: "[!NOTE]" };
       } else if (item.id === "todo") {
         this.blocks[blockIdx] = { id: blockId, type: "todo", checked: false, content: "" };
       } else if (item.id === "divider") {
@@ -526,6 +529,9 @@ export const editorSlashMethods = {
   },
 
   applyAiEdits(ops) {
+    if (this._guardReadOnly?.("Read Mode is on. Frobbly cannot edit this note until you turn Read Mode off.")) {
+      return { ok: false, blocked: true, appliedCount: 0, missingIds: [] };
+    }
     if (!Array.isArray(ops) || !ops.length) {
       return { ok: false, appliedCount: 0, missingIds: [], error: "No edit operations provided." };
     }
@@ -823,6 +829,9 @@ export const editorSlashMethods = {
   },
 
   appendBlocks(newBlocks, { trigger = null } = {}) {
+    if (this._guardReadOnly?.("Read Mode is on. Frobbly cannot edit this note until you turn Read Mode off.")) {
+      return false;
+    }
     if (!Array.isArray(newBlocks) || !newBlocks.length) return;
     this.syncAllEditableFromDom();
     const mapped = newBlocks.map((b) => ({ ...cloneBlock(b), id: genBlockId() }));
@@ -843,10 +852,12 @@ export const editorSlashMethods = {
   },
 
   turnBlockInto(idx, type, level = 1) {
+    if (this._guardReadOnly?.()) return;
     this.syncAllEditableFromDom();
     const old = this.blocks[idx];
     if (!old) return;
     if (type === "table" && old.type === "table") return;
+    if (type === "callout" && parseCalloutContent(old.content) && old.type === "quote") return;
     if (type === "divider") {
       const rawFallback =
         old.type === "table"
@@ -972,6 +983,7 @@ export const editorSlashMethods = {
   },
 
   turnBlocksInto(blockIds, type, level = 1) {
+    if (this._guardReadOnly?.()) return;
     this.syncAllEditableFromDom();
     const idSet = new Set((blockIds || []).filter(Boolean));
     const indices = [];
@@ -999,6 +1011,10 @@ export const editorSlashMethods = {
         continue;
       }
       if (type === "table" && old.type === "table") {
+        nextSelectedIds.push(old.id);
+        continue;
+      }
+      if (type === "callout" && old.type === "quote" && parseCalloutContent(old.content)) {
         nextSelectedIds.push(old.id);
         continue;
       }
@@ -1050,6 +1066,13 @@ export const editorSlashMethods = {
             ? { indent: Number(old.indent) }
             : {};
         nextBlock = { id: old.id, ...styleBase, ...keepIndent, type, content: fallbackText };
+      } else if (type === "callout") {
+        const calloutContent = parseCalloutContent(fallbackText)
+          ? fallbackText
+          : fallbackText
+            ? `[!NOTE]\n${fallbackText}`
+            : "[!NOTE]";
+        nextBlock = { id: old.id, ...styleBase, type: "quote", content: calloutContent };
       } else if (type === "todo") {
         const keepIndent = (Number(old.indent) || 0) > 0 ? { indent: Number(old.indent) } : {};
         nextBlock = {

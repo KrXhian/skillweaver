@@ -40,13 +40,13 @@ export function readCargoVersion(repoRoot) {
 export function extractInvokedCommands(repoRoot) {
   const uiDir = path.join(repoRoot, "ui");
   const cmds = new Set();
-  const re = /(?:tauriInvoke|\binvoke)\s*\(\s*"([a-z0-9_]+)"/g;
+  const re = /(?:tauriInvoke|\binvoke)\s*\(\s*(["'`])([a-z0-9_]+)\1/g;
   for (const rel of walkFiles(uiDir)) {
     if (!rel.endsWith(".js") || rel.includes("vendor/")) continue;
     const text = fs.readFileSync(path.join(uiDir, rel), "utf8");
     let m;
     while ((m = re.exec(text)) !== null) {
-      cmds.add(m[1]);
+      cmds.add(m[2]);
     }
   }
   return Array.from(cmds).sort();
@@ -120,7 +120,7 @@ export function checkDemoSync(repoRoot = defaultRepoRoot, { extraCommands = [] }
 
   const cmds = Array.from(new Set([...extractInvokedCommands(repoRoot), ...extraCommands])).sort();
   for (const cmd of cmds) {
-    const re = new RegExp(`case\\s+"${cmd}"\\s*:`);
+    const re = new RegExp(`case\\s+["']${cmd}["']\\s*:`);
     if (!re.test(shimText)) {
       errors.push(`Command "${cmd}" invoked in ui/ is missing from docs/demo/demo-shim.js`);
     }

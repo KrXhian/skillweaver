@@ -139,12 +139,14 @@ pub(super) struct SaveTriggerOpts {
     pub requirement: HistoryRequirement,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn save_note_markdown_checked_with_trigger(
     root: &Path,
     watcher: &VaultWatcherState,
     norm_rel: &str,
     raw_md: &str,
     expected_hash: Option<&str>,
+    expect_absent: bool,
     force: Option<bool>,
     trigger_opts: SaveTriggerOpts,
 ) -> Result<SavedMarkdownOutcome, String> {
@@ -158,11 +160,12 @@ pub(super) fn save_note_markdown_checked_with_trigger(
         norm_rel,
         SelfWriteKind::ContentHash(expected_new_hash),
     );
-    let outcome = vault::write_note_with_history(
+    let outcome = vault::write_note_with_history_checked(
         root,
         norm_rel,
         raw_md,
         expected_hash,
+        expect_absent,
         force.unwrap_or(false),
         trigger,
         requirement,
@@ -217,6 +220,7 @@ pub(super) fn save_note_markdown_checked(
         norm_rel,
         raw_md,
         expected_hash,
+        false,
         force,
         SaveTriggerOpts {
             trigger: HistoryTrigger::AutoSave,
@@ -293,6 +297,7 @@ pub fn save_note_blocks(
     rel_path: String,
     blocks: Vec<Block>,
     expected_hash: Option<String>,
+    expect_absent: Option<bool>,
     force: Option<bool>,
     expected_vault_root: Option<String>,
     save_trigger: Option<String>,
@@ -302,7 +307,10 @@ pub fn save_note_blocks(
     let root = active_root(&state)?;
     verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     let norm = vault::normalize_rel_path(&rel_path)?;
-    let raw_md = if !force.unwrap_or(false) {
+    let expect_absent_flag = expect_absent.unwrap_or(false);
+    let raw_md = if let Some(base) = base_md.as_deref() {
+        markdown::patch_markdown(base, &blocks)
+    } else if !force.unwrap_or(false) && !expect_absent_flag {
         if let Some(expected) = expected_hash.as_deref() {
             match vault::read_note(&root, &norm) {
                 Ok(disk_md) => {
@@ -338,13 +346,9 @@ pub fn save_note_blocks(
                 }
                 Err(err) => return Err(err.to_string()),
             }
-        } else if let Some(base) = base_md.as_deref() {
-            markdown::patch_markdown(base, &blocks)
         } else {
             markdown::serialize_markdown(&blocks)
         }
-    } else if let Some(base) = base_md.as_deref() {
-        markdown::patch_markdown(base, &blocks)
     } else {
         markdown::serialize_markdown(&blocks)
     };
@@ -361,6 +365,7 @@ pub fn save_note_blocks(
         &norm,
         &raw_md,
         expected_hash.as_deref(),
+        expect_absent_flag,
         force,
         SaveTriggerOpts {
             trigger,
@@ -421,6 +426,7 @@ pub fn save_note_raw(
     rel_path: String,
     raw_md: String,
     expected_hash: Option<String>,
+    expect_absent: Option<bool>,
     force: Option<bool>,
     expected_vault_root: Option<String>,
     save_trigger: Option<String>,
@@ -442,6 +448,7 @@ pub fn save_note_raw(
         &norm,
         &raw_md,
         expected_hash.as_deref(),
+        expect_absent.unwrap_or(false),
         force,
         SaveTriggerOpts {
             trigger,
@@ -774,13 +781,24 @@ pub fn save_recovery_draft(
     rel_path: String,
     reason: String,
     content: String,
+    draft_id: Option<String>,
 ) -> Result<(), String> {
-    crate::recovery::save_recovery_draft(&vault_root, &rel_path, &reason, &content)
+    crate::recovery::save_recovery_draft(
+        &vault_root,
+        &rel_path,
+        &reason,
+        &content,
+        draft_id.as_deref(),
+    )
 }
 
 #[tauri::command(async)]
-pub fn clear_recovery_draft(vault_root: String, rel_path: String) -> Result<(), String> {
-    crate::recovery::clear_recovery_draft(&vault_root, &rel_path)
+pub fn clear_recovery_draft(
+    vault_root: String,
+    rel_path: String,
+    draft_id: Option<String>,
+) -> Result<(), String> {
+    crate::recovery::clear_recovery_draft(&vault_root, &rel_path, draft_id.as_deref())
 }
 
 #[tauri::command(async)]

@@ -185,7 +185,7 @@ export const aiComposerMethods = {
       `<button class="ai-chip${this.searchFolder ? " active" : ""}" data-chip="vault" type="button" title="Toggle searching across all .md files in folder">Search Folder</button>`
     );
     parts.push(
-      `<button class="ai-chip ai-tools-chip${toolsActive ? " active" : ""}" data-chip="tools" type="button"${hasVault ? "" : " disabled"} title="${hasVault ? "Toggle read-only in-process Vault & Graph tools (search, outline, resolve_block, neighborhood, graph)" : "Open a folder to enable Vault Tools"}">Vault Tools</button>`
+      `<button class="ai-chip ai-tools-chip${toolsActive ? " active" : ""}" data-chip="tools" type="button"${hasVault ? "" : " disabled"} title="${hasVault ? "Let Frobbly read notes and links in this folder" : "Open a folder to enable Read my notes"}">Read my notes</button>`
     );
     parts.push(
       `<button class="ai-chip ai-web-chip${this.enableWebSearch ? " active" : ""}" data-chip="web" type="button" title="Toggle opt-in Web Search (web_search &amp; fetch_url)">Web</button>`
@@ -252,6 +252,10 @@ export const aiComposerMethods = {
       } catch {
         // Ignore storage access errors
       }
+      this.onToolPermissionsChange?.({
+        enableVaultTools: this.enableVaultTools,
+        enableWebSearch: this.enableWebSearch,
+      });
       this.renderChips();
     });
     this.chipsEl.querySelector('[data-chip="web"]')?.addEventListener("click", () => {
@@ -261,6 +265,10 @@ export const aiComposerMethods = {
       } catch {
         // Ignore storage access errors
       }
+      this.onToolPermissionsChange?.({
+        enableVaultTools: this.enableVaultTools,
+        enableWebSearch: this.enableWebSearch,
+      });
       this.renderChips();
     });
     this.chipsEl.querySelector('[data-chip="skills"]')?.addEventListener("click", () => {

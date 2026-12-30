@@ -33,8 +33,16 @@ fn open_folder_internal(
     if !folder.is_dir() {
         return Err(format!("Folder does not exist: {}", folder.display()));
     }
+    let mut ui_prefs = prefs::load_prefs();
+    let folder_key = prefs::workspace_key(&folder.to_string_lossy());
+    let effective_remembered = remembered_file.or_else(|| {
+        ui_prefs
+            .last_files_by_workspace
+            .get(&folder_key)
+            .map(String::as_str)
+    });
     vault::purge_asset_trash(folder);
-    let scan = vault::snapshot_vault_with_known(folder, remembered_file)?;
+    let scan = vault::snapshot_vault_with_known(folder, effective_remembered)?;
     let new_root = PathBuf::from(&scan.snapshot.root_path);
     let prev_root = {
         let mut guard = state
@@ -47,10 +55,16 @@ fn open_folder_internal(
         vault::purge_asset_trash(&prev_root);
     }
     vault::evict_other_vault_caches(&new_root);
-    let mut ui_prefs = prefs::load_prefs();
+    prefs::touch_workspace(&mut ui_prefs, &scan.snapshot.root_path);
     ui_prefs.last_folder = Some(scan.snapshot.root_path.clone());
-    if remembered_file.is_none() {
+    if remembered_file.is_none() || ui_prefs.last_file.is_none() {
         ui_prefs.last_file.clone_from(&scan.snapshot.initial_file);
+    }
+    let root_key = prefs::workspace_key(&scan.snapshot.root_path);
+    if let Some(ref rel) = scan.snapshot.initial_file {
+        ui_prefs
+            .last_files_by_workspace
+            .insert(root_key, rel.clone());
     }
     let _ = prefs::save_prefs(&ui_prefs);
     let _ = watcher.watch_folder_seeded_async(
@@ -105,7 +119,11 @@ pub fn prepare_startup_data_with_prefs(mut ui_prefs: UiPrefs) -> PrewarmedStartu
         };
     };
 
-    if ui_prefs.last_folder.as_deref() != Some(scan.snapshot.root_path.as_str()) {
+    let prev_workspaces = ui_prefs.workspaces.clone();
+    prefs::touch_workspace(&mut ui_prefs, &scan.snapshot.root_path);
+    if ui_prefs.last_folder.as_deref() != Some(scan.snapshot.root_path.as_str())
+        || ui_prefs.workspaces != prev_workspaces
+    {
         ui_prefs.last_folder = Some(scan.snapshot.root_path.clone());
         let _ = prefs::save_prefs(&ui_prefs);
     }
@@ -211,6 +229,7 @@ pub fn confirm_hide_to_tray(
 ) -> Result<(), String> {
     state.quitting.store(false, Ordering::SeqCst);
     state.pending_close_request_ms.store(0, Ordering::SeqCst);
+    state.minimized_hidden.store(false, Ordering::SeqCst);
     window
         .hide()
         .map_err(|e| format!("Failed to hide window: {e}"))?;
@@ -329,6 +348,9 @@ pub fn save_ui_prefs(state: State<'_, AppState>, mut prefs: UiPrefs) -> Result<(
     prefs.zoom_percent = prefs::sanitize_zoom_percent(prefs.zoom_percent);
     prefs.zoom_schema_version = prefs::ZOOM_SCHEMA_VERSION;
     prefs.graphics_mode = prefs::normalize_graphics_mode(&prefs.graphics_mode).to_string();
+    prefs.workspaces = prefs::sanitize_workspaces(prefs.workspaces, prefs.last_folder.as_deref());
+    prefs.last_files_by_workspace =
+        prefs::sanitize_last_files_by_workspace(prefs.last_files_by_workspace);
 
     prefs::save_prefs(&prefs)
 }

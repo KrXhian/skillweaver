@@ -28,7 +28,7 @@
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
-.block-mermaid-card:hover {
+.block-mermaid-card.is-hovered {
   border-color: var(--border-strong);
 }
 
@@ -54,7 +54,7 @@
   z-index: 2;
 }
 
-.block-mermaid-card:hover .mermaid-card-actions,
+.block-mermaid-card.is-hovered .mermaid-card-actions,
 .block-mermaid-card:focus-within .mermaid-card-actions {
   opacity: 1;
 }

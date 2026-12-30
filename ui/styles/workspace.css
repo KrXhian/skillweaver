@@ -78,20 +78,20 @@ html[data-theme="light"] .conflict-banner {
 }
 
 .conflict-btn-primary {
-  background: var(--accent);
+  background: var(--sw-accent-btn-bg, var(--accent));
   border-color: transparent;
-  color: #ffffff;
+  color: var(--sw-accent-btn-text, #ffffff);
 }
 
 .conflict-btn-primary:hover {
   filter: brightness(1.08);
-  background: var(--accent);
+  background: var(--sw-accent-btn-bg, var(--accent));
 }
 
 .conflict-btn-danger {
   background: var(--danger);
   border-color: transparent;
-  color: #ffffff;
+  color: var(--sw-danger-btn-text, #ffffff);
 }
 
 .conflict-btn-danger:hover {
@@ -151,34 +151,6 @@ html[data-theme="light"] .conflict-banner {
   flex-shrink: 0;
 }
 
-.diff-modal-stats {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-}
-
-.diff-stat-add {
-  color: #4ade80;
-}
-
-.diff-stat-del {
-  color: #f87171;
-}
-
-.diff-stat-same {
-  color: var(--text-muted);
-}
-
-html[data-theme="light"] .diff-stat-add {
-  color: #15803d;
-}
-
-html[data-theme="light"] .diff-stat-del {
-  color: #b91c1c;
-}
-
 .diff-modal-legend {
   display: flex;
   align-items: center;
@@ -203,7 +175,7 @@ html[data-theme="light"] .diff-legend-del {
 }
 
 html[data-theme="light"] .diff-legend-add {
-  color: #15803d;
+  color: #166534;
 }
 
 .diff-modal-body {
@@ -289,7 +261,7 @@ html[data-theme="light"] .diff-row-del {
 }
 
 html[data-theme="light"] .diff-row-add .diff-sign {
-  color: #15803d;
+  color: #166534;
 }
 
 html[data-theme="light"] .diff-row-del .diff-sign {
@@ -324,6 +296,9 @@ html[data-theme="light"] .diff-row-del .diff-sign {
   font-size: 11.5px;
   flex-shrink: 0;
   user-select: none;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: status-bar;
 }
 
 .status-bar-left,
@@ -334,8 +309,44 @@ html[data-theme="light"] .diff-row-del .diff-sign {
   min-width: 0;
 }
 
+.status-bar-left {
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
 .status-bar-right {
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+@container status-bar (max-width: 520px) {
+  #status-readtime {
+    display: none;
+  }
+}
+
+@container status-bar (max-width: 440px) {
+  #status-chars {
+    display: none;
+  }
+}
+
+@container status-bar (max-width: 370px) {
+  #status-tokens {
+    display: none;
+  }
+}
+
+@container status-bar (max-width: 300px) {
+  #status-git-branch {
+    display: none;
+  }
+}
+
+@container status-bar (max-width: 220px) {
+  #status-mode-btn {
+    display: none;
+  }
 }
 
 .status-item {
@@ -376,6 +387,7 @@ html[data-theme="light"] .diff-row-del .diff-sign {
 
 .status-mode-btn {
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .status-selection-badge {
@@ -388,17 +400,13 @@ html[data-theme="light"] .diff-row-del .diff-sign {
   background: var(--accent-soft, rgba(59, 130, 246, 0.14));
   color: var(--accent);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-metric {
   white-space: nowrap;
   color: var(--text-secondary);
-}
-
-.status-metric-tokens {
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 11px;
+  flex-shrink: 0;
 }
 
 .status-metric-subtle {
@@ -411,10 +419,11 @@ html[data-theme="light"] .diff-row-del .diff-sign {
   border: none;
   color: var(--text-secondary);
   font: inherit;
-  padding: 2px 5px;
-  margin: 0 -2px;
+  padding: 2px 4px;
+  margin: 0 -4px;
   border-radius: var(--radius-sm);
   cursor: pointer;
+  flex-shrink: 0;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
@@ -425,13 +434,19 @@ html[data-theme="light"] .diff-row-del .diff-sign {
 
 .breadcrumb-sep {
   color: var(--text-muted);
-  margin: 0 3px;
+  margin: 0 6px;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .breadcrumb-current {
   color: var(--text-primary);
   font-weight: 500;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Fast Native Folder Explorer View */
@@ -1018,6 +1033,8 @@ html[data-theme="light"] .folder-entries-header {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  container-type: inline-size;
+  container-name: editor-pane;
 }
 
 .editor-stage-body {
@@ -1055,6 +1072,7 @@ html[data-theme="light"] .folder-entries-header {
   max-height: 62vh;
   overflow-y: auto;
   scrollbar-width: none;
+  contain: layout style;
 }
 
 .doc-outline-ticks::-webkit-scrollbar {
@@ -1079,7 +1097,7 @@ html[data-theme="light"] .folder-entries-header {
   border-radius: 999px;
   background: var(--text-muted);
   opacity: 0.42;
-  transition: width 0.14s ease, height 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+  /* No CSS transition here: avoids compositor layer promotion/demotion stalls during rapid scroll heading changes. */
 }
 
 .doc-outline-tick[data-depth="0"] .doc-outline-tick-bar { width: 16px; }
@@ -1108,7 +1126,7 @@ html[data-theme="light"] .folder-entries-header {
 }
 
 .doc-outline-tick.active .doc-outline-tick-bar {
-  height: 2.5px;
+  transform: scaleY(1.25);
   opacity: 1;
   background: var(--accent);
 }
@@ -1407,6 +1425,11 @@ html[data-theme="light"] .folder-entries-header {
   border: 1px solid var(--border-subtle);
 }
 
+.asset-preview-img.is-svg-fluid {
+  width: 100%;
+  height: auto;
+}
+
 .asset-preview-footer {
   display: flex;
   justify-content: flex-end;
@@ -1432,6 +1455,23 @@ html[data-theme="light"] .folder-entries-header {
 
 .editor-format-bar[hidden] {
   display: none;
+}
+
+@container editor-pane (max-width: 600px) {
+  .editor-format-bar {
+    padding: 4px 10px;
+    gap: 2px;
+    min-height: 34px;
+  }
+  .fmt-sep {
+    margin: 0 3px;
+  }
+  .fmt-btn {
+    height: 26px;
+    min-width: 24px;
+    padding: 0 4px;
+    font-size: 12.5px;
+  }
 }
 
 .fmt-group {
@@ -1478,7 +1518,7 @@ html[data-theme="light"] .folder-entries-header {
 
 .fmt-btn.active {
   background: var(--accent-bg);
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent-border);
 }
 
@@ -1651,7 +1691,7 @@ html[data-theme="light"] .folder-entries-header {
 
 .history-tab-btn.active {
   background: var(--accent-bg);
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent-border);
 }
 
@@ -1685,6 +1725,10 @@ html[data-theme="light"] .folder-entries-header {
   color: var(--text-secondary);
   line-height: 1.35;
   cursor: pointer;
+}
+
+.history-toggle-label input[type="checkbox"] {
+  margin: 1px 0 0;
 }
 
 .history-purge-actions {
@@ -1809,7 +1853,7 @@ html[data-theme="light"] .folder-entries-header {
 }
 
 .history-badge-explicit {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .history-badge-warn {

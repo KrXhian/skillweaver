@@ -162,15 +162,21 @@ export function tryParseMarkdownTable(text) {
   const alignments = parseDelimiterRow(lines[1]);
   if (!headers || !alignments || headers.length !== alignments.length) return null;
 
-  const colCount = headers.length;
-  const rows = [headers];
+  const bodyRows = [];
+  let colCount = Math.max(headers.length, alignments.length);
   for (let i = 2; i < lines.length; i++) {
     const row = splitPipeRow(lines[i]);
     if (!row) return null;
-    const normRow = Array.from({ length: colCount }, (_, c) => row[c] ?? "");
-    rows.push(normRow);
+    if (row.length > colCount) colCount = row.length;
+    bodyRows.push(row);
   }
-  return { alignments, rows };
+
+  const padRow = (r) => Array.from({ length: colCount }, (_, c) => r[c] ?? "");
+  const paddedAlignments = Array.from({ length: colCount }, (_, c) => alignments[c] ?? "");
+  return {
+    alignments: paddedAlignments,
+    rows: [padRow(headers), ...bodyRows.map(padRow)],
+  };
 }
 
 export function tryParseSinglePipeHeaderTrigger(line) {

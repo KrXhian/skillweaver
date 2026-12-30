@@ -18,6 +18,7 @@ import { BlockEditor } from "../../ui/editor.js";
 import { EditorFindController } from "../../ui/editor/find.js";
 import {
   CALLOUT_TYPES,
+  SLASH_ITEMS,
   getCalloutDisplayBody,
   isCalloutBlock,
   joinCalloutContent,
@@ -27,6 +28,7 @@ import {
 } from "../../ui/editor/helpers.js";
 import { editorSlashMethods } from "../../ui/editor/slash.js";
 import { editorFormatBarMethods } from "../../ui/editor/format-bar.js";
+import { editorSelectionMethods } from "../../ui/editor/selection.js";
 
 function makeMinimalEditor(blocks) {
   const mountedRows = new Map();
@@ -254,4 +256,144 @@ test("Callout Find-in-note and jumpToTextMatch use body offsets without hidden t
   assert.equal(ed.jumpToTextMatch("alpha"), true);
   assert.equal(revealed[0].idx, 0);
   assert.equal(revealed[0].opts.highlightMatch.offset, 5);
+});
+
+test("Callout in Turn into menu: option order, check marks, conversions, no-op on existing callouts, and Read Mode block", () => {
+  const { ed, getDirtyCount } = makeMinimalEditor([
+    { id: "p1", type: "paragraph", content: "Paragraph body" },
+    { id: "h1", type: "heading", level: 2, content: "Heading body" },
+    { id: "l1", type: "bullet_list", content: "List body" },
+    { id: "q1", type: "quote", content: "Plain quote" },
+    { id: "c1", type: "quote", content: "[!TIP]\nKeep tip" },
+  ]);
+  Object.assign(ed, editorSelectionMethods);
+  ed.syncSelectedClasses = () => {};
+
+  // Verify TURN_INTO_OPTIONS places Callout immediately after Quote and check mark behavior
+  let submenuHtml = "";
+  const mockSubmenu = {
+    hidden: true,
+    innerHTML: "",
+    style: {},
+    getBoundingClientRect: () => ({ width: 200, height: 300 }),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  Object.defineProperty(mockSubmenu, "innerHTML", {
+    get: () => submenuHtml,
+    set: (v) => {
+      submenuHtml = v;
+    },
+  });
+  ed.turnIntoMenuEl = mockSubmenu;
+  ed.blockMenuEl = { getBoundingClientRect: () => ({ left: 10, right: 200, top: 10, bottom: 200 }) };
+  const prevWin = globalThis.window;
+  globalThis.window = { innerWidth: 1200, innerHeight: 800 };
+  try {
+    const triggerBtn = { getBoundingClientRect: () => ({ top: 20, bottom: 44 }) };
+    ed.openTurnIntoSubmenu({ triggerBtn, activeType: "callout", activeLevel: 0, onPick: () => {} });
+    const quoteIdx = submenuHtml.indexOf(">Quote<");
+    const calloutIdx = submenuHtml.indexOf(">Callout<");
+    assert.ok(quoteIdx >= 0 && calloutIdx > quoteIdx, "Callout should appear after Quote");
+    assert.match(submenuHtml, /class="popover-item selected"[^>]*>(?:(?!<\/button>)[\s\S])*?>Callout<(?:(?!<\/button>)[\s\S])*?turn-into-check/);
+    assert.doesNotMatch(submenuHtml, /class="popover-item selected"[^>]*>(?:(?!<\/button>)[\s\S])*?>Quote</);
+
+    // Plain quote checks Quote only
+    ed.openTurnIntoSubmenu({ triggerBtn, activeType: "quote", activeLevel: 0, onPick: () => {} });
+    assert.match(submenuHtml, /class="popover-item selected"[^>]*>(?:(?!<\/button>)[\s\S])*?>Quote<(?:(?!<\/button>)[\s\S])*?turn-into-check/);
+    assert.doesNotMatch(submenuHtml, /class="popover-item selected"[^>]*>(?:(?!<\/button>)[\s\S])*?>Callout</);
+
+    // Mixed callout + plain quote yields empty shared type (no check mark on either)
+    ed.openTurnIntoSubmenu({ triggerBtn, activeType: "", activeLevel: 0, onPick: () => {} });
+    assert.doesNotMatch(submenuHtml, /turn-into-check/);
+  } finally {
+    globalThis.window = prevWin;
+  }
+
+  // Turning existing Tip callout into Callout (single) is a complete no-op
+  const undoBefore = ed.undoStack.length;
+  const dirtyBefore = getDirtyCount();
+  ed.turnBlockInto(4, "callout");
+  assert.equal(ed.blocks[4].content, "[!TIP]\nKeep tip");
+  assert.equal(ed.undoStack.length, undoBefore);
+  assert.equal(getDirtyCount(), dirtyBefore);
+
+  // Turning existing Tip callout into Callout via multi-block helper is also a no-op
+  ed.turnBlocksInto(["c1"], "callout");
+  assert.equal(ed.blocks[4].content, "[!TIP]\nKeep tip");
+  assert.equal(ed.undoStack.length, undoBefore);
+  assert.equal(getDirtyCount(), dirtyBefore);
+
+  // Mixed multi-block turn into Callout preserves Tip, converts others, and undoes in one step
+  ed.turnBlocksInto(["p1", "h1", "l1", "q1", "c1"], "callout");
+  assert.equal(ed.blocks[0].type, "quote");
+  assert.equal(ed.blocks[0].content, "[!NOTE]\nParagraph body");
+  assert.equal(ed.blocks[1].type, "quote");
+  assert.equal(ed.blocks[1].content, "[!NOTE]\nHeading body");
+  assert.equal(ed.blocks[2].type, "quote");
+  assert.equal(ed.blocks[2].content, "[!NOTE]\nList body");
+  assert.equal(ed.blocks[3].type, "quote");
+  assert.equal(ed.blocks[3].content, "[!NOTE]\nPlain quote");
+  assert.equal(ed.blocks[4].type, "quote");
+  assert.equal(ed.blocks[4].content, "[!TIP]\nKeep tip");
+  assert.equal(ed.undoStack.length, undoBefore + 1);
+
+  assert.equal(ed.undo(), true);
+  assert.equal(ed.blocks[0].type, "paragraph");
+  assert.equal(ed.blocks[1].type, "heading");
+  assert.equal(ed.blocks[2].type, "bullet_list");
+  assert.equal(ed.blocks[3].content, "Plain quote");
+  assert.equal(ed.blocks[4].content, "[!TIP]\nKeep tip");
+
+  // Single conversions from callout to paragraph and quote strip [!TIP]
+  ed.turnBlockInto(4, "paragraph");
+  assert.equal(ed.blocks[4].type, "paragraph");
+  assert.equal(ed.blocks[4].content, "Keep tip");
+  ed.undo();
+  ed.turnBlockInto(4, "quote");
+  assert.equal(ed.blocks[4].type, "quote");
+  assert.equal(ed.blocks[4].content, "Keep tip");
+  assert.equal(isCalloutBlock(ed.blocks[4]), false);
+  ed.undo();
+
+  // Blocked in Read Mode
+  let blockedCalls = 0;
+  ed.readOnly = true;
+  ed._guardReadOnly = () => {
+    blockedCalls += 1;
+    return true;
+  };
+  const dirtyRo = getDirtyCount();
+  ed.turnBlockInto(0, "callout");
+  ed.turnBlocksInto(["p1", "q1"], "callout");
+  assert.equal(blockedCalls, 2);
+  assert.equal(ed.blocks[0].type, "paragraph");
+  assert.equal(getDirtyCount(), dirtyRo);
+});
+
+test("Callout slash item: positioned after Quote, matches callout/note/tip/warning, creates empty [!NOTE]", () => {
+  const quoteIdx = SLASH_ITEMS.findIndex((i) => i.id === "quote");
+  const calloutIdx = SLASH_ITEMS.findIndex((i) => i.id === "callout");
+  assert.ok(quoteIdx >= 0 && calloutIdx === quoteIdx + 1, "Callout slash item should be right after Quote");
+  const item = SLASH_ITEMS[calloutIdx];
+  for (const q of ["callout", "note", "tip", "warning"]) {
+    const matches =
+      item.label.toLowerCase().includes(q) || item.hint.toLowerCase().includes(q);
+    assert.equal(matches, true, `Slash item should match "${q}"`);
+  }
+
+  const { ed, focusCalls, getDirtyCount } = makeMinimalEditor([
+    { id: "p1", type: "paragraph", content: "/callout" },
+  ]);
+  ed.slashState = { active: true, blockId: "p1", filtered: [item], selectedIndex: 0 };
+  ed.closeSlashMenu = () => {
+    ed.slashState.active = false;
+  };
+  ed.commitSlashItem(0);
+  assert.equal(ed.blocks[0].type, "quote");
+  assert.equal(ed.blocks[0].content, "[!NOTE]");
+  assert.equal(isCalloutBlock(ed.blocks[0]), true);
+  assert.equal(focusCalls[0].focusId, "p1");
+  assert.equal(focusCalls[0].caretMode, "start");
+  assert.equal(getDirtyCount(), 1);
 });

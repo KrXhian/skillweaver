@@ -26,6 +26,7 @@ export function createSaveCoordinator({
   setSaveStatus,
   invokeSave,
   onConflict,
+  onConflictEdit = null,
   onSaved,
   onSaveError,
   autosaveDelayMs = 900,
@@ -45,6 +46,8 @@ export function createSaveCoordinator({
   let failureNotified = false;
   let inFlightPromise = null;
   let pendingForce = false;
+  let pendingExpectAbsent = false;
+  let pendingExpectedHashOverride = null;
   let pendingTrigger = "auto";
   let pendingRequiresRollback = false;
 
@@ -176,6 +179,11 @@ export function createSaveCoordinator({
       clearAutosaveTimer();
       clearRetryState();
       setSaveStatus?.("conflict");
+      onConflictEdit?.({
+        vaultPath: activeVaultPath,
+        relPath: activeRelPath,
+        editRev,
+      });
       return;
     }
     clearRetryTimer();
@@ -187,19 +195,31 @@ export function createSaveCoordinator({
     }, autosaveDelayMs);
   }
 
-  async function runSingleSaveAttempt({ force }) {
+  async function runSingleSaveAttempt({
+    force = false,
+    expectAbsent = false,
+    expectedHashOverride = null,
+  }) {
     const target = syncActiveIdentity();
     const fileToSave = target.relPath;
     const vaultToSave = target.vaultPath || "";
     if (!fileToSave || editRev <= savedRev) {
       return true;
     }
-    if (!force && isBlockedByConflict?.()) {
+    const bypassConflictBlock = Boolean(force || expectAbsent || expectedHashOverride !== null);
+    if (!bypassConflictBlock && isBlockedByConflict?.()) {
       return false;
     }
 
     const submittedRev = editRev;
-    const expectedHash = force ? null : getExpectedHash?.() ?? null;
+    const effectiveExpectedHash = expectAbsent
+      ? null
+      : expectedHashOverride !== null
+        ? expectedHashOverride
+        : force
+          ? null
+          : getExpectedHash?.() ?? null;
+    const wireForce = Boolean(force && !expectAbsent && expectedHashOverride === null);
     const payload = capturePayload?.() || {};
     const submittedTrigger = pendingTrigger || "auto";
     const submittedRequiresRollback = Boolean(pendingRequiresRollback);
@@ -216,8 +236,9 @@ export function createSaveCoordinator({
           mode: payload.mode,
           rawMd: payload.rawMd,
           blocks: payload.blocks,
-          expectedHash,
-          force,
+          expectedHash: effectiveExpectedHash,
+          expectAbsent: Boolean(expectAbsent),
+          force: wireForce,
           saveTrigger,
           requireRollback: submittedRequiresRollback,
         });
@@ -325,6 +346,8 @@ export function createSaveCoordinator({
 
   async function flushSave({
     force = false,
+    expectAbsent = false,
+    expectedHashOverride = null,
     drainNewer = true,
     trigger = null,
     requireRollback = false,
@@ -333,6 +356,12 @@ export function createSaveCoordinator({
     clearRetryTimer();
     if (force) {
       pendingForce = true;
+    }
+    if (expectAbsent) {
+      pendingExpectAbsent = true;
+    }
+    if (expectedHashOverride !== null && expectedHashOverride !== undefined) {
+      pendingExpectedHashOverride = expectedHashOverride;
     }
     if (trigger || requireRollback) {
       recordTriggerRequirement(trigger, requireRollback);
@@ -344,17 +373,23 @@ export function createSaveCoordinator({
         const target = syncActiveIdentity();
         if (!target.relPath) {
           pendingForce = false;
+          pendingExpectAbsent = false;
+          pendingExpectedHashOverride = null;
           return true;
         }
         if (!prevOk && editRev <= savedRev) {
           pendingForce = false;
+          pendingExpectAbsent = false;
+          pendingExpectedHashOverride = null;
           return false;
         }
         if (editRev <= savedRev) {
           pendingForce = false;
+          pendingExpectAbsent = false;
+          pendingExpectedHashOverride = null;
           return prevOk;
         }
-        if (!prevOk && !pendingForce) {
+        if (!prevOk && !pendingForce && !pendingExpectAbsent && pendingExpectedHashOverride === null) {
           return false;
         }
         if (!drainNewer) {
@@ -366,26 +401,68 @@ export function createSaveCoordinator({
       const target = syncActiveIdentity();
       if (!target.relPath || editRev <= savedRev) {
         pendingForce = false;
+        pendingExpectAbsent = false;
+        pendingExpectedHashOverride = null;
         return true;
       }
 
       clearAutosaveTimer();
       const useForce = pendingForce;
+      const useExpectAbsent = pendingExpectAbsent;
+      const useHashOverride = pendingExpectedHashOverride;
+      const wasConflictOverride = Boolean(
+        useForce || useExpectAbsent || useHashOverride !== null
+      );
       pendingForce = false;
-      const ok = await runSingleSaveAttempt({ force: useForce });
+      pendingExpectAbsent = false;
+      pendingExpectedHashOverride = null;
+      const ok = await runSingleSaveAttempt({
+        force: useForce,
+        expectAbsent: useExpectAbsent,
+        expectedHashOverride: useHashOverride,
+      });
       if (!ok) {
         pendingForce = false;
+        pendingExpectAbsent = false;
+        pendingExpectedHashOverride = null;
         return false;
       }
       if (!matchesTarget(target.vaultPath || "", target.relPath)) {
         pendingForce = false;
+        pendingExpectAbsent = false;
+        pendingExpectedHashOverride = null;
         return true;
       }
-      if (!drainNewer || editRev <= savedRev) {
+      if (
+        !drainNewer ||
+        editRev <= savedRev ||
+        (wasConflictOverride && isBlockedByConflict?.())
+      ) {
         pendingForce = false;
+        pendingExpectAbsent = false;
+        pendingExpectedHashOverride = null;
         return true;
       }
     }
+  }
+
+  function resumePendingSave() {
+    const target = syncActiveIdentity();
+    if (!target.relPath || isBlockedByConflict?.()) {
+      return false;
+    }
+    if (editRev > savedRev) {
+      setSaveStatus?.("unsaved");
+      if (saveTimer === null && !inFlightPromise) {
+        saveTimer = scheduleTimer(() => {
+          saveTimer = null;
+          flushSave();
+        }, autosaveDelayMs);
+      }
+      return true;
+    }
+    setSaveStatus?.("saved");
+    return false;
   }
 
   function retryNow() {
@@ -398,6 +475,7 @@ export function createSaveCoordinator({
     markDirty,
     scheduleAutoSave,
     flushSave,
+    resumePendingSave,
     retryNow,
     clearAutosaveTimer,
     clearRetryTimer,

@@ -109,6 +109,8 @@ test("F26: opening graph defaults to This note and never calls get_vault_graph_b
     return null;
   };
 
+  const sideStatsEl = makeMinimalEl();
+  const sideLocalToggleBtn = makeMinimalEl();
   const view = new GraphView(
     {
       viewEl: makeMinimalEl(),
@@ -119,7 +121,8 @@ test("F26: opening graph defaults to This note and never calls get_vault_graph_b
       scopeWholeBtn: makeMinimalEl(),
       emptyOverlayEl: makeMinimalEl(),
       statsEl: makeMinimalEl(),
-      sideStatsEl: makeMinimalEl(),
+      sideStatsEl,
+      sideLocalToggleBtn,
       legendEl: makeMinimalEl(),
       inspectorEl: makeMinimalEl(),
       sideFooterEl: makeMinimalEl(),
@@ -127,20 +130,34 @@ test("F26: opening graph defaults to This note and never calls get_vault_graph_b
     { invoke, getCurrentFile: () => "hub.md" }
   );
 
+  // A3: 2D canvas context is created lazily, not eagerly in constructor
+  assert.equal(view.ctx, null);
   assert.equal(view.localMode, true);
   view.setVisible(true);
   await new Promise((r) => setTimeout(r, 20));
 
   assert.equal(calls.filter((c) => c.cmd === "get_note_local_graph").length, 1);
   assert.equal(calls.filter((c) => c.cmd === "get_vault_graph_binary").length, 0);
+  assert.equal(sideLocalToggleBtn.classList.contains("active"), false);
+  assert.equal(sideLocalToggleBtn.title, "Show whole vault (L)");
+  assert.match(sideLocalToggleBtn.innerHTML, /<ellipse/);
+  assert.equal(sideStatsEl.textContent, "2 notes");
+  assert.equal(sideStatsEl.title, "2 notes · 1 link");
 
   // PageRank badge must be identical in This note (with total_vault_nodes=200) and Whole vault (200 nodes)
   const localBadge = formatPageRankBadge(view.rawNodes[0].pagerank, view.vaultNodeCount);
 
+  view._hasFramedView = true;
   view.setGraphScope("whole");
+  assert.equal(view._hasFramedView, false);
   await new Promise((r) => setTimeout(r, 20));
 
   assert.equal(calls.filter((c) => c.cmd === "get_vault_graph_binary").length, 1);
+  assert.equal(sideLocalToggleBtn.classList.contains("active"), false);
+  assert.equal(sideLocalToggleBtn.title, "Show this note only (L)");
+  assert.match(sideLocalToggleBtn.innerHTML, /r="1\.6"/);
+  assert.equal(sideStatsEl.textContent, "200 notes");
+  assert.equal(sideStatsEl.title, "200 notes · 0 links");
   const wholeBadge = formatPageRankBadge(view.rawNodes[0].pagerank, view.vaultNodeCount);
   assert.equal(localBadge, wholeBadge);
 });

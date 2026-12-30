@@ -346,10 +346,10 @@ mod tests {
     #[test]
     fn update_check_result_keeps_release_url() {
         let res = UpdateCheckResult {
-            current_version: "1.6.6".into(),
-            latest_version: "1.6.7".into(),
-            update_available: is_newer_version("1.6.6", "1.6.7"),
-            release_url: "https://github.com/KrXhian/skillweaver/releases/tag/v1.6.7".into(),
+            current_version: "1.7.0".into(),
+            latest_version: "1.7.1".into(),
+            update_available: is_newer_version("1.7.0", "1.7.1"),
+            release_url: "https://github.com/KrXhian/skillweaver/releases/tag/v1.7.1".into(),
             asset_name: None,
             asset_url: None,
             checksums_url: None,
@@ -358,15 +358,19 @@ mod tests {
         let json = serde_json::to_string(&res).unwrap();
         let back: UpdateCheckResult = serde_json::from_str(&json).unwrap();
         assert!(back.update_available);
-        assert!(back.release_url.ends_with("/tag/v1.6.7"));
+        assert!(back.release_url.ends_with("/tag/v1.7.1"));
     }
 
     #[test]
     fn semver_comparison_handles_prefixes() {
-        assert!(is_newer_version("1.6.5", "v1.6.6"));
-        assert!(is_newer_version("1.6.6", "1.7.0"));
-        assert!(!is_newer_version("1.6.6", "v1.6.6"));
-        assert!(!is_newer_version("1.6.6", "v1.6.5"));
+        assert!(is_newer_version("1.6.5", "1.7.0"));
+        assert!(is_newer_version("1.6.5", "v1.7.0"));
+        assert!(is_newer_version("1.7.0", "1.7.1"));
+        assert!(is_newer_version("1.7.0", "v1.7.1"));
+        assert!(!is_newer_version("1.7.0", "1.7.0"));
+        assert!(!is_newer_version("1.7.0", "v1.7.0"));
+        assert!(!is_newer_version("1.7.0", "1.6.6"));
+        assert!(!is_newer_version("1.7.0", "v1.6.6"));
     }
 
     #[test]

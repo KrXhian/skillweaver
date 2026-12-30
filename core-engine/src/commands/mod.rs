@@ -59,6 +59,7 @@ pub struct AppState {
     pub close_guard_ready: AtomicBool,
     pub quitting: AtomicBool,
     pub pending_close_request_ms: AtomicU64,
+    pub minimized_hidden: AtomicBool,
 }
 
 #[derive(Debug, Serialize)]

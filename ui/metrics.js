@@ -357,20 +357,11 @@ export class IncrementalBlockMetrics {
 }
 
 /**
- * Computes metrics from raw Markdown text, keeping metadata comments out of human word/char counts.
+ * Computes metrics from raw Markdown text using the same source-text counting
+ * rules as raw selection metrics so full-document selection matches total counts.
  */
 export function extractRawMarkdownMetrics(rawMd) {
-  const rawStr = String(rawMd || "");
-  const full = rawStr.includes("\r") ? rawStr.replace(/\r/g, "") : rawStr;
-  let withoutMeta = full;
-  if (withoutMeta.includes("<!--")) {
-    withoutMeta = withoutMeta.replace(/<!--[\s\S]*?-->/g, "");
-  }
-  if (withoutMeta.includes("^")) {
-    withoutMeta = withoutMeta.replace(/(?:^|\s)\^[a-zA-Z0-9_-]{2,32}(?=\s|$)/gm, "");
-  }
-  const prose = stripInlineSyntaxForProse(withoutMeta).trim();
-  return computeTextMetrics(prose, full);
+  return computeTextMetrics(rawMd);
 }
 
 /**
