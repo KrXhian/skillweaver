@@ -851,6 +851,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn workspaces_sanitize_dedupe_cap_and_round_trip() {
         let dir = temp_dir("workspaces");

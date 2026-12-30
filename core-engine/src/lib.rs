@@ -489,6 +489,7 @@ pub fn run_with_options(start_in_tray: bool) {
                 };
 
                 let build_main_window = |use_low_power: bool| {
+                    #[cfg_attr(not(windows), allow(unused_mut))]
                     let mut win_builder = tauri::WebviewWindowBuilder::new(
                         app,
                         "main",

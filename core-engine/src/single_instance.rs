@@ -156,7 +156,7 @@ fn signal_existing(port_file: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -171,7 +171,6 @@ mod tests {
         dir
     }
 
-    #[cfg(windows)]
     #[test]
     fn second_acquire_signals_primary_wake_listener() {
         let dir = temp_dir("wake");
