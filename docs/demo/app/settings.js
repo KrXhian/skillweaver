@@ -16,6 +16,9 @@ import { escapeHtml } from "../inline.js";
 import { normalizeTheme } from "./theme.js";
 
 const FALLBACK_VERSION = "1.7.1";
+const DEFAULT_HISTORY_LIMIT_DESC = "Applies to this notes folder.";
+const CHECKING_HISTORY_LIMIT_DESC = "Checking old versions...";
+const CHANGING_HISTORY_LIMIT_DESC = "Changing the limit...";
 
 function formatHistorySpace(bytes) {
   const n = Math.max(0, Number(bytes) || 0);
@@ -227,6 +230,7 @@ export class SettingsModal {
       warning: null,
     };
     this._historyBusy = false;
+    this._historyLimitStatus = null;
     this._conflictCopies = [];
     this._versionLoaded = false;
     this._shortcutsRendered = false;
@@ -258,6 +262,7 @@ export class SettingsModal {
     this.historyVaultPath = this.backdropEl.querySelector("#settings-vault-path");
     this.historyEnabledSwitch = this.backdropEl.querySelector("#settings-switch-history-enabled");
     this.historyLimitSelect = this.backdropEl.querySelector("#settings-history-limit");
+    this.historyLimitDescEl = this.backdropEl.querySelector("#settings-history-limit-desc");
     this.historyGitSwitch = this.backdropEl.querySelector("#settings-switch-history-git");
     this.tokenCountSwitch = this.backdropEl.querySelector("#settings-switch-token-count");
     this.codeMathToolbarSwitch = this.backdropEl.querySelector("#settings-switch-code-math-toolbar");
@@ -584,6 +589,10 @@ export class SettingsModal {
         this._historyCfg.retention_broken
       );
     }
+    if (this.historyLimitDescEl) {
+      this.historyLimitDescEl.textContent =
+        this._historyLimitStatus || DEFAULT_HISTORY_LIMIT_DESC;
+    }
     if (this.historyGitSwitch) this.historyGitSwitch.disabled = !hasVault || this._historyBusy;
     if (this.historyOpenBtn) this.historyOpenBtn.disabled = !hasVault;
     const showDeleteBtns = hasVault && Boolean(this._historyCfg.enabled);
@@ -756,6 +765,14 @@ export class SettingsModal {
     }
   }
 
+  _setHistoryLimitStatus(text) {
+    this._historyLimitStatus = text || null;
+    if (this.historyLimitDescEl) {
+      this.historyLimitDescEl.textContent =
+        this._historyLimitStatus || DEFAULT_HISTORY_LIMIT_DESC;
+    }
+  }
+
   async _handleHistoryLimitChange() {
     const st = this.getState();
     const select = this.historyLimitSelect;
@@ -778,12 +795,14 @@ export class SettingsModal {
     };
 
     this._historyBusy = true;
+    this._setHistoryLimitStatus(CHECKING_HISTORY_LIMIT_DESC);
     this.syncState();
     try {
       const preview = await this.invoke("history_preview_retention_limit", {
         maxVersions: nextMax,
         expectedVaultRoot: st.vaultRoot,
       });
+      this._setHistoryLimitStatus(null);
       const bytesNow = Number(preview?.history_bytes ?? this._historyCfg.history_bytes) || 0;
       const toDelete = Number(preview?.versions_to_delete) || 0;
 
@@ -816,10 +835,12 @@ export class SettingsModal {
         }
       }
 
+      this._setHistoryLimitStatus(CHANGING_HISTORY_LIMIT_DESC);
       const res = await this.invoke("history_set_retention_limit", {
         maxVersions: nextMax,
         expectedVaultRoot: st.vaultRoot,
       });
+      this._setHistoryLimitStatus(null);
       this._applyHistoryCfg(res?.config || { ...this._historyCfg, max_versions: nextMax, retention_broken: false });
       this.onHistorySettingsChanged(this._historyCfg);
       if (nextMax === null) {
@@ -837,6 +858,7 @@ export class SettingsModal {
       this.showToast(`Could not update history limit: ${err}`, true);
     } finally {
       this._historyBusy = false;
+      this._setHistoryLimitStatus(null);
       this.syncState();
     }
   }

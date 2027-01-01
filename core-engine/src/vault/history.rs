@@ -843,6 +843,49 @@ fn validate_retention_choice(max_versions: Option<usize>) -> Result<(), String> 
     Ok(())
 }
 
+fn read_pack_header_version_uncached(
+    path: &Path,
+    header: &mut [u8; SWHST_HEADER_LEN],
+) -> Option<u16> {
+    #[cfg(test)]
+    HAS_V2_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+    let mut f = File::open(path).ok()?;
+    match f.read_exact(header) {
+        Ok(()) => {
+            if &header[0..8] == SWHST_MAGIC {
+                Some(u16::from_le_bytes([header[8], header[9]]))
+            } else {
+                Some(0)
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Some(0),
+        Err(_) => None,
+    }
+}
+
+type FirstLookV1IndexHints = HashMap<String, Option<(String, usize, u64)>>;
+
+fn load_first_look_v1_index_hints(history_dir: &Path) -> Option<FirstLookV1IndexHints> {
+    let raw = fs::read_to_string(history_dir.join(INDEX_FILE_NAME)).ok()?;
+    let index = serde_json::from_str::<HistoryIndex>(&raw).ok()?;
+    if index.version != 1 {
+        return None;
+    }
+    let mut hints: FirstLookV1IndexHints = HashMap::with_capacity(index.entries.len());
+    for entry in index.entries {
+        let key = entry.note_id.to_ascii_lowercase();
+        hints
+            .entry(key)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some((
+                entry.note_id,
+                entry.snapshot_count,
+                entry.pack_bytes,
+            )));
+    }
+    Some(hints)
+}
+
 fn has_any_v2_pack(history_dir: &Path) -> bool {
     let rd = match fs::read_dir(history_dir) {
         Ok(rd) => rd,
@@ -851,11 +894,17 @@ fn has_any_v2_pack(history_dir: &Path) -> bool {
         Err(_) => return true,
     };
 
-    let mut cached_dir = pack_format_cache()
+    let cached_dir_opt = pack_format_cache()
         .lock()
         .ok()
-        .and_then(|map| map.get(history_dir).cloned())
-        .unwrap_or_default();
+        .and_then(|map| map.get(history_dir).cloned());
+    // On the first look at a folder, trust index.json only to skip opening unambiguous format-1 packs.
+    let index_v1_hints = if cached_dir_opt.is_none() {
+        load_first_look_v1_index_hints(history_dir)
+    } else {
+        None
+    };
+    let mut cached_dir = cached_dir_opt.unwrap_or_default();
     let mut next_cache: HashMap<std::ffi::OsString, PackFormatCacheEntry> = HashMap::new();
     let mut header = [0u8; SWHST_HEADER_LEN];
     let mut found_v2 = false;
@@ -884,39 +933,33 @@ fn has_any_v2_pack(history_dir: &Path) -> bool {
                     continue;
                 }
             }
-            #[cfg(test)]
-            HAS_V2_OPEN_COUNT.with(|c| c.set(c.get() + 1));
-            let Ok(mut f) = File::open(&path) else {
-                // Temporarily unreadable file may be a v2 pack from a sync tool.
-                return true;
-            };
-            match f.read_exact(&mut header) {
-                Ok(()) => {
-                    if &header[0..8] == SWHST_MAGIC {
-                        u16::from_le_bytes([header[8], header[9]])
-                    } else {
-                        0
-                    }
+            let hinted_v1 = index_v1_hints.as_ref().and_then(|hints| {
+                let stem = name.to_str()?.strip_suffix(".swhst")?;
+                let (note_id, snapshot_count, pack_bytes) =
+                    hints.get(&stem.to_ascii_lowercase())?.as_ref()?;
+                if note_id == stem
+                    && len == *pack_bytes
+                    && len > SWHST_HEADER_LEN as u64
+                    && (1..=MAX_SNAPSHOTS_PER_NOTE).contains(snapshot_count)
+                    && len <= MAX_BYTES_PER_NOTE
+                {
+                    Some(SWHST_VERSION_V1)
+                } else {
+                    None
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => 0,
-                Err(_) => return true,
+            });
+            match hinted_v1 {
+                Some(v) => v,
+                None => match read_pack_header_version_uncached(&path, &mut header) {
+                    Some(v) => v,
+                    // Temporarily unreadable file may be a v2 pack from a sync tool.
+                    None => return true,
+                },
             }
         } else {
-            #[cfg(test)]
-            HAS_V2_OPEN_COUNT.with(|c| c.set(c.get() + 1));
-            let Ok(mut f) = File::open(&path) else {
-                return true;
-            };
-            match f.read_exact(&mut header) {
-                Ok(()) => {
-                    if &header[0..8] == SWHST_MAGIC {
-                        u16::from_le_bytes([header[8], header[9]])
-                    } else {
-                        0
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => 0,
-                Err(_) => return true,
+            match read_pack_header_version_uncached(&path, &mut header) {
+                Some(v) => v,
+                None => return true,
             }
         };
         if let Some(mtime) = modified {
@@ -6836,6 +6879,387 @@ mod tests {
         assert!(!repaired.config_error);
         assert!(repaired.enabled);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_test_pack_bytes(note_id_u64: u64, version: u16, texts: &[&str]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(SWHST_HEADER_LEN + texts.len() * 64);
+        bytes.extend_from_slice(&encode_pack_header_with_version(note_id_u64, version));
+        for (idx, text) in texts.iter().enumerate() {
+            let rec = DecodedPackRecord {
+                record_id: (idx as u64) + 1,
+                timestamp_ms: 1_700_000_000_000 + (idx as u64) * 1_000,
+                trigger: HistoryTrigger::ManualSave,
+                flags: 0,
+                content_hash: fnv1a_64(text.as_bytes()),
+                original_len: text.len() as u32,
+                ref_record_id: None,
+                text: Some((*text).to_string()),
+            };
+            bytes.extend_from_slice(&encode_record_frame(&rec).unwrap());
+        }
+        bytes
+    }
+
+    fn make_test_index_entry(
+        note_id_u64: u64,
+        rel_path: &str,
+        count: usize,
+        len: u64,
+    ) -> NoteHistoryEntry {
+        NoteHistoryEntry {
+            note_id: format!("{note_id_u64:016x}"),
+            rel_path: rel_path.to_string(),
+            status: NoteHistoryStatus::Active,
+            last_updated_ms: 1_700_000_000_000,
+            last_content_hash: None,
+            last_trigger: Some(HistoryTrigger::ManualSave),
+            auto_window_start_ms: None,
+            auto_window_last_ms: None,
+            auto_window_record_id: None,
+            snapshot_count: count,
+            pack_bytes: len,
+        }
+    }
+
+    fn seed_test_pack_vault(prefix: &str, count: u64) -> (PathBuf, PathBuf, HistoryIndex) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "skillweaver_{prefix}_{}_{nanos}",
+            std::process::id()
+        ));
+        let hist_dir = history_dir_for_root(&root);
+        fs::create_dir_all(&hist_dir).unwrap();
+        let cfg_json = serde_json::to_string_pretty(&ConfigFileOnDisk {
+            enabled: true,
+            share_in_git: false,
+        })
+        .unwrap();
+        fs::write(hist_dir.join(CONFIG_FILE_NAME), cfg_json).unwrap();
+
+        let mut entries = Vec::with_capacity(count as usize);
+        for i in 1u64..=count {
+            let text = format!("note {i} snapshot body");
+            let bytes = build_test_pack_bytes(i, SWHST_VERSION_V1, &[&text]);
+            let len = bytes.len() as u64;
+            fs::write(hist_dir.join(format!("{i:016x}.swhst")), &bytes).unwrap();
+            entries.push(make_test_index_entry(i, &format!("n{i}.md"), 1, len));
+        }
+        let index = HistoryIndex {
+            version: 1,
+            entries,
+        };
+        write_index(&hist_dir, &index).unwrap();
+        (root, hist_dir, index)
+    }
+
+    fn clear_pack_format_cache_for_dir(hist_dir: &Path) {
+        if let Ok(mut pmap) = pack_format_cache().lock() {
+            pmap.remove(hist_dir);
+        }
+    }
+
+    #[test]
+    fn first_look_uses_index_and_opens_zero_packs_for_settings_reads() {
+        let (root, hist_dir, _index) = seed_test_pack_vault("1j_test_a", 300);
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert!(!hist_dir.join(RETENTION_FILE_NAME).exists());
+
+        clear_history_mem_cache_for_tests(&root);
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        let ws = read_history_settings_for_write(&canon_root);
+        assert_eq!(ws.retention_state, RetentionReadState::DefaultLimit);
+        assert!(!ws.cfg.retention_broken);
+        assert!(ws.cfg.warning.is_none());
+        assert_eq!(
+            HAS_V2_OPEN_COUNT.with(|c| c.get()),
+            0,
+            "read_history_settings_for_write should open 0 packs on cold first look"
+        );
+
+        clear_history_mem_cache_for_tests(&root);
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        let cfg = get_history_settings(&root).unwrap();
+        assert!(!cfg.retention_broken);
+        assert_eq!(cfg.max_versions, Some(MAX_SNAPSHOTS_PER_NOTE));
+        assert!(cfg.warning.is_none());
+        assert_eq!(
+            HAS_V2_OPEN_COUNT.with(|c| c.get()),
+            0,
+            "get_history_settings should open 0 packs on cold first look"
+        );
+
+        clear_history_mem_cache_for_tests(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_look_finds_v2_pack_across_all_index_mismatch_cases() {
+        let (root, hist_dir, base_index) = seed_test_pack_vault("1j_test_b", 20);
+        let v2_id = 500u64;
+        let v2_bytes = build_test_pack_bytes(v2_id, SWHST_VERSION_V2, &["extended v2 body"]);
+        let v2_len = v2_bytes.len() as u64;
+        fs::write(hist_dir.join(format!("{v2_id:016x}.swhst")), &v2_bytes).unwrap();
+        let assert_detected = |label: &str| {
+            clear_pack_format_cache_for_dir(&hist_dir);
+            let state = read_retention_from_dir(&hist_dir);
+            match state {
+                RetentionReadState::MissingWithV2Packs(msg) => {
+                    assert_eq!(msg, RETENTION_UNREADABLE_WARN, "{label}: warning mismatch");
+                }
+                other => panic!("{label}: expected MissingWithV2Packs, got {other:?}"),
+            }
+        };
+
+        // 1. Index says 11 or more versions (matching size)
+        let mut idx = base_index.clone();
+        idx.entries
+            .push(make_test_index_entry(v2_id, "v2.md", 12, v2_len));
+        write_index(&hist_dir, &idx).unwrap();
+        assert_detected("snapshot_count>=11");
+
+        // 2. V2 pack not in index.json
+        write_index(&hist_dir, &base_index).unwrap();
+        assert_detected("missing_from_index");
+
+        // 3. Different size than pack_bytes in index.json
+        let mut idx = base_index.clone();
+        idx.entries
+            .push(make_test_index_entry(v2_id, "v2.md", 5, v2_len - 1));
+        write_index(&hist_dir, &idx).unwrap();
+        assert_detected("size_mismatch");
+
+        // 4. snapshot_count is 0 (matching size)
+        let mut idx = base_index.clone();
+        idx.entries
+            .push(make_test_index_entry(v2_id, "v2.md", 0, v2_len));
+        write_index(&hist_dir, &idx).unwrap();
+        assert_detected("snapshot_count_zero");
+
+        // 5. Two entries with the same note_id (both claiming normal count and matching size)
+        let mut idx = base_index.clone();
+        idx.entries
+            .push(make_test_index_entry(v2_id, "v2a.md", 5, v2_len));
+        idx.entries
+            .push(make_test_index_entry(v2_id, "v2b.md", 5, v2_len));
+        write_index(&hist_dir, &idx).unwrap();
+        assert_detected("duplicate_note_id");
+
+        // 6. No index.json
+        fs::remove_file(hist_dir.join(INDEX_FILE_NAME)).unwrap();
+        assert_detected("no_index");
+
+        // 7. Broken index.json
+        fs::write(
+            hist_dir.join(INDEX_FILE_NAME),
+            r#"{"version":1,"entries":["#,
+        )
+        .unwrap();
+        assert_detected("broken_index");
+
+        clear_pack_format_cache_for_dir(&hist_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_saves_no_limit_missing_retention_preserves_all_versions_and_warns() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "skillweaver_1j_test_c_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let hist_dir = history_dir_for_root(&root);
+
+        update_history_settings(&root, true, false).unwrap();
+        set_history_retention_limit(&root, None).unwrap();
+        crate::vault::create_note_with_content(&root, "note.md", "v0").unwrap();
+        let mut prev = "v0".to_string();
+        for i in 1..=12 {
+            let next = format!("v{i}");
+            let h = crate::vault::content_hash(&prev);
+            crate::vault::write_note_with_history(
+                &root,
+                "note.md",
+                &next,
+                Some(&h),
+                false,
+                HistoryTrigger::ManualSave,
+                HistoryRequirement::BestEffort,
+            )
+            .unwrap();
+            prev = next;
+        }
+        assert_eq!(
+            list_note_versions(&root, "note.md").unwrap().versions.len(),
+            12
+        );
+
+        fs::remove_file(hist_dir.join(RETENTION_FILE_NAME)).unwrap();
+        clear_history_mem_cache_for_tests(&root);
+
+        let h = crate::vault::content_hash(&prev);
+        let outcome = crate::vault::write_note_with_history(
+            &root,
+            "note.md",
+            "v13",
+            Some(&h),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        match outcome {
+            crate::vault::CheckedWriteOutcome::Saved {
+                history_warning, ..
+            } => {
+                assert_eq!(history_warning.as_deref(), Some(RETENTION_UNREADABLE_WARN));
+            }
+            other => panic!("expected Saved outcome, got {other:?}"),
+        }
+        assert_eq!(
+            list_note_versions(&root, "note.md").unwrap().versions.len(),
+            13
+        );
+        let cfg = get_history_settings(&root).unwrap();
+        assert!(cfg.retention_broken);
+
+        clear_history_mem_cache_for_tests(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_saves_default_limit_keeps_ten_versions_without_warning() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "skillweaver_1j_test_d_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let hist_dir = history_dir_for_root(&root);
+
+        update_history_settings(&root, true, false).unwrap();
+        assert!(!hist_dir.join(RETENTION_FILE_NAME).exists());
+        crate::vault::create_note_with_content(&root, "note.md", "v0").unwrap();
+        let mut prev = "v0".to_string();
+        for i in 1..=10 {
+            let next = format!("v{i}");
+            let h = crate::vault::content_hash(&prev);
+            crate::vault::write_note_with_history(
+                &root,
+                "note.md",
+                &next,
+                Some(&h),
+                false,
+                HistoryTrigger::ManualSave,
+                HistoryRequirement::BestEffort,
+            )
+            .unwrap();
+            prev = next;
+        }
+        assert_eq!(
+            list_note_versions(&root, "note.md").unwrap().versions.len(),
+            10
+        );
+        assert!(!hist_dir.join(RETENTION_FILE_NAME).exists());
+
+        clear_history_mem_cache_for_tests(&root);
+        let h = crate::vault::content_hash(&prev);
+        let outcome = crate::vault::write_note_with_history(
+            &root,
+            "note.md",
+            "v11",
+            Some(&h),
+            false,
+            HistoryTrigger::ManualSave,
+            HistoryRequirement::BestEffort,
+        )
+        .unwrap();
+        match outcome {
+            crate::vault::CheckedWriteOutcome::Saved {
+                history_warning, ..
+            } => {
+                assert!(history_warning.is_none());
+            }
+            other => panic!("expected Saved outcome, got {other:?}"),
+        }
+        assert_eq!(
+            list_note_versions(&root, "note.md").unwrap().versions.len(),
+            10
+        );
+
+        clear_history_mem_cache_for_tests(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_added_v2_pack_after_first_look_opens_only_new_file() {
+        let (root, hist_dir, _index) = seed_test_pack_vault("1j_test_e", 50);
+        clear_pack_format_cache_for_dir(&hist_dir);
+
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        assert!(!has_any_v2_pack(&hist_dir));
+        assert_eq!(HAS_V2_OPEN_COUNT.with(|c| c.get()), 0);
+
+        let v2_id = 999u64;
+        let v2_bytes = build_test_pack_bytes(v2_id, SWHST_VERSION_V2, &["synced v2 pack"]);
+        fs::write(hist_dir.join(format!("{v2_id:016x}.swhst")), &v2_bytes).unwrap();
+
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        assert!(has_any_v2_pack(&hist_dir));
+        assert_eq!(HAS_V2_OPEN_COUNT.with(|c| c.get()), 1);
+        assert!(matches!(
+            read_retention_from_dir(&hist_dir),
+            RetentionReadState::MissingWithV2Packs(_)
+        ));
+
+        clear_pack_format_cache_for_dir(&hist_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_v1_pack_with_20_versions_is_opened_and_not_flagged_v2() {
+        let (root, hist_dir, mut index) = seed_test_pack_vault("1j_test_f", 20);
+        let legacy_id = 777u64;
+        let texts: Vec<String> = (0..20).map(|i| format!("legacy v1.6.3 rev {i}")).collect();
+        let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let legacy_bytes = build_test_pack_bytes(legacy_id, SWHST_VERSION_V1, &text_refs);
+        let legacy_len = legacy_bytes.len() as u64;
+        fs::write(
+            hist_dir.join(format!("{legacy_id:016x}.swhst")),
+            &legacy_bytes,
+        )
+        .unwrap();
+        index.entries.push(make_test_index_entry(
+            legacy_id,
+            "legacy.md",
+            20,
+            legacy_len,
+        ));
+        write_index(&hist_dir, &index).unwrap();
+
+        clear_pack_format_cache_for_dir(&hist_dir);
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        assert_eq!(
+            read_retention_from_dir(&hist_dir),
+            RetentionReadState::DefaultLimit
+        );
+        assert_eq!(
+            HAS_V2_OPEN_COUNT.with(|c| c.get()),
+            1,
+            "legacy format-1 pack with 20 versions must be opened and verified"
+        );
+
+        clear_pack_format_cache_for_dir(&hist_dir);
         let _ = fs::remove_dir_all(&root);
     }
 }

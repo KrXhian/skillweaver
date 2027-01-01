@@ -38,7 +38,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhBQ0VERjUyQkQ0Q0VDRkUKUldUKzdFeTlVdC9PaW9FU05sbW9nbkhaRmgwNzFDeGUvVWZMZ244YnpQRTB6SVYvOWI5Sis0eW0K",
       "endpoints": [
         "https://skillweaver.ai/updates/latest.json"
       ],

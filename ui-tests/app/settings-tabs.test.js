@@ -318,3 +318,418 @@ test("Phase 4.1: resolveUiDisplayPrefs prefers durable ui.prefs and migrates leg
   const normalized = resolveUiDisplayPrefs({ editor_width_mode: "bogus" }, makeStorage({}));
   assert.equal(normalized.editorWidthMode, "default");
 });
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function makeHistoryLimitHarness() {
+  const byId = new Map();
+  const listeners = new Map();
+  const makeEl = (id, tag = "div", dataset = {}) => {
+    const cls = new Set();
+    const attrs = new Map();
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      dataset,
+      hidden: false,
+      disabled: false,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      classList: {
+        toggle: (c, f) => (f ? cls.add(c) : cls.delete(c)),
+        contains: (c) => cls.has(c),
+        add: (c) => cls.add(c),
+        remove: (c) => cls.delete(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      querySelector: (sel) => {
+        if (typeof sel === "string" && sel.startsWith("#")) {
+          return byId.get(sel.slice(1)) || null;
+        }
+        return makeEl(`${id}-child`, "span");
+      },
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => listeners.set(`${id}:${ev}`, fn),
+      focus: () => {},
+      scrollIntoView: () => {},
+    };
+    byId.set(id, el);
+    return el;
+  };
+
+  const tabEls = [
+    makeEl("tab-appearance", "button", { settingsTab: "appearance" }),
+    makeEl("tab-history", "button", { settingsTab: "history" }),
+  ];
+  const panelEls = [
+    makeEl("panel-appearance", "section", { settingsPanel: "appearance" }),
+    makeEl("panel-history", "section", { settingsPanel: "history" }),
+  ];
+  const backdropEl = makeEl("settings-modal", "div");
+  backdropEl.hidden = false;
+  makeEl("settings-modal-close", "button");
+  makeEl("settings-vault-path", "span");
+  makeEl("settings-switch-history-enabled", "button");
+  const select = makeEl("settings-history-limit", "select");
+  select.value = "10";
+  const desc = makeEl("settings-history-limit-desc", "span");
+  desc.textContent = "Applies to this notes folder.";
+  makeEl("settings-switch-history-git", "button");
+  makeEl("settings-history-warning", "div");
+  makeEl("settings-history-open-btn", "button");
+  makeEl("settings-history-purge-note", "button");
+  makeEl("settings-history-purge-vault", "button");
+
+  const previewCalls = [];
+  const setCalls = [];
+  const confirms = [];
+  const toasts = [];
+  let previewImpl = () => createDeferred().promise;
+  let setImpl = () => createDeferred().promise;
+  let confirmImpl = () => createDeferred().promise;
+
+  const origDocument = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+
+  const settings = new SettingsModal(
+    { backdropEl, closeBtn: byId.get("settings-modal-close"), tabEls, panelEls },
+    {
+      invoke: (cmd, args) => {
+        if (cmd === "history_get_settings") {
+          return Promise.resolve({
+            enabled: true,
+            share_in_git: false,
+            max_versions: settings._historyCfg.max_versions,
+            retention_broken: settings._historyCfg.retention_broken,
+            history_bytes: 2048,
+            warning: null,
+          });
+        }
+        if (cmd === "history_preview_retention_limit") {
+          previewCalls.push(args);
+          return previewImpl(args);
+        }
+        if (cmd === "history_set_retention_limit") {
+          setCalls.push(args);
+          return setImpl(args);
+        }
+        if (cmd === "list_recovery_snapshots") {
+          return Promise.resolve([]);
+        }
+        return Promise.resolve(null);
+      },
+      modal: {
+        confirm: (opts) => {
+          confirms.push(opts);
+          return confirmImpl(opts);
+        },
+      },
+      getState: () => ({ vaultRoot: "C:\\vault", currentFile: "a.md", theme: "morning" }),
+      showToast: (msg, isErr = false) => toasts.push({ msg, isErr }),
+    }
+  );
+  settings._historyCfg = {
+    enabled: true,
+    share_in_git: false,
+    max_versions: 10,
+    retention_broken: false,
+    history_bytes: 2048,
+    warning: null,
+  };
+  settings.activeTab = "history";
+  settings.syncState();
+
+  return {
+    settings,
+    select,
+    desc,
+    previewCalls,
+    setCalls,
+    confirms,
+    toasts,
+    setPreviewImpl: (fn) => {
+      previewImpl = fn;
+    },
+    setSetImpl: (fn) => {
+      setImpl = fn;
+    },
+    setConfirmImpl: (fn) => {
+      confirmImpl = fn;
+    },
+    restore: () => {
+      globalThis.document = origDocument;
+    },
+  };
+}
+
+test("1k Item 2: history limit description has aria-live=polite and updates across every step", async () => {
+  const historyHtml = getPanelHtml("history");
+  assert.match(
+    historyHtml,
+    /<span[^>]*class="settings-row-desc"[^>]*id="settings-history-limit-desc"[^>]*aria-live="polite"[^>]*>Applies to this notes folder\.<\/span>|<span[^>]*id="settings-history-limit-desc"[^>]*aria-live="polite"[^>]*>Applies to this notes folder\.<\/span>/
+  );
+
+  const DEFAULT_TEXT = "Applies to this notes folder.";
+  const CHECKING_TEXT = "Checking old versions...";
+  const CHANGING_TEXT = "Changing the limit...";
+
+  // 1a. Change with confirm (toDelete > 0)
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      const c1 = createDeferred();
+      const s1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+      h.setConfirmImpl(() => c1.promise);
+      h.setSetImpl(() => s1.promise);
+
+      h.select.value = "25";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+      assert.equal(h.select.disabled, true);
+
+      p1.resolve({ history_bytes: 2048, versions_to_delete: 3 });
+      await flushMicrotasks();
+      assert.equal(h.confirms.length, 1);
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+
+      c1.resolve(true);
+      await flushMicrotasks();
+      assert.equal(h.setCalls.length, 1);
+      assert.equal(h.desc.textContent, CHANGING_TEXT);
+
+      s1.resolve({
+        deleted_versions: 3,
+        config: { enabled: true, max_versions: 25, retention_broken: false, history_bytes: 1024 },
+      });
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+      assert.equal(h.select.disabled, false);
+      assert.equal(h.select.value, "25");
+    } finally {
+      h.restore();
+    }
+  }
+
+  // 1b. Change without confirm (toDelete === 0)
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      const s1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+      h.setSetImpl(() => s1.promise);
+
+      h.select.value = "50";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+
+      p1.resolve({ history_bytes: 2048, versions_to_delete: 0 });
+      await flushMicrotasks();
+      assert.equal(h.confirms.length, 0);
+      assert.equal(h.setCalls.length, 1);
+      assert.equal(h.desc.textContent, CHANGING_TEXT);
+
+      s1.resolve({
+        deleted_versions: 0,
+        config: { enabled: true, max_versions: 50, retention_broken: false, history_bytes: 2048 },
+      });
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+    } finally {
+      h.restore();
+    }
+  }
+
+  // 2. Cancel
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      const c1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+      h.setConfirmImpl(() => c1.promise);
+
+      h.select.value = "25";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+
+      p1.resolve({ history_bytes: 2048, versions_to_delete: 2 });
+      await flushMicrotasks();
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+
+      c1.resolve(false);
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+      assert.equal(h.select.value, "10");
+      assert.equal(h.setCalls.length, 0);
+      assert.equal(h.select.disabled, false);
+    } finally {
+      h.restore();
+    }
+  }
+
+  // 3. No limit
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      const c1 = createDeferred();
+      const s1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+      h.setConfirmImpl(() => c1.promise);
+      h.setSetImpl(() => s1.promise);
+
+      h.select.value = "unlimited";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+
+      p1.resolve({ history_bytes: 4096, versions_to_delete: 0 });
+      await flushMicrotasks();
+      assert.equal(h.confirms.length, 1);
+      assert.equal(h.confirms[0].title, "Keep every version?");
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+
+      c1.resolve("alt");
+      await flushMicrotasks();
+      assert.equal(h.setCalls.length, 1);
+      assert.equal(h.setCalls[0].maxVersions, null);
+      assert.equal(h.desc.textContent, CHANGING_TEXT);
+
+      s1.resolve({
+        deleted_versions: 0,
+        config: { enabled: true, max_versions: null, retention_broken: false, history_bytes: 4096 },
+      });
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+      assert.equal(h.select.value, "unlimited");
+    } finally {
+      h.restore();
+    }
+  }
+
+  // 4. Error in first call (preview)
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+
+      h.select.value = "25";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+
+      p1.reject(new Error("disk busy"));
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+      assert.equal(h.select.value, "10");
+      assert.equal(h.setCalls.length, 0);
+      assert.equal(h.toasts.some((t) => t.isErr), true);
+      assert.equal(h.select.disabled, false);
+    } finally {
+      h.restore();
+    }
+  }
+
+  // 5. Error in second call (set)
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      const c1 = createDeferred();
+      const s1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+      h.setConfirmImpl(() => c1.promise);
+      h.setSetImpl(() => s1.promise);
+
+      h.select.value = "25";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+
+      p1.resolve({ history_bytes: 2048, versions_to_delete: 1 });
+      await flushMicrotasks();
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+
+      c1.resolve(true);
+      await flushMicrotasks();
+      assert.equal(h.desc.textContent, CHANGING_TEXT);
+
+      s1.reject(new Error("write failed"));
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+      assert.equal(h.select.value, "10");
+      assert.equal(h.toasts.some((t) => t.isErr), true);
+      assert.equal(h.select.disabled, false);
+    } finally {
+      h.restore();
+    }
+  }
+
+  // 6. Settings closed while it runs
+  {
+    const h = makeHistoryLimitHarness();
+    try {
+      const p1 = createDeferred();
+      const c1 = createDeferred();
+      const s1 = createDeferred();
+      h.setPreviewImpl(() => p1.promise);
+      h.setConfirmImpl(() => c1.promise);
+      h.setSetImpl(() => s1.promise);
+
+      h.select.value = "25";
+      const run = h.settings._handleHistoryLimitChange();
+      assert.equal(h.desc.textContent, CHECKING_TEXT);
+
+      h.settings.close();
+      assert.equal(h.settings.isOpen(), false);
+
+      p1.resolve({ history_bytes: 2048, versions_to_delete: 1 });
+      await flushMicrotasks();
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+
+      c1.resolve(true);
+      await flushMicrotasks();
+      assert.equal(h.desc.textContent, CHANGING_TEXT);
+
+      h.settings.open("history");
+      assert.equal(h.desc.textContent, CHANGING_TEXT);
+      assert.equal(h.select.disabled, true);
+
+      h.settings.close();
+      s1.resolve({
+        deleted_versions: 1,
+        config: { enabled: true, max_versions: 25, retention_broken: false, history_bytes: 1024 },
+      });
+      await run;
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+
+      h.settings.open("history");
+      assert.equal(h.desc.textContent, DEFAULT_TEXT);
+      assert.equal(h.select.disabled, false);
+    } finally {
+      h.restore();
+    }
+  }
+});
