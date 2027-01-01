@@ -334,7 +334,10 @@
               </svg>
               <span>Settings</span>
             </span>
-            <kbd class="sidebar-settings-kbd">Ctrl+,</kbd>
+            <span class="sidebar-settings-right">
+              <span id="settings-update-dot" class="settings-update-dot" hidden aria-hidden="true"></span>
+              <kbd class="sidebar-settings-kbd">Ctrl+,</kbd>
+            </span>
           </button>
         </div>
       </aside>
@@ -350,15 +353,18 @@
             <div class="workspace-body">
         <!-- External Disk Conflict Banner -->
         <div id="external-conflict-banner" class="conflict-banner" role="alert" hidden>
-          <div class="conflict-banner-info">
-            <span class="conflict-banner-dot" aria-hidden="true"></span>
-            <span id="conflict-banner-text" class="conflict-banner-text"></span>
+          <div class="conflict-banner-top">
+            <div class="conflict-banner-info">
+              <span class="conflict-banner-dot" aria-hidden="true"></span>
+              <span id="conflict-banner-text" class="conflict-banner-text"></span>
+            </div>
+            <div class="conflict-banner-actions">
+              <button id="btn-conflict-diff" class="conflict-btn" type="button">Compare</button>
+              <button id="btn-conflict-keep" class="conflict-btn" type="button">Keep my version</button>
+              <button id="btn-conflict-reload" class="conflict-btn" type="button">Use the saved file</button>
+            </div>
           </div>
-          <div class="conflict-banner-actions">
-            <button id="btn-conflict-diff" class="conflict-btn" type="button">Compare</button>
-            <button id="btn-conflict-keep" class="conflict-btn" type="button">Keep Mine</button>
-            <button id="btn-conflict-reload" class="conflict-btn" type="button">Use saved file</button>
-          </div>
+          <div id="conflict-banner-note" class="conflict-banner-note">Skillweaver keeps a copy of the version you don't choose.</div>
         </div>
 
         <!-- Welcome / Empty View -->
@@ -972,9 +978,12 @@
       </div>
       <div id="diff-modal-body" class="diff-modal-body"></div>
       <div class="diff-modal-footer">
-        <button id="diff-btn-cancel" class="secondary-btn" type="button">Close</button>
-        <button id="diff-btn-keep" class="secondary-btn" type="button">Keep Mine</button>
-        <button id="diff-btn-reload" class="secondary-btn" type="button">Use saved file</button>
+        <div class="diff-modal-footer-actions">
+          <button id="diff-btn-cancel" class="secondary-btn" type="button">Close</button>
+          <button id="diff-btn-keep" class="secondary-btn" type="button">Keep my version</button>
+          <button id="diff-btn-reload" class="secondary-btn" type="button">Use the saved file</button>
+        </div>
+        <div class="diff-modal-note">Skillweaver keeps a copy of the version you don't choose.</div>
       </div>
     </div>
   </div>
@@ -1009,6 +1018,10 @@
             <input id="history-toggle-share-git" type="checkbox" />
             <span>Advanced: Share history in Git (updates .skillweaver/history/.gitignore only)</span>
           </label>
+          <div class="history-settings-limit-row">
+            <span>Old versions to keep for each note: <strong id="history-limit-value" class="history-limit-value">10</strong></span>
+            <button id="history-open-settings-limit" class="history-settings-link" type="button">Change in Settings</button>
+          </div>
         </div>
         <div class="history-purge-actions">
           <button id="history-purge-note" class="secondary-btn history-danger-btn" type="button">Delete old versions of this note</button>
@@ -1257,10 +1270,30 @@
                 <span class="sw-switch"><span class="sw-switch-thumb"></span></span>
               </button>
             </div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Old versions to keep for each note</span>
+                <span class="settings-row-desc">Applies to this notes folder.</span>
+              </div>
+              <select id="settings-history-limit" class="settings-select" aria-label="Old versions to keep for each note">
+                <option value="10">10</option>
+                <option value="25">25</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="unlimited">No limit</option>
+              </select>
+            </div>
             <div class="settings-actions-row">
               <button id="settings-history-open-btn" class="secondary-btn" type="button">See older versions (Alt+H)</button>
               <button id="settings-history-purge-note" class="secondary-btn history-danger-btn" type="button" hidden>Delete old versions of this note</button>
               <button id="settings-history-purge-vault" class="secondary-btn history-danger-btn" type="button" hidden>Delete all old versions</button>
+            </div>
+            <div class="settings-conflict-copies">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Copies from conflicts</span>
+                <span class="settings-row-desc">Saved when you resolve a note conflict. Kept for up to 14 days.</span>
+              </div>
+              <div id="settings-conflict-copies-list" class="settings-conflict-copies-list"></div>
             </div>
             <details class="settings-advanced">
               <summary class="settings-section-label settings-advanced-summary">Advanced</summary>
@@ -1295,7 +1328,7 @@
               <div class="settings-about-meta">
                 <div class="settings-about-name">
                   <span>Skillweaver</span>
-                  <span id="settings-about-version" class="settings-version-pill">v1.7.0</span>
+                  <span id="settings-about-version" class="settings-version-pill">v1.7.1</span>
                 </div>
                 <span class="settings-row-desc">Maintained by Frobbly Foundation · Apache-2.0 License</span>
                 <span class="settings-row-desc">Local-first block Markdown editor over plain .md folders.</span>
@@ -1303,11 +1336,27 @@
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
-                <span class="settings-row-title">Updates</span>
-                <span id="settings-update-status" class="settings-row-desc">Check GitHub Releases for newer versions.</span>
+                <span class="settings-row-title">Look for updates once a day</span>
+                <span class="settings-row-desc">Checks skillweaver.ai for a newer version after the window opens.</span>
               </div>
-              <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+              <button id="settings-switch-auto-updates" class="settings-switch-btn" type="button" role="switch" aria-checked="true" aria-label="Toggle Look for updates once a day">
+                <span class="sw-switch is-on"><span class="sw-switch-thumb"></span></span>
+              </button>
+            </div>
+            <div class="settings-row settings-update-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Updates</span>
+                <span id="settings-update-status" class="settings-row-desc">Check for newer versions of Skillweaver.</span>
+                <span id="settings-update-mcp-note" class="settings-update-mcp-note" hidden>AI tools that use Skillweaver will be disconnected. Start them again after the update.</span>
+                <div id="settings-update-progress" class="settings-update-progress" hidden>
+                  <div class="settings-update-progress-track">
+                    <div id="settings-update-progress-bar" class="settings-update-progress-bar"></div>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-update-controls">
                 <button id="settings-btn-check-updates" class="secondary-btn" type="button">Check for Updates</button>
+                <div id="settings-update-actions" class="settings-update-actions" hidden></div>
               </div>
             </div>
           </section>

@@ -13,9 +13,11 @@
 // limitations under the License.
 
 import {
+  formatHistoryClockTime,
   formatHistoryExactTime,
   formatHistoryGroup,
   formatRelativeTime,
+  getHistoryMinuteKey,
 } from "./app/relative-time.js";
 import { collapseUnchangedContext, computeLineDiff } from "./diff.js";
 import { escapeHtml } from "./inline.js";
@@ -23,10 +25,10 @@ import { escapeHtml } from "./inline.js";
 const TRIGGER_LABELS = {
   auto_save: "Auto-save",
   manual_save: "Manual save",
-  pre_ai_edit: "Pre-AI edit",
+  pre_ai_edit: "Before AI edit",
   mcp_write: "MCP write",
   wikilink_rewrite: "Wikilink update",
-  pre_restore: "Pre-restore",
+  pre_restore: "Before restore",
   external_reload: "Before reload",
   pre_delete: "Before delete",
 };
@@ -44,6 +46,12 @@ function formatBytes(bytes) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function formatHistoryLimitValue(maxVersions, retentionBroken = false) {
+  if (retentionBroken) return "not set";
+  if (maxVersions == null) return "No limit";
+  return String(maxVersions);
 }
 
 const INTRO_DISMISSED_KEY = "sw_history_intro_dismissed_v1";
@@ -69,10 +77,17 @@ function setIntroDismissed() {
 const OVERSIZED_HISTORY_MSG =
   "This note is too big for version history, so older versions won't be saved.";
 
-function formatHistoryWarning(raw, { isHistorySkip = false } = {}) {
+export function formatHistoryWarning(raw, { isHistorySkip = false } = {}) {
   const s = String(raw || "");
   if (/per-note history byte cap|too big for version history/i.test(s)) {
     return OVERSIZED_HISTORY_MSG;
+  }
+  if (
+    /reached the (4 MB|250 MB) size limit|could not read how many old versions to keep|settings could not be read|folder could not be opened|history limit file \(retention\.json\)/i.test(
+      s
+    )
+  ) {
+    return s;
   }
   return isHistorySkip && s ? `version history skipped (${s})` : s;
 }
@@ -103,6 +118,8 @@ export class HistoryModal {
       settingsPanelEl,
       enabledToggleEl,
       shareGitToggleEl,
+      limitValueEl = null,
+      openSettingsLimitBtn = null,
       purgeNoteBtn,
       purgeVaultBtn,
       introBannerEl = null,
@@ -131,6 +148,7 @@ export class HistoryModal {
       onReadOnlyBlocked = null,
       showToast,
       onRestored,
+      onOpenSettingsHistoryLimit = null,
     }
   ) {
     this.backdropEl = backdropEl;
@@ -142,6 +160,12 @@ export class HistoryModal {
     this.settingsPanelEl = settingsPanelEl;
     this.enabledToggleEl = enabledToggleEl;
     this.shareGitToggleEl = shareGitToggleEl;
+    this.limitValueEl =
+      limitValueEl || settingsPanelEl?.querySelector?.("#history-limit-value") || null;
+    this.openSettingsLimitBtn =
+      openSettingsLimitBtn ||
+      settingsPanelEl?.querySelector?.("#history-open-settings-limit") ||
+      null;
     this.purgeNoteBtn = purgeNoteBtn;
     this.purgeVaultBtn = purgeVaultBtn;
     this.introBannerEl = introBannerEl || backdropEl?.querySelector?.("#history-intro-banner") || null;
@@ -173,11 +197,14 @@ export class HistoryModal {
     this.onReadOnlyBlocked = onReadOnlyBlocked;
     this.showToast = showToast;
     this.onRestored = onRestored;
+    this.onOpenSettingsHistoryLimit = onOpenSettingsHistoryLimit;
 
     this.activeTab = "note";
     this.viewMode = "diff";
     this.settingsOpen = false;
     this.noteData = null;
+    this.loadedNoteRelPath = null;
+    this.loadingList = false;
     this.deletedItems = [];
     this.trashedItems = [];
     this.selectedTrashedItem = null;
@@ -188,7 +215,13 @@ export class HistoryModal {
     this.selectedVersionNoteId = null;
     this.loadedContent = null;
     this.currentCompareMd = "";
-    this.config = { enabled: false, share_in_git: false, warning: null };
+    this.config = {
+      enabled: false,
+      share_in_git: false,
+      max_versions: 10,
+      retention_broken: false,
+      warning: null,
+    };
 
     this.modalSessionId = 0;
     this.listReqGen = 0;
@@ -237,6 +270,10 @@ export class HistoryModal {
     this.tabNoteBtn?.addEventListener("click", () => {
       if (this.busyAction) return;
       this.activeTab = "note";
+      this.selectedTrashedItem = null;
+      this.selectedTrashedPreview = null;
+      this.selectedDeletedNote = null;
+      this.selectedDeletedVersions = [];
       this.selectedVersion = null;
       this.selectedVersionNoteId = null;
       this.loadedContent = null;
@@ -295,6 +332,11 @@ export class HistoryModal {
 
     this.enabledToggleEl?.addEventListener("change", () => this.handleSettingsChange());
     this.shareGitToggleEl?.addEventListener("change", () => this.handleSettingsChange());
+    this.openSettingsLimitBtn?.addEventListener("click", () => {
+      if (this.busyAction || !this.getState()?.vault) return;
+      this.close();
+      this.onOpenSettingsHistoryLimit?.();
+    });
     this.purgeNoteBtn?.addEventListener("click", () => this.handlePurgeNote());
     this.purgeVaultBtn?.addEventListener("click", () => this.handlePurgeVault());
 
@@ -324,10 +366,18 @@ export class HistoryModal {
     this.previewBinding = null;
     this.sessionVaultRoot = null;
     this.backdropEl.hidden = true;
+    this.noteData = null;
+    this.loadedNoteRelPath = null;
+    this.loadingList = false;
+    this.selectedTrashedItem = null;
+    this.selectedTrashedPreview = null;
+    this.selectedDeletedNote = null;
+    this.selectedDeletedVersions = [];
     this.loadedContent = null;
     this.selectedVersion = null;
     this.selectedVersionNoteId = null;
     if (this.listEl) this.listEl.innerHTML = "";
+    if (this.previewMetaEl) this.previewMetaEl.textContent = "";
     if (this.bodyEl) this.bodyEl.innerHTML = "";
     const prev = this._prevFocus;
     this._prevFocus = null;
@@ -347,6 +397,7 @@ export class HistoryModal {
       this.setWarning(reason, { showRefresh: true });
       this.renderPreviewPane();
     }
+    this.syncSettingsUi();
   }
 
   syncTabs() {
@@ -405,10 +456,23 @@ export class HistoryModal {
       this.shareGitToggleEl.checked = Boolean(this.config.share_in_git);
       this.shareGitToggleEl.disabled = this.busyAction;
     }
+    if (this.limitValueEl) {
+      this.limitValueEl.textContent = formatHistoryLimitValue(
+        this.config.max_versions,
+        this.config.retention_broken
+      );
+    }
     const st = this.getState();
+    if (this.openSettingsLimitBtn) {
+      this.openSettingsLimitBtn.disabled = this.busyAction || !st.vault;
+    }
     const canPurgeNote =
       !this.busyAction &&
-      ((this.activeTab === "note" && Boolean(st.currentFile) && Boolean(this.noteData?.note_id)) ||
+      ((this.activeTab === "note" &&
+        !this.loadingList &&
+        Boolean(st.currentFile) &&
+        Boolean(this.noteData?.note_id) &&
+        this.loadedNoteRelPath === st.currentFile) ||
         (this.activeTab === "deleted" && Boolean(this.selectedDeletedNote)));
     if (this.purgeNoteBtn) {
       this.purgeNoteBtn.disabled = !canPurgeNote;
@@ -476,6 +540,9 @@ export class HistoryModal {
     this.selectedVersionNoteId = null;
     this.loadedContent = null;
     this.noteData = null;
+    this.loadedNoteRelPath = null;
+    this.loadingList = false;
+    if (this.previewMetaEl) this.previewMetaEl.textContent = "";
     this.syncTabs();
 
     try {
@@ -484,6 +551,13 @@ export class HistoryModal {
       this.config = {
         enabled: Boolean(cfg?.enabled),
         share_in_git: Boolean(cfg?.share_in_git),
+        max_versions:
+          cfg?.max_versions === undefined
+            ? 10
+            : cfg.max_versions == null
+              ? null
+              : Number(cfg.max_versions),
+        retention_broken: Boolean(cfg?.retention_broken),
         warning: cfg?.warning || null,
       };
     } catch (err) {
@@ -491,6 +565,8 @@ export class HistoryModal {
       this.config = {
         enabled: false,
         share_in_git: false,
+        max_versions: null,
+        retention_broken: true,
         warning: `Failed to read history settings: ${err}`,
       };
     }
@@ -518,11 +594,17 @@ export class HistoryModal {
     this.selectedVersion = null;
     this.selectedVersionNoteId = null;
     this.loadedContent = null;
+    this.noteData = null;
+    this.loadedNoteRelPath = null;
+    this.loadingList = Boolean(relPath);
+    this.syncSettingsUi();
     this.renderPreviewPane();
 
     if (!relPath) {
+      this.loadingList = false;
       this.subtitleEl.textContent = "No active note";
       this.noteData = null;
+      this.loadedNoteRelPath = null;
       this.setWarning(this.config.warning || null);
       this.renderListEmpty("Open a note or switch to Deleted Notes to browse older versions.");
       this.renderPreviewPane();
@@ -543,17 +625,27 @@ export class HistoryModal {
         !this.isOpen() ||
         sessionId !== this.modalSessionId ||
         listGen !== this.listReqGen ||
-        this.activeTab !== "note" ||
-        (latestSt.vault?.root_path || null) !== vaultRoot ||
-        latestSt.currentFile !== relPath
+        this.activeTab !== "note"
       ) {
         return;
       }
+      if ((latestSt.vault?.root_path || null) !== vaultRoot || latestSt.currentFile !== relPath) {
+        this.loadingList = false;
+        this.noteData = null;
+        this.loadedNoteRelPath = null;
+        this.syncSettingsUi();
+        this.renderPreviewPane();
+        return;
+      }
 
+      this.loadingList = false;
       this.noteData = data;
+      this.loadedNoteRelPath = relPath;
       this.config = {
         enabled: Boolean(data.enabled),
         share_in_git: Boolean(data.share_in_git),
+        max_versions: this.config.max_versions,
+        retention_broken: this.config.retention_broken,
         warning: data.warning || this.config.warning || null,
       };
 
@@ -594,8 +686,12 @@ export class HistoryModal {
       }
     } catch (err) {
       if (sessionId !== this.modalSessionId || listGen !== this.listReqGen) return;
+      this.loadingList = false;
+      this.noteData = null;
+      this.loadedNoteRelPath = null;
       this.setWarning(`Failed to load note history: ${err}`, { showRefresh: true });
       this.renderListEmpty("History unavailable");
+      this.syncSettingsUi();
       this.renderPreviewPane();
     }
   }
@@ -615,6 +711,7 @@ export class HistoryModal {
     this.selectedVersion = null;
     this.selectedVersionNoteId = null;
     this.loadedContent = null;
+    this.loadingList = true;
     this.subtitleEl.textContent = st.vault?.root_name || "Deleted Notes";
     this.setWarning(this.config.warning || null);
     this.renderPreviewPane();
@@ -629,9 +726,14 @@ export class HistoryModal {
         !this.isOpen() ||
         sessionId !== this.modalSessionId ||
         listGen !== this.listReqGen ||
-        this.activeTab !== "deleted" ||
-        (latestSt.vault?.root_path || null) !== vaultRoot
+        this.activeTab !== "deleted"
       ) {
+        return;
+      }
+      if ((latestSt.vault?.root_path || null) !== vaultRoot) {
+        this.loadingList = false;
+        this.syncSettingsUi();
+        this.renderPreviewPane();
         return;
       }
       this.trashedItems =
@@ -643,13 +745,16 @@ export class HistoryModal {
       if (trashRes.status === "rejected" && historyRes.status === "rejected") {
         throw trashRes.reason;
       }
+      this.loadingList = false;
       this.syncSettingsUi();
       this.renderDeletedList();
       this.renderPreviewPane();
     } catch (err) {
       if (sessionId !== this.modalSessionId || listGen !== this.listReqGen) return;
+      this.loadingList = false;
       this.setWarning(`Failed to load deleted history: ${err}`, { showRefresh: true });
       this.renderListEmpty("Unavailable");
+      this.renderPreviewPane();
     }
   }
 
@@ -664,12 +769,19 @@ export class HistoryModal {
     if (!versions.length) {
       this.renderListEmpty(
         this.config.enabled
-          ? "No previous saved versions captured for this note yet."
+          ? "No older versions of this note yet."
           : "Version history is turned off for this folder."
       );
       return;
     }
     const nowMs = Date.now();
+    const minuteCounts = new Map();
+    for (const v of versions) {
+      const mk = getHistoryMinuteKey(v.timestamp_ms);
+      if (mk) {
+        minuteCounts.set(mk, (minuteCounts.get(mk) || 0) + 1);
+      }
+    }
     let lastGroup = "";
     const parts = [];
     for (const v of versions) {
@@ -680,13 +792,15 @@ export class HistoryModal {
       }
       const active = this.selectedVersion?.record_id === v.record_id ? " active" : "";
       const badge = v.explicit ? " history-badge-explicit" : "";
+      const mk = getHistoryMinuteKey(v.timestamp_ms);
+      const showSeconds = Boolean(mk && (minuteCounts.get(mk) || 0) > 1);
+      const clock = formatHistoryClockTime(v.timestamp_ms, { includeSeconds: showSeconds });
       const rel = formatRelativeTime(v.timestamp_ms, nowMs) || "Saved";
       parts.push(`<button class="history-rev-item${active}" type="button" data-record-id="${escapeHtml(String(v.record_id))}">
           <div class="history-rev-top">
-            <span class="history-rev-trigger${badge}">${escapeHtml(rel)}</span>
-            <span class="history-rev-size">${escapeHtml(formatTrigger(v.trigger))}</span>
+            <span class="history-rev-trigger${badge}">${escapeHtml(clock)}</span>
           </div>
-          <div class="history-rev-time">${escapeHtml(formatHistoryExactTime(v.timestamp_ms, nowMs))} &middot; ${escapeHtml(formatBytes(v.byte_len))}</div>
+          <div class="history-rev-time">${escapeHtml(rel)} &middot; ${escapeHtml(formatTrigger(v.trigger))} &middot; ${escapeHtml(formatBytes(v.byte_len))}</div>
         </button>`);
     }
     this.listEl.innerHTML = parts.join("");
@@ -724,9 +838,15 @@ export class HistoryModal {
         head + (itemsHtml || '<div class="history-empty-list">No older versions found.</div>');
 
       this.listEl.querySelector("#history-deleted-back")?.addEventListener("click", () => {
+        this.listReqGen += 1;
+        this.previewReqGen += 1;
+        this.loadingList = false;
+        this.selectedTrashedItem = null;
+        this.selectedTrashedPreview = null;
         this.selectedDeletedNote = null;
         this.selectedDeletedVersions = [];
         this.selectedVersion = null;
+        this.selectedVersionNoteId = null;
         this.loadedContent = null;
         this.syncSettingsUi();
         this.renderDeletedList();
@@ -774,11 +894,11 @@ export class HistoryModal {
     const historyHtml = this.deletedItems
       .map((item) => {
         const isAmbiguous = item.status?.kind === "ambiguous";
-        const tag = isAmbiguous ? "Needs review" : "Old version";
+        const tag = isAmbiguous ? "Needs review" : "Old versions";
         return `<button class="history-rev-item" type="button" data-note-id="${escapeHtml(item.note_id)}">
           <div class="history-rev-top">
             <span class="history-rev-trigger${isAmbiguous ? " history-badge-warn" : ""}">${escapeHtml(tag)}</span>
-            <span class="history-rev-size">${item.snapshot_count} rev</span>
+            <span class="history-rev-size">${item.snapshot_count} ${item.snapshot_count === 1 ? "version" : "versions"}</span>
           </div>
           <div class="history-deleted-title">${escapeHtml(item.last_rel_path)}</div>
           <div class="history-rev-time">${escapeHtml(formatTimestamp(item.deleted_at_ms))}</div>
@@ -803,20 +923,30 @@ export class HistoryModal {
     });
 
     this.listEl.querySelectorAll("[data-trash-id]").forEach((row) => {
-      row.addEventListener("click", async () => {
+      const selectTrashedRow = async () => {
         if (this.busyAction) return;
         const tid = row.dataset.trashId;
         const item = this.trashedItems.find((t) => t.id === tid);
         if (!item) return;
+        const hadRowFocus = typeof document !== "undefined" && document.activeElement === row;
+        this.listReqGen += 1;
+        this.loadingList = false;
         this.selectedTrashedItem = item;
         this.selectedTrashedPreview = null;
         this.selectedDeletedNote = null;
+        this.selectedDeletedVersions = [];
         this.selectedVersion = null;
         this.selectedVersionNoteId = null;
         this.loadedContent = null;
         const sessionId = this.modalSessionId;
         const reqGen = ++this.previewReqGen;
+        this.syncSettingsUi();
         this.renderDeletedList();
+        if (hadRowFocus) {
+          const escapedTid = tid.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+          this.listEl?.querySelector?.(`[data-trash-id="${escapedTid}"]`)?.focus?.();
+        }
+        this.renderPreviewPane();
         if (this.bodyEl) {
           this.bodyEl.innerHTML = '<div class="diff-empty">Loading preview...</div>';
         }
@@ -840,6 +970,15 @@ export class HistoryModal {
             this.bodyEl.innerHTML = `<div class="diff-empty">${escapeHtml(String(err))}</div>`;
           }
         }
+      };
+
+      row.addEventListener("click", () => selectTrashedRow());
+      row.addEventListener("keydown", (e) => {
+        if (e.target !== row) return;
+        if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
+          e.preventDefault();
+          selectTrashedRow();
+        }
       });
     });
 
@@ -852,11 +991,14 @@ export class HistoryModal {
         const sessionId = this.modalSessionId;
         const listGen = ++this.listReqGen;
         const previewGen = ++this.previewReqGen;
+        this.selectedTrashedItem = null;
+        this.selectedTrashedPreview = null;
         this.selectedDeletedNote = item;
         this.selectedDeletedVersions = [];
         this.selectedVersion = null;
         this.selectedVersionNoteId = null;
         this.loadedContent = null;
+        this.loadingList = true;
         this.renderPreviewPane();
         this.syncSettingsUi();
         try {
@@ -870,13 +1012,18 @@ export class HistoryModal {
           ) {
             return;
           }
+          this.loadingList = false;
           this.selectedDeletedVersions = Array.isArray(versions) ? versions : [];
           this.renderDeletedList();
           if (this.selectedDeletedVersions.length && previewGen === this.previewReqGen) {
             await this.selectVersion(noteId, this.selectedDeletedVersions[0]);
+          } else {
+            this.renderPreviewPane();
           }
         } catch (err) {
           if (sessionId !== this.modalSessionId || listGen !== this.listReqGen) return;
+          this.loadingList = false;
+          this.renderPreviewPane();
           this.showToast(`Failed to load deleted note versions: ${err}`, true);
         }
       });
@@ -1013,8 +1160,13 @@ export class HistoryModal {
       return;
     }
     const hasSnap = this._hasMatchedLoadedSnapshot();
+    const isSameAsCurrent =
+      this.activeTab === "note" &&
+      hasSnap &&
+      this.loadedContent.content === this.currentCompareMd;
     const canRestore =
       hasSnap &&
+      !isSameAsCurrent &&
       !this.busyAction &&
       (this.activeTab !== "note" || (!this.previewStale && Boolean(this.previewBinding)));
     this.viewPreviewBtn?.classList.toggle("active", this.viewMode === "preview");
@@ -1023,6 +1175,55 @@ export class HistoryModal {
     if (this.restoreBtn) this.restoreBtn.disabled = !canRestore;
 
     if (!hasSnap) {
+      if (this.loadingList) {
+        if (this.previewMetaEl) this.previewMetaEl.textContent = "";
+        if (this.bodyEl) this.bodyEl.innerHTML = "";
+        return;
+      }
+      if (this.activeTab === "note") {
+        if (!this.getState()?.currentFile || !this.noteData) {
+          if (this.previewMetaEl) this.previewMetaEl.textContent = "";
+          if (this.bodyEl) this.bodyEl.innerHTML = "";
+          return;
+        }
+        if (!(this.noteData.versions?.length)) {
+          if (this.previewMetaEl) this.previewMetaEl.textContent = "";
+          if (this.bodyEl) {
+            this.bodyEl.innerHTML = this.config.enabled
+              ? '<div class="diff-empty">When you change this note, its older versions show up here.</div>'
+              : "";
+          }
+          return;
+        }
+        if (this.previewMetaEl) this.previewMetaEl.textContent = "Select a version";
+        if (this.bodyEl) {
+          this.bodyEl.innerHTML =
+            '<div class="diff-empty">Select an older version on the left to preview or restore.</div>';
+        }
+        return;
+      }
+      if (this.activeTab === "deleted") {
+        if (this.previewMetaEl) this.previewMetaEl.textContent = "";
+        if (!this.selectedDeletedNote) {
+          if (this.bodyEl) {
+            this.bodyEl.innerHTML =
+              !this.trashedItems.length && !this.deletedItems.length
+                ? ""
+                : '<div class="diff-empty">Pick a deleted note on the left to see it here.</div>';
+          }
+          return;
+        }
+        if (!this.selectedDeletedVersions.length) {
+          if (this.bodyEl) this.bodyEl.innerHTML = "";
+          return;
+        }
+        if (this.previewMetaEl) this.previewMetaEl.textContent = "Select a version";
+        if (this.bodyEl) {
+          this.bodyEl.innerHTML =
+            '<div class="diff-empty">Select an older version on the left to preview or restore.</div>';
+        }
+        return;
+      }
       if (this.previewMetaEl) this.previewMetaEl.textContent = "Select a version";
       if (this.bodyEl) {
         this.bodyEl.innerHTML =
@@ -1037,6 +1238,10 @@ export class HistoryModal {
     }
 
     if (this.viewMode === "diff" && this.activeTab === "note") {
+      if (isSameAsCurrent) {
+        this.bodyEl.innerHTML = '<div class="diff-empty">Same as your current note</div>';
+        return;
+      }
       const { rows } = computeLineDiff(this.currentCompareMd, snap.content);
       if (!rows.length) {
         this.bodyEl.innerHTML = '<div class="diff-empty">Empty note.</div>';
@@ -1106,6 +1311,9 @@ export class HistoryModal {
     if (!snap || !st.vault) return;
 
     const isDeletedRestore = this.activeTab === "deleted";
+    if (!isDeletedRestore && snap.content === this.currentCompareMd) {
+      return;
+    }
     const expectedVaultRoot = isDeletedRestore
       ? this.sessionVaultRoot || st.vault.root_path || null
       : this.previewBinding?.vaultRoot || null;
@@ -1219,10 +1427,30 @@ export class HistoryModal {
       this.config = {
         enabled: Boolean(updated?.enabled),
         share_in_git: Boolean(updated?.share_in_git),
+        max_versions:
+          updated?.max_versions === undefined
+            ? this.config.max_versions
+            : updated.max_versions == null
+              ? null
+              : Number(updated.max_versions),
+        retention_broken:
+          updated?.retention_broken === undefined
+            ? this.config.retention_broken
+            : Boolean(updated.retention_broken),
         warning: updated?.warning || null,
       };
       this.setWarning(this.config.warning || null);
-      this.showToast("Updated history settings");
+      const prevEnabled = Boolean(prevConfig.enabled);
+      const prevShareInGit = Boolean(prevConfig.share_in_git);
+      if (this.config.enabled !== prevEnabled) {
+        this.showToast(this.config.enabled ? "Version history is on" : "Version history is off");
+      } else if (this.config.share_in_git !== prevShareInGit) {
+        this.showToast(
+          this.config.share_in_git
+            ? "History will be shared in Git"
+            : "History will not be shared in Git"
+        );
+      }
       if (this.activeTab === "note") {
         this.busyAction = false;
         await this.loadNoteHistory();
@@ -1244,12 +1472,16 @@ export class HistoryModal {
   async handlePurgeNote() {
     if (this.busyAction) return;
     const st = this.getState();
-    const noteId =
-      this.activeTab === "note" ? this.noteData?.note_id : this.selectedDeletedNote?.note_id;
-    const label =
-      this.activeTab === "note"
-        ? st.currentFile
-        : this.selectedDeletedNote?.last_rel_path || noteId;
+    const isNoteTab = this.activeTab === "note";
+    const loadedRelPath = isNoteTab ? this.loadedNoteRelPath : null;
+    if (isNoteTab && (!loadedRelPath || loadedRelPath !== st.currentFile || !this.noteData?.note_id)) {
+      this.syncSettingsUi();
+      return;
+    }
+    const noteId = isNoteTab ? this.noteData?.note_id : this.selectedDeletedNote?.note_id;
+    const label = isNoteTab
+      ? loadedRelPath
+      : this.selectedDeletedNote?.last_rel_path || noteId;
     if (!st.vault || !noteId) return;
     const expectedVaultRoot = st.vault.root_path || null;
     const sessionId = this.modalSessionId;
@@ -1261,6 +1493,20 @@ export class HistoryModal {
       danger: true,
     });
     if (!confirmed || !this.isOpen() || sessionId !== this.modalSessionId) return;
+    if (isNoteTab) {
+      const latestSt = this.getState();
+      if (
+        this.activeTab !== "note" ||
+        (latestSt.vault?.root_path || null) !== expectedVaultRoot ||
+        latestSt.currentFile !== loadedRelPath ||
+        this.loadedNoteRelPath !== loadedRelPath ||
+        this.noteData?.note_id !== noteId
+      ) {
+        this.syncSettingsUi();
+        this.showToast("The open note changed. Nothing was deleted.", true);
+        return;
+      }
+    }
 
     this.busyAction = true;
     this.syncSettingsUi();
@@ -1272,9 +1518,9 @@ export class HistoryModal {
       });
       if (!this.isOpen() || sessionId !== this.modalSessionId) return;
       if (res.warning) {
-        this.showToast(`Purge incomplete: ${res.warning}`, true);
+        this.showToast(`Some old versions could not be deleted: ${res.warning}`, true);
       } else {
-        this.showToast(`Purged note history (${formatBytes(res.removed_bytes)})`);
+        this.showToast(`Deleted old versions of this note (${formatBytes(res.removed_bytes)})`);
       }
       this.listReqGen += 1;
       this.previewReqGen += 1;
@@ -1290,7 +1536,7 @@ export class HistoryModal {
         await this.loadDeletedHistory();
       }
     } catch (err) {
-      this.showToast(`Purge failed: ${err}`, true);
+      this.showToast(`Could not delete old versions: ${err}`, true);
     } finally {
       this.busyAction = false;
       if (this.isOpen() && sessionId === this.modalSessionId) {
@@ -1309,7 +1555,8 @@ export class HistoryModal {
 
     const confirmed = await this.modal.confirm({
       title: "Delete all old versions?",
-      description: `Permanently delete all older versions in "${st.vault.root_name}"?`,
+      description:
+        "Permanently delete all saved older versions for this notes folder? This cannot be undone.",
       confirmLabel: "Delete all",
       danger: true,
     });
@@ -1324,11 +1571,9 @@ export class HistoryModal {
       });
       if (!this.isOpen() || sessionId !== this.modalSessionId) return;
       if (res.warning) {
-        this.showToast(`Vault purge incomplete: ${res.warning}`, true);
+        this.showToast(`Some old versions could not be deleted: ${res.warning}`, true);
       } else {
-        this.showToast(
-          `Purged ${res.removed_packs} history pack${res.removed_packs === 1 ? "" : "s"} (${formatBytes(res.removed_bytes)})`
-        );
+        this.showToast(`Deleted all old versions (${formatBytes(res.removed_bytes)})`);
       }
       this.listReqGen += 1;
       this.previewReqGen += 1;
@@ -1344,7 +1589,7 @@ export class HistoryModal {
         await this.loadDeletedHistory();
       }
     } catch (err) {
-      this.showToast(`Vault purge failed: ${err}`, true);
+      this.showToast(`Could not delete old versions: ${err}`, true);
     } finally {
       this.busyAction = false;
       if (this.isOpen() && sessionId === this.modalSessionId) {

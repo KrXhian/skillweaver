@@ -15,7 +15,27 @@
 import { escapeHtml } from "../inline.js";
 import { normalizeTheme } from "./theme.js";
 
-const FALLBACK_VERSION = "1.7.0";
+const FALLBACK_VERSION = "1.7.1";
+
+function formatHistorySpace(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  if (n < 1024 * 1024 * 1024) return `${Math.round((n / (1024 * 1024)) * 10) / 10} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatPurgeBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function limitToSelectValue(maxVersions, retentionBroken = false) {
+  if (retentionBroken) return "unlimited";
+  return maxVersions == null ? "unlimited" : String(maxVersions);
+}
 
 const SHORTCUT_SECTIONS = [
   {
@@ -161,6 +181,9 @@ export class SettingsModal {
       onToggleWebSearch,
       onOpenHistoryModal,
       onHistorySettingsChanged,
+      onRecoverConflictCopy,
+      onToggleAutoUpdates,
+      updateController,
       showToast,
     } = {}
   ) {
@@ -188,11 +211,23 @@ export class SettingsModal {
     this.onToggleWebSearch = onToggleWebSearch || (() => {});
     this.onOpenHistoryModal = onOpenHistoryModal || (() => {});
     this.onHistorySettingsChanged = onHistorySettingsChanged || (() => {});
+    this.onRecoverConflictCopy = onRecoverConflictCopy || (async () => null);
+    this.onToggleAutoUpdates = onToggleAutoUpdates || (() => {});
+    this.updateController = updateController || null;
     this.showToast = showToast || (() => {});
 
     this.activeTab = "appearance";
     this._prevFocus = null;
-    this._historyCfg = { enabled: false, share_in_git: false, warning: null };
+    this._historyCfg = {
+      enabled: false,
+      share_in_git: false,
+      max_versions: 10,
+      retention_broken: false,
+      history_bytes: 0,
+      warning: null,
+    };
+    this._historyBusy = false;
+    this._conflictCopies = [];
     this._versionLoaded = false;
     this._shortcutsRendered = false;
 
@@ -222,6 +257,7 @@ export class SettingsModal {
 
     this.historyVaultPath = this.backdropEl.querySelector("#settings-vault-path");
     this.historyEnabledSwitch = this.backdropEl.querySelector("#settings-switch-history-enabled");
+    this.historyLimitSelect = this.backdropEl.querySelector("#settings-history-limit");
     this.historyGitSwitch = this.backdropEl.querySelector("#settings-switch-history-git");
     this.tokenCountSwitch = this.backdropEl.querySelector("#settings-switch-token-count");
     this.codeMathToolbarSwitch = this.backdropEl.querySelector("#settings-switch-code-math-toolbar");
@@ -229,11 +265,20 @@ export class SettingsModal {
     this.historyOpenBtn = this.backdropEl.querySelector("#settings-history-open-btn");
     this.historyPurgeNoteBtn = this.backdropEl.querySelector("#settings-history-purge-note");
     this.historyPurgeVaultBtn = this.backdropEl.querySelector("#settings-history-purge-vault");
+    this.conflictCopiesListEl = this.backdropEl.querySelector("#settings-conflict-copies-list");
 
     this.shortcutsBody = this.backdropEl.querySelector("#settings-shortcuts-body");
     this.aboutVersionEl = this.backdropEl.querySelector("#settings-about-version");
+    this.autoUpdatesSwitch = this.backdropEl.querySelector("#settings-switch-auto-updates");
     this.updateStatusEl = this.backdropEl.querySelector("#settings-update-status");
+    this.updateMcpNoteEl = this.backdropEl.querySelector("#settings-update-mcp-note");
+    this.updateProgressEl = this.backdropEl.querySelector("#settings-update-progress");
+    this.updateProgressBarEl = this.backdropEl.querySelector("#settings-update-progress-bar");
+    this.updateActionsEl = this.backdropEl.querySelector("#settings-update-actions");
     this.checkUpdatesBtn = this.backdropEl.querySelector("#settings-btn-check-updates");
+    if (this.updateController?.subscribe) {
+      this._unsubUpdater = this.updateController.subscribe((snap) => this._renderUpdateState(snap));
+    }
   }
 
   _renderShortcuts() {
@@ -336,6 +381,10 @@ export class SettingsModal {
       await this.onToggleLaunchAtLogin();
       this.syncState();
     });
+    this.autoUpdatesSwitch?.addEventListener("click", () => {
+      this.onToggleAutoUpdates();
+      this.syncState();
+    });
     this.checkUpdatesBtn?.addEventListener("click", () => this._checkForUpdates());
     this.zoomOutBtn?.addEventListener("click", () => {
       this.onStepZoom(-10);
@@ -372,6 +421,9 @@ export class SettingsModal {
 
     this.historyEnabledSwitch?.addEventListener("click", async () => {
       await this._updateHistorySettings(!this._historyCfg.enabled, this._historyCfg.share_in_git);
+    });
+    this.historyLimitSelect?.addEventListener("change", async () => {
+      await this._handleHistoryLimitChange();
     });
     this.historyGitSwitch?.addEventListener("click", async () => {
       await this._updateHistorySettings(this._historyCfg.enabled, !this._historyCfg.share_in_git);
@@ -421,7 +473,7 @@ export class SettingsModal {
     }
   }
 
-  open(tabId = null) {
+  open(tabId = null, { focusSelector = null } = {}) {
     if (!this.backdropEl) return;
     if (!this.isOpen()) {
       this._prevFocus = typeof document !== "undefined" ? document.activeElement : null;
@@ -434,8 +486,14 @@ export class SettingsModal {
     this.setActiveTab(tabId || this.activeTab);
     this.syncState();
     this._loadVersion();
-    const activeTabBtn = this.tabEls.find((b) => b.dataset.settingsTab === this.activeTab);
-    activeTabBtn?.focus?.();
+    const focusTarget = focusSelector ? this.backdropEl.querySelector?.(focusSelector) : null;
+    if (focusTarget && !focusTarget.disabled && !focusTarget.hidden) {
+      focusTarget.scrollIntoView?.({ block: "nearest" });
+      focusTarget.focus?.();
+    } else {
+      const activeTabBtn = this.tabEls.find((b) => b.dataset.settingsTab === this.activeTab);
+      activeTabBtn?.focus?.();
+    }
   }
 
   close() {
@@ -476,6 +534,7 @@ export class SettingsModal {
     }
     this._setSwitch(this.closeToTraySwitch, st.closeToTray !== false);
     this._setSwitch(this.launchAtLoginSwitch, Boolean(st.launchAtLogin));
+    this._setSwitch(this.autoUpdatesSwitch, st.autoCheckUpdates !== false);
     if (this.zoomLabel) {
       this.zoomLabel.textContent = `${Number(st.zoomPercent) || 100}%`;
     }
@@ -517,8 +576,15 @@ export class SettingsModal {
         ? st.vaultRoot
         : "Open a notes folder to turn on version history.";
     }
-    if (this.historyEnabledSwitch) this.historyEnabledSwitch.disabled = !hasVault;
-    if (this.historyGitSwitch) this.historyGitSwitch.disabled = !hasVault;
+    if (this.historyEnabledSwitch) this.historyEnabledSwitch.disabled = !hasVault || this._historyBusy;
+    if (this.historyLimitSelect) {
+      this.historyLimitSelect.disabled = !hasVault || this._historyBusy;
+      this.historyLimitSelect.value = limitToSelectValue(
+        this._historyCfg.max_versions,
+        this._historyCfg.retention_broken
+      );
+    }
+    if (this.historyGitSwitch) this.historyGitSwitch.disabled = !hasVault || this._historyBusy;
     if (this.historyOpenBtn) this.historyOpenBtn.disabled = !hasVault;
     const showDeleteBtns = hasVault && Boolean(this._historyCfg.enabled);
     if (this.historyPurgeNoteBtn) {
@@ -533,30 +599,126 @@ export class SettingsModal {
     this._setSwitch(this.historyGitSwitch, this._historyCfg.share_in_git);
   }
 
-  async _loadHistorySettings() {
+  _applyHistoryCfg(cfg) {
+    this._historyCfg = {
+      enabled: Boolean(cfg?.enabled),
+      share_in_git: Boolean(cfg?.share_in_git),
+      max_versions: cfg?.max_versions == null ? null : Number(cfg.max_versions),
+      retention_broken: Boolean(cfg?.retention_broken),
+      history_bytes: Number(cfg?.history_bytes) || 0,
+      warning: cfg?.warning || null,
+    };
+    if (this.historyWarningEl) {
+      if (this._historyCfg.warning) {
+        this.historyWarningEl.textContent = this._historyCfg.warning;
+        this.historyWarningEl.hidden = false;
+      } else {
+        this.historyWarningEl.hidden = true;
+      }
+    }
+    this.syncState();
+  }
+
+  _formatConflictCopyTime(savedAtMs) {
+    const ms = Number(savedAtMs);
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    try {
+      const d = new Date(ms);
+      return d.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+    } catch {
+      return "";
+    }
+  }
+
+  _renderConflictCopies(hasVault) {
+    const listEl = this.conflictCopiesListEl;
+    if (!listEl) return;
+    if (!hasVault) {
+      listEl.innerHTML =
+        '<div class="settings-conflict-copies-empty">Open a notes folder to see copies from conflicts.</div>';
+      return;
+    }
+    const items = Array.isArray(this._conflictCopies) ? this._conflictCopies : [];
+    if (!items.length) {
+      listEl.innerHTML =
+        '<div class="settings-conflict-copies-empty">No copies from conflicts for this folder.</div>';
+      return;
+    }
+    listEl.innerHTML = items
+      .map((entry) => {
+        const name = String(entry.rel_path || entry.file_name || "Recovered Note.md");
+        const timeText = this._formatConflictCopyTime(entry.saved_at_ms);
+        const fileName = String(entry.file_name || "");
+        return `<div class="settings-conflict-copy-row">
+          <div class="settings-conflict-copy-meta">
+            <span class="settings-conflict-copy-name">${escapeHtml(name)}</span>
+            <span class="settings-conflict-copy-time">${escapeHtml(timeText)}</span>
+          </div>
+          <button type="button" class="secondary-btn settings-conflict-recover-btn" data-file-name="${escapeHtml(fileName)}">Recover as New Note</button>
+        </div>`;
+      })
+      .join("");
+    listEl.querySelectorAll?.(".settings-conflict-recover-btn")?.forEach?.((btn) => {
+      btn.addEventListener("click", async () => {
+        const fileName = btn.dataset?.fileName || "";
+        if (!fileName) return;
+        btn.disabled = true;
+        try {
+          const res = await this.onRecoverConflictCopy(fileName);
+          if (res?.rel_path) {
+            this.close();
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  async _loadConflictCopies() {
     const st = this.getState();
     if (!st.vaultRoot || !this.invoke) {
-      this._historyCfg = { enabled: false, share_in_git: false, warning: null };
-      if (this.historyWarningEl) this.historyWarningEl.hidden = true;
-      this.syncState();
+      this._conflictCopies = [];
+      this._renderConflictCopies(false);
       return;
     }
     try {
-      const cfg = await this.invoke("history_get_settings");
+      const list = await this.invoke("list_recovery_snapshots", {
+        vaultRoot: st.vaultRoot,
+      });
+      this._conflictCopies = Array.isArray(list) ? list : [];
+    } catch {
+      this._conflictCopies = [];
+    }
+    this._renderConflictCopies(true);
+  }
+
+  async _loadHistorySettings() {
+    const st = this.getState();
+    if (!st.vaultRoot || !this.invoke) {
       this._historyCfg = {
-        enabled: Boolean(cfg?.enabled),
-        share_in_git: Boolean(cfg?.share_in_git),
-        warning: cfg?.warning || null,
+        enabled: false,
+        share_in_git: false,
+        max_versions: 10,
+        retention_broken: false,
+        history_bytes: 0,
+        warning: null,
       };
-      if (this.historyWarningEl) {
-        if (this._historyCfg.warning) {
-          this.historyWarningEl.textContent = this._historyCfg.warning;
-          this.historyWarningEl.hidden = false;
-        } else {
-          this.historyWarningEl.hidden = true;
-        }
-      }
+      if (this.historyWarningEl) this.historyWarningEl.hidden = true;
+      this._conflictCopies = [];
+      this._renderConflictCopies(false);
       this.syncState();
+      return;
+    }
+    this._loadConflictCopies();
+    try {
+      const cfg = await this.invoke("history_get_settings");
+      this._applyHistoryCfg(cfg);
     } catch (err) {
       if (this.historyWarningEl) {
         this.historyWarningEl.textContent = `Could not load history settings: ${err}`;
@@ -567,27 +729,115 @@ export class SettingsModal {
 
   async _updateHistorySettings(enabled, shareInGit) {
     const st = this.getState();
-    if (!st.vaultRoot || !this.invoke) return;
+    if (!st.vaultRoot || !this.invoke || this._historyBusy) return;
+    const prevEnabled = Boolean(this._historyCfg.enabled);
+    const prevShareInGit = Boolean(this._historyCfg.share_in_git);
     try {
       const cfg = await this.invoke("history_update_settings", {
         enabled: Boolean(enabled),
         shareInGit: Boolean(shareInGit),
         expectedVaultRoot: st.vaultRoot,
       });
-      this._historyCfg = {
-        enabled: Boolean(cfg?.enabled),
-        share_in_git: Boolean(cfg?.share_in_git),
-        warning: cfg?.warning || null,
-      };
-      this.syncState();
+      this._applyHistoryCfg(cfg);
       this.onHistorySettingsChanged(this._historyCfg);
-      this.showToast(
-        this._historyCfg.enabled
-          ? "Local version history enabled"
-          : "Local version history paused"
-      );
+      if (this._historyCfg.enabled !== prevEnabled) {
+        this.showToast(
+          this._historyCfg.enabled ? "Version history is on" : "Version history is off"
+        );
+      } else if (this._historyCfg.share_in_git !== prevShareInGit) {
+        this.showToast(
+          this._historyCfg.share_in_git
+            ? "History will be shared in Git"
+            : "History will not be shared in Git"
+        );
+      }
     } catch (err) {
       this.showToast(`Failed to update history settings: ${err}`, true);
+    }
+  }
+
+  async _handleHistoryLimitChange() {
+    const st = this.getState();
+    const select = this.historyLimitSelect;
+    if (!st.vaultRoot || !this.invoke || !select || this._historyBusy) {
+      this.syncState();
+      return;
+    }
+    const prevValue = limitToSelectValue(
+      this._historyCfg.max_versions,
+      this._historyCfg.retention_broken
+    );
+    const rawVal = select.value;
+    const nextMax = rawVal === "unlimited" ? null : Number(rawVal);
+    if (!this._historyCfg.retention_broken && nextMax === this._historyCfg.max_versions) {
+      return;
+    }
+
+    const revertSelect = () => {
+      select.value = prevValue;
+    };
+
+    this._historyBusy = true;
+    this.syncState();
+    try {
+      const preview = await this.invoke("history_preview_retention_limit", {
+        maxVersions: nextMax,
+        expectedVaultRoot: st.vaultRoot,
+      });
+      const bytesNow = Number(preview?.history_bytes ?? this._historyCfg.history_bytes) || 0;
+      const toDelete = Number(preview?.versions_to_delete) || 0;
+
+      if (nextMax === null) {
+        const choice = await this.modal?.confirm?.({
+          title: "Keep every version?",
+          description: `Your notes folder will keep getting heavier, and saving may get slower over time. We suggest keeping a limit, such as 50 versions for each note. This folder's history uses ${formatHistorySpace(bytesNow)} now.`,
+          confirmLabel: "Use a limit",
+          altLabel: "Keep every version",
+          hideCancel: true,
+          danger: false,
+        });
+        if (choice !== "alt") {
+          revertSelect();
+          return;
+        }
+      } else if (toDelete > 0) {
+        const noun = toDelete === 1 ? "older version" : "older versions";
+        const ok = await this.modal?.confirm?.({
+          title: `Keep only ${nextMax} versions?`,
+          description: `${toDelete} ${noun} in this folder will be deleted. You cannot undo this.`,
+          confirmLabel: `Keep ${nextMax} versions`,
+          cancelLabel: "Cancel",
+          danger: true,
+          focusCancel: true,
+        });
+        if (!ok) {
+          revertSelect();
+          return;
+        }
+      }
+
+      const res = await this.invoke("history_set_retention_limit", {
+        maxVersions: nextMax,
+        expectedVaultRoot: st.vaultRoot,
+      });
+      this._applyHistoryCfg(res?.config || { ...this._historyCfg, max_versions: nextMax, retention_broken: false });
+      this.onHistorySettingsChanged(this._historyCfg);
+      if (nextMax === null) {
+        this.showToast("Keeping every version for this folder");
+      } else if (Number(res?.deleted_versions) > 0) {
+        const delCount = Number(res.deleted_versions);
+        this.showToast(
+          `Kept ${nextMax} versions per note (deleted ${delCount} older ${delCount === 1 ? "version" : "versions"})`
+        );
+      } else {
+        this.showToast(`Keeping up to ${nextMax} versions per note`);
+      }
+    } catch (err) {
+      revertSelect();
+      this.showToast(`Could not update history limit: ${err}`, true);
+    } finally {
+      this._historyBusy = false;
+      this.syncState();
     }
   }
 
@@ -602,11 +852,18 @@ export class SettingsModal {
     });
     if (!ok) return;
     try {
-      await this.invoke("history_purge_note", {
-        relPath: st.currentFile,
+      const res = await this.invoke("history_purge_note", {
+        noteIdOrRel: st.currentFile,
         expectedVaultRoot: st.vaultRoot,
       });
-      this.showToast(`Deleted old versions for ${st.currentFile}`);
+      if (res?.warning) {
+        this.showToast(`Some old versions could not be deleted: ${res.warning}`, true);
+      } else if (Number(res?.removed_packs || 0) === 0) {
+        this.showToast("This note has no older versions");
+      } else {
+        this.showToast(`Deleted old versions of this note (${formatPurgeBytes(res.removed_bytes)})`);
+      }
+      await this._loadHistorySettings();
     } catch (err) {
       this.showToast(`Could not delete old versions: ${err}`, true);
     }
@@ -624,10 +881,15 @@ export class SettingsModal {
     });
     if (!ok) return;
     try {
-      await this.invoke("history_purge_vault", {
+      const res = await this.invoke("history_purge_vault", {
         expectedVaultRoot: st.vaultRoot,
       });
-      this.showToast("Deleted all old versions");
+      if (res?.warning) {
+        this.showToast(`Some old versions could not be deleted: ${res.warning}`, true);
+      } else {
+        this.showToast(`Deleted all old versions (${formatPurgeBytes(res?.removed_bytes || 0)})`);
+      }
+      await this._loadHistorySettings();
     } catch (err) {
       this.showToast(`Could not delete old versions: ${err}`, true);
     }
@@ -647,27 +909,97 @@ export class SettingsModal {
     }
   }
 
+  _renderUpdateState(snap) {
+    if (!snap) return;
+    if (this.updateStatusEl && snap.statusText) {
+      this.updateStatusEl.textContent = snap.statusText;
+    }
+    if (this.checkUpdatesBtn) {
+      this.checkUpdatesBtn.disabled = snap.phase === "checking" || snap.phase === "downloading";
+    }
+    if (this.updateMcpNoteEl) {
+      const showMcp =
+        snap.phase === "available" && Boolean(snap.isInstalled) && Boolean(snap.hasActiveMcp);
+      this.updateMcpNoteEl.hidden = !showMcp;
+    }
+    if (this.updateProgressEl) {
+      const showProg = snap.phase === "downloading";
+      this.updateProgressEl.hidden = !showProg;
+      if (showProg && this.updateProgressBarEl) {
+        const pct = Number.isFinite(snap.progressPercent) ? snap.progressPercent : 0;
+        this.updateProgressBarEl.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      }
+    }
+    if (this.updateActionsEl) {
+      const buttons = [];
+      if (snap.phase === "available") {
+        if (snap.isInstalled) {
+          buttons.push({ label: "Update and restart", cls: "primary-btn", act: "install" });
+          buttons.push({ label: "What's new", cls: "secondary-btn", act: "whats-new" });
+        } else {
+          buttons.push({ label: "Open download page", cls: "secondary-btn", act: "download-page" });
+        }
+      } else if (snap.phase === "failed" || snap.phase === "blocked") {
+        if (snap.isInstalled) {
+          const retryAct = snap.failedAction === "check" ? "check" : "install";
+          buttons.push({ label: "Try again", cls: "secondary-btn", act: retryAct });
+        }
+        buttons.push({ label: "Open download page", cls: "secondary-btn", act: "download-page" });
+      }
+      if (!buttons.length) {
+        this.updateActionsEl.innerHTML = "";
+        this.updateActionsEl.hidden = true;
+      } else {
+        this.updateActionsEl.hidden = false;
+        this.updateActionsEl.innerHTML = buttons
+          .map(
+            (b) =>
+              `<button type="button" class="${b.cls}" data-update-act="${b.act}">${escapeHtml(b.label)}</button>`
+          )
+          .join("");
+        this.updateActionsEl.querySelectorAll?.("[data-update-act]")?.forEach?.((btn) => {
+          btn.addEventListener("click", () => {
+            const act = btn.dataset?.updateAct;
+            if (act === "check") this.updateController?.checkForUpdates?.({ manual: true });
+            else if (act === "install") this.updateController?.startInstallFlow?.();
+            else if (act === "whats-new") this.updateController?.openWhatsNew?.();
+            else if (act === "download-page") this.updateController?.openDownloadPage?.();
+          });
+        });
+      }
+    }
+  }
+
   async _checkForUpdates() {
+    if (this.updateController?.checkForUpdates) {
+      await this.updateController.checkForUpdates({ manual: true });
+      return;
+    }
     if (!this.invoke || !this.checkUpdatesBtn) return;
     this.checkUpdatesBtn.disabled = true;
     if (this.updateStatusEl) {
-      this.updateStatusEl.textContent = "Checking GitHub Releases...";
+      this.updateStatusEl.textContent = "Checking for updates...";
     }
     try {
       const res = await this.invoke("check_for_updates");
+      const curVer = res?.current_version || FALLBACK_VERSION;
       if (res?.update_available) {
+        const installed = Boolean(res?.is_installed);
         if (this.updateStatusEl) {
-          this.updateStatusEl.textContent = `Update available: v${res.latest_version} (current v${res.current_version}). Opening the release page...`;
+          this.updateStatusEl.textContent = installed
+            ? `Version ${res.latest_version} is ready to install.`
+            : `Version ${res.latest_version} is available.`;
         }
-        if (res.release_url) {
-          await this.invoke("open_external_url", { url: res.release_url });
+        const url = res.download_url || res.release_url;
+        if (!installed && url) {
+          await this.invoke("open_external_url", { url });
         }
       } else if (this.updateStatusEl) {
-        this.updateStatusEl.textContent = `You are up to date (v${res?.current_version || FALLBACK_VERSION}).`;
+        this.updateStatusEl.textContent = `You have the newest version (${curVer}).`;
       }
-    } catch (err) {
+    } catch {
       if (this.updateStatusEl) {
-        this.updateStatusEl.textContent = `Update check failed: ${err}`;
+        this.updateStatusEl.textContent = "Could not check for updates. Try again later.";
       }
     } finally {
       this.checkUpdatesBtn.disabled = false;

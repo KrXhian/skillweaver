@@ -13,6 +13,12 @@
 // limitations under the License.
 
 
+import {
+  clearLoadedBase,
+  invokeSerializeBlocksWithBase,
+  setLoadedBase,
+} from "./block-base.js";
+
 /**
  * External disk conflict detection, hot-reload, and filesystem event queue handlers.
  */
@@ -21,10 +27,9 @@ export function createConflictHandlers(ctx) {
     if (ctx.state.rawMode) {
       return ctx.rawEditor ? ctx.rawEditor.getValue() : ctx.el.rawTextarea.value;
     }
-    return ctx.invoke("serialize_blocks_to_md", {
+    return invokeSerializeBlocksWithBase(ctx.invoke, ctx.state, {
       blocks: ctx.editor.getBlocks(),
       relPath: ctx.state.currentFile || null,
-      baseMd: typeof ctx.state.lastKnownDiskMd === "string" ? ctx.state.lastKnownDiskMd : null,
     });
   }
 
@@ -178,6 +183,9 @@ export function createConflictHandlers(ctx) {
     ctx.onHistoryInvalidate?.("Disk conflict detected. Resolve the conflict and refresh history.");
     scheduleConflictDraftSave({ immediate: true, reason: "conflict" });
 
+    const bannerNote =
+      ctx.el.conflictBannerNote || ctx.el.conflictBanner?.querySelector?.("#conflict-banner-note") || null;
+
     if (conflict.kind === "deleted") {
       ctx.el.conflictBannerText.textContent =
         "This note was deleted on disk, but you have unsaved edits.";
@@ -186,6 +194,7 @@ export function createConflictHandlers(ctx) {
       ctx.el.btnConflictKeep.className = "conflict-btn conflict-btn-primary";
       ctx.el.btnConflictReload.textContent = "Close Note";
       ctx.el.btnConflictReload.className = "conflict-btn conflict-btn-danger";
+      if (bannerNote) bannerNote.hidden = true;
       if (ctx.diffModal.isOpen()) {
         ctx.diffModal.close();
       }
@@ -193,10 +202,14 @@ export function createConflictHandlers(ctx) {
       ctx.el.conflictBannerText.textContent =
         "Modified on disk by another program. Your unsaved edits are preserved.";
       ctx.el.btnConflictDiff.hidden = false;
-      ctx.el.btnConflictKeep.textContent = "Keep Mine";
+      ctx.el.btnConflictKeep.textContent = "Keep my version";
       ctx.el.btnConflictKeep.className = "conflict-btn";
-      ctx.el.btnConflictReload.textContent = "Use saved file";
+      ctx.el.btnConflictReload.textContent = "Use the saved file";
       ctx.el.btnConflictReload.className = "conflict-btn";
+      if (bannerNote) {
+        bannerNote.textContent = "Skillweaver keeps a copy of the version you don't choose.";
+        bannerNote.hidden = false;
+      }
       if (ctx.diffModal.isOpen()) {
         getCurrentMineMarkdown()
           .then((mineText) => {
@@ -278,6 +291,7 @@ export function createConflictHandlers(ctx) {
     ctx.state.lastKnownDiskHash = disk.disk_hash || null;
     ctx.state.lastKnownMtimeMs = disk.mtime_ms ?? null;
     ctx.state.lastKnownDiskMd = nextDiskMd;
+    setLoadedBase(ctx.state, nextDiskMd, disk.base_id ?? null);
     ctx.state.docMetricsDirty = true;
     ctx.state.cachedDocMetrics = null;
 
@@ -323,6 +337,38 @@ export function createConflictHandlers(ctx) {
     }
   }
 
+  function extractSnapshotFileName(snapInfo) {
+    if (snapInfo?.file_name) return String(snapInfo.file_name);
+    if (typeof snapInfo?.path === "string" && snapInfo.path) {
+      return snapInfo.path.split(/[\\/]/).pop() || "";
+    }
+    return "";
+  }
+
+  async function recoverConflictCopy(fileName) {
+    const vaultRoot = ctx.state.vault?.root_path || "";
+    if (!vaultRoot || !fileName) return null;
+    try {
+      const res = await ctx.invoke("recover_recovery_snapshot_as_new_note", {
+        fileName,
+        expectedVaultRoot: vaultRoot,
+      });
+      if (res?.vault && typeof ctx.applyVaultSnapshot === "function") {
+        await ctx.applyVaultSnapshot(res.vault, false);
+      }
+      if (res?.rel_path && typeof ctx.openNote === "function") {
+        await ctx.openNote(res.rel_path);
+      }
+      if (res?.rel_path) {
+        ctx.showToast?.(`Opened copy as ${res.rel_path}`);
+      }
+      return res;
+    } catch (err) {
+      ctx.showToast?.(`Could not open conflict copy: ${err}`, true);
+      return null;
+    }
+  }
+
   async function resolveConflictReload() {
     const conflict = ctx.state.externalConflict;
     if (!conflict || !ctx.state.currentFile) return;
@@ -331,14 +377,16 @@ export function createConflictHandlers(ctx) {
     const targetRel = ctx.state.currentFile;
 
     // F6: save losing local edits to recovery folder before discarding them.
+    let snapFileName = "";
     try {
       const mineMd = await getCurrentMineMarkdown();
-      await ctx.invoke("save_recovery_snapshot", {
+      const snapInfo = await ctx.invoke("save_recovery_snapshot", {
         vaultRoot: targetVault,
         relPath: targetRel,
         reason: "conflict_reload_mine",
         content: mineMd,
       });
+      snapFileName = extractSnapshotFileName(snapInfo);
     } catch (err) {
       ctx.showToast?.(
         `Could not save a recovery copy of your edits; reload cancelled (${err})`,
@@ -356,12 +404,23 @@ export function createConflictHandlers(ctx) {
       ctx.state.lastKnownDiskHash = null;
       ctx.state.lastKnownMtimeMs = null;
       ctx.state.lastKnownDiskMd = null;
+      clearLoadedBase(ctx.state);
       if (ctx.rawEditor) ctx.rawEditor.setValue("");
       else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
       clearSessionDraft(targetVault, targetRel);
       await ctx.handleRefreshVault();
       ctx.updateViewVisibility();
-      ctx.showToast("Closed deleted note (recovery copy saved)");
+      ctx.showToast(
+        "Closed deleted note. A copy of your edits was kept.",
+        false,
+        snapFileName
+          ? {
+              actionLabel: "Open copy",
+              onAction: () => recoverConflictCopy(snapFileName),
+              durationMs: 7000,
+            }
+          : {}
+      );
       return;
     }
 
@@ -388,7 +447,17 @@ export function createConflictHandlers(ctx) {
       ctx.resetDirty?.();
       clearSessionDraft(targetVault, targetRel);
       ctx.setSaveStatus("saved");
-      ctx.showToast("Reloaded latest version from disk (recovery copy saved)");
+      ctx.showToast(
+        "A copy of the other version was kept",
+        false,
+        snapFileName
+          ? {
+              actionLabel: "Open copy",
+              onAction: () => recoverConflictCopy(snapFileName),
+              durationMs: 7000,
+            }
+          : {}
+      );
     } catch (err) {
       ctx.showToast(`Reload failed: ${err}`, true);
     }
@@ -464,13 +533,15 @@ export function createConflictHandlers(ctx) {
       );
       return;
     }
+    let snapFileName = "";
     try {
-      await ctx.invoke("save_recovery_snapshot", {
+      const snapInfo = await ctx.invoke("save_recovery_snapshot", {
         vaultRoot: targetVault,
         relPath: targetRel,
         reason: "conflict_keep_mine_disk",
         content: typeof disk.raw_md === "string" ? disk.raw_md : conflict.diskMd || "",
       });
+      snapFileName = extractSnapshotFileName(snapInfo);
     } catch (err) {
       ctx.showToast?.(
         `Could not save a recovery copy of the disk version; overwrite cancelled (${err})`,
@@ -492,7 +563,17 @@ export function createConflictHandlers(ctx) {
     clearConflictBanner();
     clearSessionDraft(targetVault, targetRel);
     ctx.resumePendingSave?.();
-    ctx.showToast("Kept your version and saved to disk (recovery copy saved)");
+    ctx.showToast(
+      "A copy of the other version was kept",
+      false,
+      snapFileName
+        ? {
+            actionLabel: "Open copy",
+            onAction: () => recoverConflictCopy(snapFileName),
+            durationMs: 7000,
+          }
+        : {}
+    );
   }
 
   async function openConflictDiff() {
@@ -509,84 +590,200 @@ export function createConflictHandlers(ctx) {
     }
   }
 
-  async function checkActiveNoteExternalChange() {
-    if (!ctx.state.vault || !ctx.state.currentFile) return;
-    const targetVault = ctx.state.vault.root_path || "";
-    const targetRel = ctx.state.currentFile;
+  let diskCheckInFlight = null;
+  let diskCheckQueued = false;
+  let diskCheckQueuedIsRetry = false;
+  let waitingForSaveSettle = false;
+  let waitingForSaveIsRetry = false;
+  let waitingVault = "";
+  let waitingRel = null;
+  let saveSettledBound = false;
 
-    let disk;
-    try {
-      disk = await ctx.invoke("check_note_on_disk", { relPath: targetRel });
-    } catch {
-      return;
-    }
-    if ((ctx.state.vault?.root_path || "") !== targetVault || ctx.state.currentFile !== targetRel) {
-      return;
-    }
-
-    if (!disk.exists) {
-      if (ctx.state.isDirty || ctx.hasInFlightSave?.()) {
-        showConflictBanner({
-          kind: "deleted",
-          relPath: targetRel,
-          diskMd: null,
-          diskBlocks: null,
-          diskBacklinks: [],
-          diskHash: "",
-          mtimeMs: null,
-        });
-      } else {
-        ctx.closeImageViewer?.();
-        clearConflictBanner();
-        ctx.invalidateNav?.();
-        ctx.state.currentFile = null;
-        ctx.resetDirty?.();
-        ctx.state.lastKnownDiskHash = null;
-        ctx.state.lastKnownMtimeMs = null;
-        ctx.state.lastKnownDiskMd = null;
-        if (ctx.rawEditor) ctx.rawEditor.setValue("");
-        else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
-        ctx.onHistoryInvalidate?.("Active note was deleted on disk");
-        ctx.updateViewVisibility();
-        ctx.showToast("Active note was deleted on disk");
+  function ensureSaveSettledBound() {
+    if (saveSettledBound || typeof ctx.onSaveSettled !== "function") return;
+    saveSettledBound = true;
+    ctx.onSaveSettled(() => {
+      if (!waitingForSaveSettle || ctx.hasInFlightSave?.()) return;
+      const isRetry = waitingForSaveIsRetry;
+      const wv = waitingVault;
+      const wr = waitingRel;
+      waitingForSaveSettle = false;
+      waitingForSaveIsRetry = false;
+      waitingVault = "";
+      waitingRel = null;
+      if ((ctx.state.vault?.root_path || "") === wv && ctx.state.currentFile === wr) {
+        requestExternalCheck({ isRetry });
       }
-      return;
+    });
+  }
+
+  function queueCheckAfterSaveSettle(vaultRoot, relPath, isRetry) {
+    ensureSaveSettledBound();
+    if (waitingForSaveSettle && waitingVault === vaultRoot && waitingRel === relPath) {
+      if (!isRetry) waitingForSaveIsRetry = false;
+    } else {
+      waitingForSaveSettle = true;
+      waitingForSaveIsRetry = isRetry;
+      waitingVault = vaultRoot;
+      waitingRel = relPath;
+    }
+  }
+
+  function requestExternalCheck({ isRetry = false } = {}) {
+    if (!ctx.state.vault || !ctx.state.currentFile) return Promise.resolve();
+    const curVault = ctx.state.vault.root_path || "";
+    const curRel = ctx.state.currentFile;
+
+    if (ctx.hasInFlightSave?.()) {
+      queueCheckAfterSaveSettle(curVault, curRel, isRetry);
+      return diskCheckInFlight || Promise.resolve();
     }
 
-    if (ctx.state.lastKnownDiskHash && disk.disk_hash === ctx.state.lastKnownDiskHash) {
-      ctx.renderBacklinks(disk.backlinks || []);
-      if (ctx.state.externalConflict) {
-        clearConflictBanner();
-        ctx.setSaveStatus(ctx.state.isDirty ? "unsaved" : "saved");
+    if (diskCheckInFlight) {
+      if (!diskCheckQueued) {
+        diskCheckQueued = true;
+        diskCheckQueuedIsRetry = isRetry;
+      } else if (!isRetry) {
+        diskCheckQueuedIsRetry = false;
       }
-      return;
+      return diskCheckInFlight;
     }
 
-    if (ctx.state.isDirty || ctx.hasInFlightSave?.()) {
-      showConflictBanner({
-        kind: "modified",
-        relPath: targetRel,
-        diskMd: disk.raw_md || "",
-        diskBlocks: disk.blocks || [],
-        diskBacklinks: disk.backlinks || [],
-        diskHash: disk.disk_hash,
-        mtimeMs: disk.mtime_ms ?? null,
-      });
-      return;
-    }
+    const run = (async () => {
+      let curIsRetry = isRetry;
+      let firstPass = true;
+      while (firstPass || diskCheckQueued) {
+        if (firstPass) {
+          firstPass = false;
+        } else {
+          diskCheckQueued = false;
+          curIsRetry = diskCheckQueuedIsRetry;
+          diskCheckQueuedIsRetry = false;
+        }
 
-    if (!ctx.state.rawMode && ctx.editor.isInteracting()) {
-      clearTimeout(ctx.state.deferredHotReloadTimer);
-      ctx.state.deferredHotReloadTimer = setTimeout(() => {
+        if (!ctx.state.vault || !ctx.state.currentFile) break;
+        const targetVault = ctx.state.vault.root_path || "";
+        const targetRel = ctx.state.currentFile;
+        if (ctx.hasInFlightSave?.()) {
+          queueCheckAfterSaveSettle(targetVault, targetRel, curIsRetry);
+          diskCheckQueued = false;
+          break;
+        }
+
+        const startEpoch =
+          typeof ctx.getSaveEpoch === "function" ? ctx.getSaveEpoch() : null;
+
+        let disk;
+        try {
+          disk = await ctx.invoke("check_note_on_disk", { relPath: targetRel });
+        } catch {
+          continue;
+        }
+
+        if (
+          (ctx.state.vault?.root_path || "") !== targetVault ||
+          ctx.state.currentFile !== targetRel
+        ) {
+          continue;
+        }
+
+        const endEpoch =
+          typeof ctx.getSaveEpoch === "function" ? ctx.getSaveEpoch() : startEpoch;
+        const saveInFlightNow = Boolean(ctx.hasInFlightSave?.());
+        const saveChanged = startEpoch !== null && endEpoch !== startEpoch;
+        if (saveInFlightNow || saveChanged) {
+          // Discard answers that span a save; re-check once unless this was already a retry.
+          if (!curIsRetry) {
+            if (saveInFlightNow) {
+              queueCheckAfterSaveSettle(targetVault, targetRel, true);
+            } else if (!diskCheckQueued) {
+              diskCheckQueued = true;
+              diskCheckQueuedIsRetry = true;
+            }
+          }
+          continue;
+        }
+
+        clearTimeout(ctx.state.deferredHotReloadTimer);
         ctx.state.deferredHotReloadTimer = null;
-        checkActiveNoteExternalChange();
-      }, 250);
-      return;
-    }
 
-    clearConflictBanner();
-    applyHotReloadFromDisk(disk);
-    ctx.setSaveStatus("synced");
+        if (!disk.exists) {
+          if (ctx.state.isDirty || ctx.hasInFlightSave?.()) {
+            showConflictBanner({
+              kind: "deleted",
+              relPath: targetRel,
+              diskMd: null,
+              diskBlocks: null,
+              diskBacklinks: [],
+              diskHash: "",
+              mtimeMs: null,
+            });
+          } else {
+            ctx.closeImageViewer?.();
+            clearConflictBanner();
+            ctx.invalidateNav?.();
+            ctx.state.currentFile = null;
+            ctx.resetDirty?.();
+            ctx.state.lastKnownDiskHash = null;
+            ctx.state.lastKnownMtimeMs = null;
+            ctx.state.lastKnownDiskMd = null;
+            clearLoadedBase(ctx.state);
+            if (ctx.rawEditor) ctx.rawEditor.setValue("");
+            else if (ctx.el.rawTextarea) ctx.el.rawTextarea.value = "";
+            ctx.onHistoryInvalidate?.("Active note was deleted on disk");
+            ctx.updateViewVisibility();
+            ctx.showToast("Active note was deleted on disk");
+          }
+          continue;
+        }
+
+        if (ctx.state.lastKnownDiskHash && disk.disk_hash === ctx.state.lastKnownDiskHash) {
+          ctx.renderBacklinks(disk.backlinks || []);
+          if (ctx.state.externalConflict) {
+            clearConflictBanner();
+            ctx.setSaveStatus(ctx.state.isDirty ? "unsaved" : "saved");
+          }
+          continue;
+        }
+
+        if (ctx.state.isDirty || ctx.hasInFlightSave?.()) {
+          showConflictBanner({
+            kind: "modified",
+            relPath: targetRel,
+            diskMd: disk.raw_md || "",
+            diskBlocks: disk.blocks || [],
+            diskBacklinks: disk.backlinks || [],
+            diskHash: disk.disk_hash,
+            mtimeMs: disk.mtime_ms ?? null,
+          });
+          continue;
+        }
+
+        if (!ctx.state.rawMode && ctx.editor.isInteracting()) {
+          clearTimeout(ctx.state.deferredHotReloadTimer);
+          ctx.state.deferredHotReloadTimer = setTimeout(() => {
+            ctx.state.deferredHotReloadTimer = null;
+            requestExternalCheck({ isRetry: false });
+          }, 250);
+          continue;
+        }
+
+        clearConflictBanner();
+        applyHotReloadFromDisk(disk);
+        ctx.setSaveStatus("synced");
+      }
+    })().finally(() => {
+      if (diskCheckInFlight === run) {
+        diskCheckInFlight = null;
+      }
+    });
+
+    diskCheckInFlight = run;
+    return run;
+  }
+
+  function checkActiveNoteExternalChange() {
+    return requestExternalCheck({ isRetry: false });
   }
 
   function enqueueFsChangedEvent(ev) {
@@ -661,6 +858,7 @@ export function createConflictHandlers(ctx) {
     scheduleConflictDraftSave,
     flushConflictDraftSave,
     applyHotReloadFromDisk,
+    recoverConflictCopy,
     resolveConflictReload,
     resolveConflictKeepMine,
     openConflictDiff,

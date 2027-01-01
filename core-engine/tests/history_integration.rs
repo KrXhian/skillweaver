@@ -16,17 +16,17 @@ use serde_json::{json, Value};
 use skillweaver_lib::mcp::{handle_jsonrpc_line, handle_jsonrpc_line_with_options, McpOptions};
 use skillweaver_lib::vault::{
     acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
-    clear_history_mem_cache_for_tests, content_hash, create_note_with_content, delete_entry,
-    delete_entry_with_options, get_history_settings, hash_note_streaming, history_dir_for_root,
-    list_deleted_notes, list_note_versions, list_recoverable_notes_with_limits,
-    list_versions_by_note_id, mark_paths_deleted_on_disk, notify_vault_fs_changes,
-    purge_note_history, purge_vault_history, read_note, read_version_content,
-    reconcile_deleted_entries_if_present, record_external_reload_baseline_detailed,
-    rename_entry_tracked, restore_history_version, restore_history_version_checked,
-    restore_history_version_with_limits, search_vault, snapshot_vault, update_history_settings,
-    write_note_with_history, CaptureOutcome, CheckedWriteOutcome, ExternalReloadOutcome,
-    HistoryRequirement, HistoryRetentionLimits, HistoryTrigger, PendingJournalOp,
-    MAX_SNAPSHOTS_PER_NOTE,
+    capture_pre_write_locked_at, clear_history_mem_cache_for_tests, content_hash,
+    create_note_with_content, delete_entry, delete_entry_with_options, get_history_settings,
+    hash_note_streaming, history_dir_for_root, list_deleted_notes, list_note_versions,
+    list_recoverable_notes_with_limits, list_versions_by_note_id, mark_paths_deleted_on_disk,
+    notify_vault_fs_changes, purge_note_history, purge_vault_history, read_note,
+    read_version_content, reconcile_deleted_entries_if_present,
+    record_external_reload_baseline_detailed, rename_entry_tracked, restore_history_version,
+    restore_history_version_checked, restore_history_version_with_limits, search_vault,
+    snapshot_vault, update_history_settings, write_note_with_history, CaptureOutcome,
+    CheckedWriteOutcome, ExternalReloadOutcome, HistoryRequirement, HistoryRetentionLimits,
+    HistoryTrigger, PendingJournalOp, MAX_SNAPSHOTS_PER_NOTE,
 };
 use skillweaver_lib::watcher::should_ignore_rel_path;
 use std::fs::{self, OpenOptions};
@@ -233,10 +233,11 @@ fn history_coalescing_dedup_failure_modes_and_caps() {
     )
     .unwrap();
 
+    // Under V1, saving "v0" again as PreAiEdit collapses the earlier "v0" row and preserves PreAiEdit.
     let list_dedup = list_note_versions(&root, "doc.md").unwrap();
-    assert_eq!(list_dedup.versions.len(), 3);
+    assert_eq!(list_dedup.versions.len(), 2);
     assert_eq!(list_dedup.versions[0].trigger, HistoryTrigger::PreAiEdit);
-    assert!(list_dedup.versions[0].deduplicated);
+    assert!(!list_dedup.versions[0].deduplicated);
     assert_eq!(
         read_version_content(&root, &note_id, list_dedup.versions[0].record_id)
             .unwrap()
@@ -275,7 +276,7 @@ fn history_coalescing_dedup_failure_modes_and_caps() {
     .is_err());
     assert_eq!(read_note(&root, "doc.md").unwrap(), "v5-best-effort");
 
-    // Re-enable and verify tight caps prefer keeping explicit checkpoints over automatic ones.
+    // Re-enable and verify tight caps follow gap-based eviction with fixed timestamps.
     update_history_settings(&root, true, false).unwrap();
     let tight_limits = HistoryRetentionLimits {
         max_snapshots_per_note: 4,
@@ -284,42 +285,138 @@ fn history_coalescing_dedup_failure_modes_and_caps() {
         tombstone_retention_ms: 1000,
         coalesce_window_ms: 0,
     };
+    let base_ts: u64 = 1_000_000_000;
+
+    // Case (a): ManualSave has a long gap (60,000 ms) while AutoSaves are close together (100 ms);
+    // both ManualSave and PreAiEdit stay.
+    create_note_with_content(&root, "caps_keep.md", "seed").unwrap();
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
-        for i in 0..5 {
+        capture_pre_write_locked_at(
+            &root,
+            &lock,
+            "caps_keep.md",
+            "m-base",
+            &content_hash("m-base-next"),
+            HistoryTrigger::ManualSave,
+            tight_limits,
+            base_ts,
+        )
+        .unwrap();
+        capture_pre_write_locked_at(
+            &root,
+            &lock,
+            "caps_keep.md",
+            "ai-base",
+            &content_hash("ai-base-next"),
+            HistoryTrigger::PreAiEdit,
+            tight_limits,
+            base_ts + 60_000,
+        )
+        .unwrap();
+        for i in 0..5u64 {
             let txt = format!("auto-snap-{i}");
-            let _ = capture_pre_write_locked(
+            let _ = capture_pre_write_locked_at(
                 &root,
                 &lock,
-                "doc.md",
+                "caps_keep.md",
                 &txt,
                 &content_hash(&txt),
                 HistoryTrigger::AutoSave,
                 tight_limits,
+                base_ts + 60_100 + i * 100,
             )
             .unwrap();
         }
         // Oversized snapshot (> max_bytes_per_note) must report SkippedOverCap without exceeding cap.
         let huge = "x".repeat(5000);
-        let over = capture_pre_write_locked(
+        let over = capture_pre_write_locked_at(
             &root,
             &lock,
-            "doc.md",
+            "caps_keep.md",
             &huge,
             &content_hash(&huge),
             HistoryTrigger::AutoSave,
             tight_limits,
+            base_ts + 61_000,
         )
         .unwrap();
         assert!(matches!(over, CaptureOutcome::SkippedOverCap(_)));
     }
-    let after_caps = list_note_versions(&root, "doc.md").unwrap();
-    assert!(after_caps.versions.len() <= 4);
-    assert!(after_caps
+    let after_keep = list_note_versions(&root, "caps_keep.md").unwrap();
+    assert!(after_keep.versions.len() <= 4);
+    assert!(after_keep
         .versions
         .iter()
         .any(|v| v.trigger == HistoryTrigger::ManualSave));
-    assert!(after_caps
+    assert!(after_keep
+        .versions
+        .iter()
+        .any(|v| v.trigger == HistoryTrigger::PreAiEdit));
+
+    // Case (b): ManualSave has the shortest gap (10 ms) while AutoSaves are far apart (10,000 ms);
+    // ManualSave is evicted and PreAiEdit stays.
+    create_note_with_content(&root, "caps_drop.md", "seed").unwrap();
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        capture_pre_write_locked_at(
+            &root,
+            &lock,
+            "caps_drop.md",
+            "m-base",
+            &content_hash("m-base-next"),
+            HistoryTrigger::ManualSave,
+            tight_limits,
+            base_ts,
+        )
+        .unwrap();
+        capture_pre_write_locked_at(
+            &root,
+            &lock,
+            "caps_drop.md",
+            "ai-base",
+            &content_hash("ai-base-next"),
+            HistoryTrigger::PreAiEdit,
+            tight_limits,
+            base_ts + 10,
+        )
+        .unwrap();
+        for i in 0..5u64 {
+            let txt = format!("auto-snap-{i}");
+            let _ = capture_pre_write_locked_at(
+                &root,
+                &lock,
+                "caps_drop.md",
+                &txt,
+                &content_hash(&txt),
+                HistoryTrigger::AutoSave,
+                tight_limits,
+                base_ts + 10_000 + i * 10_000,
+            )
+            .unwrap();
+        }
+        // Oversized snapshot (> max_bytes_per_note) must report SkippedOverCap without exceeding cap.
+        let huge = "x".repeat(5000);
+        let over = capture_pre_write_locked_at(
+            &root,
+            &lock,
+            "caps_drop.md",
+            &huge,
+            &content_hash(&huge),
+            HistoryTrigger::AutoSave,
+            tight_limits,
+            base_ts + 70_000,
+        )
+        .unwrap();
+        assert!(matches!(over, CaptureOutcome::SkippedOverCap(_)));
+    }
+    let after_drop = list_note_versions(&root, "caps_drop.md").unwrap();
+    assert!(after_drop.versions.len() <= 4);
+    assert!(!after_drop
+        .versions
+        .iter()
+        .any(|v| v.trigger == HistoryTrigger::ManualSave));
+    assert!(after_drop
         .versions
         .iter()
         .any(|v| v.trigger == HistoryTrigger::PreAiEdit));
@@ -441,11 +538,25 @@ fn history_lifecycle_rename_delete_restore_git_isolation_and_mcp_concurrency() {
 
     // Restoring deleted alpha_id to occupied path must be refused; in-place (create_only=false)
     // must also refuse recreating missing target; explicit create_only=true succeeds at new path.
-    assert!(restore_history_version(&root, &alpha_id, target_rec, "moved/alpha.md", None).is_err());
+    // Under V1, PreDelete deduplicated the restored "# Alpha v1" row to a newer record_id.
+    let deleted_versions = list_versions_by_note_id(&root, &alpha_id).unwrap();
+    let recover_rec = deleted_versions
+        .iter()
+        .find(|v| {
+            read_version_content(&root, &alpha_id, v.record_id)
+                .unwrap()
+                .content
+                == "# Alpha v1\nLink [[beta]].\n"
+        })
+        .unwrap()
+        .record_id;
+    assert!(
+        restore_history_version(&root, &alpha_id, recover_rec, "moved/alpha.md", None).is_err()
+    );
     assert!(restore_history_version(
         &root,
         &alpha_id,
-        target_rec,
+        recover_rec,
         "recovered/alpha-restored.md",
         None,
     )
@@ -453,7 +564,7 @@ fn history_lifecycle_rename_delete_restore_git_isolation_and_mcp_concurrency() {
     let recovered_new = restore_history_version_checked(
         &root,
         &alpha_id,
-        target_rec,
+        recover_rec,
         "recovered/alpha-restored.md",
         None,
         true,
@@ -1288,14 +1399,14 @@ fn qa07_vault_cap_accounts_for_pack_header_and_incoming_record_before_publish() 
 
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
-        // 1st write fits inside 100 bytes (16-byte header + 42-byte record + payload <= 100).
+        // 1st write (strong checkpoint) fits inside 100 bytes (24-byte header + 44-byte record + payload <= 100).
         let first = capture_pre_write_locked(
             &root,
             &lock,
             "one.md",
             "cap-body-0001",
             &content_hash("next-1"),
-            HistoryTrigger::ManualSave,
+            HistoryTrigger::PreAiEdit,
             limits,
         )
         .unwrap();
@@ -1354,51 +1465,74 @@ fn qa08_note_cap_refusal_keeps_explicit_checkpoints_and_no_coalesce_window() {
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
         for i in 0..MAX_SNAPSHOTS_PER_NOTE {
-            let txt = format!("explicit-checkpoint-{i:02}");
+            let txt = format!("strong-checkpoint-{i:02}");
             let out = capture_pre_write_locked(
                 &root,
                 &lock,
                 "full.md",
                 &txt,
                 &content_hash(&format!("next-exp-{i}")),
-                HistoryTrigger::ManualSave,
+                HistoryTrigger::PreAiEdit,
                 limits,
             )
             .unwrap();
             assert!(matches!(out, CaptureOutcome::Captured { .. }));
         }
 
-        // Incoming AutoSave cannot displace explicit checkpoints and must return SkippedOverCap (not Coalesced).
-        let skipped1 = capture_pre_write_locked(
+        // Under V2, up to floor(10/2)=5 newest strong checkpoints are protected; incoming AutoSave
+        // captures cleanly (not Coalesced) and preserves the newest 5 strong checkpoints.
+        let cap1 = capture_pre_write_locked(
             &root,
             &lock,
             "full.md",
-            "unsaved-auto-1",
+            "auto-1",
             &content_hash("next-auto-1"),
             HistoryTrigger::AutoSave,
             limits,
         )
         .unwrap();
-        assert!(matches!(skipped1, CaptureOutcome::SkippedOverCap(_)));
-
-        // Subsequent AutoSave still tries and gets SkippedOverCap rather than falsely Coalesced.
-        let skipped2 = capture_pre_write_locked(
-            &root,
-            &lock,
-            "full.md",
-            "next-auto-1",
-            &content_hash("next-auto-2"),
-            HistoryTrigger::AutoSave,
-            limits,
-        )
-        .unwrap();
-        assert!(matches!(skipped2, CaptureOutcome::SkippedOverCap(_)));
+        assert!(matches!(cap1, CaptureOutcome::Captured { .. }));
     }
 
     assert_eq!(
         list_note_versions(&root, "full.md").unwrap().versions.len(),
         MAX_SNAPSHOTS_PER_NOTE
     );
+    let list_after = list_note_versions(&root, "full.md").unwrap();
+    let nid = list_after.note_id.unwrap();
+    let texts: Vec<String> = list_after
+        .versions
+        .iter()
+        .map(|v| {
+            read_version_content(&root, &nid, v.record_id)
+                .unwrap()
+                .content
+        })
+        .collect();
+    for expected in 5..10 {
+        assert!(texts.contains(&format!("strong-checkpoint-{expected:02}")));
+    }
+
+    // With zero snapshot limit on a fresh note, AutoSave returns SkippedOverCap rather than Coalesced.
+    create_note_with_content(&root, "zero.md", "init").unwrap();
+    let zero_limits = HistoryRetentionLimits {
+        max_snapshots_per_note: 0,
+        ..limits
+    };
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let skipped = capture_pre_write_locked(
+            &root,
+            &lock,
+            "zero.md",
+            "unsaved-zero",
+            &content_hash("next-zero"),
+            HistoryTrigger::AutoSave,
+            zero_limits,
+        )
+        .unwrap();
+        assert!(matches!(skipped, CaptureOutcome::SkippedOverCap(_)));
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1863,7 +1997,7 @@ fn qa08_pruned_or_purged_autosave_baseline_never_falsely_coalesces() {
             "b.md",
             "one",
             &content_hash("b-next"),
-            HistoryTrigger::ManualSave,
+            HistoryTrigger::PreAiEdit,
             limits,
         )
         .unwrap();
@@ -3034,12 +3168,17 @@ fn qa07_interrupted_compaction_recovers_durably_within_cap() {
             "b.md",
             "other",
             &content_hash("now"),
-            HistoryTrigger::ManualSave,
+            HistoryTrigger::AutoSave,
             limits,
         )
         .unwrap()
     };
-    assert!(matches!(follow, CaptureOutcome::SkippedOverCap(_)));
+    // Under V2, ManualSave is unprotected and vault-cap pruning follows count-prune order,
+    // so the new AutoSave on b.md captures by evicting the unprotected older version within CAP.
+    assert!(
+        matches!(follow, CaptureOutcome::Captured { .. }),
+        "expected Captured under V2 eviction order, got {follow:?}"
+    );
     assert!(total_pack_bytes(&root) <= CAP);
     assert_eq!(read_note(&root, "a.md").unwrap(), "now");
     assert_eq!(read_note(&root, "b.md").unwrap(), "now");
@@ -4160,19 +4299,29 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
         ..HistoryRetentionLimits::default()
     };
 
-    // Seed 12 mixed revisions for a.md and b.md (10 auto + 2 manual), plus 12 protected for prot.md.
+    // Seed retention.json explicitly to 10 because 12-version packs use format v2.
+    fs::write(
+        history_dir_for_root(&root).join("retention.json"),
+        r#"{"version":1,"max_versions":10}"#,
+    )
+    .unwrap();
+
+    // Seed 12 mixed revisions for a.md and b.md (10 auto + 2 strong checkpoints), plus 12 protected for prot.md,
+    // using fixed equal-spaced timestamps so tie-breaking ("drop older on tie") is deterministic.
+    let base_ts: u64 = 1_700_000_000_000;
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
         for i in 0..12 {
+            let ts = base_ts + (i as u64) * 1_000;
             let trig = if i >= 10 {
-                HistoryTrigger::ManualSave
+                HistoryTrigger::PreAiEdit
             } else {
                 HistoryTrigger::AutoSave
             };
             for note in ["a.md", "b.md"] {
                 let body = format!("{note}-rev-{i:02}");
                 let next = format!("{note}-next-{i:02}");
-                capture_pre_write_locked(
+                capture_pre_write_locked_at(
                     &root,
                     &lock,
                     note,
@@ -4180,18 +4329,20 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
                     &content_hash(&next),
                     trig,
                     legacy_limits,
+                    ts,
                 )
                 .unwrap();
             }
             let prot_body = format!("prot-rev-{i:02}");
-            capture_pre_write_locked(
+            capture_pre_write_locked_at(
                 &root,
                 &lock,
                 "prot.md",
                 &prot_body,
                 &content_hash(&format!("prot-next-{i:02}")),
-                HistoryTrigger::ManualSave,
+                HistoryTrigger::PreAiEdit,
                 legacy_limits,
+                ts,
             )
             .unwrap();
         }
@@ -4234,7 +4385,7 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
     // Capturing 1 new version in a.md trims a.md to 10 (evicting oldest automatic revisions), leaving b.md untouched at 12.
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
-        let out = capture_pre_write_locked(
+        let out = capture_pre_write_locked_at(
             &root,
             &lock,
             "a.md",
@@ -4245,6 +4396,7 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
                 coalesce_window_ms: 0,
                 ..HistoryRetentionLimits::default()
             },
+            base_ts + 12_000,
         )
         .unwrap();
         assert!(matches!(out, CaptureOutcome::Captured { .. }));
@@ -4256,7 +4408,7 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
         12
     );
     assert_eq!(pack_hash(&b_id), b_pack_before);
-    // Both protected checkpoints (rev-10, rev-11) survived in a.md; oldest automatic (rev-00..02) evicted.
+    // Exact 10 retained for a.md: rev-03..rev-12 (newest first). Oldest automatic rev-00..rev-02 are gone.
     let a_texts: Vec<String> = la_after
         .versions
         .iter()
@@ -4266,15 +4418,17 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
                 .content
         })
         .collect();
-    assert!(a_texts.contains(&"a.md-rev-10".to_string()));
-    assert!(a_texts.contains(&"a.md-rev-11".to_string()));
     assert!(!a_texts.contains(&"a.md-rev-00".to_string()));
+    assert!(!a_texts.contains(&"a.md-rev-01".to_string()));
+    assert!(!a_texts.contains(&"a.md-rev-02".to_string()));
+    let expected_a: Vec<String> = (3..=12).rev().map(|i| format!("a.md-rev-{i:02}")).collect();
+    assert_eq!(a_texts, expected_a);
 
-    // Over-limit protected pack (12 protected entries): automatic capture skips without mutating pack;
-    // protected capture trims to 10 by evicting oldest protected entries.
+    // Over-limit protected pack (12 strong checkpoints): under V2, up to floor(10/2)=5 newest are
+    // strongly protected; on equal 1s gaps, the oldest unprotected rows drop first.
     {
         let lock = acquire_vault_write_lock(&root).unwrap();
-        let auto_skip = capture_pre_write_locked(
+        let auto_cap = capture_pre_write_locked_at(
             &root,
             &lock,
             "prot.md",
@@ -4285,12 +4439,12 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
                 coalesce_window_ms: 0,
                 ..HistoryRetentionLimits::default()
             },
+            base_ts + 12_000,
         )
         .unwrap();
-        assert!(matches!(auto_skip, CaptureOutcome::SkippedOverCap(_)));
-        assert_eq!(pack_hash(&p_id), p_pack_before);
+        assert!(matches!(auto_cap, CaptureOutcome::Captured { .. }));
 
-        let prot_cap = capture_pre_write_locked(
+        let prot_cap = capture_pre_write_locked_at(
             &root,
             &lock,
             "prot.md",
@@ -4298,17 +4452,31 @@ fn h2_over_limit_v163_packs_stay_intact_on_open_preview_and_trim_lazily_on_captu
             &content_hash("prot-next-12"),
             HistoryTrigger::PreAiEdit,
             HistoryRetentionLimits::default(),
+            base_ts + 13_000,
         )
         .unwrap();
         assert!(matches!(prot_cap, CaptureOutcome::Captured { .. }));
     }
     let lp_after = list_note_versions(&root, "prot.md").unwrap();
     assert_eq!(lp_after.versions.len(), 10);
+    let p_texts: Vec<String> = lp_after
+        .versions
+        .iter()
+        .map(|v| {
+            read_version_content(&root, &p_id, v.record_id)
+                .unwrap()
+                .content
+        })
+        .collect();
+    // Exact 10 retained for prot.md (newest first): rev-12, prot-auto, rev-11..rev-04.
+    let mut expected_p = vec!["prot-rev-12".to_string(), "prot-auto".to_string()];
+    expected_p.extend((4..=11).rev().map(|i| format!("prot-rev-{i:02}")));
+    assert_eq!(p_texts, expected_p);
     let oldest_retained =
         read_version_content(&root, &p_id, lp_after.versions.last().unwrap().record_id)
             .unwrap()
             .content;
-    assert_eq!(oldest_retained, "prot-rev-03");
+    assert_eq!(oldest_retained, "prot-rev-04");
     assert_eq!(
         read_version_content(&root, &p_id, lp_after.versions[0].record_id)
             .unwrap()
@@ -4416,8 +4584,8 @@ fn h3_ten_revision_eviction_order_coalescing_and_incompressible_byte_caps() {
                 .content
         })
         .collect();
-    assert!(!contents.contains(&"v0".to_string()));
-    for expected_protected in ["v2", "v4", "v6", "v8"] {
+    // Under V2, all 3 strong checkpoints (v4 PreAiEdit, v6 PreRestore, v8 PreDelete) survive.
+    for expected_protected in ["v4", "v6", "v8"] {
         assert!(contents.contains(&expected_protected.to_string()));
     }
     let _ = h;
@@ -4659,24 +4827,32 @@ fn h6_mcp_append_burst_preserves_exact_pre_agent_revision_within_ten_slots() {
     .unwrap();
     assert_eq!(read_note(&root, "human.md").unwrap(), "human-latest");
 
-    // 8. When all 10 slots hold explicit checkpoints, MCP append succeeds with warning and preserves all 10 checkpoints.
-    create_note_with_content(&root, "full.md", "init").unwrap();
-    let mut full_hash = content_hash("init");
-    for i in 1..=10 {
-        let next = format!("checkpoint-{i:02}");
-        match write_note_with_history(
-            &root,
-            "full.md",
-            &next,
-            Some(&full_hash),
-            false,
-            HistoryTrigger::ManualSave,
-            HistoryRequirement::BestEffort,
-        )
-        .unwrap()
-        {
-            CheckedWriteOutcome::Saved { content_hash, .. } => full_hash = content_hash,
-            other => panic!("checkpoint {i} failed: {other:?}"),
+    // 8. When all 10 slots hold ManualSave versions with fixed past timestamps (1,000 ms gaps),
+    // MCP append succeeds cleanly without warning, keeps 10 versions, and retains checkpoint-09 and checkpoint-10.
+    create_note_with_content(&root, "full.md", "checkpoint-10").unwrap();
+    let full_hash = content_hash("checkpoint-10");
+    {
+        let lock = acquire_vault_write_lock(&root).unwrap();
+        let limits = HistoryRetentionLimits::default();
+        let seed_ts: u64 = 1_000_000;
+        for i in 0..10u64 {
+            let prev = if i == 0 {
+                "init".to_string()
+            } else {
+                format!("checkpoint-{i:02}")
+            };
+            let next = format!("checkpoint-{:02}", i + 1);
+            capture_pre_write_locked_at(
+                &root,
+                &lock,
+                "full.md",
+                &prev,
+                &content_hash(&next),
+                HistoryTrigger::ManualSave,
+                limits,
+                seed_ts + i * 1_000,
+            )
+            .unwrap();
         }
     }
     let before_full: Vec<String> = {
@@ -4692,20 +4868,23 @@ fn h6_mcp_append_burst_preserves_exact_pre_agent_revision_within_ten_slots() {
             })
             .collect()
     };
+    // Under V2, 10 ManualSave slots are NOT strong checkpoints, so MCP append succeeds cleanly
+    // while keeping 10 versions total.
     match append_to_note_with_history(&root, "full.md", "mcp-overflow", Some(&full_hash)).unwrap() {
         AppendNoteOutcome::Appended {
             history_warning, ..
         } => {
             assert!(
-                history_warning.is_some(),
-                "expected unavailable-protection warning when all 10 slots are explicit checkpoints"
+                history_warning.is_none(),
+                "unexpected warning when evicting non-strong ManualSave slots: {history_warning:?}"
             );
         }
-        other => panic!("expected Appended with warning, got {other:?}"),
+        other => panic!("expected Appended, got {other:?}"),
     }
     let after_full: Vec<String> = {
         let l = list_note_versions(&root, "full.md").unwrap();
         let nid = l.note_id.unwrap();
+        assert_eq!(l.versions.len(), 10);
         l.versions
             .iter()
             .map(|v| {
@@ -4715,7 +4894,8 @@ fn h6_mcp_append_burst_preserves_exact_pre_agent_revision_within_ten_slots() {
             })
             .collect()
     };
-    assert_eq!(after_full, before_full);
+    assert!(after_full.contains(&before_full[0]));
+    assert!(after_full.contains(&"checkpoint-10".to_string()));
 
     let _ = fs::remove_dir_all(&root);
 }

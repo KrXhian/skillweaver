@@ -50,6 +50,38 @@ function formatClockNoSeconds(d) {
 }
 
 /**
+ * Local minute bucket key used to detect timestamps sharing the same clock minute.
+ */
+export function getHistoryMinuteKey(ms) {
+  const t = Number(ms);
+  if (!Number.isFinite(t) || t <= 0) return "";
+  const d = new Date(t);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}-${d.getHours()}-${d.getMinutes()}`;
+}
+
+/**
+ * Formats a Version History clock time (e.g. "4:21 PM"), including seconds when requested.
+ */
+export function formatHistoryClockTime(ms, { includeSeconds = false } = {}) {
+  const t = Number(ms);
+  if (!Number.isFinite(t) || t <= 0) return "Unknown time";
+  const d = new Date(t);
+  if (!includeSeconds) return formatClockNoSeconds(d);
+  try {
+    return d.toLocaleTimeString(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    const h = d.getHours();
+    const m = String(d.getMinutes()).padStart(2, "0");
+    const s = String(d.getSeconds()).padStart(2, "0");
+    return `${h}:${m}:${s}`;
+  }
+}
+
+/**
  * Formats an edit timestamp as human-friendly relative text.
  * Clamps future/negative clock skew to 0 so labels never show negative ages.
  */

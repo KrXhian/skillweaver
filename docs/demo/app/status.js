@@ -24,6 +24,167 @@ import {
 /**
  * Status bar metrics, git branch badge, fold button, breadcrumbs, and backlinks handlers.
  */
+function basenameForBacklink(target) {
+  const clean = String(target || "").trim().replace(/^<|>$/g, "").replace(/\\/g, "/");
+  const base = clean.split("/").pop() || clean;
+  return base.trim();
+}
+
+/**
+ * Formats a raw backlink snippet for plain-text display in the Backlinks list.
+ * Handles both complete and truncated Markdown markers without modifying Rust search output.
+ */
+export function formatBacklinkSnippet(snippet, fallbackRelPath = "") {
+  const raw = String(snippet ?? "").trim();
+  if (!raw) return String(fallbackRelPath || "");
+
+  const hadEllipsis = raw.endsWith("…");
+  let s = hadEllipsis ? raw.slice(0, -1) : raw;
+
+  // Strip HTML comments (complete and truncated).
+  s = s.replace(/<!--[\s\S]*?-->/g, " ").replace(/<!--[\s\S]*$/g, "");
+
+  // Protect backslash-escaped Markdown punctuation so marker stripping leaves the plain char.
+  const escapedChars = [];
+  s = s.replace(/\x00/g, "").replace(/\\([\\`*_{}\[\]()#+\-.!~=|>$<])/g, (_, ch) => {
+    const idx = escapedChars.length;
+    escapedChars.push(ch);
+    return `\x00SWESC${idx}\x00`;
+  });
+
+  // Strip leading block prefixes (looping handles nested forms like `> - [x] `).
+  let prev = null;
+  while (s !== prev) {
+    prev = s;
+    s = s
+      .replace(/^\s*(?:>\s*)+/, "")
+      .replace(/^\s*#{1,6}\s+/, "")
+      .replace(/^\s*[-*+]\s+\[[ xX]\]\s*/, "")
+      .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")
+      .replace(/^\s*\|+\s*/, "");
+  }
+
+  // Strip trailing table pipe separators and block anchor IDs.
+  s = s.replace(/\s*\|+\s*$/, "").replace(/\s+\^[A-Za-z0-9-]+$/g, "");
+
+  // Convert images before links (complete and truncated).
+  s = s.replace(/!\[\[([^\]|\n]+)\|([^\]\n]+)\]\]/g, (_, target, alt) => {
+    const trimmedAlt = alt.trim();
+    if (!trimmedAlt || /^\d+(?:x\d+)?$/i.test(trimmedAlt)) {
+      return basenameForBacklink(target);
+    }
+    return trimmedAlt;
+  });
+  s = s.replace(/!\[\[([^\]\n]+)\]\]/g, (_, target) => basenameForBacklink(target));
+  s = s.replace(/!\[\[([^\]|\n]+)\|([^\]\n]*)$/g, (_, target, alt) => {
+    const trimmedAlt = alt.trim();
+    if (!trimmedAlt || /^\d+(?:x\d+)?$/i.test(trimmedAlt)) {
+      return basenameForBacklink(target);
+    }
+    return trimmedAlt;
+  });
+  s = s.replace(/!\[\[([^\]\n]*)$/g, (_, target) => basenameForBacklink(target));
+
+  s = s.replace(/!\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_, alt, url) => {
+    const trimmedAlt = alt.trim();
+    return trimmedAlt || basenameForBacklink(url);
+  });
+  s = s.replace(/!\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?)$/g, (_, alt, url) => {
+    const trimmedAlt = alt.trim();
+    return trimmedAlt || basenameForBacklink(url);
+  });
+  s = s.replace(/!\[([^\]\n]*)$/g, (_, alt) => alt.trim());
+
+  // Convert wikilinks (complete and truncated), preserving #heading and ^block targets.
+  s = s.replace(/\[\[([^\]|\n]+)\|([^\]\n]+)\]\]/g, (_, target, label) => {
+    return label.trim() || target.trim();
+  });
+  s = s.replace(/\[\[([^\]\n]+)\]\]/g, (_, target) => target.trim());
+  s = s.replace(/\[\[([^\]|\n]+)\|([^\]\n]*)$/g, (_, target, label) => {
+    return label.trim() || target.trim();
+  });
+  s = s.replace(/\[\[([^\]\n]*)$/g, (_, target) => target.trim());
+
+  // Convert Markdown links (complete and truncated), allowing one level of balanced parentheses.
+  s = s.replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, "$1");
+  s = s.replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?)$/g, "$1");
+  s = s.replace(/\[([^\]\n]+)$/g, "$1");
+
+  // Unwrap inline spans (including Skillweaver colors) and remove remaining HTML tags.
+  let spanPrev = null;
+  while (s !== spanPrev) {
+    spanPrev = s;
+    s = s.replace(/<span\b[^>]*>([\s\S]*?)<\/span>/gi, "$1");
+  }
+  s = s.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  s = s.replace(/<\/?[A-Za-z][^>]*>/g, "");
+  s = s.replace(/<[A-Za-z][^>]*$/g, "");
+
+  // Strip inline math delimiters (complete and truncated non-currency math).
+  s = s.replace(/\$\$([^$\n]+)\$\$/g, "$1");
+  s = s.replace(/\$\$([^$\n]+)$/g, "$1");
+  s = s.replace(/\$([^$\n]+)\$/g, "$1");
+  s = s.replace(/(^|[^\d\\])\$([A-Za-z\\{][^$\n]*)$/g, "$1$2");
+
+  // Strip complete inline formatting markers.
+  s = s
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1")
+    .replace(/==([^=\n]+)==/g, "$1")
+    .replace(/~~([^~\n]+)~~/g, "$1")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1$2")
+    .replace(/(^|[^_])_([^_\n]+)_/g, "$1$2");
+
+  // Strip truncated/unclosed inline formatting markers.
+  s = s
+    .replace(/\*\*/g, "")
+    .replace(/==/g, "")
+    .replace(/~~/g, "")
+    .replace(/`/g, "")
+    .replace(/__/g, "");
+  s = s.replace(/(^|\s)\*(?=\S)/g, "$1").replace(/(\S)\*(?=\s|$)/g, "$1");
+
+  // Restore backslash-escaped characters as plain characters (renderBacklinks still runs escapeHtml).
+  if (escapedChars.length > 0) {
+    s = s.replace(/\x00SWESC(\d+)\x00/g, (_, idx) => escapedChars[Number(idx)] ?? "");
+  }
+
+  // Clean internal table pipes and collapse whitespace.
+  s = s.replace(/\s*\|\s*/g, " ").replace(/\s+/g, " ").trim();
+
+  if (!s) return String(fallbackRelPath || "");
+  return hadEllipsis && !s.endsWith("…") ? `${s}…` : s;
+}
+
+function pluralUnit(count, singular, plural) {
+  return count === 1 ? singular : plural;
+}
+
+export function formatStatusCounts(tot, sel = null) {
+  const wordUnit = pluralUnit(tot.words, "word", "words");
+  const charUnit = pluralUnit(tot.chars, "char", "chars");
+  const tokenUnit = pluralUnit(tot.tokens, "token", "tokens");
+  if (sel) {
+    return {
+      words: `${sel.words.toLocaleString()} / ${tot.words.toLocaleString()} ${wordUnit}`,
+      chars: `${sel.chars.toLocaleString()} / ${tot.chars.toLocaleString()} ${charUnit}`,
+      tokens: `~${sel.tokens.toLocaleString()} / ~${tot.tokens.toLocaleString()} ${tokenUnit}`,
+      tokensTitle: `Selected ~${sel.tokens.toLocaleString()} ${pluralUnit(sel.tokens, "token", "tokens")} · Full note ~${tot.tokens.toLocaleString()} ${tokenUnit}`,
+    };
+  }
+  const blockNote =
+    typeof tot.blockCount === "number"
+      ? ` across ${tot.blockCount} ${pluralUnit(tot.blockCount, "block", "blocks")}`
+      : "";
+  return {
+    words: `${tot.words.toLocaleString()} ${wordUnit}`,
+    chars: `${tot.chars.toLocaleString()} ${charUnit}`,
+    tokens: `~${tot.tokens.toLocaleString()} ${tokenUnit}`,
+    tokensTitle: `Estimated LLM input tokens (~${tot.tokens.toLocaleString()}${blockNote})`,
+  };
+}
+
 export function createStatusHandlers(ctx) {
   const incMetrics = new IncrementalBlockMetrics();
   let pendingDirtyMeta = null;
@@ -327,26 +488,19 @@ export function createStatusHandlers(ctx) {
     setHidden(ctx.el.statusChars, false);
     setHidden(ctx.el.statusTokens, !ctx.state.prefs?.show_token_count);
 
+    const formatted = formatStatusCounts(tot, sel);
     if (sel) {
       selectionMetricsVisible = true;
       setText(ctx.el.statusSelectionBadge, sel.label);
       setHidden(ctx.el.statusSelectionBadge, false);
-      setText(ctx.el.statusWords, `${sel.words.toLocaleString()} / ${tot.words.toLocaleString()} words`);
-      setText(ctx.el.statusChars, `${sel.chars.toLocaleString()} / ${tot.chars.toLocaleString()} chars`);
-      setText(ctx.el.statusTokens, `~${sel.tokens.toLocaleString()} / ~${tot.tokens.toLocaleString()} tokens`);
-      setTitle(
-        ctx.el.statusTokens,
-        `Selected ~${sel.tokens.toLocaleString()} tokens · Full note ~${tot.tokens.toLocaleString()} tokens`
-      );
     } else {
       selectionMetricsVisible = false;
       setHidden(ctx.el.statusSelectionBadge, true);
-      setText(ctx.el.statusWords, `${tot.words.toLocaleString()} words`);
-      setText(ctx.el.statusChars, `${tot.chars.toLocaleString()} chars`);
-      setText(ctx.el.statusTokens, `~${tot.tokens.toLocaleString()} tokens`);
-      const blockNote = typeof tot.blockCount === "number" ? ` across ${tot.blockCount} blocks` : "";
-      setTitle(ctx.el.statusTokens, `Estimated LLM input tokens (~${tot.tokens.toLocaleString()}${blockNote})`);
     }
+    setText(ctx.el.statusWords, formatted.words);
+    setText(ctx.el.statusChars, formatted.chars);
+    setText(ctx.el.statusTokens, formatted.tokens);
+    setTitle(ctx.el.statusTokens, formatted.tokensTitle);
 
     if (ctx.el.statusReadtime) {
       if (tot.words > 0) {
@@ -592,7 +746,7 @@ export function createStatusHandlers(ctx) {
         (bl) => `
           <button class="backlink-item" data-rel="${escapeHtml(bl.source_rel_path)}">
             <span class="backlink-title">${escapeHtml(bl.source_title)}</span>
-            <span class="backlink-snippet">${escapeHtml(bl.snippet || bl.source_rel_path)}</span>
+            <span class="backlink-snippet">${escapeHtml(formatBacklinkSnippet(bl.snippet, bl.source_rel_path))}</span>
           </button>
         `
       )

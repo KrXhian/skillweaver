@@ -45,6 +45,9 @@ export function createSaveCoordinator({
   let lastSaveError = null;
   let failureNotified = false;
   let inFlightPromise = null;
+  let saveEpoch = 0;
+  const saveSettledListeners = new Set();
+  let settledNotifyScheduled = false;
   let pendingForce = false;
   let pendingExpectAbsent = false;
   let pendingExpectedHashOverride = null;
@@ -150,6 +153,32 @@ export function createSaveCoordinator({
     return inFlightPromise !== null;
   }
 
+  function getSaveEpoch() {
+    return saveEpoch;
+  }
+
+  function onSaveSettled(fn) {
+    if (typeof fn !== "function") return () => {};
+    saveSettledListeners.add(fn);
+    return () => saveSettledListeners.delete(fn);
+  }
+
+  function notifySaveSettled() {
+    if (settledNotifyScheduled || saveSettledListeners.size === 0) return;
+    settledNotifyScheduled = true;
+    Promise.resolve().then(() => {
+      settledNotifyScheduled = false;
+      if (inFlightPromise !== null) return;
+      for (const fn of Array.from(saveSettledListeners)) {
+        try {
+          fn({ saveEpoch });
+        } catch {
+          // Ignore subscriber errors
+        }
+      }
+    });
+  }
+
   function resetForNote(vaultPath, relPath) {
     clearAutosaveTimer();
     clearRetryState();
@@ -227,6 +256,8 @@ export function createSaveCoordinator({
     pendingTrigger = "auto";
     pendingRequiresRollback = false;
     setSaveStatus?.("saving");
+    // Advance epoch before invoking IPC so any disk check spanning this save is discarded.
+    saveEpoch += 1;
 
     const promise = (async () => {
       try {
@@ -236,6 +267,7 @@ export function createSaveCoordinator({
           mode: payload.mode,
           rawMd: payload.rawMd,
           blocks: payload.blocks,
+          baseSnap: payload.baseSnap ?? null,
           expectedHash: effectiveExpectedHash,
           expectAbsent: Boolean(expectAbsent),
           force: wireForce,
@@ -254,7 +286,7 @@ export function createSaveCoordinator({
               pendingRequiresRollback = true;
             }
             setDirtyFlag?.(editRev > savedRev);
-            await onConflict?.({ relPath: fileToSave, res });
+            await onConflict?.({ vaultPath: vaultToSave, relPath: fileToSave, res });
           }
           return false;
         }
@@ -268,6 +300,7 @@ export function createSaveCoordinator({
             vaultPath: vaultToSave,
             relPath: fileToSave,
             mode: payload.mode,
+            baseSnap: payload.baseSnap ?? null,
             res,
             isFullyClean: !hasNewerEdits,
           });
@@ -341,6 +374,9 @@ export function createSaveCoordinator({
       if (inFlightPromise === promise) {
         inFlightPromise = null;
       }
+      // Advance epoch strictly after onSaved/onConflict/error handlers have updated state.
+      saveEpoch += 1;
+      notifySaveSettled();
     }
   }
 
@@ -481,6 +517,8 @@ export function createSaveCoordinator({
     clearRetryTimer,
     isDirty,
     hasInFlight,
+    getSaveEpoch,
+    onSaveSettled,
     hasPendingRetry: () => retryTimer !== null,
     getRevisions: () => ({ editRev, savedRev }),
   };
@@ -684,9 +722,30 @@ export function createCloseGuard({
     return false;
   }
 
+  async function prepareForUpdate() {
+    onFlushPrefs?.();
+    if (hasConflict?.()) {
+      return { ok: false, reason: "conflict" };
+    }
+    while (saveCoordinator.isDirty() || saveCoordinator.hasInFlight()) {
+      const ok = await saveCoordinator.flushSave({ drainNewer: true });
+      if (!ok || hasConflict?.()) {
+        return { ok: false, reason: hasConflict?.() ? "conflict" : "save_failed" };
+      }
+    }
+    return { ok: true, reason: null };
+  }
+
   return {
     requestClose: () => request(true),
     requestHideToTray: () => request(false),
+    prepareForUpdate,
+    allowUpdateExit: () => {
+      closingAllowed = true;
+    },
+    disallowUpdateExit: () => {
+      closingAllowed = false;
+    },
     handleBeforeUnload,
     isClosingAllowed: () => closingAllowed,
   };

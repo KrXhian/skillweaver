@@ -347,3 +347,230 @@ fn create_note_for_vault_handles_252_char_name_and_surfaces_sidecar_error() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn point2a_registering_another_active_note_must_not_evict_previous_active_note() {
+    let mut cache = super::BlockBaseCache::default();
+    let id_a = cache.register("note A\n".to_string());
+    let id_c = cache.register("note C\n".to_string());
+    let id_b = cache.register("note B\n".to_string());
+    assert_eq!(
+        cache.get(id_a).as_deref().map(String::as_str),
+        Some("note A\n")
+    );
+    assert_eq!(
+        cache.get(id_c).as_deref().map(String::as_str),
+        Some("note C\n")
+    );
+    assert_eq!(
+        cache.get(id_b).as_deref().map(String::as_str),
+        Some("note B\n")
+    );
+}
+
+#[test]
+fn point2b_repeated_pending_checks_of_same_text_reuse_id_and_do_not_evict() {
+    let mut cache = super::BlockBaseCache::default();
+    let id_ext = cache.register("external change\n".to_string());
+    let initial_bytes = cache.total_bytes();
+    let initial_len = cache.len();
+    for _ in 0..20 {
+        let id_again = cache.register("external change\n".to_string());
+        assert_eq!(id_again, id_ext, "identical text must return the same id");
+    }
+    assert_eq!(cache.len(), initial_len);
+    assert_eq!(cache.total_bytes(), initial_bytes);
+    assert_eq!(
+        cache.get(id_ext).as_deref().map(String::as_str),
+        Some("external change\n")
+    );
+}
+
+#[test]
+fn point2c_missing_base_id_refuses_without_disk_or_serialize_fallback() {
+    use super::notes::{
+        save_note_blocks_with_cache, serialize_blocks_to_md_with_cache, BASE_ID_MISSING_ERR,
+    };
+    use crate::markdown::{parse_markdown, Block};
+    use std::sync::Mutex;
+
+    let root = temp_dir("base_missing");
+    let orig =
+        "\u{FEFF}# Title\r\n\r\nalpha\r\n\r\n* star bullet\r\n\r\n~~~js\r\nlet a = 1;\r\n~~~\r\n";
+    vault::create_note(&root, "note").unwrap();
+    vault::write_note(&root, "note.md", orig).unwrap();
+    let watcher = VaultWatcherState::default();
+    let cache = Mutex::new(super::BlockBaseCache::default());
+
+    let mut blocks = parse_markdown(orig);
+    if let Block::Paragraph { content, .. } = &mut blocks[1] {
+        *content = "alpha edited".to_string();
+    }
+    let expected_hash = vault::content_hash(orig);
+
+    // Normal save with unknown base_id writes nothing and returns base_missing: true.
+    let res = save_note_blocks_with_cache(
+        &root,
+        &watcher,
+        &cache,
+        "note.md",
+        blocks.clone(),
+        Some(&expected_hash),
+        Some(false),
+        Some(false),
+        None,
+        None,
+        None,
+        None,
+        Some(999),
+    )
+    .unwrap();
+    assert!(res.base_missing);
+    assert!(!res.conflict);
+    assert_eq!(vault::read_note(&root, "note.md").unwrap(), orig);
+
+    // Force overwrite with unknown base_id also refuses instead of calling serialize_markdown.
+    let res_force = save_note_blocks_with_cache(
+        &root,
+        &watcher,
+        &cache,
+        "note.md",
+        blocks.clone(),
+        None,
+        Some(false),
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+        Some(999),
+    )
+    .unwrap();
+    assert!(res_force.base_missing);
+    assert!(!res_force.conflict);
+    assert_eq!(vault::read_note(&root, "note.md").unwrap(), orig);
+
+    // serialize_blocks_to_md with unknown base_id returns BASE_ID_MISSING error.
+    let err = serialize_blocks_to_md_with_cache(
+        Some(&root),
+        &cache,
+        &blocks,
+        Some("note.md"),
+        None,
+        Some(999),
+    )
+    .unwrap_err();
+    assert_eq!(err, BASE_ID_MISSING_ERR);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn point2_recreate_and_save_after_eviction_preserves_other_bytes() {
+    use super::notes::save_note_blocks_with_cache;
+    use crate::markdown::{parse_markdown, Block};
+    use std::sync::Mutex;
+
+    let root = temp_dir("recreate_after_evict");
+    let orig = "\u{FEFF}alpha\r\n\r\n\r\n* keep star\r\n\r\n| A   | B   |\r\n| --- | --- |\r\n| 1   | 2   |\r\n\r\n~~~js\r\nlet x = 1;\r\n~~~\r\n";
+    vault::create_note(&root, "note").unwrap();
+    vault::write_note(&root, "note.md", orig).unwrap();
+    let watcher = VaultWatcherState::default();
+    let cache = Mutex::new(super::BlockBaseCache::default());
+    let lost_id = cache.lock().unwrap().register(orig.to_string());
+    // Delete the file on disk and evict the cached base id.
+    vault::delete_entry(&root, "note.md").unwrap();
+    {
+        let mut c = cache.lock().unwrap();
+        for i in 0..super::MAX_BLOCK_BASE_ENTRIES {
+            c.register(format!("filler {i}\n"));
+        }
+        assert!(c.get(lost_id).is_none());
+    }
+
+    let mut blocks = parse_markdown(orig);
+    if let Block::Paragraph { content, .. } = &mut blocks[0] {
+        *content = "alpha edited".to_string();
+    }
+
+    // Attempt 1 (lost base_id): refuses, file stays absent.
+    let first = save_note_blocks_with_cache(
+        &root,
+        &watcher,
+        &cache,
+        "note.md",
+        blocks.clone(),
+        None,
+        Some(true),
+        Some(false),
+        None,
+        None,
+        None,
+        None,
+        Some(lost_id),
+    )
+    .unwrap();
+    assert!(first.base_missing);
+    assert!(vault::read_note(&root, "note.md").is_err());
+
+    // Attempt 2 (UI retries with loadedBaseMd): recreates note changing ONLY the edited block.
+    let second = save_note_blocks_with_cache(
+        &root,
+        &watcher,
+        &cache,
+        "note.md",
+        blocks,
+        None,
+        Some(true),
+        Some(false),
+        None,
+        None,
+        None,
+        Some(orig.to_string()),
+        None,
+    )
+    .unwrap();
+    assert!(!second.base_missing);
+    assert!(!second.conflict);
+    assert!(second.base_id.is_some());
+    let expected = orig.replacen("alpha", "alpha edited", 1);
+    assert_eq!(vault::read_note(&root, "note.md").unwrap(), expected);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn point2_memory_cap_with_10mb_note() {
+    let mut cache = super::BlockBaseCache::default();
+    let ten_mb = 10 * 1024 * 1024;
+    let mut n1 = "A".repeat(ten_mb);
+    n1.push('1');
+    let mut n2 = "B".repeat(ten_mb);
+    n2.push('2');
+    let mut n3 = "C".repeat(ten_mb);
+    n3.push('3');
+
+    let id1 = cache.register(n1.clone());
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.total_bytes(), n1.len());
+
+    // Re-registering the same 10 MB note keeps exact same id and byte count.
+    assert_eq!(cache.register(n1), id1);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.total_bytes(), ten_mb + 1);
+
+    // Two distinct 10 MB notes fit under 24 MiB cap.
+    let id2 = cache.register(n2);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.total_bytes() <= super::MAX_BLOCK_BASE_BYTES);
+    assert!(cache.get(id1).is_some());
+    assert!(cache.get(id2).is_some());
+
+    // Third distinct 10 MB note evicts oldest (id1 was promoted to MRU by get above, so id2? wait: get(id2) made id2 MRU, so id1 evicted).
+    let id3 = cache.register(n3);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.total_bytes() <= super::MAX_BLOCK_BASE_BYTES);
+    assert!(cache.get(id1).is_none());
+    assert!(cache.get(id2).is_some());
+    assert!(cache.get(id3).is_some());
+}

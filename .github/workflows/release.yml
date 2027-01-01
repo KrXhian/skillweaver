@@ -10,7 +10,67 @@ permissions:
   contents: read
 
 jobs:
+  check-release:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Check release versions, tag, and updater public key
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node scripts/check-release.mjs
+
+      - name: Verify tagged commit is on main
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: powershell
+        run: |
+          git rev-parse --verify refs/remotes/origin/main | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Could not find refs/remotes/origin/main to verify release commit ancestry."
+            exit 1
+          }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Tagged commit is not on main. Tag releases only from main."
+            exit 1
+          }
+          Write-Host "Verified tagged commit is an ancestor of origin/main."
+
+      - name: Run frontend test suites
+        shell: powershell
+        run: |
+          $rogue = Get-ChildItem -Path ui -Recurse -Filter "*.test.js" -File
+          if ($rogue -and $rogue.Count -gt 0) {
+            Write-Error "Unexpected test files inside ui/ (keep tests in ui-tests/ so release binaries stay clean)"
+            exit 1
+          }
+          $tests = Get-ChildItem -Path ui-tests -Recurse -Filter "*.test.js" -File | Sort-Object FullName | ForEach-Object { $_.FullName }
+          if (-not $tests -or $tests.Count -eq 0) {
+            Write-Error "No frontend *.test.js files found under ui-tests/"
+            exit 1
+          }
+          Write-Host "Running $($tests.Count) frontend test files..."
+          & node --experimental-detect-module --test @tests
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify web demo sync and command coverage
+        run: node scripts/check-demo-sync.mjs
+
   build-windows:
+    needs: check-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -18,9 +78,11 @@ jobs:
           - runner: windows-latest
             arch: x64
             binary: skillweaver-windows-x64.exe
+            installer: skillweaver-windows-x64-setup.exe
           - runner: windows-11-arm
             arch: arm64
             binary: skillweaver-windows-arm64.exe
+            installer: skillweaver-windows-arm64-setup.exe
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -28,74 +90,195 @@ jobs:
       attestations: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.101.0
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core-engine -> target
 
       - name: Run unit tests
         run: cargo test --locked --manifest-path core-engine/Cargo.toml
 
-      - name: Build release executable
+      - name: Build portable release executable
         run: cargo build --release --locked --manifest-path core-engine/Cargo.toml
 
-      - name: Stage portable executable and checksum
+      - name: Stage portable executable before bundling installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "core-engine/target/release/skillweaver.exe" "dist/${{ matrix.binary }}"
+          $raw = [System.IO.File]::ReadAllBytes("dist/${{ matrix.binary }}")
+          $text = [System.Text.Encoding]::ASCII.GetString($raw)
+          if (-not $text.Contains("__TAURI_BUNDLE_TYPE_VAR_UNK")) {
+            Write-Error "Portable binary is missing the unpatched bundle marker (__TAURI_BUNDLE_TYPE_VAR_UNK)."
+            exit 1
+          }
           $hash = (Get-FileHash "dist/${{ matrix.binary }}" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ${{ matrix.binary }}" | Set-Content -Path "dist/${{ matrix.binary }}.sha256" -Encoding ASCII
 
-      - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v2
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version 2.13.1 --locked
+
+      - name: Build NSIS installer
+        working-directory: core-engine
+        run: cargo tauri build --bundles nsis --ci -- --locked
+
+      - name: Stage NSIS installer and checksum
+        shell: pwsh
+        run: |
+          $nsisDir = "core-engine/target/release/bundle/nsis"
+          $setup = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Select-Object -First 1
+          if (-not $setup) {
+            Write-Error "No NSIS setup executable found in $nsisDir"
+            exit 1
+          }
+          Copy-Item $setup.FullName "dist/${{ matrix.installer }}"
+          $hash = (Get-FileHash "dist/${{ matrix.installer }}" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ matrix.installer }}" | Set-Content -Path "dist/${{ matrix.installer }}.sha256" -Encoding ASCII
+
+      - name: Generate build provenance attestation for portable executable
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: dist/${{ matrix.binary }}
 
+      - name: Generate build provenance attestation for installer
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/${{ matrix.installer }}
+
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: skillweaver-windows-${{ matrix.arch }}
           path: |
             dist/${{ matrix.binary }}
             dist/${{ matrix.binary }}.sha256
+            dist/${{ matrix.installer }}
+            dist/${{ matrix.installer }}.sha256
           retention-days: 30
 
-  publish-release:
+  sign-release:
     needs: build-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.101.0
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version 2.13.1 --locked
+
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: skillweaver-windows-*
           merge-multiple: true
           path: dist
 
-      - name: Assemble SHA256SUMS.txt
-        run: cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS.txt
+      - name: Sign installers and generate latest.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY secret is missing" >&2
+            exit 1
+          fi
+          cargo tauri signer sign dist/skillweaver-windows-x64-setup.exe
+          cargo tauri signer sign dist/skillweaver-windows-arm64-setup.exe
+          cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS.txt
+          VERSION="${RELEASE_TAG#v}"
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.RELEASE_TAG.replace(/^v/, "");
+            const repo = process.env.GITHUB_REPO;
+            const tag = process.env.RELEASE_TAG;
+            const sigX64 = fs.readFileSync("dist/skillweaver-windows-x64-setup.exe.sig", "utf8").trim();
+            const sigArm64 = fs.readFileSync("dist/skillweaver-windows-arm64-setup.exe.sig", "utf8").trim();
+            const manifest = {
+              version,
+              pub_date: new Date().toISOString(),
+              platforms: {
+                "windows-x86_64": {
+                  url: `https://github.com/${repo}/releases/download/${tag}/skillweaver-windows-x64-setup.exe`,
+                  signature: sigX64,
+                },
+                "windows-aarch64": {
+                  url: `https://github.com/${repo}/releases/download/${tag}/skillweaver-windows-arm64-setup.exe`,
+                  signature: sigArm64,
+                },
+              },
+            };
+            fs.writeFileSync("dist/latest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          '
+          node scripts/check-release.mjs --latest-json dist/latest.json --expected-version "$VERSION"
+
+      - name: Upload signed release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-release
+          path: |
+            dist/skillweaver-windows-x64.exe
+            dist/skillweaver-windows-arm64.exe
+            dist/skillweaver-windows-x64-setup.exe
+            dist/skillweaver-windows-arm64-setup.exe
+            dist/SHA256SUMS.txt
+            dist/latest.json
+          retention-days: 30
+
+  publish-release:
+    needs: sign-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signed-release
+          path: dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           files: |
             dist/skillweaver-windows-x64.exe
             dist/skillweaver-windows-arm64.exe
+            dist/skillweaver-windows-x64-setup.exe
+            dist/skillweaver-windows-arm64-setup.exe
             dist/SHA256SUMS.txt
+            dist/latest.json
 
   publish-website:
-    needs: publish-release
-    if: always() && (needs.publish-release.result == 'success' || github.event_name == 'workflow_dispatch')
+    needs: [check-release, publish-release]
+    if: always() && needs.check-release.result == 'success' && (needs.publish-release.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pages: write
@@ -105,24 +288,33 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+
+      - name: Download latest.json from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p docs/updates
+          gh release download --repo "${{ github.repository }}" --pattern "latest.json" --dir docs/updates --clobber
+          node scripts/check-release.mjs --latest-json docs/updates/latest.json
 
       - name: Verify web demo sync and command coverage
         run: node scripts/check-demo-sync.mjs
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: docs
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

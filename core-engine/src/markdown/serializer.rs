@@ -88,6 +88,44 @@ fn push_prefixed_lines(out: &mut String, prefix: &str, text: &str) {
     }
 }
 
+/// Shared tight-pair rule used by both `serialize_markdown` and `patch_markdown`.
+pub(super) fn is_tight_pair_blocks(prev: &Block, next: &Block) -> bool {
+    if matches!(
+        (prev, next),
+        (Block::Paragraph { .. }, Block::Paragraph { .. })
+            | (Block::Quote { .. }, Block::Quote { .. })
+    ) || matches!(
+        (prev, next),
+        (
+            Block::Quote {
+                indent: Some(ind), ..
+            },
+            Block::Paragraph { .. }
+        ) if *ind >= 4
+    ) {
+        return false;
+    }
+    let meta = |b: &Block| -> (u8, u8) {
+        match b {
+            Block::BulletList { indent, .. } => (1, indent.unwrap_or(0).min(24)),
+            Block::NumberedList { indent, .. } => (2, indent.unwrap_or(0).min(24)),
+            Block::Todo { indent, .. } => (3, indent.unwrap_or(0).min(24)),
+            Block::Paragraph { indent, .. }
+            | Block::Quote { indent, .. }
+            | Block::Code { indent, .. }
+            | Block::Math { indent, .. }
+            | Block::Image { indent, .. } => (0, indent.unwrap_or(0).min(24)),
+            _ => (0, 0),
+        }
+    };
+    let (prev_kind, prev_ind) = meta(prev);
+    let (kind, blk_indent) = meta(next);
+    (kind != 0 && prev_kind == kind)
+        || (kind != 0 && prev_kind != 0 && (blk_indent > 0 || prev_ind > 0))
+        || (blk_indent > 0 && (prev_kind != 0 || prev_ind > 0))
+        || (kind != 0 && prev_ind > 0)
+}
+
 /// Serializes editor blocks back into clean standard Markdown.
 pub fn serialize_markdown(blocks: &[Block]) -> String {
     if blocks.is_empty() {
@@ -103,24 +141,20 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
 
     let mut out = String::new();
     let mut numbered_stack: Vec<(u8, u32)> = Vec::new();
-    let mut prev_list_kind: u8 = 0; // 1 = bullet, 2 = numbered, 3 = todo, 0 = other
-    let mut prev_indent: u8 = 0;
+    let mut prev_block: Option<&Block> = None;
 
-    let push_serialized = |out: &mut String,
-                           prev_kind: &mut u8,
-                           prev_ind: &mut u8,
-                           kind: u8,
-                           blk_indent: u8,
-                           has_prefix_comments: bool,
-                           force_paragraph_break: bool,
-                           chunk: &str| {
+    fn push_serialized<'a>(
+        out: &mut String,
+        prev_blk: &mut Option<&'a Block>,
+        cur_blk: &'a Block,
+        has_prefix_comments: bool,
+        force_paragraph_break: bool,
+        chunk: &str,
+    ) {
         if !out.is_empty() {
             let tight_list_pair = !has_prefix_comments
                 && !force_paragraph_break
-                && ((kind != 0 && *prev_kind == kind)
-                    || (kind != 0 && *prev_kind != 0 && (blk_indent > 0 || *prev_ind > 0))
-                    || (blk_indent > 0 && (*prev_kind != 0 || *prev_ind > 0))
-                    || (kind != 0 && *prev_ind > 0));
+                && prev_blk.is_some_and(|prev| is_tight_pair_blocks(prev, cur_blk));
             if tight_list_pair {
                 out.push('\n');
             } else {
@@ -128,24 +162,14 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
             }
         }
         out.push_str(chunk);
-        *prev_kind = kind;
-        *prev_ind = blk_indent;
-    };
+        *prev_blk = Some(cur_blk);
+    }
 
     for block in blocks {
         match block {
             Block::Frontmatter { raw, .. } => {
                 numbered_stack.clear();
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    0,
-                    false,
-                    false,
-                    raw,
-                );
+                push_serialized(&mut out, &mut prev_block, block, false, false, raw);
             }
             Block::RawMarkdown { block_id, raw, .. } => {
                 numbered_stack.clear();
@@ -153,16 +177,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, "\n^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    0,
-                    false,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, false, false, &s);
             }
             Block::Heading {
                 block_id,
@@ -175,25 +190,27 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 numbered_stack.clear();
                 let hashes = "#".repeat((*level).clamp(1, 6) as usize);
                 let text = content.trim_end();
+                let has_bid = block_id.as_deref().is_some_and(|id| !id.is_empty());
+                let trimmed_end = text.trim_end_matches('#');
+                let needs_closing_hash = !has_bid
+                    && !text.is_empty()
+                    && trimmed_end.len() < text.len()
+                    && (trimmed_end.is_empty()
+                        || trimmed_end.ends_with(' ')
+                        || trimmed_end.ends_with('\t'));
                 let mut s = String::new();
                 write_block_prefixes(&mut s, None, color.as_deref(), bg.as_deref());
                 s.push_str(&hashes);
                 if !text.is_empty() {
                     let _ = write!(s, " {text}");
+                    if needs_closing_hash {
+                        s.push_str(" #");
+                    }
                 }
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, " ^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    0,
-                    false,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, false, false, &s);
             }
             Block::Paragraph {
                 block_id,
@@ -226,16 +243,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                     }
                     let _ = write!(s, "^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::BulletList {
                 block_id,
@@ -270,16 +278,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, " ^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    1,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::NumberedList {
                 block_id,
@@ -323,13 +322,13 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, " ^{bid}");
                 }
-                let force_break = start.is_some() && prev_list_kind == 2 && blk_indent == 0;
+                let force_break = start.is_some()
+                    && prev_block.is_some_and(|p| matches!(p, Block::NumberedList { .. }))
+                    && blk_indent == 0;
                 push_serialized(
                     &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    2,
-                    blk_indent,
+                    &mut prev_block,
+                    block,
                     has_prefix,
                     force_break,
                     &s,
@@ -370,16 +369,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, " ^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    3,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::Quote {
                 block_id,
@@ -424,16 +414,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, " ^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::Divider {
                 block_id,
@@ -449,16 +430,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, "\n^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    0,
-                    false,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, false, false, &s);
             }
             Block::Code {
                 block_id,
@@ -498,16 +470,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, "\n^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::Math {
                 block_id,
@@ -547,16 +510,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, "\n^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::Image {
                 block_id,
@@ -592,16 +546,7 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 if let Some(bid) = block_id.as_deref().filter(|id| !id.is_empty()) {
                     let _ = write!(s, "\n^{bid}");
                 }
-                push_serialized(
-                    &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    blk_indent,
-                    has_prefix,
-                    false,
-                    &s,
-                );
+                push_serialized(&mut out, &mut prev_block, block, has_prefix, false, &s);
             }
             Block::Table {
                 block_id,
@@ -671,10 +616,8 @@ pub fn serialize_markdown(blocks: &[Block]) -> String {
                 }
                 push_serialized(
                     &mut out,
-                    &mut prev_list_kind,
-                    &mut prev_indent,
-                    0,
-                    0,
+                    &mut prev_block,
+                    block,
                     false,
                     false,
                     &lines_out.join("\n"),

@@ -37,6 +37,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bg: Option<String>,
@@ -47,6 +49,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +66,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
@@ -75,6 +81,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +100,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
@@ -107,6 +117,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
@@ -121,6 +133,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
@@ -131,6 +145,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +162,8 @@ pub enum Block {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +181,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         indent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
@@ -178,6 +198,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_md: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         outdent: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
@@ -189,6 +211,44 @@ pub enum Block {
         col_widths: Vec<u16>,
         rows: Vec<Vec<String>>,
     },
+}
+
+impl Block {
+    pub(crate) fn source_md(&self) -> Option<&str> {
+        match self {
+            Block::Frontmatter { .. } | Block::RawMarkdown { .. } => None,
+            Block::Heading { source_md, .. }
+            | Block::Paragraph { source_md, .. }
+            | Block::BulletList { source_md, .. }
+            | Block::NumberedList { source_md, .. }
+            | Block::Todo { source_md, .. }
+            | Block::Quote { source_md, .. }
+            | Block::Divider { source_md, .. }
+            | Block::Code { source_md, .. }
+            | Block::Math { source_md, .. }
+            | Block::Image { source_md, .. }
+            | Block::Table { source_md, .. } => source_md.as_deref(),
+        }
+    }
+
+    pub(crate) fn set_source_md(&mut self, raw: Option<String>) {
+        match self {
+            Block::Frontmatter { .. } | Block::RawMarkdown { .. } => {}
+            Block::Heading { source_md, .. }
+            | Block::Paragraph { source_md, .. }
+            | Block::BulletList { source_md, .. }
+            | Block::NumberedList { source_md, .. }
+            | Block::Todo { source_md, .. }
+            | Block::Quote { source_md, .. }
+            | Block::Divider { source_md, .. }
+            | Block::Code { source_md, .. }
+            | Block::Math { source_md, .. }
+            | Block::Image { source_md, .. }
+            | Block::Table { source_md, .. } => {
+                *source_md = raw;
+            }
+        }
+    }
 }
 
 /// A link extracted from a markdown file outside of code blocks/spans.

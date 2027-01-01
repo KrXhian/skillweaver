@@ -176,10 +176,10 @@ test("Fix 5: AI account form wording and provider-matched model placeholders", (
 test("Fix 6: conflict banner and diff modal wording and neutral button parity", () => {
   const html = read("ui/index.html");
   assert.match(html, /id="btn-conflict-diff" class="conflict-btn" type="button">Compare</);
-  assert.match(html, /id="btn-conflict-reload" class="conflict-btn" type="button">Use saved file</);
+  assert.match(html, /id="btn-conflict-reload" class="conflict-btn" type="button">Use the saved file</);
   assert.doesNotMatch(html, /id="diff-modal-stats"/);
-  assert.match(html, /id="diff-btn-keep" class="secondary-btn" type="button">Keep Mine</);
-  assert.match(html, /id="diff-btn-reload" class="secondary-btn" type="button">Use saved file</);
+  assert.match(html, /id="diff-btn-keep" class="secondary-btn" type="button">Keep my version</);
+  assert.match(html, /id="diff-btn-reload" class="secondary-btn" type="button">Use the saved file</);
   assert.doesNotMatch(html, /Reload from Disk/);
   assert.doesNotMatch(html, />View Diff</);
 
@@ -200,8 +200,8 @@ test("Fix 6: conflict banner and diff modal wording and neutral button parity", 
     invoke: async () => null,
   });
   handlers.showConflictBanner({ kind: "modified", relPath: "A.md", diskMd: "new", diskHash: "h1" });
-  assert.equal(btnKeep.textContent, "Keep Mine");
-  assert.equal(btnReload.textContent, "Use saved file");
+  assert.equal(btnKeep.textContent, "Keep my version");
+  assert.equal(btnReload.textContent, "Use the saved file");
   assert.equal(btnKeep.className, "conflict-btn");
   assert.equal(btnReload.className, "conflict-btn");
 

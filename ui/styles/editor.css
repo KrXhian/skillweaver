@@ -480,6 +480,16 @@ body.is-dragging-block * {
   pointer-events: none;
 }
 
+.block-row:not(.block-heading):not(.block-bullet-list):not(.block-numbered-list):not(.block-todo):not(.block-quote):not(:only-child) > .block-main > .block-editable:empty:not(:focus)::before {
+  content: "\200B";
+}
+
+.block-row:not(:only-child) > .block-main > .block-editable:empty {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .block-heading-1 .block-editable {
   font-size: 26px;
   font-weight: 700;
@@ -2588,6 +2598,28 @@ html[data-read-mode="1"] .bottom-click-zone {
 
 .blocks-container.is-read-mode .block-image-frame img.is-zoomable {
   cursor: zoom-in;
+}
+
+.blocks-container.is-read-mode .block-editable:empty::before,
+.blocks-container.is-read-mode .table-cell-editable:empty::before {
+  content: "\200B";
+}
+
+.blocks-container.is-read-mode .code-textarea::placeholder,
+.blocks-container.is-read-mode .math-textarea::placeholder,
+.blocks-container.is-read-mode .block-image-caption::placeholder,
+.blocks-container.is-read-mode .fm-value-input::placeholder,
+.blocks-container.is-read-mode .fm-chip-add-input::placeholder,
+.blocks-container.is-read-mode .inline-ai-input::placeholder,
+#raw-textarea.is-read-mode::placeholder {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.blocks-container.is-read-mode .math-card-placeholder,
+.blocks-container.is-read-mode .mermaid-live-empty,
+.blocks-container.is-read-mode .math-live-empty {
+  visibility: hidden;
 }
 
 

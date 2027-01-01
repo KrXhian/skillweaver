@@ -62,27 +62,31 @@ pub use graph::{
 };
 pub use history::{
     acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
-    clear_history_mem_cache_for_tests, clear_journal_op_locked, commit_delete_locked,
-    commit_rename_locked, get_history_settings, history_dir_for_root, history_index_exists,
-    list_deleted_notes, list_note_versions, list_recoverable_notes_with_limits,
-    list_versions_by_note_id, mark_paths_deleted_on_disk, purge_note_history, purge_vault_history,
-    read_version_content, reconcile_deleted_entries_if_present, record_external_reload_baseline,
+    capture_pre_write_locked_at, clear_history_mem_cache_for_tests, clear_journal_op_locked,
+    commit_delete_locked, commit_rename_locked, get_history_settings, history_dir_for_root,
+    history_index_exists, list_deleted_notes, list_note_versions,
+    list_recoverable_notes_with_limits, list_versions_by_note_id, mark_paths_deleted_on_disk,
+    preview_history_retention_limit, purge_note_history, purge_vault_history, read_version_content,
+    reconcile_deleted_entries_if_present, record_external_reload_baseline,
     record_external_reload_baseline_detailed, restore_history_version,
-    restore_history_version_checked, restore_history_version_with_limits, update_history_settings,
-    vault_lock_path_for_root, CaptureOutcome, DeletedNoteHistoryItem, ExternalReloadOutcome,
-    HistoryRequirement, HistoryRetentionLimits, HistorySnapshotContent, HistoryTrigger,
+    restore_history_version_checked, restore_history_version_with_limits,
+    set_history_retention_limit, update_history_settings, vault_lock_path_for_root, CaptureOutcome,
+    DeletedNoteHistoryItem, ExternalReloadOutcome, HistoryRequirement, HistoryRetentionLimits,
+    HistoryRetentionPreview, HistoryRetentionUpdateOutcome, HistorySnapshotContent, HistoryTrigger,
     HistoryVersionMeta, NoteHistoryList, NoteHistoryStatus, PendingJournalOp, PurgeHistoryOutcome,
     RestoreHistoryOutcome, VaultHistoryConfig, HISTORY_SUBDIR, MAX_SNAPSHOTS_PER_NOTE,
+    VALID_RETENTION_LIMITS,
 };
 pub use links::{find_backlinks, resolve_link};
 pub use neighborhood::{build_graph_neighborhood, build_graph_neighborhood_page};
 pub use notes::{
     append_to_note_with_history, append_to_note_with_history_with_retry_hook, content_hash,
     create_folder, create_note, create_note_with_content, create_note_with_content_locked,
-    delete_entry, delete_entry_with_options, hash_note_streaming, read_note, read_note_mtime_ms,
-    rename_entry, rename_entry_tracked, write_note, write_note_detailed, write_note_with_history,
-    write_note_with_history_checked, write_note_with_history_with_retry_hook, AppendNoteOutcome,
-    CheckedWriteOutcome, CreatedNoteOutcome, WriteNoteOutcome,
+    create_unique_note_with_content, delete_entry, delete_entry_with_options, hash_note_streaming,
+    read_note, read_note_mtime_ms, rename_entry, rename_entry_tracked, write_note,
+    write_note_detailed, write_note_with_history, write_note_with_history_checked,
+    write_note_with_history_with_retry_hook, AppendNoteOutcome, CheckedWriteOutcome,
+    CreatedNoteOutcome, WriteNoteOutcome,
 };
 pub(crate) use paths::is_ignored_name;
 pub use paths::{

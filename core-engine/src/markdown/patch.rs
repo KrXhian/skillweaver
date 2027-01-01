@@ -19,7 +19,7 @@
 //! options). Only edited, inserted, or renumbered blocks are serialized.
 
 use super::parser::{is_valid_color_name, parse_markdown_lines_with_spans};
-use super::serializer::serialize_markdown;
+use super::serializer::{is_tight_pair_blocks, serialize_markdown};
 use super::types::Block;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -203,20 +203,15 @@ fn block_list_meta(block: &Block) -> (u8, u8, bool, bool) {
 }
 
 fn is_tight_pair(prev: &Block, next: &Block) -> bool {
-    let (prev_kind, prev_ind, _, _) = block_list_meta(prev);
-    let (kind, blk_indent, has_prefix_comments, start_is_some) = block_list_meta(next);
-    let force_paragraph_break = start_is_some && prev_kind == 2 && blk_indent == 0;
-    !has_prefix_comments
-        && !force_paragraph_break
-        && ((kind != 0 && prev_kind == kind)
-            || (kind != 0 && prev_kind != 0 && (blk_indent > 0 || prev_ind > 0))
-            || (blk_indent > 0 && (prev_kind != 0 || prev_ind > 0))
-            || (kind != 0 && prev_ind > 0))
+    let (_, _, has_prefix_comments, start_is_some) = block_list_meta(next);
+    let force_paragraph_break =
+        start_is_some && matches!(prev, Block::NumberedList { .. }) && block_list_meta(next).1 == 0;
+    !has_prefix_comments && !force_paragraph_break && is_tight_pair_blocks(prev, next)
 }
 
-fn compute_numbered_ordinals(blocks: &[Block]) -> Vec<Option<u32>> {
+fn compute_numbered_ordinals<'a>(blocks: impl IntoIterator<Item = &'a Block>) -> Vec<Option<u32>> {
     let mut stack: Vec<(u8, u32)> = Vec::new();
-    let mut out = Vec::with_capacity(blocks.len());
+    let mut out = Vec::new();
     for block in blocks {
         match block {
             Block::NumberedList { indent, start, .. } => {
@@ -695,11 +690,45 @@ fn block_content_hash(block: &Block) -> u64 {
     h.finish()
 }
 
+fn validated_source_md(
+    block: &Block,
+    effective_ordinal: Option<u32>,
+    default_eol: &str,
+) -> Option<String> {
+    let raw = block.source_md()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let spans = parse_markdown_lines_with_spans(&lines);
+    if spans.len() != 1 || spans[0].is_synthetic_empty {
+        return None;
+    }
+    let is_numbered = matches!(block, Block::NumberedList { .. });
+    if !blocks_semantically_eq(&spans[0].block, block, is_numbered) {
+        return None;
+    }
+    let out = if let (true, Some(ord)) = (is_numbered, effective_ordinal) {
+        rewrite_numbered_ordinal(&normalized, ord)?
+    } else {
+        normalized
+    };
+    if default_eol == "\r\n" {
+        Some(out.replace('\n', "\r\n"))
+    } else {
+        Some(out)
+    }
+}
+
 fn serialize_single_block(
     block: &Block,
     effective_ordinal: Option<u32>,
     default_eol: &str,
 ) -> String {
+    if let Some(preserved) = validated_source_md(block, effective_ordinal, default_eol) {
+        return preserved;
+    }
     let mut owned;
     let target = if let (Block::NumberedList { .. }, Some(ord)) = (block, effective_ordinal) {
         owned = block.clone();
@@ -842,6 +871,62 @@ fn separator_is_safe(sep: &str, prev: &Block, next: &Block) -> bool {
     }
 }
 
+fn adjacent_separator_is_safe(
+    sep: &str,
+    m_prev: MatchKind,
+    m_next: MatchKind,
+    prev: &Block,
+    next: &Block,
+) -> bool {
+    if has_blank_line(sep) {
+        return true;
+    }
+    if matches!(
+        (m_prev, m_next),
+        (
+            MatchKind::Keep { moved: false, .. },
+            MatchKind::Keep { moved: false, .. }
+        )
+    ) {
+        return true;
+    }
+    if !sep.contains('\n') && !sep.contains('\r') {
+        return false;
+    }
+    if is_tight_pair(prev, next) {
+        return true;
+    }
+    // Preserve single line breaks after headings when only text is edited,
+    // while preventing adjacent paragraphs, quotes, dividers, tables, raw blocks,
+    // or list items followed by unindented paragraphs from merging on re-parse.
+    if matches!(prev, Block::Heading { .. }) {
+        return !matches!(next, Block::RawMarkdown { .. });
+    }
+    !matches!(
+        (prev, next),
+        (Block::Paragraph { .. }, Block::Paragraph { .. })
+            | (Block::Paragraph { .. }, Block::Divider { .. })
+            | (Block::Quote { .. }, Block::Quote { .. })
+            | (
+                Block::Table { .. },
+                Block::Table { .. } | Block::Paragraph { .. }
+            )
+            | (Block::RawMarkdown { .. }, _)
+            | (
+                Block::BulletList { .. } | Block::NumberedList { .. } | Block::Todo { .. },
+                Block::Paragraph { .. }
+            )
+    ) && !matches!(
+        (prev, next),
+        (
+            Block::Quote {
+                indent: Some(ind), ..
+            },
+            Block::Paragraph { .. }
+        ) if *ind >= 4
+    )
+}
+
 fn is_plain_empty_paragraph(block: &Block) -> bool {
     matches!(
         block,
@@ -873,6 +958,24 @@ pub fn patch_markdown(original_md: &str, new_blocks: &[Block]) -> String {
             || (new_blocks.len() == 1 && is_plain_empty_paragraph(&new_blocks[0]))
         {
             return original_md.to_string();
+        }
+        if new_blocks.iter().any(|b| b.source_md().is_some()) {
+            let new_ordinals = compute_numbered_ordinals(new_blocks);
+            let mut out = String::with_capacity(original_md.len() + 64);
+            out.push_str(bom);
+            for (j, block) in new_blocks.iter().enumerate() {
+                out.push_str(&serialize_single_block(block, new_ordinals[j], default_eol));
+                if j + 1 < new_blocks.len() {
+                    if is_tight_pair(block, &new_blocks[j + 1]) {
+                        out.push_str(default_eol);
+                    } else {
+                        out.push_str(default_eol);
+                        out.push_str(default_eol);
+                    }
+                }
+            }
+            out.push_str(default_eol);
+            return out;
         }
         let mut s = serialize_markdown(new_blocks);
         if default_eol == "\r\n" {
@@ -906,13 +1009,8 @@ pub fn patch_markdown(original_md: &str, new_blocks: &[Block]) -> String {
     }
 
     let old_blocks: Vec<&Block> = old_spans.iter().map(|s| &s.block).collect();
-    let old_ordinals = compute_numbered_ordinals(
-        &old_spans
-            .iter()
-            .map(|s| s.block.clone())
-            .collect::<Vec<_>>(),
-    );
-    let new_ordinals = compute_numbered_ordinals(new_blocks);
+    let old_ordinals = compute_numbered_ordinals(old_blocks.iter().copied());
+    let new_ordinals = compute_numbered_ordinals(new_blocks.iter());
 
     // Fast path: match identical prefix & suffix in O(N) without hashing.
     let mut prefix = 0usize;
@@ -1214,8 +1312,20 @@ pub fn patch_markdown(original_md: &str, new_blocks: &[Block]) -> String {
             let next_o = origin_info(matches[j + 1]);
             match (cur_o, next_o) {
                 (Some((oa, false)), Some((ob, false))) if ob == oa + 1 => {
-                    // Strictly adjacent blocks from original file: keep exact separator bytes.
-                    out.push_str(old_sep_after[oa]);
+                    // Strictly adjacent blocks from original file: keep exact separator bytes
+                    // unless a block replacement made a single-newline separator unsafe.
+                    if adjacent_separator_is_safe(
+                        old_sep_after[oa],
+                        matches[j],
+                        matches[j + 1],
+                        block,
+                        &new_blocks[j + 1],
+                    ) {
+                        out.push_str(old_sep_after[oa]);
+                    } else {
+                        out.push_str(default_eol);
+                        out.push_str(default_eol);
+                    }
                 }
                 (Some((oa, false)), Some((ob, false)))
                     if ob > oa + 1
@@ -1359,6 +1469,7 @@ mod tests {
             Block::Paragraph {
                 id: "new-a".into(),
                 block_id: None,
+                source_md: None,
                 indent: None,
                 outdent: None,
                 color: None,
@@ -1368,6 +1479,7 @@ mod tests {
             Block::Paragraph {
                 id: "new-b".into(),
                 block_id: None,
+                source_md: None,
                 indent: None,
                 outdent: None,
                 color: None,
@@ -1396,6 +1508,7 @@ mod tests {
             Block::NumberedList {
                 id: "new-item".into(),
                 block_id: None,
+                source_md: None,
                 indent: None,
                 start: None,
                 outdent: None,
@@ -1440,5 +1553,101 @@ mod tests {
         assert!(out.contains("| 9 | 2 | EXTRA |"));
         assert!(out.contains("```js title=\"x.js\" {1}"));
         assert!(out.contains("let a = 2;"));
+    }
+
+    #[test]
+    fn undo_after_delete_and_save_preserves_exact_original_source_md() {
+        let cases = [
+            "![[p.png]]",
+            "![[p.png|300]]",
+            "![a](p.png)",
+            "![a](<my p.png>)",
+            "![My caption](p.png)",
+            "![[p.png|My caption]]",
+            "***",
+            "* item",
+            "+ item",
+            "~~~ code\nlet x = 1;\n~~~",
+            "| A    |    B |\n| ---- | ---: |\n| 1    |    2 |",
+        ];
+
+        for snippet in cases {
+            let md = format!("before\n\n{snippet}\n\nafter\n");
+            let orig_blocks = parse_markdown(&md);
+            assert_eq!(orig_blocks.len(), 3, "snippet={snippet}");
+
+            // Delete middle block and save.
+            let deleted = vec![orig_blocks[0].clone(), orig_blocks[2].clone()];
+            let saved_deleted = patch_markdown(&md, &deleted);
+            assert!(
+                !saved_deleted.contains(snippet),
+                "Expected snippet removed after delete: {snippet}"
+            );
+
+            // Undo restores exact cloned Block (including source_md) and saves again.
+            let restored = vec![
+                orig_blocks[0].clone(),
+                orig_blocks[1].clone(),
+                orig_blocks[2].clone(),
+            ];
+            let saved_restored = patch_markdown(&saved_deleted, &restored);
+            assert_eq!(
+                saved_restored, md,
+                "Undo after delete+save must preserve exact bytes for: {snippet}"
+            );
+        }
+
+        // Single-block note (disk becomes empty string between delete and Undo).
+        let single_md = "![[p.png]]\n";
+        let single_blocks = parse_markdown(single_md);
+        let saved_empty = patch_markdown(single_md, &[]);
+        assert_eq!(saved_empty, "");
+        assert_eq!(patch_markdown(&saved_empty, &single_blocks), single_md);
+    }
+
+    #[test]
+    fn editing_block_with_source_md_never_writes_stale_source_md() {
+        let md = "![[p.png|old]]\n\n* old bullet\n\n~~~ js\nlet x = 1;\n~~~\n\n| A    | B |\n| ---- | --- |\n| 1    | 2 |\n\n***\n";
+        let mut blocks = parse_markdown(md);
+        if let Block::Image { alt, .. } = &mut blocks[0] {
+            *alt = "new caption".into();
+        }
+        if let Block::BulletList { content, .. } = &mut blocks[1] {
+            *content = "new bullet".into();
+        }
+        if let Block::Code { content, .. } = &mut blocks[2] {
+            *content = "let x = 2;".into();
+        }
+        if let Block::Table { rows, .. } = &mut blocks[3] {
+            rows[1][0] = "99".into();
+        }
+        if let Block::Divider { color, .. } = &mut blocks[4] {
+            *color = Some("red".into());
+        }
+
+        // Even when patched from empty disk so every block goes through serialize_single_block:
+        let out = patch_markdown("", &blocks);
+        assert!(out.contains("new caption"));
+        assert!(!out.contains("old"));
+        assert!(out.contains("new bullet"));
+        assert!(!out.contains("old bullet"));
+        assert!(out.contains("let x = 2;"));
+        assert!(!out.contains("let x = 1;"));
+        assert!(out.contains("99"));
+        assert!(out.contains("color=red"));
+    }
+
+    #[test]
+    fn untouched_blocks_remain_byte_for_byte_identical_with_source_md() {
+        let md = "![[p.png|300]]\r\n\r\n***\r\n\r\n* alpha\r\n+ beta\r\n\r\nunchanged tail";
+        let mut blocks = parse_markdown(md);
+        if let Block::BulletList { content, .. } = &mut blocks[2] {
+            *content = "alpha edited".into();
+        }
+        let out = patch_markdown(md, &blocks);
+        assert_eq!(
+            out,
+            "![[p.png|300]]\r\n\r\n***\r\n\r\n- alpha edited\r\n+ beta\r\n\r\nunchanged tail"
+        );
     }
 }

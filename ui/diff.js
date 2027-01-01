@@ -104,8 +104,21 @@ export function computeLineDiff(mineText, diskText) {
 
     let i = 0;
     let j = 0;
+    const pendingDel = [];
+    const pendingAdd = [];
+    const flushHunk = () => {
+      if (pendingDel.length) {
+        for (const r of pendingDel) rows.push(r);
+        pendingDel.length = 0;
+      }
+      if (pendingAdd.length) {
+        for (const r of pendingAdd) rows.push(r);
+        pendingAdd.length = 0;
+      }
+    };
     while (i < m || j < n) {
       if (i < m && j < n && midA[i] === midB[j]) {
+        flushHunk();
         rows.push({
           type: "equal",
           mineLine: prefix + i + 1,
@@ -115,7 +128,7 @@ export function computeLineDiff(mineText, diskText) {
         i += 1;
         j += 1;
       } else if (j < n && (i === m || dp[i * cols + (j + 1)] >= dp[(i + 1) * cols + j])) {
-        rows.push({
+        pendingAdd.push({
           type: "add",
           mineLine: null,
           diskLine: prefix + j + 1,
@@ -124,7 +137,7 @@ export function computeLineDiff(mineText, diskText) {
         addedCount += 1;
         j += 1;
       } else {
-        rows.push({
+        pendingDel.push({
           type: "del",
           mineLine: prefix + i + 1,
           diskLine: null,
@@ -134,6 +147,7 @@ export function computeLineDiff(mineText, diskText) {
         i += 1;
       }
     }
+    flushHunk();
   }
 
   for (let k = 0; k < suffix; k++) {

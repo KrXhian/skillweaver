@@ -459,8 +459,18 @@ pub fn run_with_options(start_in_tray: bool) {
             single_instance::AcquireOutcome::SecondarySignaled => return,
         };
 
+        let just_updated = updater::consume_just_updated_version();
+        let effective_start_in_tray =
+            updater::resolve_effective_start_in_tray(start_in_tray, just_updated.as_deref());
+        let app_state = AppState {
+            just_updated_to: std::sync::Mutex::new(just_updated),
+            ..AppState::default()
+        };
+
         let builder = tauri::Builder::default()
+            .plugin(tauri_plugin_updater::Builder::new().build())
             .setup(move |app| {
+                autostart::sync_installed_autostart_if_enabled(updater::is_installed_build());
                 let mut saved = prefs::load_prefs_and_migrate();
                 let (effective_graphics, _fell_back) =
                     match (prefs::prefs_path(), prefs::gpu_boot_pending_path()) {
@@ -503,7 +513,7 @@ pub fn run_with_options(start_in_tray: bool) {
                     .decorations(false)
                     .shadow(true)
                     .disable_drag_drop_handler()
-                    .visible(!start_in_tray)
+                    .visible(!effective_start_in_tray)
                     .background_color(bg);
 
                     #[cfg(windows)]
@@ -592,7 +602,7 @@ pub fn run_with_options(start_in_tray: bool) {
                 // Keep the guard alive for the lifetime of the app process.
                 let _ = app.manage(std::sync::Mutex::new(Some(instance_guard)));
 
-                if start_in_tray {
+                if effective_start_in_tray {
                     if let Some(win) = app.get_webview_window("main") {
                         let _ = win.hide();
                     }
@@ -608,7 +618,8 @@ pub fn run_with_options(start_in_tray: bool) {
                 }
                 Ok(())
             })
-            .manage(AppState::default())
+            .manage(app_state)
+            .manage(updater::UpdaterState::default())
             .manage(terminal::TerminalState::default())
             .manage(ai::AiState::default());
 
@@ -678,6 +689,8 @@ pub fn run_with_options(start_in_tray: bool) {
                 commands::notes::delete_trashed_entry_forever,
                 commands::notes::count_folder_notes,
                 commands::notes::save_recovery_snapshot,
+                commands::notes::list_recovery_snapshots,
+                commands::notes::recover_recovery_snapshot_as_new_note,
                 commands::notes::save_recovery_draft,
                 commands::notes::clear_recovery_draft,
                 commands::notes::list_recovery_drafts,
@@ -729,6 +742,8 @@ pub fn run_with_options(start_in_tray: bool) {
                 commands::folders::create_note_from_template,
                 commands::history::history_get_settings,
                 commands::history::history_update_settings,
+                commands::history::history_preview_retention_limit,
+                commands::history::history_set_retention_limit,
                 commands::history::history_list_note_versions,
                 commands::history::history_list_deleted_notes,
                 commands::history::history_list_versions_by_id,
@@ -739,7 +754,11 @@ pub fn run_with_options(start_in_tray: bool) {
                 commands::history::history_purge_vault,
                 commands::updater::get_launch_at_login,
                 commands::updater::set_launch_at_login,
+                commands::updater::get_update_environment,
                 commands::updater::check_for_updates,
+                commands::updater::updater_download_update,
+                commands::updater::updater_has_active_mcp,
+                commands::updater::updater_install_downloaded_update,
             ])
             .on_window_event(|window, event| match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {

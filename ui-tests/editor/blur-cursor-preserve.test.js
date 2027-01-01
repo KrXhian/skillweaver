@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { installMiniDom } from "./mini-dom.js";
+import { BlockEditor } from "../../ui/editor.js";
 import {
   getSelectionCharOffsets,
   isEditableHtmlUnchanged,
@@ -109,12 +110,63 @@ test("Item 1: window blur skips redraw and preserves trailing space inside <stro
   }
 });
 
-test("Item 1: editor.js and table.js return early on window blur without redrawing or moving caret", () => {
-  const editorSrc = fs.readFileSync(new URL("../../ui/editor.js", import.meta.url), "utf8");
+test("Item 1: BlockEditor blur handler returns early on window blur without redrawing or moving caret, and table.js keeps guard", () => {
+  const { doc, body, selection } = installMiniDom();
+  const row = doc.createElement("div");
+  row.className = "block-row";
+  row.dataset.id = "p1";
+  const editable = doc.createElement("div");
+  editable.className = "block-editable";
+  editable.innerHTML = "alpha <strong>big idea </strong>";
+  row.appendChild(editable);
+  body.appendChild(row);
+
+  const originalStrongEl = editable.querySelector("strong");
+  const originalTextNode = originalStrongEl.firstChild;
+  doc.setActiveElement(editable);
+  const r = doc.createRange();
+  r.setStart(originalTextNode, originalTextNode.length);
+  r.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(r);
+
+  let clearPendingCalls = 0;
+  const ed = Object.create(BlockEditor.prototype);
+  ed.blocks = [{ id: "p1", type: "paragraph", content: "alpha **big idea**" }];
+  ed._indexById = new Map([["p1", 0]]);
+  ed._dirtyDomIds = new Set();
+  ed.isRendering = false;
+  ed._composingBlockId = null;
+  ed._isComposing = false;
+  ed.resetTypingUndoGroup = () => {};
+  ed.getPageLookup = () => new Map();
+  ed._pendingInlineMarks = { editable, marks: { bold: true } };
+  ed._clearPendingInlineMarks = () => {
+    clearPendingCalls += 1;
+    ed._pendingInlineMarks = null;
+  };
+  ed.attachEditableHandlers(editable, "p1");
+
+  // 1. Window blur keeps live DOM, caret, and pending bold mark untouched.
+  editable.dispatchEvent({ type: "blur", relatedTarget: null });
+  assert.equal(ed.blocks[0].content, "alpha **big idea** ");
+  assert.equal(editable.querySelector("strong"), originalStrongEl, "window blur must not redraw <strong>");
+  assert.equal(selection.getRangeAt(0).startContainer, originalTextNode, "window blur must keep caret node");
+  assert.equal(selection.getRangeAt(0).startOffset, originalTextNode.length, "window blur must keep caret offset");
+  assert.equal(clearPendingCalls, 0, "window blur must not clear pending inline marks");
+  assert.equal(ed._pendingInlineMarks?.marks?.bold, true, "window blur must preserve pending bold mark");
+
+  // 2. Real blur clears pending marks and canonicalizes the trailing space outside <strong>.
+  const otherEl = doc.createElement("div");
+  body.appendChild(otherEl);
+  doc.setActiveElement(otherEl);
+  editable.dispatchEvent({ type: "blur", relatedTarget: otherEl });
+  assert.equal(clearPendingCalls, 1, "real blur must clear pending inline marks");
+  assert.equal(ed._pendingInlineMarks, null);
+  assert.equal(editable.querySelector("strong")?.textContent, "big idea", "real blur must canonicalize DOM");
+
   const tableSrc = fs.readFileSync(new URL("../../ui/editor/table.js", import.meta.url), "utf8");
-  assert.match(editorSrc, /cur\.content\s*=\s*rawMd;\s*if\s*\(isWindowBlur\)\s*\{[\s\S]*?return;\s*\}/);
   assert.match(tableSrc, /const wasComposing\s*=\s*tableComposing;[\s\S]*?if\s*\(isWindowBlur\s*&&\s*!wasComposing\)\s*\{[\s\S]*?return;\s*\}/);
-  assert.match(editorSrc, /if\s*\(!isWindowBlur\s*&&\s*this\._pendingInlineMarks\?\.editable\s*===\s*editable\)/);
   assert.match(tableSrc, /if\s*\(!isWindowBlur\s*&&\s*this\._pendingInlineMarks\?\.editable\s*===\s*cellEl\)/);
 });
 

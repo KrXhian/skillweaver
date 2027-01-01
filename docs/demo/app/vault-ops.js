@@ -14,6 +14,7 @@
 
 
 import { IMAGE_ASSET_EXT_RE } from "./assets.js";
+import { clearLoadedBase } from "./block-base.js";
 
 /**
  * Note/folder CRUD, rename, duplicate, move, delete, and link-navigation handlers.
@@ -631,6 +632,7 @@ export function createVaultOpsHandlers(ctx) {
         ctx.state.lastKnownDiskHash = null;
         ctx.state.lastKnownMtimeMs = null;
         ctx.state.lastKnownDiskMd = null;
+        clearLoadedBase(ctx.state);
         if (ctx.rawEditor) ctx.rawEditor.setValue("");
         else if (ctx.el?.rawTextarea) ctx.el.rawTextarea.value = "";
       }

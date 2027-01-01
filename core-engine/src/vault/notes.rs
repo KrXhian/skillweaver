@@ -17,12 +17,12 @@ use super::cache::{
     invalidate_vault_cache, invalidate_vault_cache_entry, invalidate_vault_structure_and_entry,
 };
 use super::history::{
-    acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked,
+    acquire_vault_write_lock, begin_journal_op_locked, capture_pre_write_locked_with_settings,
     clear_journal_op_locked, close_active_entry_for_new_file_locked, commit_delete_locked,
     commit_rename_locked, current_unix_ms, history_index_exists, is_history_enabled,
-    read_history_config_for_root, try_fast_coalesced_hit_for_write, verify_captured_record_bytes,
-    CaptureOutcome, HistoryRequirement, HistoryRetentionLimits, HistoryTrigger, PendingJournalOp,
-    VaultWriteLock,
+    read_history_settings_for_write, try_fast_coalesced_hit_for_write,
+    verify_captured_record_bytes, CaptureOutcome, HistoryRequirement, HistoryTrigger,
+    PendingJournalOp, VaultWriteLock,
 };
 #[cfg(windows)]
 use super::paths::win_handle;
@@ -420,10 +420,15 @@ fn write_note_with_history_locked_hooked(
                 }
             }
             _ => {
-                let cfg = read_history_config_for_root(canon_root);
+                let ws = read_history_settings_for_write(canon_root);
+                let cfg = &ws.cfg;
                 let history_needed =
                     requirement == HistoryRequirement::RequiredRollback || cfg.enabled;
-                if let Some(cfg_warn) = cfg.warning {
+                if cfg.config_error {
+                    let cfg_warn = cfg.warning.clone().unwrap_or_else(|| {
+                        "Version history is off, because its settings could not be read. Turn it on again in Settings, History & Storage."
+                            .to_string()
+                    });
                     if requirement == HistoryRequirement::RequiredRollback {
                         return Err(format!(
                             "Write aborted: required rollback checkpoint failed ({cfg_warn})"
@@ -431,20 +436,26 @@ fn write_note_with_history_locked_hooked(
                     }
                     history_warning = Some(cfg_warn);
                 } else if history_needed {
+                    let ret_limits = ws.limits;
                     match read_note(canon_root, norm_rel) {
                         Ok(prev_md) => {
                             if prev_md != content {
-                                match capture_pre_write_locked(
+                                match capture_pre_write_locked_with_settings(
                                     canon_root,
                                     lock,
                                     norm_rel,
                                     &prev_md,
                                     &new_hash,
                                     trigger,
-                                    HistoryRetentionLimits::default(),
+                                    ret_limits,
+                                    current_unix_ms(),
+                                    Some(&ws),
                                 ) {
                                     Ok(CaptureOutcome::Captured {
-                                        note_id, record_id, ..
+                                        note_id,
+                                        record_id,
+                                        warning,
+                                        ..
                                     }) => {
                                         if requirement == HistoryRequirement::RequiredRollback {
                                             if let Err(err) = verify_captured_record_bytes(
@@ -452,6 +463,9 @@ fn write_note_with_history_locked_hooked(
                                             ) {
                                                 return Err(format!("Write aborted: {err}"));
                                             }
+                                        }
+                                        if warning.is_some() {
+                                            history_warning = warning;
                                         }
                                     }
                                     Ok(CaptureOutcome::Coalesced) => {
@@ -800,6 +814,80 @@ pub fn create_note_with_content(
 
 pub fn create_note(root: &Path, rel_path: &str) -> Result<String, String> {
     create_note_with_content(root, rel_path, "").map(|outcome| outcome.rel_path)
+}
+
+/// Creates a new note using a non-overwriting suffix (for example `(Conflict Copy)`).
+/// Falls back to the vault root when `desired_parent_rel` no longer exists.
+pub fn create_unique_note_with_content(
+    root: &Path,
+    desired_parent_rel: &str,
+    stem: &str,
+    suffix_label: &str,
+    content: &str,
+) -> Result<CreatedNoteOutcome, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let lock = acquire_vault_write_lock(&canon_root)?;
+
+    let safe_parent = if !desired_parent_rel.trim().is_empty() {
+        normalize_rel_path(desired_parent_rel)
+            .ok()
+            .filter(|norm_parent| {
+                resolve_vault_path(&canon_root, norm_parent)
+                    .map(|p| p.is_dir())
+                    .unwrap_or(false)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let clean_stem: String = stem
+        .trim()
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            )
+        })
+        .collect();
+    let final_stem = clean_stem.trim().trim_end_matches('.');
+    let final_stem = if final_stem.is_empty() {
+        "Recovered Note"
+    } else {
+        final_stem
+    };
+
+    for n in 1..=10_000u32 {
+        let name = if n == 1 {
+            format!("{final_stem} ({suffix_label}).md")
+        } else {
+            format!("{final_stem} ({suffix_label} {n}).md")
+        };
+        let candidate_rel = if safe_parent.is_empty() {
+            name
+        } else {
+            format!("{safe_parent}/{name}")
+        };
+        match create_note_with_content_locked(&canon_root, &lock, &candidate_rel, content) {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) if err.starts_with("Note already exists:") => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let fallback_name = format!("{final_stem} ({suffix_label} {ts}).md");
+    let candidate_rel = if safe_parent.is_empty() {
+        fallback_name
+    } else {
+        format!("{safe_parent}/{fallback_name}")
+    };
+    create_note_with_content_locked(&canon_root, &lock, &candidate_rel, content)
 }
 
 pub fn create_folder(root: &Path, rel_path: &str) -> Result<String, String> {
@@ -1227,7 +1315,8 @@ pub fn delete_entry_with_options(
     }
 
     let mut warnings = Vec::new();
-    let cfg = read_history_config_for_root(&canon_root);
+    let ws = read_history_settings_for_write(&canon_root);
+    let cfg = &ws.cfg;
     let has_idx = history_index_exists(&canon_root);
 
     if full.is_dir() {
@@ -1240,27 +1329,38 @@ pub fn delete_entry_with_options(
             .collect();
 
         if !removed_md_rels.is_empty() {
-            if let Some(cfg_warn) = cfg.warning.filter(|_| !allow_missing_history) {
+            if cfg.config_error && !allow_missing_history {
+                let cfg_warn = cfg.warning.clone().unwrap_or_else(|| {
+                    "Version history is off, because its settings could not be read. Turn it on again in Settings, History & Storage."
+                        .to_string()
+                });
                 return Err(format!(
                     "DELETE_MISSING_HISTORY: Version history settings error prevents pre-delete backup of {}: {cfg_warn}",
                     removed_md_rels.join(", ")
                 ));
             }
             if cfg.enabled {
+                let ret_limits = ws.limits;
                 let mut missing = Vec::new();
                 for child_rel in &removed_md_rels {
                     match read_note(&canon_root, child_rel) {
                         Ok(prev_md) => {
-                            match capture_pre_write_locked(
+                            match capture_pre_write_locked_with_settings(
                                 &canon_root,
                                 &lock,
                                 child_rel,
                                 &prev_md,
                                 "",
                                 HistoryTrigger::PreDelete,
-                                HistoryRetentionLimits::default(),
+                                ret_limits,
+                                current_unix_ms(),
+                                Some(&ws),
                             ) {
-                                Ok(CaptureOutcome::Captured { .. }) => {}
+                                Ok(CaptureOutcome::Captured { warning, .. }) => {
+                                    if let Some(w) = warning {
+                                        warnings.push(w);
+                                    }
+                                }
                                 Ok(CaptureOutcome::Disabled) => {
                                     missing.push(format!("{child_rel} (history disabled)"));
                                 }
@@ -1334,25 +1434,33 @@ pub fn delete_entry_with_options(
     } else {
         let was_md = is_markdown_file(&full);
         if was_md {
-            if cfg.warning.is_some() && !allow_missing_history {
+            if cfg.config_error && !allow_missing_history {
                 return Err(format!(
                     "DELETE_MISSING_HISTORY: Version history settings error prevents pre-delete backup of {norm}: {}",
-                    cfg.warning.unwrap_or_default()
+                    cfg.warning.clone().unwrap_or_default()
                 ));
             }
             if cfg.enabled {
+                let ret_limits = ws.limits;
                 let backup_issue = match read_note(&canon_root, &norm) {
                     Ok(prev_md) => {
-                        match capture_pre_write_locked(
+                        match capture_pre_write_locked_with_settings(
                             &canon_root,
                             &lock,
                             &norm,
                             &prev_md,
                             "",
                             HistoryTrigger::PreDelete,
-                            HistoryRetentionLimits::default(),
+                            ret_limits,
+                            current_unix_ms(),
+                            Some(&ws),
                         ) {
-                            Ok(CaptureOutcome::Captured { .. }) => None,
+                            Ok(CaptureOutcome::Captured { warning, .. }) => {
+                                if let Some(w) = warning {
+                                    warnings.push(w);
+                                }
+                                None
+                            }
                             Ok(CaptureOutcome::Disabled) => {
                                 Some("version history capture is disabled".to_string())
                             }
@@ -1686,6 +1794,51 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_unique_note_never_overwrites_and_falls_back_from_deleted_parent() {
+        let root = std::env::temp_dir().join(format!(
+            "sw-unique-note-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("Folder")).unwrap();
+        let existing = create_note_with_content(&root, "Folder/Note.md", "ORIGINAL").unwrap();
+        assert_eq!(existing.rel_path, "Folder/Note.md");
+
+        let c1 =
+            create_unique_note_with_content(&root, "Folder", "Note", "Conflict Copy", "COPY 1")
+                .unwrap();
+        let c2 =
+            create_unique_note_with_content(&root, "Folder", "Note", "Conflict Copy", "COPY 2")
+                .unwrap();
+        let c3 =
+            create_unique_note_with_content(&root, "Folder", "Note", "Conflict Copy", "COPY 3")
+                .unwrap();
+
+        assert_eq!(c1.rel_path, "Folder/Note (Conflict Copy).md");
+        assert_eq!(c2.rel_path, "Folder/Note (Conflict Copy 2).md");
+        assert_eq!(c3.rel_path, "Folder/Note (Conflict Copy 3).md");
+        assert_eq!(read_note(&root, "Folder/Note.md").unwrap(), "ORIGINAL");
+        assert_eq!(read_note(&root, &c1.rel_path).unwrap(), "COPY 1");
+        assert_eq!(read_note(&root, &c2.rel_path).unwrap(), "COPY 2");
+        assert_eq!(read_note(&root, &c3.rel_path).unwrap(), "COPY 3");
+
+        let fallback = create_unique_note_with_content(
+            &root,
+            "DeletedFolder",
+            "Note",
+            "Conflict Copy",
+            "FALLBACK",
+        )
+        .unwrap();
+        assert_eq!(fallback.rel_path, "Note (Conflict Copy).md");
+        assert_eq!(read_note(&root, &fallback.rel_path).unwrap(), "FALLBACK");
 
         let _ = fs::remove_dir_all(&root);
     }

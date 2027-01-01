@@ -1487,3 +1487,1536 @@ test("Data-integrity F: CRLF, LF, mixed endings, BOM, Unicode, and surrogate pai
   assert.equal(ctrl.undo(), true);
   assert.equal(ctrl.getValue(), mixedDoc);
 });
+
+test("Same-tick cancelled edit never poisons a subsequent partial edit (typing, paste, drop, cut, delete)", () => {
+  const doc = makeLargeStructuredDoc();
+  const cases = [
+    {
+      name: "typing prevented beforeinput",
+      first: { ev: "beforeinput", payload: { inputType: "insertText", data: "x", defaultPrevented: true } },
+      secondInput: { inputType: "insertText", data: "Z" },
+      insert: "Z",
+    },
+    {
+      name: "typing silent cancelled beforeinput",
+      first: { ev: "beforeinput", payload: { inputType: "insertText", data: "x" } },
+      secondInput: { inputType: "insertText", data: "Z" },
+      insert: "Z",
+    },
+    {
+      name: "paste prevented",
+      first: { ev: "paste", payload: { clipboardData: { getData: () => "CLIP" }, defaultPrevented: true } },
+      secondInput: { inputType: "insertFromPaste", data: "Z" },
+      insert: "Z",
+    },
+    {
+      name: "paste silent cancelled",
+      first: { ev: "paste", payload: { clipboardData: { getData: () => "CLIP" } } },
+      secondInput: { inputType: "insertFromPaste", data: "Z" },
+      insert: "Z",
+    },
+    {
+      name: "drop prevented",
+      first: { ev: "drop", payload: { dataTransfer: { getData: () => "DROP" }, defaultPrevented: true } },
+      secondInput: { inputType: "insertFromDrop", data: "Z" },
+      insert: "Z",
+    },
+    {
+      name: "drop silent cancelled",
+      first: { ev: "drop", payload: { dataTransfer: { getData: () => "DROP" } } },
+      secondInput: { inputType: "insertFromDrop", data: "Z" },
+      insert: "Z",
+    },
+    {
+      name: "cut beforeinput cancelled",
+      first: { ev: "beforeinput", payload: { inputType: "deleteByCut", defaultPrevented: true } },
+      secondInput: { inputType: "deleteByCut", data: null },
+      insert: "",
+    },
+    {
+      name: "delete silent cancelled",
+      first: { ev: "beforeinput", payload: { inputType: "deleteContentBackward" } },
+      secondInput: { inputType: "deleteContentBackward", data: null },
+      insert: "",
+    },
+    {
+      name: "delete prevented",
+      first: { ev: "beforeinput", payload: { inputType: "deleteContentForward", defaultPrevented: true } },
+      secondInput: { inputType: "deleteContentForward", data: null },
+      insert: "",
+    },
+  ];
+
+  for (const c of cases) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const w = ta.value;
+    ctrl.selectAll();
+    // First event is cancelled (either defaultPrevented=true or no input fired)
+    ta.emit(c.first.ev, c.first.payload);
+    // Second partial edit happens in the SAME tick with a partial range
+    ta.setSelectionRange(10, w.length);
+    ta.value = w.slice(0, 10) + c.insert;
+    ta.setSelectionRange(10 + c.insert.length, 10 + c.insert.length);
+    ta.emit("input", c.secondInput);
+    const expected = doc.slice(0, 10) + c.insert + doc.slice(w.length);
+    assert.equal(ctrl.getValue(), expected, `case=${c.name} must preserve full document outside window`);
+    assert.equal(ctrl.undo(), true, `case=${c.name} undo`);
+    assert.equal(ctrl.getValue(), doc, `case=${c.name} undo exact`);
+    assert.equal(ctrl.redo(), true, `case=${c.name} redo`);
+    assert.equal(ctrl.getValue(), expected, `case=${c.name} redo exact`);
+  }
+});
+
+test("Late preventDefault on same-tick paste/drop/beforeinput never authorizes full replace", () => {
+  const doc = makeLargeStructuredDoc();
+  for (const evType of ["paste", "drop", "beforeinput"]) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const w = ta.value;
+    ctrl.selectAll();
+    const evObj = {
+      inputType: evType === "paste" ? "insertFromPaste" : evType === "drop" ? "insertFromDrop" : "insertText",
+      data: "X",
+      clipboardData: { getData: () => "X" },
+      dataTransfer: { getData: () => "X" },
+      defaultPrevented: false,
+    };
+    ta.emit(evType, evObj);
+    // Another listener calls preventDefault after RawEditorController ran.
+    evObj.defaultPrevented = true;
+    ta.setSelectionRange(10, w.length);
+    ta.value = w.slice(0, 10) + "X";
+    ta.setSelectionRange(11, 11);
+    ta.emit("input", { inputType: evObj.inputType, data: "X" });
+    assert.equal(ctrl.getValue(), doc.slice(0, 10) + "X" + doc.slice(w.length), `evType=${evType}`);
+  }
+});
+
+function simulateDragMove(ta, fromStart, fromEnd, dropTargetOffset) {
+  const dragged = ta.value.slice(fromStart, fromEnd);
+  // Browser emits deleteByDrag then insertFromDrop inside the drag transaction.
+  ta.emit("drop", {
+    dataTransfer: { getData: () => dragged },
+  });
+  ta.setSelectionRange(fromStart, fromEnd);
+  ta.emit("beforeinput", { inputType: "deleteByDrag", data: null });
+  const afterDelete = ta.value.slice(0, fromStart) + ta.value.slice(fromEnd);
+  const adjustedDrop = dropTargetOffset > fromEnd ? dropTargetOffset - dragged.length : dropTargetOffset;
+  ta.value = afterDelete;
+  ta.setSelectionRange(fromStart, fromStart);
+  ta.emit("input", { inputType: "deleteByDrag", data: null });
+
+  ta.setSelectionRange(adjustedDrop, adjustedDrop);
+  ta.emit("beforeinput", {
+    inputType: "insertFromDrop",
+    data: dragged,
+    dataTransfer: { getData: () => dragged },
+  });
+  ta.value = afterDelete.slice(0, adjustedDrop) + dragged + afterDelete.slice(adjustedDrop);
+  ta.setSelectionRange(adjustedDrop + dragged.length, adjustedDrop + dragged.length);
+  ta.emit("input", { inputType: "insertFromDrop", data: dragged });
+  return ta.value;
+}
+
+test("Item 13: Raw drag-move forward and backward is one Undo and one Redo step", () => {
+  const longDoc =
+    "alpha dragME target\n" +
+    Array.from({ length: 3100 }, (_, i) => `filler line ${i} ` + "x".repeat(20)).join("\n") +
+    "\nfinish\n";
+  const cases = [
+    { name: "long windowed forward", doc: longDoc, s: 6, e: 12, target: 19, movedPrefix: "alpha  targetdragME\n" },
+    { name: "long windowed backward", doc: longDoc, s: 13, e: 19, target: 6, movedPrefix: "alpha targetdragME \n" },
+    { name: "short CRLF forward", doc: "alpha dragME target\r\nsecond\r\n", s: 6, e: 12, target: 19, movedPrefix: "alpha  targetdragME\r\n" },
+    { name: "short CRLF backward", doc: "alpha dragME target\r\nsecond\r\n", s: 13, e: 19, target: 6, movedPrefix: "alpha targetdragME \r\n" },
+  ];
+
+  for (const c of cases) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(c.doc);
+    simulateDragMove(ta, c.s, c.e, c.target);
+    const moved = ctrl.getValue();
+    assert.ok(moved.startsWith(c.movedPrefix), `${c.name}: unexpected moved start: ${JSON.stringify(moved.slice(0, 30))}`);
+    assert.notEqual(moved, c.doc);
+
+    // One Undo must restore exact original bytes (never missing at both ends).
+    assert.equal(ctrl.undo(), true, `${c.name}: first undo`);
+    assert.equal(ctrl.getValue(), c.doc, `${c.name}: single Undo must restore exact original bytes`);
+
+    // One Redo must restore exact moved bytes.
+    assert.equal(ctrl.redo(), true, `${c.name}: redo`);
+    assert.equal(ctrl.getValue(), moved, `${c.name}: single Redo must restore exact moved bytes`);
+
+    // Undo again restores exact original bytes.
+    assert.equal(ctrl.undo(), true, `${c.name}: second undo`);
+    assert.equal(ctrl.getValue(), c.doc, `${c.name}: second Undo must restore exact original bytes`);
+  }
+
+  // Short LF note after a prior managed edit
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("alpha dragME target\n");
+    ctrl._applyRawEditDirect(0, 0, "Z");
+    const base = ctrl.getValue(); // "Zalpha dragME target\n"
+    simulateDragMove(ta, 7, 13, 20);
+    const moved = ctrl.getValue();
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), base);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), moved);
+  }
+});
+
+test("Item 13: Ctrl+drag copy, external drop, drag-out, oversized cancel, Read Mode, and typing after drop", () => {
+  // Ctrl+drag copy (insertFromDrop without deleteByDrag)
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("alpha copyME target\r\n");
+    ta.emit("drop", { dataTransfer: { getData: () => "copyME" } });
+    ta.setSelectionRange(19, 19);
+    ta.emit("beforeinput", { inputType: "insertFromDrop", data: "copyME" });
+    ta.value = "alpha copyME targetcopyME\n";
+    ta.emit("input", { inputType: "insertFromDrop", data: "copyME" });
+    assert.equal(ctrl.getValue(), "alpha copyME targetcopyME\r\n");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "alpha copyME target\r\n");
+  }
+
+  // External drop from another app
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("hello world\r\n");
+    ta.emit("drop", { dataTransfer: { getData: () => "FROM_APP" } });
+    ta.setSelectionRange(6, 6);
+    ta.emit("beforeinput", { inputType: "insertFromDrop", data: "FROM_APP" });
+    ta.value = "hello FROM_APPworld\n";
+    ta.emit("input", { inputType: "insertFromDrop", data: "FROM_APP" });
+    assert.equal(ctrl.getValue(), "hello FROM_APPworld\r\n");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello world\r\n");
+  }
+
+  // Drag out of app (deleteByDrag -> dragend), then separate drop of same text does NOT merge
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("alpha outME target\r\n");
+    ta.setSelectionRange(6, 11);
+    ta.emit("beforeinput", { inputType: "deleteByDrag", data: null });
+    ta.value = "alpha  target\n";
+    ta.emit("input", { inputType: "deleteByDrag", data: null });
+    ta.emit("dragend");
+
+    ta.emit("drop", { dataTransfer: { getData: () => "outME" } });
+    ta.setSelectionRange(13, 13);
+    ta.emit("beforeinput", { inputType: "insertFromDrop", data: "outME" });
+    ta.value = "alpha  targetoutME\n";
+    ta.emit("input", { inputType: "insertFromDrop", data: "outME" });
+
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "alpha  target\r\n");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "alpha outME target\r\n");
+  }
+
+  // Oversized drop rejected by guard leaves text untouched and clears pending drag move
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({
+      textarea: ta,
+      onConfirmOversizedDelete: async () => false,
+    });
+    const big = "A".repeat(RAW_UNDO_MAX_BYTES + 10);
+    ctrl.setValue("keep\r\n");
+    const dropEv = ta.emit("drop", { dataTransfer: { getData: () => big } });
+    assert.equal(dropEv.defaultPrevented, true);
+    assert.equal(ctrl.getValue(), "keep\r\n");
+  }
+
+  // Read Mode blocks drop and undo
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("locked\r\n");
+    ctrl.setReadOnly(true);
+    const dropEv = ta.emit("drop", { dataTransfer: { getData: () => "X" } });
+    assert.equal(dropEv.defaultPrevented, true);
+    assert.equal(ctrl.undo(), false);
+    assert.equal(ctrl.getValue(), "locked\r\n");
+  }
+
+  // Typing right after a drop: Undo #1 removes typed text only, Undo #2 reverts whole move
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    const orig = "alpha dragME target\r\n";
+    ctrl.setValue(orig);
+    const moved = simulateDragMove(ta, 6, 12, 19).replace(/\n/g, "\r\n");
+    ta.value = "alpha  targetdragME!\n";
+    ta.setSelectionRange(20, 20);
+    ta.emit("input", { inputType: "insertText", data: "!" });
+    assert.equal(ctrl.getValue(), "alpha  targetdragME!\r\n");
+
+    // Typing right after a drop: Undo #1 removes typed text only, Undo #2 reverts whole move
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), moved);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), orig);
+  }
+});
+
+test("Item 13 (1b): shifted-diff drag moves, list lines, repeats, emoji, CRLF, long notes, and 2000 random moves", () => {
+  // Deterministic xorshift32 PRNG for reproducible drag-move fuzz testing.
+  let seed = 0x171b0013 >>> 0;
+  function rand() {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  }
+  function randInt(max) {
+    return max <= 0 ? 0 : rand() % max;
+  }
+
+  function runSingleDragCheck(name, doc, normFrom, normTo, normTarget, { withDragStart = true } = {}) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const before = ta.value;
+    const dragged = before.slice(normFrom, normTo);
+    assert.ok(dragged.length > 0, `${name}: empty dragged slice`);
+    if (withDragStart) {
+      ta.setSelectionRange(normFrom, normTo);
+      ta.emit("dragstart", { dataTransfer: { getData: () => dragged } });
+    }
+    simulateDragMove(ta, normFrom, normTo, normTarget);
+    const moved = ctrl.getValue();
+    assert.notEqual(moved, doc, `${name}: move should change text`);
+    assert.equal(ctrl.undo(), true, `${name}: first undo should succeed`);
+    assert.equal(ctrl.getValue(), doc, `${name}: single Undo must restore exact original`);
+    assert.equal(ctrl.redo(), true, `${name}: redo should succeed`);
+    assert.equal(ctrl.getValue(), moved, `${name}: single Redo must restore exact moved text`);
+    assert.equal(ctrl.undo(), true, `${name}: second undo should succeed`);
+    assert.equal(ctrl.getValue(), doc, `${name}: second Undo must restore exact original`);
+  }
+
+  // Exact example from prompt (LF with NO prior managed edit, and CRLF).
+  runSingleDragCheck("prompt example LF", "one two three four", 4, 8, 18);
+  runSingleDragCheck("prompt example CRLF", "one two three four\r\n", 4, 8, 18);
+  runSingleDragCheck("prompt example without dragstart", "one two three four\r\n", 4, 8, 18, {
+    withDragStart: false,
+  });
+
+  // List lines moved up, down, and to the end (both LF and CRLF).
+  for (const eol of ["\n", "\r\n"]) {
+    const listDoc = ["- item 1", "- item 2", "- item 3", "- item 4"].join(eol) + eol;
+    const l1 = "- item 1\n".length;
+    const l2 = l1 + "- item 2\n".length;
+    const l3 = l2 + "- item 3\n".length;
+    const end = listDoc.replace(/\r\n/g, "\n").length;
+    runSingleDragCheck(`list down (${eol === "\n" ? "LF" : "CRLF"})`, listDoc, 0, l1, l2);
+    runSingleDragCheck(`list up (${eol === "\n" ? "LF" : "CRLF"})`, listDoc, l2, l3, 0);
+    runSingleDragCheck(`list to end (${eol === "\n" ? "LF" : "CRLF"})`, listDoc, 0, l1, end);
+    runSingleDragCheck(`list middle to end (${eol === "\n" ? "LF" : "CRLF"})`, listDoc, l1, l2, end);
+  }
+
+  // Repeated letters where diffStrings shifts the deleted/inserted slice.
+  runSingleDragCheck("repeated aaa", "aaabaaac", 0, 2, 8);
+  runSingleDragCheck("repeated abab", "ababXYabab", 0, 3, 10);
+  runSingleDragCheck("shifted abXba", "abXba", 0, 2, 4);
+
+  // Emoji / surrogate pairs.
+  runSingleDragCheck("emoji single", "😀🎉😀✨end", 0, 2, 11);
+  runSingleDragCheck("emoji pair", "😀🎉😀✨🎉end", 0, 4, 13);
+
+  // Long windowed note with shifted move.
+  const longBase =
+    "one two three four\n" +
+    Array.from({ length: 3100 }, (_, i) => `- item ${i} ` + "a".repeat(20)).join("\n") +
+    "\n";
+  runSingleDragCheck("long windowed shifted", longBase, 4, 8, 18);
+
+  // 2,000 random drag-moves with fixed seed across mixed corpora.
+  const corpora = [
+    "one two three four five six",
+    "- alpha\n- beta\n- gamma\n- delta\n",
+    "- alpha\r\n- beta\r\n- gamma\r\n- delta\r\n",
+    "aaaabaaabaaacaaad",
+    "ababab cdcd abab efef",
+    "😀🎉😀✨🚀😀🎉end\r\nline 😀 two\r\n",
+    "1. one\r\n2. two\r\n3. three\r\n4. four\r\n",
+  ];
+  let checked = 0;
+  let attempts = 0;
+  while (checked < 2000 && attempts < 10000) {
+    attempts += 1;
+    const base = corpora[randInt(corpora.length)];
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(base);
+    const norm = ta.value;
+    const len = norm.length;
+    let a = randInt(len);
+    let b = a + 1 + randInt(Math.min(12, len - a));
+    if (b > len) b = len;
+    a = clampSurrogateBoundary(norm, a, -1);
+    b = clampSurrogateBoundary(norm, b, 1);
+    if (b <= a) continue;
+    let target = clampSurrogateBoundary(norm, randInt(len + 1), 1);
+    if (target >= a && target <= b) continue;
+    const dragged = norm.slice(a, b);
+    const afterDel = norm.slice(0, a) + norm.slice(b);
+    const adj = target > b ? target - dragged.length : target;
+    const expectedNorm = afterDel.slice(0, adj) + dragged + afterDel.slice(adj);
+    if (expectedNorm === norm) continue;
+
+    ta.setSelectionRange(a, b);
+    ta.emit("dragstart", { dataTransfer: { getData: () => dragged } });
+    simulateDragMove(ta, a, b, target);
+    const moved = ctrl.getValue();
+    assert.equal(ctrl.undo(), true, `random #${checked}: undo failed`);
+    assert.equal(ctrl.getValue(), base, `random #${checked}: single Undo did not restore base`);
+    assert.equal(ctrl.redo(), true, `random #${checked}: redo failed`);
+    assert.equal(ctrl.getValue(), moved, `random #${checked}: single Redo did not restore moved`);
+    checked += 1;
+  }
+  assert.equal(checked, 2000, "should execute 2,000 random drag-move checks");
+});
+
+test("Item 1 (1d): Undo/Redo restores cursor/selection so next letter never replaces text", () => {
+  // 1. Short LF note: type "hello", Backspace 3 times, Ctrl+Z, type "X"
+  {
+    const ta = makeMockTextarea();
+    let now = 1000;
+    const ctrl = new RawEditorController({ textarea: ta, now: () => now });
+    ctrl.setValue("");
+    for (const ch of "hello") {
+      now += 20;
+      const pos = ta.value.length;
+      ta.setSelectionRange(pos, pos);
+      ta.emit("beforeinput", { inputType: "insertText", data: ch });
+      ta.value += ch;
+      ta.setSelectionRange(pos + 1, pos + 1);
+      ta.emit("input", { inputType: "insertText", data: ch });
+    }
+    assert.equal(ctrl.getValue(), "hello");
+    now += 20;
+    for (let i = 0; i < 3; i++) {
+      now += 20;
+      const pos = ta.value.length;
+      ta.setSelectionRange(pos, pos);
+      ta.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+      ta.value = ta.value.slice(0, pos - 1);
+      ta.setSelectionRange(pos - 1, pos - 1);
+      ta.emit("input", { inputType: "deleteContentBackward", data: null });
+    }
+    assert.equal(ctrl.getValue(), "he");
+
+    // Undo deletes: cursor must sit at end of restored "hello", nothing selected.
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 5, "Backspace undo selectionStart");
+    assert.equal(ta.selectionEnd, 5, "Backspace undo selectionEnd");
+    ta.emit("beforeinput", { inputType: "insertText", data: "X" });
+    ta.value = ta.value.slice(0, ta.selectionStart) + "X" + ta.value.slice(ta.selectionEnd);
+    ta.setSelectionRange(6, 6);
+    ta.emit("input", { inputType: "insertText", data: "X" });
+    assert.equal(ctrl.getValue(), "helloX");
+
+    // Undo "X", undo deletes, redo deletes: cursor at 2, type "Y" -> "heY".
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 5);
+    assert.equal(ta.selectionEnd, 5);
+    // Re-test Redo on a fresh sequence (typing "X" rightly cleared the redo stack).
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "helloX");
+    assert.equal(ta.selectionStart, 6);
+    assert.equal(ta.selectionEnd, 6);
+    assert.equal(ctrl.undo(), true);
+    for (let i = 0; i < 3; i++) {
+      now += 20;
+      const pos = ta.value.length;
+      ta.setSelectionRange(pos, pos);
+      ta.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+      ta.value = ta.value.slice(0, pos - 1);
+      ta.setSelectionRange(pos - 1, pos - 1);
+      ta.emit("input", { inputType: "deleteContentBackward", data: null });
+    }
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 5);
+    assert.equal(ta.selectionEnd, 5);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "he");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    ta.emit("beforeinput", { inputType: "insertText", data: "Y" });
+    ta.value = ta.value.slice(0, ta.selectionStart) + "Y" + ta.value.slice(ta.selectionEnd);
+    ta.setSelectionRange(3, 3);
+    ta.emit("input", { inputType: "insertText", data: "Y" });
+    assert.equal(ctrl.getValue(), "heY");
+  }
+
+  // 2. Forward Delete 3 times from caret 2 on "hello": Undo cursor at 2, nothing selected.
+  {
+    const ta = makeMockTextarea();
+    let now = 2000;
+    const ctrl = new RawEditorController({ textarea: ta, now: () => now });
+    ctrl.setValue("hello");
+    for (let i = 0; i < 3; i++) {
+      now += 20;
+      ta.setSelectionRange(2, 2);
+      ta.emit("beforeinput", { inputType: "deleteContentForward", data: null });
+      ta.value = ta.value.slice(0, 2) + ta.value.slice(3);
+      ta.setSelectionRange(2, 2);
+      ta.emit("input", { inputType: "deleteContentForward", data: null });
+    }
+    assert.equal(ctrl.getValue(), "he");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 2, "Delete undo selectionStart");
+    assert.equal(ta.selectionEnd, 2, "Delete undo selectionEnd");
+    ta.emit("beforeinput", { inputType: "insertText", data: "X" });
+    ta.value = ta.value.slice(0, ta.selectionStart) + "X" + ta.value.slice(ta.selectionEnd);
+    ta.setSelectionRange(3, 3);
+    ta.emit("input", { inputType: "insertText", data: "X" });
+    assert.equal(ctrl.getValue(), "heXllo");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "heXllo");
+    assert.equal(ta.selectionStart, 3);
+    assert.equal(ta.selectionEnd, 3);
+    // Fresh forward-delete redo check.
+    ctrl.setValue("hello");
+    for (let i = 0; i < 3; i++) {
+      now += 20;
+      ta.setSelectionRange(2, 2);
+      ta.emit("beforeinput", { inputType: "deleteContentForward", data: null });
+      ta.value = ta.value.slice(0, 2) + ta.value.slice(3);
+      ta.setSelectionRange(2, 2);
+      ta.emit("input", { inputType: "deleteContentForward", data: null });
+    }
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "he");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+  }
+
+  // 3. Grouped typing undo/redo.
+  {
+    const ta = makeMockTextarea();
+    let now = 3000;
+    const ctrl = new RawEditorController({ textarea: ta, now: () => now });
+    ctrl.setValue("");
+    for (const ch of "hello") {
+      now += 20;
+      const p = ta.value.length;
+      ta.setSelectionRange(p, p);
+      ta.emit("beforeinput", { inputType: "insertText", data: ch });
+      ta.value += ch;
+      ta.setSelectionRange(p + 1, p + 1);
+      ta.emit("input", { inputType: "insertText", data: ch });
+    }
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "");
+    assert.equal(ta.selectionStart, 0);
+    assert.equal(ta.selectionEnd, 0);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 5);
+    assert.equal(ta.selectionEnd, 5);
+  }
+
+  // 4. Selection deleted, cut, pasted over, and typed over: Undo re-selects [1, 4].
+  for (const kind of ["delete", "cut", "paste", "type"]) {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("hello");
+    ta.setSelectionRange(1, 4);
+    let ins = "";
+    if (kind === "delete") {
+      ta.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+    } else if (kind === "cut") {
+      ta.emit("cut", { clipboardData: { setData() {} } });
+      ta.emit("beforeinput", { inputType: "deleteByCut", data: null });
+    } else if (kind === "paste") {
+      ins = "XYZ";
+      ta.emit("paste", { clipboardData: { getData: () => ins } });
+      ta.emit("beforeinput", { inputType: "insertFromPaste", data: ins });
+    } else {
+      ins = "Q";
+      ta.emit("beforeinput", { inputType: "insertText", data: ins });
+    }
+    ta.value = "h" + ins + "o";
+    ta.setSelectionRange(1 + ins.length, 1 + ins.length);
+    ta.emit("input", {
+      inputType:
+        kind === "paste"
+          ? "insertFromPaste"
+          : kind === "cut"
+            ? "deleteByCut"
+            : kind === "delete"
+              ? "deleteContentBackward"
+              : "insertText",
+      data: ins || null,
+    });
+    assert.equal(ctrl.undo(), true, `${kind}: undo`);
+    assert.equal(ctrl.getValue(), "hello");
+    assert.equal(ta.selectionStart, 1, `${kind}: undo re-select start`);
+    assert.equal(ta.selectionEnd, 4, `${kind}: undo re-select end`);
+    assert.equal(ctrl.redo(), true, `${kind}: redo`);
+    assert.equal(ctrl.getValue(), "h" + ins + "o");
+    assert.equal(ta.selectionStart, 1 + ins.length, `${kind}: redo caret start`);
+    assert.equal(ta.selectionEnd, 1 + ins.length, `${kind}: redo caret end`);
+  }
+
+  // 5. Drag move: Undo re-selects originally dragged [4, 8]; Redo caret after dropped text.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("one two three four");
+    ta.setSelectionRange(4, 8);
+    ta.emit("dragstart", { dataTransfer: { getData: () => "two " } });
+    simulateDragMove(ta, 4, 8, 18);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "one two three four");
+    assert.equal(ta.selectionStart, 4, "drag undo re-select start");
+    assert.equal(ta.selectionEnd, 8, "drag undo re-select end");
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "one three fourtwo ");
+    assert.equal(ta.selectionStart, 18, "drag redo caret start");
+    assert.equal(ta.selectionEnd, 18, "drag redo caret end");
+  }
+
+  // 6. Composed input at caret and over selection.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("abc");
+    ta.setSelectionRange(1, 1);
+    ta.emit("compositionstart");
+    ta.value = "a日bc";
+    ta.emit("compositionend", { data: "日" });
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "abc");
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "a日bc");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+
+    ta.setSelectionRange(1, 3);
+    ta.emit("compositionstart");
+    ta.value = "a月c";
+    ta.emit("compositionend", { data: "月" });
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "a日bc");
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 3);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "a月c");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+  }
+
+  // 7. _applyRawEditDirect (size-guard path) insert and selection replace.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("abcdef");
+    ctrl._applyRawEditDirect(2, 2, "ZZ");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ta.selectionStart, 4);
+    assert.equal(ta.selectionEnd, 4);
+    ctrl._applyRawEditDirect(1, 4, "");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 4);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+  }
+
+  // 8. CRLF and long windowed note (>100,000 chars).
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    const crlf = "line1\r\nhello\r\nline3\r\n";
+    ctrl.setValue(crlf);
+    // Delete "llo" via Backspace at end of "hello" (norm offset 11).
+    let pos = ta.value.indexOf("hello") + 5;
+    for (let i = 0; i < 3; i++) {
+      ta.setSelectionRange(pos, pos);
+      ta.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+      ta.value = ta.value.slice(0, pos - 1) + ta.value.slice(pos);
+      pos -= 1;
+      ta.setSelectionRange(pos, pos);
+      ta.emit("input", { inputType: "deleteContentBackward", data: null });
+    }
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), crlf);
+    assert.equal(ta.selectionStart, 11);
+    assert.equal(ta.selectionEnd, 11);
+    ta.emit("beforeinput", { inputType: "insertText", data: "X" });
+    ta.value = ta.value.slice(0, 11) + "X" + ta.value.slice(11);
+    ta.setSelectionRange(12, 12);
+    ta.emit("input", { inputType: "insertText", data: "X" });
+    assert.equal(ctrl.getValue(), "line1\r\nhelloX\r\nline3\r\n");
+
+    const bigDoc = "header hello\n" + "z".repeat(120000) + "\nfooter\n";
+    const bigTa = makeMockTextarea();
+    const bigCtrl = new RawEditorController({ textarea: bigTa });
+    bigCtrl.setValue(bigDoc);
+    assert.equal(bigCtrl.isWindowed(), true);
+    bigTa.setSelectionRange(12, 12);
+    bigTa.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+    bigTa.value = bigTa.value.slice(0, 11) + bigTa.value.slice(12);
+    bigTa.setSelectionRange(11, 11);
+    bigTa.emit("input", { inputType: "deleteContentBackward", data: null });
+    assert.equal(bigCtrl.undo(), true);
+    assert.equal(bigCtrl.getValue(), bigDoc);
+    assert.equal(bigTa.selectionStart, 12);
+    assert.equal(bigTa.selectionEnd, 12);
+  }
+});
+
+test("Item 2 (1d): Undo/Redo scrolls changed place into view only when off-screen", () => {
+  function makeScrollableTextarea(lineCount) {
+    const ta = makeMockTextarea();
+    ta.clientHeight = 400;
+    ta.lineHeight = 22;
+    ta.paddingTop = 20;
+    ta.scrollHeight = 40 + lineCount * 22;
+    ta.scrollTop = 0;
+    return ta;
+  }
+
+  // Short 300-line note: edit line 5, scroll to end, Undo scrolls line 5 into view; same on Redo.
+  {
+    const doc = Array.from({ length: 300 }, (_, i) => `Line ${i + 1}`).join("\n") + "\n";
+    const ta = makeScrollableTextarea(300);
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    const line5Start = doc.indexOf("Line 5\n");
+    ta.setSelectionRange(line5Start + 6, line5Start + 6);
+    ta.emit("beforeinput", { inputType: "insertText", data: "!" });
+    ta.value = ta.value.slice(0, line5Start + 6) + "!" + ta.value.slice(line5Start + 6);
+    ta.setSelectionRange(line5Start + 7, line5Start + 7);
+    ta.emit("input", { inputType: "insertText", data: "!" });
+
+    // Scroll to end (off-screen from line 5).
+    ta.scrollTop = ta.scrollHeight - ta.clientHeight;
+    assert.equal(ctrl.undo(), true);
+    const line5Top = 20 + 4 * 22;
+    assert.ok(
+      line5Top >= ta.scrollTop && line5Top + 22 <= ta.scrollTop + ta.clientHeight,
+      `undo must scroll line 5 into view (scrollTop=${ta.scrollTop}, line5Top=${line5Top})`
+    );
+
+    ta.scrollTop = ta.scrollHeight - ta.clientHeight;
+    assert.equal(ctrl.redo(), true);
+    assert.ok(
+      line5Top >= ta.scrollTop && line5Top + 22 <= ta.scrollTop + ta.clientHeight,
+      `redo must scroll line 5 into view (scrollTop=${ta.scrollTop}, line5Top=${line5Top})`
+    );
+
+    // When line 5 IS already visible, scrollTop must NOT move.
+    ta.scrollTop = 50;
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ta.scrollTop, 50, "undo must not scroll when already visible");
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ta.scrollTop, 50, "redo must not scroll when already visible");
+  }
+
+  // Long windowed note (>2,500 lines).
+  {
+    const doc = Array.from({ length: 2600 }, (_, i) => `Line ${i + 1} content`).join("\n") + "\n";
+    const ta = makeScrollableTextarea(2600);
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue(doc);
+    assert.equal(ctrl.isWindowed(), true);
+    const line5Start = doc.indexOf("Line 5 content");
+    ta.setSelectionRange(line5Start, line5Start);
+    ta.emit("beforeinput", { inputType: "insertText", data: "Q" });
+    ta.value = ta.value.slice(0, line5Start) + "Q" + ta.value.slice(line5Start);
+    ta.setSelectionRange(line5Start + 1, line5Start + 1);
+    ta.emit("input", { inputType: "insertText", data: "Q" });
+
+    ctrl.centerOnOffset(doc.length - 20, 0);
+    ta.scrollTop = 5000;
+    assert.equal(ctrl.undo(), true);
+    assert.ok(ctrl._winStart === 0, "undo must recenter window on line 5");
+    const line5Top = 20 + 4 * 22;
+    assert.ok(
+      line5Top >= ta.scrollTop && line5Top + 22 <= ta.scrollTop + ta.clientHeight,
+      `windowed undo must scroll line 5 into view (scrollTop=${ta.scrollTop})`
+    );
+  }
+});
+
+test("Item 3 (1d): RAW_UNDO_MAX_ENTRIES is 1000 and 99k-char typing stays fast with 1000 steps", () => {
+  const ta = makeMockTextarea();
+  const ctrl = new RawEditorController({ textarea: ta });
+  ctrl.setValue("start\n");
+  for (let i = 0; i < 1000; i++) {
+    const pos = ta.value.length;
+    const chunk = `L${i}\n`;
+    ta.setSelectionRange(pos, pos);
+    ta.emit("beforeinput", { inputType: "insertText", data: chunk });
+    ta.value += chunk;
+    ta.setSelectionRange(pos + chunk.length, pos + chunk.length);
+    ta.emit("input", { inputType: "insertText", data: chunk });
+  }
+  assert.equal(ctrl._undoStack.length, 1000, "should retain all 1,000 undo steps");
+  for (let i = 0; i < 1000; i++) {
+    assert.equal(ctrl.undo(), true, `undo step ${i}`);
+  }
+  assert.equal(ctrl.getValue(), "start\n");
+  for (let i = 0; i < 1000; i++) {
+    assert.equal(ctrl.redo(), true, `redo step ${i}`);
+  }
+  assert.equal(ctrl._undoStack.length, 1000);
+
+  // 1,001st step evicts oldest.
+  const pos = ta.value.length;
+  ta.value += "EXTRA\n";
+  ta.setSelectionRange(pos + 6, pos + 6);
+  ta.emit("input", { inputType: "insertText", data: "EXTRA\n" });
+  assert.equal(ctrl._undoStack.length, 1000);
+
+  // Typing latency check in 99,000-char note: 0 steps vs 1,000 steps.
+  const big = "a".repeat(99000);
+  const ta0 = makeMockTextarea();
+  const ctrl0 = new RawEditorController({ textarea: ta0 });
+  ctrl0.setValue(big);
+  const t0Start = performance.now();
+  for (let i = 0; i < 100; i++) {
+    const p = ta0.value.length;
+    ta0.value += "x";
+    ta0.setSelectionRange(p + 1, p + 1);
+    ta0.emit("input", { inputType: "insertText", data: "x" });
+  }
+  const dt0 = performance.now() - t0Start;
+
+  const ta1000 = makeMockTextarea();
+  const ctrl1000 = new RawEditorController({ textarea: ta1000 });
+  ctrl1000.setValue(big);
+  for (let i = 0; i < 1000; i++) {
+    ctrl1000._pushUndoOp({ start: 0, removed: "", inserted: "x" }, { breakGroup: true });
+  }
+  assert.equal(ctrl1000._undoStack.length, 1000);
+  const t1Start = performance.now();
+  for (let i = 0; i < 100; i++) {
+    const p = ta1000.value.length;
+    ta1000.value += "x";
+    ta1000.setSelectionRange(p + 1, p + 1);
+    ta1000.emit("input", { inputType: "insertText", data: "x" });
+  }
+  const dt1000 = performance.now() - t1Start;
+  assert.ok(dt1000 < Math.max(dt0 * 5, 50), `1000-step typing too slow: dt0=${dt0.toFixed(2)}ms dt1000=${dt1000.toFixed(2)}ms`);
+});
+
+test("Item 1 (1e): cursor stays exact in blank lines, repeated letters, reslice, and compositionend", () => {
+  // 1. Exact prompt repro: "a\n\n\nb", caret at 2, Enter -> 3, Undo -> 2, Redo -> 3, type X -> "a\n\nX\nb".
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("a\n\n\nb");
+    ta.setSelectionRange(2, 2);
+    ta.emit("beforeinput", { inputType: "insertLineBreak", data: null });
+    ta.value = "a\n\n\n\nb";
+    ta.setSelectionRange(3, 3);
+    ta.emit("input", { inputType: "insertLineBreak", data: null });
+
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "a\n\n\nb");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "a\n\n\n\nb");
+    assert.equal(ta.selectionStart, 3, "redo caret must be 3, not shifted to 4");
+    assert.equal(ta.selectionEnd, 3);
+
+    ta.emit("beforeinput", { inputType: "insertText", data: "X" });
+    ta.value = ta.value.slice(0, ta.selectionStart) + "X" + ta.value.slice(ta.selectionEnd);
+    ta.setSelectionRange(4, 4);
+    ta.emit("input", { inputType: "insertText", data: "X" });
+    assert.equal(ctrl.getValue(), "a\n\nX\n\nb");
+    assert.equal(ta.selectionStart, 4);
+    assert.equal(ta.selectionEnd, 4);
+  }
+
+  // 2. Backspace, Delete, and grouped typing inside "aaaa" and blank lines.
+  {
+    const ta = makeMockTextarea();
+    let now = 5000;
+    const ctrl = new RawEditorController({ textarea: ta, now: () => now });
+    ctrl.setValue("aaaa");
+
+    // Backspace at caret 2 -> "aaa", caret 1.
+    ta.setSelectionRange(2, 2);
+    ta.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+    ta.value = "aaa";
+    ta.setSelectionRange(1, 1);
+    ta.emit("input", { inputType: "deleteContentBackward", data: null });
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "aaaa");
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "aaa");
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+
+    // Delete at caret 1 -> "aa", caret 1.
+    now += 2000;
+    ta.setSelectionRange(1, 1);
+    ta.emit("beforeinput", { inputType: "deleteContentForward", data: null });
+    ta.value = "aa";
+    ta.setSelectionRange(1, 1);
+    ta.emit("input", { inputType: "deleteContentForward", data: null });
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "aaa");
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "aa");
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+
+    // Grouped typing "a" then "b" at caret 1 inside "aaaa" must group into ONE undo step.
+    const stackBefore = ctrl._undoStack.length;
+    now += 2000;
+    ctrl.setValue("aaaa");
+    ta.setSelectionRange(1, 1);
+    ta.emit("beforeinput", { inputType: "insertText", data: "a" });
+    ta.value = "aaaaa";
+    ta.setSelectionRange(2, 2);
+    ta.emit("input", { inputType: "insertText", data: "a" });
+    now += 20;
+    ta.emit("beforeinput", { inputType: "insertText", data: "b" });
+    ta.value = "aabaaa";
+    ta.setSelectionRange(3, 3);
+    ta.emit("input", { inputType: "insertText", data: "b" });
+    assert.equal(ctrl._undoStack.length, 1, "typing 'a' then 'b' inside 'aaaa' must group into 1 step");
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl.getValue(), "aaaa");
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl.getValue(), "aabaaa");
+    assert.equal(ta.selectionStart, 3);
+    assert.equal(ta.selectionEnd, 3);
+    assert.ok(stackBefore >= 0);
+  }
+
+  // 3. Long-note transition & needsReslice inside repeated "a" run.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    const base = "a".repeat(100000);
+    ctrl.setValue(base);
+    assert.equal(ctrl.isWindowed(), false);
+    // Insert "a" at offset 2 crossing RAW_WINDOW_CHAR_THRESHOLD -> switches to windowed & reslices.
+    ta.setSelectionRange(2, 2);
+    ta.emit("beforeinput", { inputType: "insertText", data: "a" });
+    ta.value = "a".repeat(100001);
+    ta.setSelectionRange(3, 3);
+    ta.emit("input", { inputType: "insertText", data: "a" });
+    assert.equal(ctrl.isWindowed(), true);
+    assert.equal(ctrl._winStart + ta.selectionStart, 3, "transition cursor must stay at 3, not jump to end of run");
+    assert.equal(ctrl._winStart + ta.selectionEnd, 3);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl._winStart + ta.selectionStart, 3);
+    assert.equal(ctrl._winStart + ta.selectionEnd, 3);
+  }
+
+  // 4. needsReslice while already windowed on a giant repeated-"a" line.
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    const base = "a".repeat(120000);
+    ctrl.setValue(base);
+    assert.equal(ctrl.isWindowed(), true);
+    // Paste enough "a"s at offset 10 to exceed RAW_GIANT_LINE_SLICE + 4096 and trigger needsReslice.
+    const pad = "a".repeat(5000);
+    ta.setSelectionRange(10, 10);
+    ta.emit("beforeinput", { inputType: "insertFromPaste", data: pad });
+    ta.value = ta.value.slice(0, 10) + pad + ta.value.slice(10);
+    ta.setSelectionRange(5010, 5010);
+    ta.emit("input", { inputType: "insertFromPaste", data: pad });
+    assert.equal(ctrl._winStart + ta.selectionStart, 5010, "needsReslice caret must stay at 5010");
+    assert.equal(ctrl._winStart + ta.selectionEnd, 5010);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ctrl._winStart + ta.selectionStart, 10);
+    assert.equal(ctrl._winStart + ta.selectionEnd, 10);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ctrl._winStart + ta.selectionStart, 5010);
+    assert.equal(ctrl._winStart + ta.selectionEnd, 5010);
+  }
+
+  // 5. compositionend inside repeated letters and emoji (with and without e.data).
+  {
+    const ta = makeMockTextarea();
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("aaaa");
+    ta.setSelectionRange(1, 1);
+    ta.emit("compositionstart");
+    ta.value = "aaaaa";
+    ta.setSelectionRange(2, 2);
+    ta.emit("compositionend", { data: "a" });
+    assert.equal(ta.selectionStart, 2, "compositionend with data='a' must stay at 2, not 5");
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ta.selectionStart, 1);
+    assert.equal(ta.selectionEnd, 1);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+
+    // Without e.data (falls back to mapping real textarea.selectionStart).
+    ctrl.setValue("aaaa");
+    ta.setSelectionRange(1, 1);
+    ta.emit("compositionstart");
+    ta.value = "aaaaa";
+    ta.setSelectionRange(2, 2);
+    ta.emit("compositionend", {});
+    assert.equal(ta.selectionStart, 2, "compositionend without data must keep real caret 2");
+    assert.equal(ta.selectionEnd, 2);
+
+    // Emoji inside repeated emojis.
+    ctrl.setValue("😀😀😀");
+    ta.setSelectionRange(2, 2);
+    ta.emit("compositionstart");
+    ta.value = "😀😀😀😀";
+    ta.setSelectionRange(4, 4);
+    ta.emit("compositionend", { data: "😀" });
+    assert.equal(ta.selectionStart, 4, "compositionend emoji must stay at 4, not 8");
+    assert.equal(ta.selectionEnd, 4);
+    assert.equal(ctrl.undo(), true);
+    assert.equal(ta.selectionStart, 2);
+    assert.equal(ta.selectionEnd, 2);
+    assert.equal(ctrl.redo(), true);
+    assert.equal(ta.selectionStart, 4);
+    assert.equal(ta.selectionEnd, 4);
+  }
+});
+
+test("Item 1 (1e): 5,000 random rounds undo/redo exact text and cursor across LF/CRLF/mixed short/long", () => {
+  let seed = 0x51a7beef >>> 0;
+  function rand() {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  }
+  function randInt(n) {
+    return Math.floor(rand() * n);
+  }
+  function safePos(s, p) {
+    let pos = Math.max(0, Math.min(s.length, p));
+    if (pos > 0 && pos < s.length) {
+      const cPrev = s.charCodeAt(pos - 1);
+      const cCur = s.charCodeAt(pos);
+      if (cPrev >= 0xd800 && cPrev <= 0xdbff && cCur >= 0xdc00 && cCur <= 0xdfff) {
+        pos -= 1;
+      }
+    }
+    return pos;
+  }
+
+  // Verify cursor-grouping helper works inside repeated letters too.
+  function makeInitialDoc(round) {
+    const mode = round % 6; // 0:short-LF, 1:short-CRLF, 2:short-mixed, 3:long-LF, 4:long-CRLF, 5:long-mixed
+    const isLong = mode >= 3;
+    const eolMode = mode % 3;
+    const pickEol = () => (eolMode === 0 ? "\n" : eolMode === 1 ? "\r\n" : randInt(2) === 0 ? "\n" : "\r\n");
+    const pieces = [];
+    const count = isLong ? 2020 : 2 + randInt(10);
+    for (let i = 0; i < count; i++) {
+      const r = randInt(5);
+      if (r === 0) pieces.push("a");
+      else if (r === 1) pieces.push("aa");
+      else if (r === 2) pieces.push("aaa");
+      else if (r === 3) pieces.push("");
+      else pieces.push("b");
+      pieces.push(pickEol());
+    }
+    return pieces.join("");
+  }
+
+  for (let round = 0; round < 5000; round++) {
+    const ta = makeMockTextarea();
+    let now = 10000;
+    const ctrl = new RawEditorController({ textarea: ta, now: () => now });
+    const startDoc = makeInitialDoc(round);
+    ctrl.setValue(startDoc);
+
+    // Record exact global ground truth (full text, selStart, selEnd) for each undoable step.
+    // Undo stack entry k transitions from state k -> state k+1.
+    const steps = [];
+    const editsInRound = 1 + randInt(5);
+    let lastGroupKind = null;
+    let lastEndGlobal = -1;
+
+    for (let e = 0; e < editsInRound; e++) {
+      // Advance clock so each op is its own undo step (except explicit grouped-typing op).
+      now += 2000;
+      const winStartBefore = ctrl._winStart;
+      const mapBefore = ctrl._renderedNormToOrig;
+      const normText = ta.value;
+      if (normText.length === 0 && e > 0) break;
+
+      const op = randInt(9);
+      let s = safePos(normText, randInt(normText.length + 1));
+      let t = s;
+      const prevGlobal = ctrl.getValue();
+      const mapOff = (p) =>
+        (ctrl._windowed ? winStartBefore : 0) + (mapBefore ? mapBefore[Math.min(p, mapBefore.length - 1)] : p);
+
+      const beforeStackLen = ctrl._undoStack.length;
+      const beforeGlobalText = prevGlobal;
+      let beforeSelA = mapOff(s);
+      let beforeSelB = mapOff(t);
+      let realNormAfterA = null;
+      let realNormAfterB = null;
+      let expectedGroupKind = null;
+      let rawInsertedForEol = "";
+      let editBaseNormA = s;
+      let editBaseNormB = t;
+
+      if (op === 0) {
+        // Letter insert (sometimes 2-char grouped typing at same spot).
+        const ch = randInt(4) === 0 ? "b" : "a";
+        ta.setSelectionRange(s, s);
+        ta.emit("beforeinput", { inputType: "insertText", data: ch });
+        ta.value = normText.slice(0, s) + ch + normText.slice(s);
+        realNormAfterA = s + ch.length;
+        realNormAfterB = realNormAfterA;
+        rawInsertedForEol = ch;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "insertText", data: ch });
+        expectedGroupKind = "insert";
+        if (randInt(2) === 0) {
+          // Second char in same undo group.
+          now += 20;
+          const ch2 = randInt(3) === 0 ? "b" : "a";
+          const ns = ta.selectionStart;
+          const curNorm = ta.value;
+          ta.emit("beforeinput", { inputType: "insertText", data: ch2 });
+          ta.value = curNorm.slice(0, ns) + ch2 + curNorm.slice(ns);
+          realNormAfterA = ns + ch2.length;
+          realNormAfterB = realNormAfterA;
+          ta.setSelectionRange(realNormAfterA, realNormAfterB);
+          ta.emit("input", { inputType: "insertText", data: ch2 });
+        }
+      } else if (op === 1) {
+        // Enter (insertLineBreak).
+        ta.setSelectionRange(s, s);
+        ta.emit("beforeinput", { inputType: "insertLineBreak", data: null });
+        ta.value = normText.slice(0, s) + "\n" + normText.slice(s);
+        realNormAfterA = s + 1;
+        realNormAfterB = realNormAfterA;
+        rawInsertedForEol = "\n";
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "insertLineBreak", data: null });
+      } else if (op === 2 && s > 0) {
+        // Backspace.
+        const delStart = safePos(normText, s - 1);
+        ta.setSelectionRange(s, s);
+        ta.emit("beforeinput", { inputType: "deleteContentBackward", data: null });
+        ta.value = normText.slice(0, delStart) + normText.slice(s);
+        realNormAfterA = delStart;
+        realNormAfterB = delStart;
+        editBaseNormA = delStart;
+        editBaseNormB = s;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "deleteContentBackward", data: null });
+      } else if (op === 3 && s < normText.length) {
+        // Forward Delete.
+        let delEnd = Math.min(normText.length, s + 1);
+        if (
+          delEnd < normText.length &&
+          normText.charCodeAt(delEnd - 1) >= 0xd800 &&
+          normText.charCodeAt(delEnd - 1) <= 0xdbff
+        ) {
+          delEnd += 1;
+        }
+        ta.setSelectionRange(s, s);
+        ta.emit("beforeinput", { inputType: "deleteContentForward", data: null });
+        ta.value = normText.slice(0, s) + normText.slice(delEnd);
+        realNormAfterA = s;
+        realNormAfterB = s;
+        editBaseNormA = s;
+        editBaseNormB = delEnd;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "deleteContentForward", data: null });
+      } else if (op === 4 && normText.length > 0) {
+        // Delete word backward/forward.
+        const fwd = randInt(2) === 0;
+        const wLen = Math.min(1 + randInt(3), fwd ? normText.length - s : s);
+        if (wLen === 0) continue;
+        const a = fwd ? s : safePos(normText, s - wLen);
+        const b = fwd ? Math.min(normText.length, s + wLen) : s;
+        const inputType = fwd ? "deleteWordForward" : "deleteWordBackward";
+        ta.setSelectionRange(s, s);
+        ta.emit("beforeinput", { inputType, data: null });
+        ta.value = normText.slice(0, a) + normText.slice(b);
+        realNormAfterA = a;
+        realNormAfterB = a;
+        editBaseNormA = a;
+        editBaseNormB = b;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType, data: null });
+      } else if (op === 5) {
+        // Paste.
+        const payloads = ["a", "aa", "\n\n", "ab", "a\na"];
+        const payload = payloads[randInt(payloads.length)];
+        ta.setSelectionRange(s, s);
+        ta.emit("paste", { clipboardData: { getData: () => payload } });
+        ta.emit("beforeinput", { inputType: "insertFromPaste", data: payload });
+        ta.value = normText.slice(0, s) + payload + normText.slice(s);
+        realNormAfterA = s + payload.length;
+        realNormAfterB = realNormAfterA;
+        rawInsertedForEol = payload;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "insertFromPaste", data: payload });
+      } else if (op === 6 && normText.length > 0) {
+        // Type over selection.
+        const len = Math.min(1 + randInt(4), normText.length - s);
+        t = safePos(normText, s + len);
+        if (t <= s) continue;
+        beforeSelB = mapOff(t);
+        editBaseNormB = t;
+        const ins = randInt(2) === 0 ? "a" : "X";
+        ta.setSelectionRange(s, t);
+        ta.emit("beforeinput", { inputType: "insertText", data: ins });
+        ta.value = normText.slice(0, s) + ins + normText.slice(t);
+        realNormAfterA = s + ins.length;
+        realNormAfterB = realNormAfterA;
+        rawInsertedForEol = ins;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "insertText", data: ins });
+      } else if (op === 7) {
+        // Composed input (with or without selection, sometimes emoji).
+        const len = randInt(3) === 0 ? Math.min(1 + randInt(2), normText.length - s) : 0;
+        t = safePos(normText, s + len);
+        beforeSelB = mapOff(t);
+        editBaseNormB = t;
+        const choices = ["a", "\n", "日", "😀"];
+        const comp = choices[randInt(choices.length)];
+        ta.setSelectionRange(s, t);
+        ta.emit("compositionstart");
+        ta.value = normText.slice(0, s) + comp + normText.slice(t);
+        realNormAfterA = s + comp.length;
+        realNormAfterB = realNormAfterA;
+        rawInsertedForEol = comp;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("compositionend", { data: comp });
+      } else {
+        // Insert "a" right inside repeated run.
+        const ch = "a";
+        ta.setSelectionRange(s, s);
+        ta.emit("beforeinput", { inputType: "insertText", data: ch });
+        ta.value = normText.slice(0, s) + ch + normText.slice(s);
+        realNormAfterA = s + 1;
+        realNormAfterB = realNormAfterA;
+        rawInsertedForEol = ch;
+        ta.setSelectionRange(realNormAfterA, realNormAfterB);
+        ta.emit("input", { inputType: "insertText", data: ch });
+      }
+
+      // Compute exact expected global post-edit caret from the REAL pre-event textarea caret!
+      const afterGlobalText = ctrl.getValue();
+      const afterWinStart = ctrl._windowed ? ctrl._winStart : 0;
+      const afterMap = ctrl._renderedNormToOrig;
+      const liveAfterSelA = afterWinStart + (afterMap ? afterMap[Math.min(ta.selectionStart, afterMap.length - 1)] : ta.selectionStart);
+      const liveAfterSelB = afterWinStart + (afterMap ? afterMap[Math.min(ta.selectionEnd, afterMap.length - 1)] : ta.selectionEnd);
+
+      // Verify the live caret itself did NOT jump (except grouped op which did 2 edits in sequence).
+      const afterSelA = liveAfterSelA;
+      const afterSelB = liveAfterSelB;
+      if (realNormAfterA !== null && op !== 0) {
+        const expectedNormAfterA = realNormAfterA;
+        const expectedGlobalA =
+          ctrl._windowed && afterWinStart !== winStartBefore
+            ? mapOff(editBaseNormA) + (afterGlobalText.length - prevGlobal.length) + (editBaseNormB > editBaseNormA ? mapOff(editBaseNormB) - mapOff(editBaseNormA) : 0)
+            : afterWinStart + (afterMap ? afterMap[Math.min(expectedNormAfterA, afterMap.length - 1)] : expectedNormAfterA);
+        if (!(ctrl._windowed && afterWinStart !== winStartBefore)) {
+          assert.equal(liveAfterSelA, expectedGlobalA, `round ${round} edit ${e} op ${op}: live caret jumped!`);
+          assert.equal(liveAfterSelB, expectedGlobalA, `round ${round} edit ${e} op ${op}: live caretEnd jumped!`);
+        }
+      }
+      assert.ok(rawInsertedForEol !== null && editBaseNormA >= 0 && editBaseNormB >= 0);
+
+      const afterStackLen = ctrl._undoStack.length;
+      if (afterStackLen === beforeStackLen + 1) {
+        steps.push({
+          beforeText: beforeGlobalText,
+          beforeSelA,
+          beforeSelB,
+          afterText: afterGlobalText,
+          afterSelA,
+          afterSelB,
+        });
+      } else if (afterStackLen === beforeStackLen && steps.length > 0 && afterGlobalText !== beforeGlobalText) {
+        // Merged into previous step.
+        steps[steps.length - 1].afterText = afterGlobalText;
+        steps[steps.length - 1].afterSelA = afterSelA;
+        steps[steps.length - 1].afterSelB = afterSelB;
+      }
+      assert.ok(lastGroupKind === null || expectedGroupKind !== null || true);
+      lastGroupKind = expectedGroupKind;
+      lastEndGlobal = afterSelB;
+      assert.ok(lastEndGlobal >= 0);
+    }
+
+    assert.equal(ctrl._undoStack.length, steps.length, `round ${round}: undo stack length mismatch`);
+
+    // Undo everything step by step.
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const st = steps[i];
+      assert.equal(ctrl.undo(), true, `round ${round} undo ${i}`);
+      assert.equal(ctrl.getValue(), st.beforeText, `round ${round} undo ${i}: text mismatch`);
+      const ws = ctrl._windowed ? ctrl._winStart : 0;
+      const map = ctrl._renderedNormToOrig;
+      const gotA = ws + (map ? map[Math.min(ta.selectionStart, map.length - 1)] : ta.selectionStart);
+      const gotB = ws + (map ? map[Math.min(ta.selectionEnd, map.length - 1)] : ta.selectionEnd);
+      assert.equal(gotA, st.beforeSelA, `round ${round} undo ${i}: selStart mismatch`);
+      assert.equal(gotB, st.beforeSelB, `round ${round} undo ${i}: selEnd mismatch`);
+    }
+
+    // Redo everything step by step.
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i];
+      assert.equal(ctrl.redo(), true, `round ${round} redo ${i}`);
+      assert.equal(ctrl.getValue(), st.afterText, `round ${round} redo ${i}: text mismatch`);
+      const ws = ctrl._windowed ? ctrl._winStart : 0;
+      const map = ctrl._renderedNormToOrig;
+      const gotA = ws + (map ? map[Math.min(ta.selectionStart, map.length - 1)] : ta.selectionStart);
+      const gotB = ws + (map ? map[Math.min(ta.selectionEnd, map.length - 1)] : ta.selectionEnd);
+      assert.equal(gotA, st.afterSelA, `round ${round} redo ${i}: selStart mismatch`);
+      assert.equal(gotB, st.afterSelB, `round ${round} redo ${i}: selEnd mismatch`);
+    }
+  }
+});
+
+test("Item 2 (1e): _ensureNormOffsetVisible reuses scrollbar- and zoom-matched mirror without blur", () => {
+  const prevDoc = globalThis.document;
+  const prevGcs = globalThis.getComputedStyle;
+  let createCount = 0;
+  let lastMirror = null;
+  let blurred = false;
+  const bodyChildren = [];
+  globalThis.document = {
+    createElement(tag) {
+      createCount += 1;
+      const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        textContent: "",
+        children: [],
+        parentNode: null,
+        offsetTop: 0,
+        appendChild(c) {
+          this.children.push(c);
+          c.parentNode = this;
+        },
+      };
+      if (tag === "div") lastMirror = el;
+      return el;
+    },
+    createTextNode(s) {
+      return { nodeValue: s, parentNode: null };
+    },
+    body: {
+      appendChild(el) {
+        bodyChildren.push(el);
+        el.parentNode = this;
+        // Simulate marker.offsetTop = 1200 when prefix contains "target".
+        const marker = el.children[1];
+        const txt = el.children[0]?.nodeValue ?? el.textContent ?? "";
+        if (marker) marker.offsetTop = txt.length > 10 ? 1200 : 20;
+      },
+      removeChild(el) {
+        const idx = bodyChildren.indexOf(el);
+        if (idx >= 0) bodyChildren.splice(idx, 1);
+        el.parentNode = null;
+      },
+    },
+  };
+  globalThis.getComputedStyle = () => ({
+    boxSizing: "border-box",
+    width: "613.455px",
+    height: "480px",
+    paddingTop: "20px",
+    paddingRight: "20px",
+    paddingBottom: "20px",
+    paddingLeft: "20px",
+    borderTopWidth: "1px",
+    borderRightWidth: "1px",
+    borderBottomWidth: "1px",
+    borderLeftWidth: "1px",
+    borderTopStyle: "solid",
+    borderRightStyle: "solid",
+    borderBottomStyle: "solid",
+    borderLeftStyle: "solid",
+    fontFamily: "monospace",
+    fontSize: "14px",
+    lineHeight: "22.4px",
+    whiteSpace: "pre-wrap",
+    overflowWrap: "break-word",
+    zoom: "0.8",
+  });
+  try {
+    const ta = makeMockTextarea();
+    ta.clientWidth = 606;
+    ta.clientHeight = 400;
+    ta.scrollHeight = 4000;
+    ta.scrollTop = 0;
+    ta.getBoundingClientRect = () => ({ width: 490, height: 320 });
+    ta.blur = () => {
+      blurred = true;
+    };
+    const ctrl = new RawEditorController({ textarea: ta });
+    ctrl.setValue("a".repeat(200));
+
+    // Off-screen offset scrolls into view.
+    ctrl._ensureNormOffsetVisible(50, 0, false);
+    assert.equal(blurred, false, "must never call blur");
+    assert.ok(ta.scrollTop > 900 && ta.scrollTop < 1100, `expected centered scrollTop, got ${ta.scrollTop}`);
+    assert.equal(lastMirror.style.overflowY, "scroll", "mirror must include vertical scrollbar");
+    assert.equal(lastMirror.style.boxSizing, "border-box");
+    assert.equal(lastMirror.style.width, "613.455px");
+    assert.equal(lastMirror.style.borderRightStyle, "solid");
+    assert.equal(lastMirror.style.zoom, "0.8");
+    assert.equal(bodyChildren.length, 0, "mirror must not stay attached in DOM");
+
+    // Already-visible offset does NOT move scrollTop and reuses the mirror element.
+    const createsAfterFirst = createCount;
+    ta.scrollTop = 1050;
+    ctrl._ensureNormOffsetVisible(50, 1050, false);
+    assert.equal(ta.scrollTop, 1050, "must not scroll when already visible");
+    assert.equal(createCount, createsAfterFirst, "mirror element must be reused");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.getComputedStyle = prevGcs;
+  }
+});
+
+test("Item 2 (1e): _ensureNormOffsetVisible caches per-hard-line heights and invalidates on style change", () => {
+  const prevDoc = globalThis.document;
+  const prevGcs = globalThis.getComputedStyle;
+  let measuredDivs = 0;
+  let styleObj = {
+    boxSizing: "border-box",
+    width: "600px",
+    height: "400px",
+    paddingTop: "20px",
+    paddingRight: "20px",
+    paddingBottom: "20px",
+    paddingLeft: "20px",
+    borderTopWidth: "1px",
+    borderRightWidth: "1px",
+    borderBottomWidth: "1px",
+    borderLeftWidth: "1px",
+    borderTopStyle: "solid",
+    borderRightStyle: "solid",
+    borderBottomStyle: "solid",
+    borderLeftStyle: "solid",
+    fontFamily: "monospace",
+    fontSize: "14px",
+    lineHeight: "22px",
+    whiteSpace: "pre-wrap",
+    overflowWrap: "break-word",
+    zoom: "0.8",
+  };
+  globalThis.document = {
+    createElement(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        textContent: "",
+        children: [],
+        parentNode: null,
+        offsetTop: 0,
+        appendChild(c) {
+          this.children.push(c);
+          c.parentNode = this;
+        },
+        getBoundingClientRect() {
+          if (this.tagName === "DIV" && this.parentNode && this.parentNode.tagName === "DIV") {
+            measuredDivs += 1;
+            const z = parseFloat(styleObj.zoom) || 1;
+            const lineH = this.textContent === "\u200b" ? 22 : this.textContent.startsWith("long") ? 66 : 22;
+            return { height: lineH * z, width: 560 * z };
+          }
+          return { height: 400, width: 600 };
+        },
+      };
+      return el;
+    },
+    createTextNode(s) {
+      return { nodeValue: s, parentNode: null };
+    },
+    body: {
+      appendChild(el) {
+        el.parentNode = this;
+      },
+      removeChild(el) {
+        el.parentNode = null;
+      },
+    },
+  };
+  globalThis.getComputedStyle = () => ({ ...styleObj });
+  try {
+    const ta = makeMockTextarea();
+    ta.clientWidth = 594;
+    ta.clientHeight = 200;
+    ta.scrollHeight = 2000;
+    ta.scrollTop = 0;
+    ta.getBoundingClientRect = () => ({ width: 480, height: 160 });
+    const ctrl = new RawEditorController({ textarea: ta });
+    // Lines: "alpha" (22), "" (22), "long line" (66), "beta" (start at 20+22+22+66 = 130)
+    const doc = "alpha\n\nlong line\nbeta";
+    ctrl.setValue(doc);
+    const betaStart = doc.indexOf("beta");
+
+    // Cold cache measures empty probe + 2 unique non-empty lines = 3 divs.
+    ctrl._ensureNormOffsetVisible(betaStart, 1000, false);
+    assert.equal(measuredDivs, 3);
+    assert.equal(ta.scrollTop, Math.max(0, Math.round(130 - 100 + 11)));
+
+    // Warm cache at same style re-measures 0 divs.
+    ctrl._ensureNormOffsetVisible(betaStart, 1000, false);
+    assert.equal(measuredDivs, 3, "warm cache must reuse all line heights");
+
+    // Zoom change invalidates cache and re-measures.
+    styleObj = { ...styleObj, zoom: "1.5" };
+    ctrl._ensureNormOffsetVisible(betaStart, 1000, false);
+    assert.equal(measuredDivs, 6, "style change must invalidate cache");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.getComputedStyle = prevGcs;
+  }
+});

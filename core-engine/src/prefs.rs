@@ -106,6 +106,10 @@ pub struct UiPrefs {
     pub close_to_tray: bool,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_ms: u64,
     #[serde(default = "default_graphics_mode")]
     pub graphics_mode: String,
     #[serde(default)]
@@ -146,6 +150,8 @@ impl Default for UiPrefs {
             zoom_schema_version: ZOOM_SCHEMA_VERSION,
             close_to_tray: true,
             launch_at_login: false,
+            auto_check_updates: true,
+            last_update_check_ms: 0,
             graphics_mode: default_graphics_mode(),
             show_token_count: false,
             show_code_math_toolbar: false,
@@ -482,6 +488,8 @@ mod tests {
             zoom_schema_version: ZOOM_SCHEMA_VERSION,
             close_to_tray: true,
             launch_at_login: false,
+            auto_check_updates: true,
+            last_update_check_ms: 0,
             graphics_mode: GRAPHICS_MODE_LOW_POWER.to_string(),
             show_token_count: true,
             show_code_math_toolbar: true,
@@ -519,6 +527,8 @@ mod tests {
             loaded.last_folder.as_deref(),
             Some(vault_dir.to_string_lossy().as_ref())
         );
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.last_update_check_ms, 0);
         assert_eq!(loaded.theme, "morning");
 
         let _ = fs::remove_dir_all(&dir);

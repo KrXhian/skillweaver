@@ -26,6 +26,81 @@ pub fn format_autostart_command(exe_path: &str) -> String {
     format!("\"{}\" --tray", exe_path.trim().trim_matches('"'))
 }
 
+/// Reads the raw Windows Run command string for Skillweaver, if present.
+pub fn read_launch_at_login_command() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let out = Command::new("reg.exe")
+            .args(["query", RUN_KEY_PATH, "/v", RUN_VALUE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix(RUN_VALUE_NAME) {
+                let rest = rest.trim_start();
+                if let Some(after_type) = rest.strip_prefix("REG_SZ") {
+                    let val = after_type.trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns true only when running as an installed build and an existing login entry
+/// points to a different executable path.
+pub fn should_repoint_autostart(
+    is_installed: bool,
+    existing_cmd: Option<&str>,
+    current_exe: &str,
+) -> bool {
+    if !is_installed {
+        return false;
+    }
+    let Some(existing) = existing_cmd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let desired = format_autostart_command(current_exe);
+    #[cfg(windows)]
+    {
+        !existing.eq_ignore_ascii_case(&desired)
+    }
+    #[cfg(not(windows))]
+    {
+        existing != desired
+    }
+}
+
+/// When opening the installed app, repoints an already-enabled "Start at login" entry
+/// (for example one created by the portable exe) to the installed executable.
+pub fn sync_installed_autostart_if_enabled(is_installed: bool) {
+    if !is_installed {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy();
+    let existing = read_launch_at_login_command();
+    if should_repoint_autostart(is_installed, existing.as_deref(), &exe_str) {
+        let _ = set_launch_at_login(true);
+    }
+}
+
 /// Returns whether Skillweaver is currently registered to start minimized to tray at login.
 pub fn is_launch_at_login_enabled() -> bool {
     #[cfg(windows)]
@@ -113,5 +188,30 @@ mod tests {
             format_autostart_command(r#"  "C:\bin\skillweaver.exe"  "#),
             r#""C:\bin\skillweaver.exe" --tray"#
         );
+    }
+
+    #[test]
+    fn repoints_autostart_only_when_installed_and_enabled_elsewhere() {
+        let installed = r"C:\Users\Me\AppData\Local\Skillweaver\skillweaver.exe";
+        let portable_cmd = r#""C:\Downloads\skillweaver.exe" --tray"#;
+        let installed_cmd = format_autostart_command(installed);
+
+        assert!(!should_repoint_autostart(
+            false,
+            Some(portable_cmd),
+            installed
+        ));
+        assert!(!should_repoint_autostart(true, None, installed));
+        assert!(!should_repoint_autostart(true, Some("  "), installed));
+        assert!(should_repoint_autostart(
+            true,
+            Some(portable_cmd),
+            installed
+        ));
+        assert!(!should_repoint_autostart(
+            true,
+            Some(&installed_cmd),
+            installed
+        ));
     }
 }

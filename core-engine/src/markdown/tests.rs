@@ -65,6 +65,7 @@ fn code_block_containing_triple_backticks_uses_longer_fence() {
     let blocks = vec![Block::Code {
         id: "b-1".into(),
         block_id: None,
+        source_md: None,
         indent: None,
         outdent: None,
         color: None,
@@ -83,6 +84,7 @@ fn code_block_containing_triple_backticks_uses_longer_fence() {
         Block::Code {
             id: "b-1".into(),
             block_id: None,
+            source_md: None,
             indent: None,
             outdent: None,
             color: None,

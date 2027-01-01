@@ -17,15 +17,33 @@
 /* External Disk Conflict Banner */
 .conflict-banner {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   padding: 7px 14px;
   background: rgba(245, 158, 11, 0.12);
   border-bottom: 1px solid rgba(245, 158, 11, 0.35);
   color: var(--text-primary);
   font-size: 12.5px;
   flex-shrink: 0;
+}
+
+.conflict-banner-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.conflict-banner-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.conflict-banner-note[hidden] {
+  display: none;
 }
 
 html[data-theme="light"] .conflict-banner {
@@ -35,8 +53,9 @@ html[data-theme="light"] .conflict-banner {
 
 .conflict-banner-info {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  flex: 1 1 220px;
   min-width: 0;
 }
 
@@ -46,12 +65,13 @@ html[data-theme="light"] .conflict-banner {
   border-radius: 50%;
   background: #f59e0b;
   flex-shrink: 0;
+  margin-top: 5px;
 }
 
 .conflict-banner-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: break-word;
 }
 
 .conflict-banner-actions {
@@ -275,11 +295,23 @@ html[data-theme="light"] .diff-row-del .diff-sign {
 
 .diff-modal-footer {
   display: flex;
-  justify-content: flex-end;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
   padding: 12px 16px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-popover);
+}
+
+.diff-modal-footer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.diff-modal-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 /* Slim Workspace Status Bar */
@@ -1714,7 +1746,47 @@ html[data-theme="light"] .folder-entries-header {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  flex: 1 1 420px;
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.history-settings-limit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  padding-top: 2px;
+}
+
+.history-limit-value {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.history-settings-link {
+  background: transparent;
+  border: none;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border-radius: 4px;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.history-settings-link:hover:not(:disabled) {
+  background: var(--accent-bg);
+}
+
+.history-settings-link:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .history-toggle-label {
@@ -1733,6 +1805,7 @@ html[data-theme="light"] .folder-entries-header {
 
 .history-purge-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
@@ -1920,9 +1993,10 @@ html[data-theme="light"] .folder-entries-header {
 
 .history-preview-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
@@ -1931,9 +2005,10 @@ html[data-theme="light"] .folder-entries-header {
 .history-preview-meta {
   font-size: 12px;
   color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  line-height: 1.35;
 }
 
 .history-preview-actions {

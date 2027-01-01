@@ -14,9 +14,9 @@
 
 use super::{active_root, AppState};
 use crate::vault::{
-    self, DeletedNoteHistoryItem, ExternalReloadOutcome, HistorySnapshotContent,
-    HistoryVersionMeta, NoteHistoryList, PurgeHistoryOutcome, RestoreHistoryOutcome,
-    VaultHistoryConfig,
+    self, DeletedNoteHistoryItem, ExternalReloadOutcome, HistoryRetentionPreview,
+    HistoryRetentionUpdateOutcome, HistorySnapshotContent, HistoryVersionMeta, NoteHistoryList,
+    PurgeHistoryOutcome, RestoreHistoryOutcome, VaultHistoryConfig,
 };
 use crate::watcher::{SelfWriteKind, VaultWatcherState};
 use tauri::State;
@@ -37,6 +37,28 @@ pub fn history_update_settings(
     let root = active_root(&state)?;
     super::notes::verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
     vault::update_history_settings(&root, enabled, share_in_git)
+}
+
+#[tauri::command(async)]
+pub fn history_preview_retention_limit(
+    state: State<'_, AppState>,
+    max_versions: Option<usize>,
+    expected_vault_root: Option<String>,
+) -> Result<HistoryRetentionPreview, String> {
+    let root = active_root(&state)?;
+    super::notes::verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
+    vault::preview_history_retention_limit(&root, max_versions)
+}
+
+#[tauri::command(async)]
+pub fn history_set_retention_limit(
+    state: State<'_, AppState>,
+    max_versions: Option<usize>,
+    expected_vault_root: Option<String>,
+) -> Result<HistoryRetentionUpdateOutcome, String> {
+    let root = active_root(&state)?;
+    super::notes::verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
+    vault::set_history_retention_limit(&root, max_versions)
 }
 
 #[tauri::command(async)]
@@ -85,6 +107,19 @@ pub(crate) fn history_restore_version_checked_ipc(
     create_only: Option<bool>,
 ) -> Result<RestoreHistoryOutcome, String> {
     super::notes::verify_expected_vault_root(root, expected_vault_root)?;
+    let cfg = vault::get_history_settings(root)?;
+    let limits = match (cfg.retention_broken, cfg.max_versions) {
+        (true, _) | (false, None) => vault::HistoryRetentionLimits {
+            max_snapshots_per_note: usize::MAX,
+            max_bytes_per_note: u64::MAX,
+            max_vault_bytes: u64::MAX,
+            ..vault::HistoryRetentionLimits::default()
+        },
+        (false, Some(n)) => vault::HistoryRetentionLimits {
+            max_snapshots_per_note: n,
+            ..vault::HistoryRetentionLimits::default()
+        },
+    };
     vault::restore_history_version_checked(
         root,
         note_id,
@@ -92,7 +127,7 @@ pub(crate) fn history_restore_version_checked_ipc(
         target_rel_path,
         expected_current_hash,
         create_only.unwrap_or(false),
-        vault::HistoryRetentionLimits::default(),
+        limits,
     )
 }
 

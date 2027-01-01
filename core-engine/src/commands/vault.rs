@@ -183,10 +183,17 @@ pub fn get_startup_state(
         None => None,
     };
 
+    let mut initial_note = prewarmed.initial_note;
+    if let Some(ref mut note) = initial_note {
+        if let Ok(mut cache) = state.block_bases.lock() {
+            note.base_id = Some(cache.register(note.raw_md.clone()));
+        }
+    }
+
     Ok(StartupPayload {
         prefs: prewarmed.prefs,
         vault: vault_snap,
-        initial_note: prewarmed.initial_note,
+        initial_note,
     })
 }
 

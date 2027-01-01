@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { BASE_ID_MISSING_SAVE_TOAST, isBaseIdMissingError } from "./block-base.js";
+
 export const HISTORY_NOTE_CAP_BYTES = 4 * 1024 * 1024;
 export const HISTORY_PACK_OVERHEAD_BYTES = 72; // 24 header + 4 frame len + 36 meta + 8 checksum
 export const HISTORY_PRECHECK_OVERHEAD_BYTES = 68; // 24 header + 44 min record body (history.rs:2938)
@@ -264,7 +266,12 @@ export function createOversizedDeleteGuard({
       try {
         flushed = Boolean(await flushSaveChecked?.());
       } catch (err) {
-        showToast?.(`Deletion cancelled: pending save failed (${err}).`, true);
+        showToast?.(
+          isBaseIdMissingError(err)
+            ? BASE_ID_MISSING_SAVE_TOAST
+            : `Deletion cancelled: pending save failed (${err}).`,
+          true
+        );
         return false;
       }
       if (!flushed) {
@@ -292,7 +299,12 @@ export function createOversizedDeleteGuard({
       try {
         backupMd = await serializeCurrentNote?.();
       } catch (err) {
-        showToast?.(`Backup failed: could not serialize note (${err}). Deletion cancelled.`, true);
+        showToast?.(
+          isBaseIdMissingError(err)
+            ? BASE_ID_MISSING_SAVE_TOAST
+            : `Backup failed: could not serialize note (${err}). Deletion cancelled.`,
+          true
+        );
         return false;
       }
       if (checkStale()) return false;

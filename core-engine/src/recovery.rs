@@ -32,6 +32,17 @@ static RECOVERY_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoverySnapshotInfo {
     pub path: String,
+    #[serde(default)]
+    pub file_name: String,
+    pub rel_path: String,
+    pub reason: String,
+    pub saved_at_ms: u64,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoverySnapshotEntry {
+    pub file_name: String,
     pub rel_path: String,
     pub reason: String,
     pub saved_at_ms: u64,
@@ -82,14 +93,23 @@ fn sanitize_slug(raw: &str, max_len: usize) -> String {
 }
 
 fn normalize_vault_key(raw: &str) -> String {
-    let s = raw.trim().replace('/', "\\");
+    let mut s = raw.trim().to_string();
+    if let Some(unc) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix("//?/UNC/"))
+    {
+        s = format!(r"\\{unc}");
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        s = stripped.to_string();
+    }
+    let s = s.replace('/', "\\");
     #[cfg(windows)]
     {
         s.trim_end_matches('\\').to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        s.trim_end_matches('/').to_string()
+        s.replace('\\', "/").trim_end_matches('/').to_string()
     }
 }
 
@@ -128,6 +148,34 @@ fn draft_filename(vault_root: &str, rel_path: &str, draft_id: Option<&str>) -> S
     format!("{legacy}.json")
 }
 
+fn validate_snapshot_file_name(file_name: &str) -> Result<(), String> {
+    if file_name.is_empty()
+        || !file_name.ends_with(".md")
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0')
+        || file_name.contains("..")
+    {
+        return Err("Invalid recovery snapshot file name".to_string());
+    }
+    Ok(())
+}
+
+fn remove_snapshot_and_meta(snapshots_dir: &Path, path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.ends_with(".md") {
+            let meta_path = snapshots_dir.join(format!("{name}.meta.json"));
+            let _ = fs::remove_file(meta_path);
+        } else if let Some(stem_md) = name.strip_suffix(".meta.json") {
+            let md_path = snapshots_dir.join(stem_md);
+            if !md_path.is_file() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
 fn prune_snapshots(
     snapshots_dir: &Path,
     keep_file: Option<&Path>,
@@ -138,6 +186,10 @@ fn prune_snapshots(
     let Ok(rd) = fs::read_dir(snapshots_dir) else {
         return;
     };
+    let keep_meta = keep_file
+        .and_then(|k| k.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| snapshots_dir.join(format!("{n}.meta.json")));
     let max_age_ms = max_age_secs.saturating_mul(1000);
     let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
     for entry in rd.flatten() {
@@ -154,9 +206,10 @@ fn prune_snapshots(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let is_keep = keep_file.is_some_and(|k| k == p.as_path());
+        let is_keep = keep_file.is_some_and(|k| k == p.as_path())
+            || keep_meta.as_deref().is_some_and(|km| km == p.as_path());
         if !is_keep && max_age_ms > 0 && now_ms.saturating_sub(mtime_ms) > max_age_ms {
-            let _ = fs::remove_file(&p);
+            remove_snapshot_and_meta(snapshots_dir, &p);
             continue;
         }
         files.push((p, mtime_ms, meta.len()));
@@ -172,11 +225,23 @@ fn prune_snapshots(
         if total <= max_bytes {
             break;
         }
-        if keep_file.is_some_and(|k| k == p.as_path()) {
+        let is_keep = keep_file.is_some_and(|k| k == p.as_path())
+            || keep_meta.as_deref().is_some_and(|km| km == p.as_path());
+        if is_keep {
             continue;
         }
         if fs::remove_file(&p).is_ok() {
             total = total.saturating_sub(sz);
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".md") {
+                    let meta_path = snapshots_dir.join(format!("{name}.meta.json"));
+                    if let Ok(m) = fs::metadata(&meta_path) {
+                        if fs::remove_file(&meta_path).is_ok() {
+                            total = total.saturating_sub(m.len());
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -229,11 +294,154 @@ pub fn save_recovery_snapshot_in(
 
     Ok(RecoverySnapshotInfo {
         path: snap_path.to_string_lossy().to_string(),
+        file_name,
         rel_path: rel_path.to_string(),
         reason: reason.to_string(),
         saved_at_ms: now_ms,
         bytes: content.len(),
     })
+}
+
+pub fn list_recovery_snapshots_in(
+    base_dir: &Path,
+    vault_root: &str,
+    max_age_secs: u64,
+    max_bytes: u64,
+) -> Result<Vec<RecoverySnapshotEntry>, String> {
+    let snapshots_dir = base_dir.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    prune_snapshots(
+        &snapshots_dir,
+        None,
+        current_unix_ms(),
+        max_age_secs,
+        max_bytes,
+    );
+    let target_key = normalize_vault_key(vault_root);
+    let rd =
+        fs::read_dir(&snapshots_dir).map_err(|e| format!("Failed to read recovery folder: {e}"))?;
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(md_name) = name.strip_suffix(".meta.json") else {
+            continue;
+        };
+        if validate_snapshot_file_name(md_name).is_err() {
+            continue;
+        }
+        if !snapshots_dir.join(md_name).is_file() {
+            continue;
+        }
+        let Ok(raw_meta) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_meta) else {
+            continue;
+        };
+        let meta_vault = val.get("vault_root").and_then(|v| v.as_str()).unwrap_or("");
+        if normalize_vault_key(meta_vault) != target_key {
+            continue;
+        }
+        let rel_path = val
+            .get("rel_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Recovered Note.md")
+            .to_string();
+        let reason = val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let saved_at_ms = val.get("saved_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let bytes = val
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .map(|b| b as usize)
+            .unwrap_or(0);
+        out.push(RecoverySnapshotEntry {
+            file_name: md_name.to_string(),
+            rel_path,
+            reason,
+            saved_at_ms,
+            bytes,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.saved_at_ms
+            .cmp(&a.saved_at_ms)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    Ok(out)
+}
+
+pub fn list_recovery_snapshots(vault_root: &str) -> Result<Vec<RecoverySnapshotEntry>, String> {
+    let base = recovery_root_dir().ok_or_else(|| {
+        "Could not determine user home directory for recovery storage".to_string()
+    })?;
+    list_recovery_snapshots_in(
+        &base,
+        vault_root,
+        MAX_RECOVERY_AGE_SECS,
+        MAX_RECOVERY_TOTAL_BYTES,
+    )
+}
+
+pub fn read_recovery_snapshot_in(
+    base_dir: &Path,
+    vault_root: &str,
+    file_name: &str,
+) -> Result<(RecoverySnapshotEntry, String), String> {
+    validate_snapshot_file_name(file_name)?;
+    let snapshots_dir = base_dir.join("snapshots");
+    let meta_path = snapshots_dir.join(format!("{file_name}.meta.json"));
+    let md_path = snapshots_dir.join(file_name);
+    if !meta_path.is_file() || !md_path.is_file() {
+        return Err("Recovery copy not found".to_string());
+    }
+    let raw_meta = fs::read_to_string(&meta_path)
+        .map_err(|e| format!("Failed to read recovery metadata: {e}"))?;
+    let val: serde_json::Value = serde_json::from_str(&raw_meta)
+        .map_err(|e| format!("Failed to parse recovery metadata: {e}"))?;
+    let meta_vault = val.get("vault_root").and_then(|v| v.as_str()).unwrap_or("");
+    if normalize_vault_key(meta_vault) != normalize_vault_key(vault_root) {
+        return Err("Recovery copy belongs to a different notes folder".to_string());
+    }
+    let content =
+        fs::read_to_string(&md_path).map_err(|e| format!("Failed to read recovery copy: {e}"))?;
+    let entry = RecoverySnapshotEntry {
+        file_name: file_name.to_string(),
+        rel_path: val
+            .get("rel_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Recovered Note.md")
+            .to_string(),
+        reason: val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        saved_at_ms: val.get("saved_at_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+        bytes: content.len(),
+    };
+    Ok((entry, content))
+}
+
+pub fn read_recovery_snapshot(
+    vault_root: &str,
+    file_name: &str,
+) -> Result<(RecoverySnapshotEntry, String), String> {
+    let base = recovery_root_dir().ok_or_else(|| {
+        "Could not determine user home directory for recovery storage".to_string()
+    })?;
+    read_recovery_snapshot_in(&base, vault_root, file_name)
 }
 
 pub fn save_recovery_snapshot(
@@ -554,6 +762,81 @@ mod tests {
         assert!(list_recovery_drafts_in(&base, "C:\\VaultA")
             .unwrap()
             .is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_and_read_snapshots_are_vault_scoped_sorted_and_reject_traversal() {
+        let base = temp_base("list_read_snapshots");
+        let s1 = save_recovery_snapshot_in(
+            &base,
+            "C:\\VaultA",
+            "Notes/First.md",
+            "conflict_keep_mine_disk",
+            "FIRST",
+            MAX_RECOVERY_AGE_SECS,
+            MAX_RECOVERY_TOTAL_BYTES,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let s2 = save_recovery_snapshot_in(
+            &base,
+            r"\\?\C:\vaulta\",
+            "Second.md",
+            "conflict_reload_mine",
+            "SECOND",
+            MAX_RECOVERY_AGE_SECS,
+            MAX_RECOVERY_TOTAL_BYTES,
+        )
+        .unwrap();
+        let _other = save_recovery_snapshot_in(
+            &base,
+            "C:\\VaultB",
+            "Other.md",
+            "conflict_keep_mine_disk",
+            "OTHER",
+            MAX_RECOVERY_AGE_SECS,
+            MAX_RECOVERY_TOTAL_BYTES,
+        )
+        .unwrap();
+
+        let listed_a = list_recovery_snapshots_in(
+            &base,
+            "c:/VaultA",
+            MAX_RECOVERY_AGE_SECS,
+            MAX_RECOVERY_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(listed_a.len(), 2);
+        assert_eq!(listed_a[0].file_name, s2.file_name);
+        assert_eq!(listed_a[1].file_name, s1.file_name);
+
+        let (entry, content) =
+            read_recovery_snapshot_in(&base, "C:\\VaultA", &s1.file_name).unwrap();
+        assert_eq!(entry.rel_path, "Notes/First.md");
+        assert_eq!(content, "FIRST");
+
+        // Cross-vault read rejected.
+        assert!(read_recovery_snapshot_in(&base, "C:\\VaultB", &s1.file_name).is_err());
+        // Path traversal rejected.
+        assert!(read_recovery_snapshot_in(&base, "C:\\VaultA", "../secret.md").is_err());
+        assert!(read_recovery_snapshot_in(&base, "C:\\VaultA", "sub/file.md").is_err());
+
+        // Over-age pruning removes both .md and companion .meta.json.
+        let old_dir = base.join("snapshots");
+        let old_md = old_dir.join(&s1.file_name);
+        let old_meta = old_dir.join(format!("{}.meta.json", s1.file_name));
+        assert!(old_md.is_file() && old_meta.is_file());
+        prune_snapshots(
+            &old_dir,
+            Some(&old_dir.join(&s2.file_name)),
+            current_unix_ms() + 15 * 24 * 3600 * 1000,
+            MAX_RECOVERY_AGE_SECS,
+            MAX_RECOVERY_TOTAL_BYTES,
+        );
+        assert!(!old_md.exists());
+        assert!(!old_meta.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -80,6 +80,7 @@ fn main() {
             std::process::exit(1);
         };
 
+        let _mcp_guard = skillweaver_lib::updater::McpSessionLockGuard::acquire();
         let opts = skillweaver_lib::mcp::McpOptions {
             read_only: mcp_args.read_only,
         };

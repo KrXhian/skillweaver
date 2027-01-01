@@ -21,7 +21,7 @@
     return;
   }
 
-  var APP_VERSION = "1.7.0";
+  var APP_VERSION = "1.7.1";
   var VAULT_ROOT = "/skillweaver-demo";
   var VAULT_NAME = "skillweaver-demo";
   var IS_EMBED = /[?&]embed=1\b/.test(location.search);
@@ -702,9 +702,18 @@
   ].join("\n"), 600);
 
   // In-memory history store (seeded with 1 initial revision per note)
-  var historyConfig = { enabled: false, share_in_git: false, warning: null };
+  var historyConfig = {
+    enabled: false,
+    share_in_git: false,
+    max_versions: 10,
+    retention_broken: false,
+    history_bytes: 0,
+    warning: null,
+  };
   var trashEntries = [];
   var recoveryDrafts = [];
+  var recoverySnapshots = [];
+  var nextSnapshotNum = 1;
   var nextTrashNum = 1;
   var nextRecordId = 1;
   var historyByNoteId = new Map();
@@ -1251,17 +1260,30 @@
           return Promise.resolve(false);
         case "set_launch_at_login":
           return Promise.resolve(false);
+        case "get_update_environment":
+          return Promise.resolve({
+            is_installed: false,
+            current_version: APP_VERSION,
+            just_updated_to: null,
+            has_active_mcp: false,
+          });
         case "check_for_updates":
           return Promise.resolve({
             current_version: APP_VERSION,
             latest_version: APP_VERSION,
             update_available: false,
+            is_installed: false,
             release_url: "https://github.com/KrXhian/skillweaver/releases",
-            asset_name: null,
-            asset_url: null,
-            checksums_url: null,
+            download_url: "https://skillweaver.ai/download/",
+            has_active_mcp: false,
             published_at: null,
           });
+        case "updater_download_update":
+          return Promise.reject(new Error("Auto-update is available in the installed Windows desktop app."));
+        case "updater_has_active_mcp":
+          return Promise.resolve(false);
+        case "updater_install_downloaded_update":
+          return Promise.reject(new Error("Auto-update is available in the installed Windows desktop app."));
         case "install_update_and_restart":
           return Promise.reject(new Error("Auto-update is available in the Windows desktop app."));
         case "quit_app":
@@ -1306,8 +1328,76 @@
           });
           return Promise.resolve(cnt);
         }
-        case "save_recovery_snapshot":
-          return Promise.resolve("demo-recovery-" + Date.now());
+        case "save_recovery_snapshot": {
+          var sRel = args.relPath || "Note.md";
+          var sReason = args.reason || "";
+          var sContent = String(args.content || "");
+          var sTs = Date.now();
+          var sFileName = sTs + "-" + String(nextSnapshotNum++) + "-demo.md";
+          var sEntry = {
+            file_name: sFileName,
+            path: "demo://recovery/" + sFileName,
+            vault_root: args.vaultRoot || DEMO_ROOT,
+            rel_path: sRel,
+            reason: sReason,
+            saved_at_ms: sTs,
+            bytes: sContent.length,
+            content: sContent,
+          };
+          recoverySnapshots.unshift(sEntry);
+          return Promise.resolve({
+            path: sEntry.path,
+            file_name: sEntry.file_name,
+            rel_path: sEntry.rel_path,
+            reason: sEntry.reason,
+            saved_at_ms: sEntry.saved_at_ms,
+            bytes: sEntry.bytes,
+          });
+        }
+        case "list_recovery_snapshots": {
+          var snapRoot = String(args.vaultRoot || DEMO_ROOT).toLowerCase();
+          return Promise.resolve(
+            recoverySnapshots
+              .filter(function (s) {
+                return String(s.vault_root || DEMO_ROOT).toLowerCase() === snapRoot;
+              })
+              .map(function (s) {
+                return {
+                  file_name: s.file_name,
+                  rel_path: s.rel_path,
+                  reason: s.reason,
+                  saved_at_ms: s.saved_at_ms,
+                  bytes: s.bytes,
+                };
+              })
+          );
+        }
+        case "recover_recovery_snapshot_as_new_note": {
+          var wantFile = args.fileName || args.file_name || "";
+          var foundSnap = recoverySnapshots.find(function (s) {
+            return s.file_name === wantFile;
+          });
+          if (!foundSnap) {
+            return Promise.reject(new Error("Recovery copy not found"));
+          }
+          var origNorm = String(foundSnap.rel_path || "Recovered Note.md").replace(/\\/g, "/");
+          var slashIdx = origNorm.lastIndexOf("/");
+          var parentDir = slashIdx >= 0 ? origNorm.slice(0, slashIdx) : "";
+          var baseFile = slashIdx >= 0 ? origNorm.slice(slashIdx + 1) : origNorm;
+          var stem = baseFile.replace(/\.md$/i, "") || "Recovered Note";
+          var candRel = "";
+          for (var n = 1; n <= 1000; n++) {
+            var candName = n === 1 ? stem + " (Conflict Copy).md" : stem + " (Conflict Copy " + n + ").md";
+            var tryRel = parentDir ? parentDir + "/" + candName : candName;
+            if (!notes.has(tryRel)) {
+              candRel = tryRel;
+              break;
+            }
+          }
+          if (!candRel) candRel = stem + " (Conflict Copy " + Date.now() + ").md";
+          notes.set(candRel, { rel_path: candRel, raw_md: foundSnap.content, mtime_ms: Date.now() });
+          return Promise.resolve({ rel_path: candRel, vault: buildVaultSnapshot(candRel) });
+        }
         case "save_recovery_draft": {
           var dId = args.draftId || args.draft_id || "";
           var rel = args.relPath || "";
@@ -1679,6 +1769,22 @@
           historyConfig.enabled = Boolean(args.enabled);
           historyConfig.share_in_git = Boolean(args.shareInGit);
           return Promise.resolve(Object.assign({}, historyConfig));
+        case "history_preview_retention_limit":
+          return Promise.resolve({
+            max_versions: args.maxVersions == null ? null : Number(args.maxVersions),
+            versions_to_delete: 0,
+            notes_affected: 0,
+            history_bytes: historyConfig.history_bytes || 0,
+          });
+        case "history_set_retention_limit":
+          historyConfig.max_versions = args.maxVersions == null ? null : Number(args.maxVersions);
+          historyConfig.retention_broken = false;
+          historyConfig.warning = null;
+          return Promise.resolve({
+            config: Object.assign({}, historyConfig),
+            deleted_versions: 0,
+            notes_updated: 0,
+          });
         case "history_list_note_versions": {
           var hrRel = normRel(args.relPath);
           var hrNote = notes.get(hrRel);
@@ -1735,13 +1841,57 @@
         }
         case "history_record_external_reload":
           return Promise.resolve(null);
-        case "history_purge_note":
-          if (args.noteId) historyByNoteId.delete(args.noteId);
-          return Promise.resolve({ purged_records: 1 });
-        case "history_purge_vault":
+        case "history_purge_note": {
+          var target = String(args.noteIdOrRel || "");
+          var targetNoteId = null;
+          if (historyByNoteId.has(target)) {
+            targetNoteId = target;
+          } else {
+            var normTarget = normRel(target);
+            var targetNote = notes.get(normTarget);
+            if (targetNote && historyByNoteId.has(targetNote.note_id)) {
+              targetNoteId = targetNote.note_id;
+            } else {
+              var delHit = deletedNotes.find(function (d) {
+                return d.note_id === target || normRel(d.last_rel_path || "") === normTarget;
+              });
+              if (delHit) targetNoteId = delHit.note_id;
+            }
+          }
+          if (!targetNoteId) {
+            return Promise.resolve({ removed_packs: 0, removed_bytes: 0, warning: null });
+          }
+          var pList = historyByNoteId.get(targetNoteId) || [];
+          var pBytes = pList.reduce(function (sum, v) { return sum + (Number(v.byte_len) || 0); }, 0);
+          var hadPack = historyByNoteId.has(targetNoteId);
+          historyByNoteId.delete(targetNoteId);
+          for (var di = deletedNotes.length - 1; di >= 0; di--) {
+            if (deletedNotes[di].note_id === targetNoteId) deletedNotes.splice(di, 1);
+          }
+          historyConfig.history_bytes = Math.max(0, (Number(historyConfig.history_bytes) || 0) - pBytes);
+          return Promise.resolve({
+            removed_packs: hadPack ? 1 : 0,
+            removed_bytes: pBytes,
+            warning: null,
+          });
+        }
+        case "history_purge_vault": {
+          var totalPacks = historyByNoteId.size;
+          var totalBytes = 0;
+          historyByNoteId.forEach(function (list) {
+            for (var vi = 0; vi < list.length; vi++) {
+              totalBytes += Number(list[vi].byte_len) || 0;
+            }
+          });
           historyByNoteId.clear();
           deletedNotes.length = 0;
-          return Promise.resolve({ purged_records: 0 });
+          historyConfig.history_bytes = 0;
+          return Promise.resolve({
+            removed_packs: totalPacks,
+            removed_bytes: totalBytes,
+            warning: null,
+          });
+        }
 
         case "get_ai_prefs":
           return Promise.resolve(Object.assign({}, aiPrefs));

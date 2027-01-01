@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { clearLoadedBase } from "./block-base.js";
+
 const FOLDER_ICON_SVG =
   '<svg class="workspace-item-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M1.5 3.5h4.2l1.4 1.5h7.4v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>';
 
@@ -341,4 +343,100 @@ export class WorkspaceMenuController {
 
     this.menuEl.appendChild(list);
   }
+}
+
+/**
+ * Switches the active vault folder inside a guarded navigation transaction,
+ * resets per-vault UI state, applies the new snapshot, and offers any waiting
+ * recovery drafts for the newly opened folder.
+ */
+export async function activateWorkspaceFolder(
+  folderPath,
+  { fromSavedList = false } = {},
+  deps = {}
+) {
+  const {
+    state,
+    invoke,
+    runGuardedNavigation,
+    navTracker,
+    saveCoordinator,
+    dismissTransientDialogs,
+    setVaultActivationLocked,
+    noteScrollPositions,
+    resetNavHistory,
+    conflict,
+    sidebar,
+    assets,
+    clearMathCache,
+    clearMermaidCache,
+    rawEditor,
+    graphView,
+    rememberWorkspaceInPrefs,
+    removeWorkspaceFromPrefs,
+    applyVaultSnapshot,
+    offerRecoveryDrafts,
+    showToast,
+  } = deps;
+  if (!folderPath || state.activatingVault) return false;
+  if (fromSavedList && workspaceKey(folderPath) === workspaceKey(state.vault?.root_path || "")) {
+    return false;
+  }
+  return runGuardedNavigation({
+    navTracker,
+    saveCoordinator,
+    hasConflict: () => Boolean(state.externalConflict),
+    onConflictBlocked: () => showToast("Resolve the disk conflict before opening another folder", true),
+    load: () => Promise.resolve(folderPath),
+    apply: async (targetPath) => {
+      saveCoordinator.clearAutosaveTimer();
+      dismissTransientDialogs();
+      let snapshot = null;
+      setVaultActivationLocked(true);
+      try {
+        snapshot = await invoke("open_folder", { folderPath: targetPath });
+        navTracker.invalidate();
+        noteScrollPositions.clear();
+        resetNavHistory();
+        conflict.clearConflictBanner();
+        sidebar.entryClipboard = null;
+        assets.imageCacheClear();
+        clearMathCache();
+        clearMermaidCache();
+        state.currentFile = null;
+        state.currentFolderView = null;
+        saveCoordinator.resetForNote(snapshot.root_path, null);
+        sidebar.setActiveFolder(null);
+        state.lastKnownDiskHash = null;
+        state.lastKnownMtimeMs = null;
+        state.lastKnownDiskMd = null;
+        clearLoadedBase(state);
+        state.rawMode = false;
+        rawEditor.setValue("");
+        state.graphDisplayMode = "closed";
+        graphView.clearData();
+        state.prefs.last_folder = snapshot.root_path;
+        state.prefs.last_file = snapshot.initial_file || null;
+        rememberWorkspaceInPrefs(snapshot.root_path, snapshot.initial_file || undefined);
+      } finally {
+        setVaultActivationLocked(false);
+      }
+      await applyVaultSnapshot(snapshot, true);
+      if (snapshot?.root_path && typeof offerRecoveryDrafts === "function") {
+        Promise.resolve(offerRecoveryDrafts(snapshot.root_path)).catch(() => {});
+      }
+    },
+    onError: (err) => {
+      const msg = String(err || "");
+      if (fromSavedList && /does not exist|not found/i.test(msg)) {
+        showToast(`Workspace folder not found: ${folderPath}`, true, {
+          actionLabel: "Remove",
+          onAction: () => removeWorkspaceFromPrefs(folderPath),
+          durationMs: 6500,
+        });
+        return;
+      }
+      showToast(`Failed to open folder: ${err}`, true);
+    },
+  });
 }

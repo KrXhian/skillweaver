@@ -13,15 +13,18 @@
 // limitations under the License.
 
 use super::{
-    active_root, build_note_payload, note_title_from_rel, AppState, CreateResult, DeleteResult,
-    DiskNoteState, NotePayload, RenameResult, SavePayload, SaveRawPayload,
+    active_root, build_note_payload, note_title_from_rel, AppState, BlockBaseCache, CreateResult,
+    DeleteResult, DiskNoteState, NotePayload, RenameResult, SavePayload, SaveRawPayload,
 };
 use crate::markdown::{self, Block};
 use crate::prefs;
 use crate::vault::{self, HistoryRequirement, HistoryTrigger, VaultSnapshot};
 use crate::watcher::{SelfWriteKind, VaultWatcherState};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tauri::State;
+
+pub(super) const BASE_ID_MISSING_ERR: &str = "BASE_ID_MISSING";
 
 #[cfg(test)]
 pub(super) enum SaveConflictCheck {
@@ -248,7 +251,11 @@ pub fn open_note(state: State<'_, AppState>, rel_path: String) -> Result<NotePay
         }
     });
 
-    build_note_payload(&root, &norm, raw_md)
+    let mut payload = build_note_payload(&root, &norm, raw_md)?;
+    if let Ok(mut cache) = state.block_bases.lock() {
+        payload.base_id = Some(cache.register(payload.raw_md.clone()));
+    }
+    Ok(payload)
 }
 
 #[tauri::command(async)]
@@ -270,6 +277,7 @@ pub fn check_note_on_disk(
             backlinks: Vec::new(),
             disk_hash: String::new(),
             mtime_ms: None,
+            base_id: None,
         });
     }
     let raw_md = vault::read_note(&root, &norm)?;
@@ -277,6 +285,11 @@ pub fn check_note_on_disk(
     let mtime_ms = vault::read_note_mtime_ms(&root, &norm);
     let blocks = markdown::parse_markdown(&raw_md);
     let backlinks = vault::find_backlinks(&root, &norm).unwrap_or_default();
+    let base_id = state
+        .block_bases
+        .lock()
+        .ok()
+        .map(|mut cache| cache.register(raw_md.clone()));
     Ok(DiskNoteState {
         exists: true,
         rel_path: norm.clone(),
@@ -286,37 +299,69 @@ pub fn check_note_on_disk(
         backlinks,
         disk_hash,
         mtime_ms,
+        base_id,
     })
 }
 
-#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
-pub fn save_note_blocks(
-    state: State<'_, AppState>,
-    watcher: State<'_, VaultWatcherState>,
-    rel_path: String,
+pub(super) fn save_note_blocks_with_cache(
+    root: &Path,
+    watcher: &VaultWatcherState,
+    block_bases: &Mutex<BlockBaseCache>,
+    rel_path: &str,
     blocks: Vec<Block>,
-    expected_hash: Option<String>,
+    expected_hash: Option<&str>,
     expect_absent: Option<bool>,
     force: Option<bool>,
-    expected_vault_root: Option<String>,
-    save_trigger: Option<String>,
+    expected_vault_root: Option<&str>,
+    save_trigger: Option<&str>,
     require_rollback: Option<bool>,
     base_md: Option<String>,
+    base_id: Option<u64>,
 ) -> Result<SavePayload, String> {
-    let root = active_root(&state)?;
-    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
-    let norm = vault::normalize_rel_path(&rel_path)?;
+    verify_expected_vault_root(root, expected_vault_root)?;
+    let norm = vault::normalize_rel_path(rel_path)?;
     let expect_absent_flag = expect_absent.unwrap_or(false);
-    let raw_md = if let Some(base) = base_md.as_deref() {
-        markdown::patch_markdown(base, &blocks)
+    let mut resolved_base_id = base_id;
+    let cached_base = if let Some(base) = base_md {
+        let base_arc = Arc::new(base);
+        if let Ok(mut cache) = block_bases.lock() {
+            resolved_base_id = Some(cache.register_arc(Arc::clone(&base_arc)));
+        }
+        Some(base_arc)
+    } else if let Some(id) = base_id {
+        let found = block_bases.lock().ok().and_then(|mut cache| cache.get(id));
+        if found.is_none() {
+            // Never guess from disk or re-serialize the whole note when the loaded base is missing.
+            // Ask the UI to retry once with its in-memory `loadedBaseMd`.
+            return Ok(SavePayload {
+                raw_md: String::new(),
+                disk_hash: String::new(),
+                mtime_ms: None,
+                conflict: false,
+                disk_deleted: false,
+                disk_md: None,
+                sidecar_error: None,
+                publish_warning: None,
+                history_warning: None,
+                base_id: None,
+                base_missing: true,
+            });
+        }
+        found
+    } else {
+        None
+    };
+
+    let raw_md = if let Some(base) = cached_base.as_deref() {
+        markdown::patch_markdown(base.as_str(), &blocks)
     } else if !force.unwrap_or(false) && !expect_absent_flag {
-        if let Some(expected) = expected_hash.as_deref() {
-            match vault::read_note(&root, &norm) {
+        if let Some(expected) = expected_hash {
+            match vault::read_note(root, &norm) {
                 Ok(disk_md) => {
                     let disk_hash = vault::content_hash(&disk_md);
                     if disk_hash != expected {
-                        let mtime_ms = vault::read_note_mtime_ms(&root, &norm);
+                        let mtime_ms = vault::read_note_mtime_ms(root, &norm);
                         return Ok(SavePayload {
                             raw_md: String::new(),
                             disk_hash,
@@ -327,6 +372,8 @@ pub fn save_note_blocks(
                             sidecar_error: None,
                             publish_warning: None,
                             history_warning: None,
+                            base_id: resolved_base_id,
+                            base_missing: false,
                         });
                     }
                     markdown::patch_markdown(&disk_md, &blocks)
@@ -342,6 +389,8 @@ pub fn save_note_blocks(
                         sidecar_error: None,
                         publish_warning: None,
                         history_warning: None,
+                        base_id: resolved_base_id,
+                        base_missing: false,
                     });
                 }
                 Err(err) => return Err(err.to_string()),
@@ -352,7 +401,7 @@ pub fn save_note_blocks(
     } else {
         markdown::serialize_markdown(&blocks)
     };
-    let (trigger, base_req) = HistoryTrigger::from_wire(save_trigger.as_deref());
+    let (trigger, base_req) = HistoryTrigger::from_wire(save_trigger);
     let requirement = if require_rollback.unwrap_or(false) {
         HistoryRequirement::RequiredRollback
     } else {
@@ -360,11 +409,11 @@ pub fn save_note_blocks(
     };
 
     match save_note_markdown_checked_with_trigger(
-        &root,
-        &watcher,
+        root,
+        watcher,
         &norm,
         &raw_md,
-        expected_hash.as_deref(),
+        expected_hash,
         expect_absent_flag,
         force,
         SaveTriggerOpts {
@@ -382,6 +431,8 @@ pub fn save_note_blocks(
             sidecar_error: None,
             publish_warning: None,
             history_warning: None,
+            base_id: resolved_base_id,
+            base_missing: false,
         }),
         SavedMarkdownOutcome::ModifiedOnDisk {
             disk_md,
@@ -397,6 +448,8 @@ pub fn save_note_blocks(
             sidecar_error: None,
             publish_warning: None,
             history_warning: None,
+            base_id: resolved_base_id,
+            base_missing: false,
         }),
         SavedMarkdownOutcome::Saved {
             disk_hash,
@@ -414,8 +467,44 @@ pub fn save_note_blocks(
             sidecar_error,
             publish_warning,
             history_warning,
+            base_id: resolved_base_id,
+            base_missing: false,
         }),
     }
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn save_note_blocks(
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+    rel_path: String,
+    blocks: Vec<Block>,
+    expected_hash: Option<String>,
+    expect_absent: Option<bool>,
+    force: Option<bool>,
+    expected_vault_root: Option<String>,
+    save_trigger: Option<String>,
+    require_rollback: Option<bool>,
+    base_md: Option<String>,
+    base_id: Option<u64>,
+) -> Result<SavePayload, String> {
+    let root = active_root(&state)?;
+    save_note_blocks_with_cache(
+        &root,
+        &watcher,
+        &state.block_bases,
+        &rel_path,
+        blocks,
+        expected_hash.as_deref(),
+        expect_absent,
+        force,
+        expected_vault_root.as_deref(),
+        save_trigger.as_deref(),
+        require_rollback,
+        base_md,
+        base_id,
+    )
 }
 
 #[tauri::command(async)]
@@ -515,26 +604,56 @@ pub fn parse_raw_markdown(raw_md: String) -> Vec<Block> {
     markdown::parse_markdown(&raw_md)
 }
 
+pub(super) fn serialize_blocks_to_md_with_cache(
+    root: Option<&Path>,
+    block_bases: &Mutex<BlockBaseCache>,
+    blocks: &[Block],
+    rel_path: Option<&str>,
+    base_md: Option<String>,
+    base_id: Option<u64>,
+) -> Result<String, String> {
+    if let Some(base) = base_md {
+        let base_arc = Arc::new(base);
+        if let Ok(mut cache) = block_bases.lock() {
+            cache.register_arc(Arc::clone(&base_arc));
+        }
+        return Ok(markdown::patch_markdown(base_arc.as_str(), blocks));
+    }
+    if let Some(id) = base_id {
+        let found = block_bases.lock().ok().and_then(|mut cache| cache.get(id));
+        if let Some(base) = found {
+            return Ok(markdown::patch_markdown(base.as_str(), blocks));
+        }
+        // Never fall back to disk or serialize_markdown when the requested base ID is unknown.
+        return Err(BASE_ID_MISSING_ERR.to_string());
+    }
+    if let (Some(rel), Some(root_path)) = (rel_path, root) {
+        if let Ok(norm) = vault::normalize_rel_path(rel) {
+            if let Ok(disk_md) = vault::read_note(root_path, &norm) {
+                return Ok(markdown::patch_markdown(&disk_md, blocks));
+            }
+        }
+    }
+    Ok(markdown::serialize_markdown(blocks))
+}
+
 #[tauri::command]
 pub fn serialize_blocks_to_md(
     state: State<'_, AppState>,
     blocks: Vec<Block>,
     rel_path: Option<String>,
     base_md: Option<String>,
-) -> String {
-    if let Some(base) = base_md.as_deref() {
-        return markdown::patch_markdown(base, &blocks);
-    }
-    if let Some(rel) = rel_path.as_deref() {
-        if let Ok(root) = active_root(&state) {
-            if let Ok(norm) = vault::normalize_rel_path(rel) {
-                if let Ok(disk_md) = vault::read_note(&root, &norm) {
-                    return markdown::patch_markdown(&disk_md, &blocks);
-                }
-            }
-        }
-    }
-    markdown::serialize_markdown(&blocks)
+    base_id: Option<u64>,
+) -> Result<String, String> {
+    let root = active_root(&state).ok();
+    serialize_blocks_to_md_with_cache(
+        root.as_deref(),
+        &state.block_bases,
+        &blocks,
+        rel_path.as_deref(),
+        base_md,
+        base_id,
+    )
 }
 
 pub(super) fn create_note_for_vault(
@@ -773,6 +892,52 @@ pub fn save_recovery_snapshot(
     content: String,
 ) -> Result<crate::recovery::RecoverySnapshotInfo, String> {
     crate::recovery::save_recovery_snapshot(&vault_root, &rel_path, &reason, &content)
+}
+
+#[tauri::command(async)]
+pub fn list_recovery_snapshots(
+    vault_root: String,
+) -> Result<Vec<crate::recovery::RecoverySnapshotEntry>, String> {
+    crate::recovery::list_recovery_snapshots(&vault_root)
+}
+
+#[tauri::command(async)]
+pub fn recover_recovery_snapshot_as_new_note(
+    state: State<'_, AppState>,
+    watcher: State<'_, VaultWatcherState>,
+    file_name: String,
+    expected_vault_root: Option<String>,
+) -> Result<CreateResult, String> {
+    let root = active_root(&state)?;
+    verify_expected_vault_root(&root, expected_vault_root.as_deref())?;
+    let root_str = vault::display_path_string(&root);
+    let (entry, content) = crate::recovery::read_recovery_snapshot(&root_str, &file_name)?;
+    let norm_orig = entry.rel_path.replace('\\', "/");
+    let (parent_rel, base_name) = match norm_orig.rsplit_once('/') {
+        Some((p, n)) => (p, n),
+        None => ("", norm_orig.as_str()),
+    };
+    let stem =
+        if base_name.len() > 3 && base_name[base_name.len() - 3..].eq_ignore_ascii_case(".md") {
+            &base_name[..base_name.len() - 3]
+        } else {
+            base_name
+        };
+    let outcome =
+        vault::create_unique_note_with_content(&root, parent_rel, stem, "Conflict Copy", &content)?;
+    watcher.record_self_write(
+        &root,
+        &outcome.rel_path,
+        SelfWriteKind::ContentHash(outcome.content_hash),
+    );
+    let scan = vault::snapshot_vault_with_known(&root, Some(&outcome.rel_path))?;
+    watcher.sync_known_vault_from_scan(&root, scan.known_pages, scan.known_dirs);
+    Ok(CreateResult {
+        rel_path: outcome.rel_path,
+        vault: scan.snapshot,
+        sidecar_error: outcome.sidecar_error,
+        publish_warning: outcome.publish_warning,
+    })
 }
 
 #[tauri::command(async)]

@@ -23,6 +23,7 @@ import { editorFormatBarMethods } from "../../ui/editor/format-bar.js";
 import { editorSelectionMethods } from "../../ui/editor/selection.js";
 import { editorSlashMethods } from "../../ui/editor/slash.js";
 import { editorTableMethods } from "../../ui/editor/table.js";
+import { installMiniDom } from "./mini-dom.js";
 
 function makeFakeElement(tag = "div") {
   const listeners = new Map();
@@ -453,7 +454,6 @@ test("Read Mode: static wiring places button in topbar, guards Frobbly AI writes
 test("Item 8: Tab and Shift+Tab move focus normally with zero toast in Read Mode across cards, tables, and blocks", () => {
   const repo = process.cwd();
   const cardsSrc = fs.readFileSync(path.join(repo, "ui/editor/cards.js"), "utf8");
-  const editorSrc = fs.readFileSync(path.join(repo, "ui/editor.js"), "utf8");
   const appSrc = fs.readFileSync(path.join(repo, "ui/app.js"), "utf8");
   const tableSrc = fs.readFileSync(path.join(repo, "ui/editor/table.js"), "utf8");
 
@@ -462,13 +462,78 @@ test("Item 8: Tab and Shift+Tab move focus normally with zero toast in Read Mode
   assert.ok(fnMatch, "Missing isReadOnlyEditKey");
   assert.doesNotMatch(fnMatch[0], /"Tab"/, "Tab must not be treated as a Read Mode edit key");
 
-  // Image card, code card, editor editable, and app block-selection Tab handlers bail early in Read Mode
+  // Image card, code card, and app block-selection Tab handlers bail early in Read Mode
   assert.match(cardsSrc, /if \(e\.key === "Tab" && !e\.ctrlKey && !e\.metaKey && !e\.altKey\) \{\s*if \(this\.readOnly\) return;/);
   assert.match(cardsSrc, /if \(e\.key === "Tab"\) \{\s*if \(this\.readOnly\) return;\s*e\.preventDefault\(\);/);
-  assert.match(editorSrc, /if \(e\.key === "Tab" && !e\.ctrlKey && !e\.metaKey && !e\.altKey\) \{\s*if \(this\.readOnly\) return;/);
   assert.match(appSrc, /if \(e\.key === "Tab" && !e\.ctrlKey && !e\.metaKey && !e\.altKey\) \{\s*if \(state\.readMode\) return;/);
   // Table cell keydown returns early in Read Mode without intercepting Tab
   assert.match(tableSrc, /if \(this\.readOnly\) \{[\s\S]*?return;\s*\}/);
+
+  // Runtime check on editable paragraph & bullet list in Read Mode: Tab/Shift+Tab do not preventDefault, toast, or mutate indent/outdent.
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevNode = globalThis.Node;
+  const prevNf = globalThis.NodeFilter;
+  const prevRange = globalThis.Range;
+  try {
+    const { doc, body, selection } = installMiniDom();
+    const editBlocked = [];
+    const ed = Object.create(BlockEditor.prototype);
+    ed.blocks = [
+      { id: "p1", type: "paragraph", content: "hello", outdent: 1 },
+      { id: "l1", type: "bullet_list", content: "item", indent: 2 },
+    ];
+    ed._indexById = new Map([["p1", 0], ["l1", 1]]);
+    ed.readOnly = true;
+    ed.selectedBlockIds = new Set();
+    ed.slashState = { active: false };
+    ed.linkAutocomplete = { handleKeyDown: () => false, isOpen: () => false };
+    ed.handleSlashKeyDown = () => false;
+    ed._guardReadOnly = () => { editBlocked.push("blocked"); return true; };
+    ed.getOversizedEditableEditInfo = () => null;
+    ed.computeVisibility = () => ({ depths: [0, 0], visible: [true, true] });
+    ed.withBlockUndo = (_id, fn) => fn();
+    ed.render = () => {};
+    ed.onDirty = () => {};
+    ed.onCollapseChange = () => {};
+    ed.getCollapsedIndices = () => [];
+    for (const blk of ed.blocks) {
+      const el = doc.createElement("div");
+      el.className = "block-editable";
+      el.textContent = blk.content;
+      body.appendChild(el);
+      ed.attachEditableHandlers(el, blk.id);
+      const r = doc.createRange();
+      r.setStart(el.firstChild, 0);
+      r.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(r);
+      for (const shiftKey of [false, true]) {
+        const ev = {
+          type: "keydown",
+          key: "Tab",
+          shiftKey,
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          defaultPrevented: false,
+          preventDefault() { ev.defaultPrevented = true; },
+          stopPropagation() {},
+        };
+        el.dispatchEvent(ev);
+        assert.equal(ev.defaultPrevented, false, `Editable Tab (shift=${shiftKey}) must not be prevented in Read Mode for ${blk.type}`);
+      }
+    }
+    assert.equal(editBlocked.length, 0, "Editable Tab in Read Mode must not call _guardReadOnly");
+    assert.equal(ed.blocks[0].outdent, 1, "Paragraph outdent must remain unchanged in Read Mode");
+    assert.equal(ed.blocks[1].indent, 2, "List indent must remain unchanged in Read Mode");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.Node = prevNode;
+    globalThis.NodeFilter = prevNf;
+    globalThis.Range = prevRange;
+  }
 
   // Runtime check on image card & code card in Read Mode: Tab and Shift+Tab do not preventDefault or call _guardReadOnly
   withFakeDocument(() => {

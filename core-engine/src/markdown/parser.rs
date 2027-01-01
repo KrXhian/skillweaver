@@ -740,6 +740,7 @@ impl<'a> MarkdownParser<'a> {
             Block::Paragraph {
                 id,
                 block_id,
+                source_md: None,
                 indent,
                 outdent,
                 color,
@@ -835,6 +836,7 @@ impl<'a> MarkdownParser<'a> {
             Block::Table {
                 id,
                 block_id: None,
+                source_md: None,
                 outdent,
                 color,
                 bg,
@@ -883,6 +885,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Math {
                         id,
                         block_id,
+                        source_md: None,
                         indent: (indent > 0).then_some(indent),
                         outdent,
                         color,
@@ -937,6 +940,7 @@ impl<'a> MarkdownParser<'a> {
             Block::Math {
                 id,
                 block_id,
+                source_md: None,
                 indent: (indent > 0).then_some(indent),
                 outdent,
                 color,
@@ -1141,6 +1145,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Code {
                         id,
                         block_id: None,
+                        source_md: None,
                         indent: (fence.indent > 0).then_some(fence.indent),
                         outdent,
                         color,
@@ -1207,6 +1212,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Heading {
                         id,
                         block_id,
+                        source_md: None,
                         color,
                         bg,
                         level,
@@ -1234,6 +1240,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Image {
                         id,
                         block_id: None,
+                        source_md: None,
                         indent: (img_indent > 0).then_some(img_indent.min(12)),
                         outdent,
                         color,
@@ -1275,6 +1282,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Divider {
                         id,
                         block_id: None,
+                        source_md: None,
                         outdent,
                         color,
                         bg,
@@ -1330,6 +1338,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Quote {
                         id,
                         block_id,
+                        source_md: None,
                         indent: (q_indent > 0).then_some(q_indent),
                         outdent,
                         color,
@@ -1357,6 +1366,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::Todo {
                         id,
                         block_id,
+                        source_md: None,
                         indent: (indent > 0).then_some(indent),
                         outdent,
                         color,
@@ -1386,6 +1396,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::BulletList {
                         id,
                         block_id,
+                        source_md: None,
                         indent: (indent > 0).then_some(indent),
                         outdent,
                         color,
@@ -1414,6 +1425,7 @@ impl<'a> MarkdownParser<'a> {
                     Block::NumberedList {
                         id,
                         block_id,
+                        source_md: None,
                         indent: (indent > 0).then_some(indent),
                         start,
                         outdent,
@@ -1458,6 +1470,7 @@ impl<'a> MarkdownParser<'a> {
             self.blocks.push(Block::Paragraph {
                 id,
                 block_id: None,
+                source_md: None,
                 indent: None,
                 outdent: None,
                 color: None,
@@ -1496,5 +1509,34 @@ pub fn parse_markdown(input: &str) -> Vec<Block> {
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut parser = MarkdownParser::default();
     parser.parse_lines(&lines);
-    parser.blocks
+    let mut blocks = parser.blocks;
+    for (block, (start_line, end_line, is_synthetic_empty)) in blocks.iter_mut().zip(parser.spans) {
+        if is_synthetic_empty || start_line >= end_line || end_line > lines.len() {
+            continue;
+        }
+        if matches!(block, Block::Frontmatter { .. } | Block::RawMarkdown { .. }) {
+            continue;
+        }
+        if let Block::Paragraph {
+            block_id: None,
+            indent: None,
+            outdent: None,
+            color: None,
+            bg: None,
+            content,
+            ..
+        } = block
+        {
+            if end_line == start_line + 1 && lines[start_line] == content.as_str() {
+                continue;
+            }
+        }
+        let raw = lines[start_line..end_line].join("\n");
+        let canonical = super::serializer::serialize_markdown(std::slice::from_ref(block));
+        let canonical_trimmed = canonical.strip_suffix('\n').unwrap_or(&canonical);
+        if raw != canonical_trimmed {
+            block.set_source_md(Some(raw));
+        }
+    }
+    blocks
 }

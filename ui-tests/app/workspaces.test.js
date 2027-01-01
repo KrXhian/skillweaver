@@ -18,11 +18,13 @@ import path from "node:path";
 import test from "node:test";
 import {
   WorkspaceMenuController,
+  activateWorkspaceFolder,
   formatWorkspaceEntries,
   normalizeWorkspacePath,
   workspaceDisplayName,
   workspaceKey,
 } from "../../ui/app/workspaces.js";
+import { createRecoveryDraftPrompter } from "../../ui/app/recovery-prompt.js";
 
 function makeEl(tag = "div") {
   const listeners = new Map();
@@ -239,7 +241,7 @@ test("WorkspaceMenuController toggles, switches, ignores active click, removes i
   });
 });
 
-test("Workspaces static wiring preserves Read Mode on rawTextarea, remembers per-workspace note, and checks recovery drafts", () => {
+test("Workspaces static wiring preserves Read Mode on rawTextarea and remembers per-workspace note", () => {
   const repo = process.cwd();
   const html = fs.readFileSync(path.join(repo, "ui/index.html"), "utf8");
   const appJs = fs.readFileSync(path.join(repo, "ui/app.js"), "utf8");
@@ -248,5 +250,132 @@ test("Workspaces static wiring preserves Read Mode on rawTextarea, remembers per
   assert.match(html, /id="workspace-menu"/);
   assert.match(appJs, /el\.rawTextarea\.readOnly\s*=\s*active\s*\|\|\s*Boolean\(state\.readMode\);/);
   assert.match(appJs, /rememberWorkspaceInPrefs\(state\.vault\?\.root_path,\s*payload\.rel_path\);/);
-  assert.match(appJs, /activateWorkspacePath\([\s\S]*?offerRecoveryDrafts\(snapshot\.root_path\)/);
+});
+
+test("activateWorkspaceFolder switches folders without error and offers waiting recovery drafts", async () => {
+  const vaults = {
+    "C:\\VaultA": { root_path: "C:\\VaultA", initial_file: "a.md", tree: [] },
+    "C:\\VaultB": { root_path: "C:\\VaultB", initial_file: "b.md", tree: [] },
+  };
+  const draftsByVault = {
+    "C:\\VaultB": [
+      {
+        rel_path: "b.md",
+        reason: "failed_save",
+        content: "unsaved text in B",
+        draft_id: "d-b-1",
+        saved_at_ms: 1700000000000,
+      },
+    ],
+  };
+
+  const state = {
+    vault: { root_path: "C:\\VaultA" },
+    currentFile: "a.md",
+    currentFolderView: null,
+    externalConflict: null,
+    activatingVault: false,
+    lastKnownDiskHash: "hA",
+    lastKnownMtimeMs: 1,
+    lastKnownDiskMd: "A",
+    rawMode: false,
+    graphDisplayMode: "closed",
+    prefs: { last_folder: "C:\\VaultA", last_file: "a.md" },
+  };
+
+  const errors = [];
+  const toasts = [];
+  const offeredFor = [];
+  const confirmCalls = [];
+  const createdNotes = [];
+  const openedNotes = [];
+  const clearedDrafts = [];
+
+  const invoke = async (cmd, args = {}) => {
+    if (cmd === "open_folder") return vaults[args.folderPath];
+    if (cmd === "list_recovery_drafts") return draftsByVault[args.vaultRoot] || [];
+    if (cmd === "create_note") {
+      createdNotes.push(args);
+      return { rel_path: args.relPath, vault: vaults[args.expectedVaultRoot] };
+    }
+    if (cmd === "clear_recovery_draft") {
+      clearedDrafts.push(args);
+      return null;
+    }
+    throw new Error(`Unexpected invoke: ${cmd}`);
+  };
+
+  const offerRecoveryDrafts = createRecoveryDraftPrompter({
+    invoke,
+    isCurrentVault: (vr) => (state.vault?.root_path || "") === vr,
+    modal: {
+      confirm: async (opts) => {
+        confirmCalls.push(opts);
+        return true;
+      },
+    },
+    applyVaultSnapshot: async (snap) => {
+      state.vault = snap;
+    },
+    openNote: async (rel) => {
+      openedNotes.push(rel);
+      state.currentFile = rel;
+    },
+    showToast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
+  });
+
+  const deps = {
+    state,
+    invoke,
+    runGuardedNavigation: async ({ load, apply, onError }) => {
+      try {
+        const p = await load();
+        await apply(p);
+        return true;
+      } catch (err) {
+        onError?.(err);
+        return false;
+      }
+    },
+    navTracker: { invalidate: () => {} },
+    saveCoordinator: { clearAutosaveTimer: () => {}, resetForNote: () => {} },
+    dismissTransientDialogs: () => {},
+    setVaultActivationLocked: (v) => {
+      state.activatingVault = v;
+    },
+    noteScrollPositions: new Map(),
+    resetNavHistory: () => {},
+    conflict: { clearConflictBanner: () => {} },
+    sidebar: { entryClipboard: null, setActiveFolder: () => {} },
+    assets: { imageCacheClear: () => {} },
+    clearMathCache: () => {},
+    clearMermaidCache: () => {},
+    rawEditor: { setValue: () => {} },
+    graphView: { clearData: () => {} },
+    rememberWorkspaceInPrefs: () => {},
+    removeWorkspaceFromPrefs: () => {},
+    applyVaultSnapshot: async (snap) => {
+      state.vault = snap;
+    },
+    offerRecoveryDrafts: (root) => {
+      offeredFor.push(root);
+      return offerRecoveryDrafts(root);
+    },
+    showToast: (msg, isErr) => {
+      if (isErr) errors.push(msg);
+      toasts.push({ msg, isErr: Boolean(isErr) });
+    },
+  };
+
+  await activateWorkspaceFolder("C:\\VaultB", { fromSavedList: true }, deps);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(errors, []);
+  assert.deepEqual(offeredFor, ["C:\\VaultB"]);
+  assert.equal(confirmCalls.length, 1);
+  assert.match(confirmCalls[0].description, /b\.md/);
+  assert.equal(createdNotes.length, 1);
+  assert.equal(createdNotes[0].initialMd, "unsaved text in B");
+  assert.equal(clearedDrafts.length, 1);
+  assert.equal(openedNotes.length, 1);
 });

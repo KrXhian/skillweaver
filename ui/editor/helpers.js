@@ -1601,6 +1601,22 @@ export function restoreSelectionOffsetsNoFocus(editable, offsets) {
   }
 }
 
+export function stripBlockText(block, includeRaw = false) {
+  if (!block || typeof block !== "object") return block;
+  const out = {};
+  const keys = Object.keys(block);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === "content" || (includeRaw && k === "raw")) continue;
+    const v = block[k];
+    out[k] = Array.isArray(v) ? cloneBlock({ v }).v : v;
+  }
+  return out;
+}
+
+export const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB combined undo/redo budget
+export const GIANT_BLOCK_CHAR_THRESHOLD = 100000;
+
 /**
  * Block-based editor with collapsible headings, bold/inline-code, code blocks, and @@ links.
  */

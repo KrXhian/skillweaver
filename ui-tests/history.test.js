@@ -319,7 +319,13 @@ test("QA-02 & QA-11: HistoryModal open guards flush/conflict/dirty and fails clo
     });
 
     // 1. Default config starts disabled.
-    assert.deepEqual(history.config, { enabled: false, share_in_git: false, warning: null });
+    assert.deepEqual(history.config, {
+      enabled: false,
+      share_in_git: false,
+      max_versions: 10,
+      retention_broken: false,
+      warning: null,
+    });
 
     // 2. Active conflict blocks opening history.
     conflict = true;

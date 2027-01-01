@@ -13,7 +13,6 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import test from "node:test";
 import { graphRenderer2dMethods, wrapCanvasText } from "../../ui/graph/renderer-2d.js";
 
@@ -107,7 +106,29 @@ test("Item 5: empty-links wording differs for This note vs Whole vault and stays
   const wholeMsg = calls.map((c) => c.text).join(" ");
   assert.equal(wholeMsg, "Your notes are not linked yet. Type @@ in a note to link to another one.");
 
-  // Confirm renderer-2d source wraps empty-state messages too
-  const src = fs.readFileSync(new URL("../../ui/graph/renderer-2d.js", import.meta.url), "utf8");
-  assert.match(src, /const lines = wrapCanvasText\(ctx, emptyText, maxWidth\)/);
+  // Behavioral check: empty-state messages wrap cleanly within the canvas width and clear WebGL.
+  for (const [label, overrides, expected] of [
+    ["no folder", { nodes: [], rawNodes: [], _loadInFlight: false, _loadError: null }, "Open a folder with Markdown notes to view the graph."],
+    ["filtered empty", { nodes: [], rawNodes: [{ id: "a.md" }], _loadInFlight: false, _loadError: null }, "No notes match the current filter."],
+    ["loading", { nodes: [], rawNodes: [], _loadInFlight: true, _loadError: null }, "Loading graph..."],
+    ["error", { nodes: [], rawNodes: [], _loadInFlight: false, _loadError: "boom" }, "Could not load graph."],
+  ]) {
+    calls.length = 0;
+    let glCleared = 0;
+    const mock = {
+      ...makeMockGraph(true),
+      glRenderer: { clear() { glCleared += 1; } },
+      ...overrides,
+    };
+    mock.draw();
+    assert.equal(glCleared, 1, `${label}: expected WebGL clear`);
+    const joined = calls.map((c) => c.text).join(" ");
+    assert.equal(joined, expected, `${label}: unexpected empty-state message`);
+    for (const c of calls) {
+      assert.ok(ctx.measureText(c.text).width <= 260 - 32, `${label}: line overflowed 228px: ${c.text}`);
+    }
+    if (label === "no folder" || label === "filtered empty") {
+      assert.ok(calls.length >= 2, `${label}: expected wrapped multi-line output at 260px`);
+    }
+  }
 });

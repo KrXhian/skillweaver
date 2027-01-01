@@ -106,3 +106,24 @@ export async function offerRecoveryDraftsWith({
 
   return summary;
 }
+
+export async function offerRecoveryDraftsForVault(vaultRoot, deps) {
+  if (!vaultRoot) return null;
+  const drafts = await deps.invoke("list_recovery_drafts", { vaultRoot });
+  if (!Array.isArray(drafts) || !drafts.length) return null;
+  return offerRecoveryDraftsWith({
+    drafts,
+    vaultRoot,
+    isCurrentVault: deps.isCurrentVault,
+    modal: deps.modal,
+    createNote: (args) => deps.invoke("create_note", args),
+    applyVaultSnapshot: deps.applyVaultSnapshot,
+    openNote: deps.openNote,
+    clearDraft: (args) => deps.invoke("clear_recovery_draft", args),
+    showToast: deps.showToast,
+  });
+}
+
+export function createRecoveryDraftPrompter(deps) {
+  return (vaultRoot) => offerRecoveryDraftsForVault(vaultRoot, deps);
+}

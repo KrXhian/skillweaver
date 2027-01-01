@@ -19,12 +19,21 @@ import { EditorFindController } from "./editor/find.js";
 import { classifyAiEditOps } from "./editor/slash.js";
 import { FolderView } from "./folder.js";
 import { GraphView } from "./graph.js";
-import { HistoryModal } from "./history.js";
+import { HistoryModal, formatHistoryWarning } from "./history.js";
 import { escapeHtml } from "./inline.js";
 import { QuickSwitcher } from "./links.js";
 import { clearMathCache } from "./math.js";
 import { clearMermaidCache, refreshMermaidTheme } from "./mermaid.js";
 import { createAssetHandlers } from "./app/assets.js";
+import {
+  bindLoadedBaseIdIfCurrent,
+  captureLoadedBase,
+  clearLoadedBase,
+  formatSaveErrorToast,
+  invokeSaveNoteBlocksWithBase,
+  invokeSerializeBlocksWithBase,
+  setLoadedBase,
+} from "./app/block-base.js";
 import { createConflictHandlers } from "./app/conflict.js";
 import { FrobblyFabController, PondFrogController } from "./app/frobbly-fab.js";
 import { createImageViewer } from "./app/image-viewer.js";
@@ -51,10 +60,12 @@ import {
 import { TitlebarController } from "./app/titlebar.js";
 import { RawEditorController } from "./app/raw-window.js";
 import { createOversizedDeleteGuard, utf8ByteLength } from "./app/oversized-delete.js";
-import { offerRecoveryDraftsWith } from "./app/recovery-prompt.js";
+import { createRecoveryDraftPrompter } from "./app/recovery-prompt.js";
+import { createUpdateController } from "./app/updater.js";
 import { createVaultOpsHandlers } from "./app/vault-ops.js";
 import {
   WorkspaceMenuController,
+  activateWorkspaceFolder,
   normalizeWorkspacePath,
   workspaceKey,
 } from "./app/workspaces.js";
@@ -71,10 +82,9 @@ function invoke(cmd, args = {}) {
 }
 
 function serializeActiveBlocks(blocks) {
-  return invoke("serialize_blocks_to_md", {
+  return invokeSerializeBlocksWithBase(invoke, state, {
     blocks,
     relPath: state.currentFile || null,
-    baseMd: typeof state.lastKnownDiskMd === "string" ? state.lastKnownDiskMd : null,
   });
 }
 
@@ -241,6 +251,9 @@ const state = {
   lastKnownDiskHash: null,
   lastKnownMtimeMs: null,
   lastKnownDiskMd: null,
+  loadedBaseMd: null,
+  loadedBaseId: null,
+  loadedBaseGen: 0,
   externalConflict: null,
   cachedDocMetrics: null,
   docMetricsDirty: true,
@@ -1331,6 +1344,8 @@ const historyModal = new HistoryModal(
     settingsPanelEl: document.getElementById("history-settings-panel"),
     enabledToggleEl: document.getElementById("history-toggle-enabled"),
     shareGitToggleEl: document.getElementById("history-toggle-share-git"),
+    limitValueEl: document.getElementById("history-limit-value"),
+    openSettingsLimitBtn: document.getElementById("history-open-settings-limit"),
     purgeNoteBtn: document.getElementById("history-purge-note"),
     purgeVaultBtn: document.getElementById("history-purge-vault"),
     introBannerEl: document.getElementById("history-intro-banner"),
@@ -1369,6 +1384,10 @@ const historyModal = new HistoryModal(
       if (outcome.rel_path) {
         await openNote(outcome.rel_path);
       }
+    },
+    onOpenSettingsHistoryLimit: async () => {
+      await aiPanel.ensurePrefsLoaded?.().catch(() => {});
+      settingsModal.open("history", { focusSelector: "#settings-history-limit" });
     },
   }
 );
@@ -1473,6 +1492,8 @@ const conflict = createConflictHandlers({
   resetDirty: () => saveCoordinator.resetForNote(state.vault?.root_path || "", state.currentFile),
   clearAutoSaveTimer: () => saveCoordinator.clearAutosaveTimer(),
   hasInFlightSave: () => saveCoordinator.hasInFlight(),
+  getSaveEpoch: () => saveCoordinator.getSaveEpoch(),
+  onSaveSettled: (fn) => saveCoordinator.onSaveSettled(fn),
   invalidateNav: () => navTracker.invalidate(),
   syncFoldButton: (...args) => status.syncFoldButton(...args),
   updateStatusBarMetrics: (...args) => status.updateStatusBarMetrics(...args),
@@ -1481,6 +1502,7 @@ const conflict = createConflictHandlers({
   renderBacklinks: (...args) => status.renderBacklinks(...args),
   refreshCurrentFolderView: (...args) => refreshCurrentFolderView(...args),
   applyVaultSnapshot: (...args) => applyVaultSnapshot(...args),
+  openNote: (...args) => openNote(...args),
   handleRefreshVault: (...args) => handleRefreshVault(...args),
   onHistoryInvalidate: (reason) => historyModal.invalidatePreview(reason),
   closeImageViewer: () => imageViewer.close({ restoreFocus: false, restoreScroll: false }),
@@ -1526,7 +1548,7 @@ const saveCoordinator = createSaveCoordinator({
   capturePayload: () =>
     state.rawMode
       ? { mode: "raw", rawMd: rawEditor.getValue() }
-      : { mode: "blocks", blocks: editor.getBlocks() },
+      : { mode: "blocks", blocks: editor.getBlocks(), baseSnap: captureLoadedBase(state) },
   isBlockedByConflict: () => Boolean(state.externalConflict),
   isLocked: () => state.activatingVault,
   setDirtyFlag: (dirty) => {
@@ -1539,6 +1561,7 @@ const saveCoordinator = createSaveCoordinator({
     mode,
     rawMd,
     blocks,
+    baseSnap,
     expectedHash,
     expectAbsent,
     force,
@@ -1558,24 +1581,24 @@ const saveCoordinator = createSaveCoordinator({
         requireRollback: Boolean(requireRollback),
       });
     }
-    const useMineBase = Boolean(
-      (force || expectAbsent || (expectedHash && expectedHash !== state.lastKnownDiskHash)) &&
-        typeof state.lastKnownDiskMd === "string"
+    return invokeSaveNoteBlocksWithBase(
+      invoke,
+      state,
+      {
+        relPath,
+        blocks,
+        expectedHash,
+        expectAbsent: Boolean(expectAbsent),
+        force,
+        expectedVaultRoot,
+        saveTrigger,
+        requireRollback: Boolean(requireRollback),
+      },
+      baseSnap
     );
-    return invoke("save_note_blocks", {
-      relPath,
-      blocks,
-      expectedHash,
-      expectAbsent: Boolean(expectAbsent),
-      force,
-      expectedVaultRoot,
-      saveTrigger,
-      requireRollback: Boolean(requireRollback),
-      baseMd: useMineBase ? state.lastKnownDiskMd : null,
-    });
   },
   onConflictEdit: () => conflict.scheduleConflictDraftSave({ reason: "conflict" }),
-  onConflict: async ({ relPath, res }) => {
+  onConflict: async ({ vaultPath, relPath, res }) => {
     if (res.disk_deleted) {
       conflict.showConflictBanner({
         kind: "deleted",
@@ -1593,6 +1616,9 @@ const saveCoordinator = createSaveCoordinator({
       } catch {
         // Fall back to raw disk payload returned by save command
       }
+      if ((state.vault?.root_path || "") !== (vaultPath || "") || state.currentFile !== relPath) {
+        return;
+      }
       conflict.showConflictBanner({
         kind: "modified",
         relPath,
@@ -1604,7 +1630,7 @@ const saveCoordinator = createSaveCoordinator({
       });
     }
   },
-  onSaved: ({ vaultPath, relPath, mode, res }) => {
+  onSaved: ({ vaultPath, relPath, mode, baseSnap, res }) => {
     if (!state.externalConflict && vaultPath && relPath) {
       clearSessionRecoveryDraft(vaultPath, relPath);
     }
@@ -1612,6 +1638,9 @@ const saveCoordinator = createSaveCoordinator({
     state.lastKnownDiskHash = res.disk_hash || state.lastKnownDiskHash;
     state.lastKnownMtimeMs = res.mtime_ms ?? state.lastKnownMtimeMs;
     state.lastKnownDiskMd = res.raw_md ?? state.lastKnownDiskMd;
+    if (mode === "blocks") {
+      bindLoadedBaseIdIfCurrent(state, baseSnap?.baseGen, res.base_id);
+    }
     const nextLinkSig = extractLinkSignature(state.lastKnownDiskMd || "");
     if (mode === "raw" && Array.isArray(res.backlinks)) {
       status.renderBacklinks(res.backlinks);
@@ -1628,12 +1657,10 @@ const saveCoordinator = createSaveCoordinator({
         const noteKey = `${vaultPath}::${relPath}`;
         if (!state.warnedOversizedHistoryNotes.has(noteKey)) {
           state.warnedOversizedHistoryNotes.add(noteKey);
-          warnParts.push(
-            "This note is too big for version history, so older versions won't be saved."
-          );
+          warnParts.push(formatHistoryWarning(res.history_warning, { isHistorySkip: true }));
         }
       } else {
-        warnParts.push(`version history skipped (${res.history_warning})`);
+        warnParts.push(formatHistoryWarning(res.history_warning, { isHistorySkip: true }));
       }
     }
     if (warnParts.length) {
@@ -1667,7 +1694,7 @@ const saveCoordinator = createSaveCoordinator({
         .catch(() => {});
     }
     if (isFirstFailure) {
-      showToast(`Save failed: ${err}`, true);
+      showToast(formatSaveErrorToast(err), true);
     }
   },
 });
@@ -2178,10 +2205,10 @@ function removeWorkspaceFromPrefs(folderPath) {
 function applyOpenedNotePayload(payload) {
   imageViewer.close({ restoreFocus: false, restoreScroll: false });
   rememberActiveNoteScroll();
-  historyModal.invalidatePreview("Active note switched. Refresh to view the current note's history.");
   conflict.clearConflictBanner();
   state.currentFolderView = null;
   state.currentFile = payload.rel_path;
+  historyModal.invalidatePreview("Active note switched. Refresh to view the current note's history.");
   state.prefs.last_file = payload.rel_path;
   rememberWorkspaceInPrefs(state.vault?.root_path, payload.rel_path);
   pushNavEntry("note", payload.rel_path);
@@ -2194,6 +2221,7 @@ function applyOpenedNotePayload(payload) {
   state.lastKnownDiskHash = payload.disk_hash || null;
   state.lastKnownMtimeMs = payload.mtime_ms ?? null;
   state.lastKnownDiskMd = payload.raw_md ?? "";
+  setLoadedBase(state, payload.raw_md ?? "", payload.base_id ?? null);
 
   el.docTitle.textContent = payload.title;
   const savedScroll = noteScrollPositions.get(
@@ -2268,6 +2296,7 @@ async function openFolderView(folderRel = "") {
       state.lastKnownDiskHash = null;
       state.lastKnownMtimeMs = null;
       state.lastKnownDiskMd = null;
+      clearLoadedBase(state);
       rawEditor.setValue("");
       state.currentFolderView = overview.folder_rel;
       pushNavEntry("folder", overview.folder_rel);
@@ -2396,66 +2425,22 @@ function dismissTransientDialogs() {
   workspaceMenu?.close?.();
 }
 
+const offerRecoveryDrafts = createRecoveryDraftPrompter({
+  invoke,
+  isCurrentVault: (vr) => (state.vault?.root_path || "") === vr,
+  modal,
+  applyVaultSnapshot,
+  openNote,
+  showToast,
+});
+
 async function activateWorkspacePath(folderPath, { fromSavedList = false } = {}) {
-  if (!folderPath || state.activatingVault) return;
-  if (fromSavedList && workspaceKey(folderPath) === workspaceKey(state.vault?.root_path || "")) {
-    return;
-  }
-  await runGuardedNavigation({
-    navTracker,
-    saveCoordinator,
-    hasConflict: () => Boolean(state.externalConflict),
-    onConflictBlocked: () => showToast("Resolve the disk conflict before opening another folder", true),
-    load: () => Promise.resolve(folderPath),
-    apply: async (targetPath) => {
-      saveCoordinator.clearAutosaveTimer();
-      dismissTransientDialogs();
-      let snapshot = null;
-      setVaultActivationLocked(true);
-      try {
-        snapshot = await invoke("open_folder", { folderPath: targetPath });
-        navTracker.invalidate();
-        noteScrollPositions.clear();
-        resetNavHistory();
-        conflict.clearConflictBanner();
-        sidebar.entryClipboard = null;
-        assets.imageCacheClear();
-        clearMathCache();
-        clearMermaidCache();
-        state.currentFile = null;
-        state.currentFolderView = null;
-        saveCoordinator.resetForNote(snapshot.root_path, null);
-        sidebar.setActiveFolder(null);
-        state.lastKnownDiskHash = null;
-        state.lastKnownMtimeMs = null;
-        state.lastKnownDiskMd = null;
-        state.rawMode = false;
-        rawEditor.setValue("");
-        state.graphDisplayMode = "closed";
-        graphView.clearData();
-        state.prefs.last_folder = snapshot.root_path;
-        state.prefs.last_file = snapshot.initial_file || null;
-        rememberWorkspaceInPrefs(snapshot.root_path, snapshot.initial_file || undefined);
-      } finally {
-        setVaultActivationLocked(false);
-      }
-      await applyVaultSnapshot(snapshot, true);
-      if (snapshot?.root_path) {
-        offerRecoveryDrafts(snapshot.root_path).catch(() => {});
-      }
-    },
-    onError: (err) => {
-      const msg = String(err || "");
-      if (fromSavedList && /does not exist|not found/i.test(msg)) {
-        showToast(`Workspace folder not found: ${folderPath}`, true, {
-          actionLabel: "Remove",
-          onAction: () => removeWorkspaceFromPrefs(folderPath),
-          durationMs: 6500,
-        });
-        return;
-      }
-      showToast(`Failed to open folder: ${err}`, true);
-    },
+  await activateWorkspaceFolder(folderPath, { fromSavedList }, {
+    state, invoke, runGuardedNavigation, navTracker, saveCoordinator,
+    dismissTransientDialogs, setVaultActivationLocked, noteScrollPositions,
+    resetNavHistory, conflict, sidebar, assets, clearMathCache, clearMermaidCache,
+    rawEditor, graphView, rememberWorkspaceInPrefs, removeWorkspaceFromPrefs,
+    applyVaultSnapshot, offerRecoveryDrafts, showToast,
   });
 }
 
@@ -2538,6 +2523,7 @@ async function toggleRawMode() {
       return;
     }
     const collapsedIndices = state.prefs.collapsed_headings[foldKey(state.currentFile)] || [];
+    setLoadedBase(state, rawMd, null);
     editor.loadDocument(blocks, collapsedIndices);
     state.rawMode = false;
     rawEditor.setValue("");
@@ -2788,6 +2774,12 @@ const pondFrog = new PondFrogController(
   }
 );
 
+const updateController = createUpdateController({
+  invoke, listen: tauriListen, modal, closeGuard, hasConflict: () => Boolean(state.externalConflict),
+  getPrefs: () => state.prefs, setPrefsPatch: (patch) => Object.assign(state.prefs, patch),
+  persistPrefs, showToast, dotEl: document.getElementById("settings-update-dot"),
+});
+
 const settingsModal = new SettingsModal(
   {
     backdropEl: document.getElementById("settings-modal"),
@@ -2806,6 +2798,7 @@ const settingsModal = new SettingsModal(
       graphicsMode: state.prefs.graphics_mode === "low_power" ? "low_power" : "auto",
       closeToTray: state.prefs.close_to_tray !== false,
       launchAtLogin: Boolean(state.prefs.launch_at_login),
+      autoCheckUpdates: state.prefs.auto_check_updates !== false,
       showTokenCount: Boolean(state.prefs.show_token_count),
       showCodeMathToolbar: Boolean(state.prefs.show_code_math_toolbar),
       zoomPercent: state.prefs.zoom_percent,
@@ -2901,6 +2894,9 @@ const settingsModal = new SettingsModal(
       aiPanel.renderChips?.();
     },
     onOpenHistoryModal: () => historyModal.open(),
+    onRecoverConflictCopy: (fileName) => conflict.recoverConflictCopy(fileName),
+    onToggleAutoUpdates: () => { state.prefs.auto_check_updates = state.prefs.auto_check_updates === false; persistPrefs(); if (state.prefs.auto_check_updates) updateController.maybeRunDailyCheck(); },
+    updateController,
     showToast,
   }
 );
@@ -3729,29 +3725,13 @@ async function init() {
     if (state.prefs.ai_panel_open) {
       await aiPanel.open();
     }
+    updateController.init().then(() => updateController.maybeRunDailyCheck()).catch(() => {});
   } catch (err) {
     showToast(`Startup failed: ${err}`, true);
     updateViewVisibility();
   } finally {
     setTimeout(() => el.appEl?.classList.remove("sw-booting"), 180);
   }
-}
-
-async function offerRecoveryDrafts(vaultRoot) {
-  if (!vaultRoot) return;
-  const drafts = await invoke("list_recovery_drafts", { vaultRoot });
-  if (!Array.isArray(drafts) || !drafts.length) return;
-  await offerRecoveryDraftsWith({
-    drafts,
-    vaultRoot,
-    isCurrentVault: (vr) => (state.vault?.root_path || "") === vr,
-    modal,
-    createNote: (args) => invoke("create_note", args),
-    applyVaultSnapshot,
-    openNote,
-    clearDraft: (args) => invoke("clear_recovery_draft", args),
-    showToast,
-  });
 }
 
 init();

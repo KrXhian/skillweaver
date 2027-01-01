@@ -28,7 +28,7 @@ use crate::fs_util::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const HISTORY_SUBDIR: &str = ".skillweaver/history";
 const VAULT_META_DIR: &str = ".skillweaver";
 const CONFIG_FILE_NAME: &str = "config.json";
+const RETENTION_FILE_NAME: &str = "retention.json";
 const INDEX_FILE_NAME: &str = "index.json";
 const JOURNAL_FILE_NAME: &str = "journal.json";
 const PRUNE_TXN_FILE_NAME: &str = "prune-txn.json";
@@ -46,7 +47,8 @@ const GITIGNORE_BLOCK_BEGIN: &str = "# >>> Skillweaver managed history ignore >>
 const GITIGNORE_BLOCK_END: &str = "# <<< Skillweaver managed history ignore <<<";
 
 const SWHST_MAGIC: &[u8; 8] = b"SWHST001";
-const SWHST_VERSION: u16 = 1;
+const SWHST_VERSION_V1: u16 = 1;
+const SWHST_VERSION_V2: u16 = 2;
 const SWHST_ENDIAN_LITTLE: u8 = 1;
 const SWHST_HEADER_LEN: usize = 24;
 const ENCODING_UTF8_FULL: u8 = 1;
@@ -55,6 +57,22 @@ const FLAG_DEDUP_REF: u8 = 0x02;
 const RECORD_META_LEN: usize = 36;
 const RECORD_CHECKSUM_LEN: usize = 8;
 const MIN_RECORD_BODY_LEN: usize = RECORD_META_LEN + RECORD_CHECKSUM_LEN;
+const MAX_FORMAT_V2_PACK_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_RECORDS_PER_PACK: usize = 100_000;
+const FULL_SCAN_FAST_THRESHOLD: u64 = 512 * 1024;
+const STREAM_BUF_LEN: usize = 64 * 1024;
+const PER_NOTE_SIZE_WARN: &str =
+    "Older versions of this note were removed because its history reached the 4 MB size limit.";
+const VAULT_SIZE_WARN: &str =
+    "Older versions in this folder were removed because folder history reached the 250 MB size limit.";
+const RETENTION_UNREADABLE_WARN: &str =
+    "Skillweaver could not read how many old versions to keep. Nothing was deleted. Choose a number again in Settings, History & Storage.";
+const CONFIG_UNREADABLE_WARN: &str =
+    "Version history is off, because its settings could not be read. Turn it on again in Settings, History & Storage.";
+const HISTORY_DIR_BLOCKED_WARN: &str =
+    "Version history is off, because its folder could not be opened.";
+
+pub const VALID_RETENTION_LIMITS: [usize; 4] = [10, 25, 50, 100];
 
 pub const MAX_SNAPSHOTS_PER_NOTE: usize = 10;
 pub const MAX_BYTES_PER_NOTE: u64 = 4 * 1024 * 1024;
@@ -115,6 +133,10 @@ impl HistoryTrigger {
         )
     }
 
+    pub fn is_strong_checkpoint(self) -> bool {
+        matches!(self, Self::PreAiEdit | Self::PreRestore | Self::PreDelete)
+    }
+
     pub fn is_coalesce_trigger(self) -> bool {
         matches!(self, Self::AutoSave | Self::McpWrite)
     }
@@ -157,13 +179,74 @@ impl Default for HistoryRetentionLimits {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ConfigFileOnDisk {
+    enabled: bool,
+    share_in_git: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RetentionFileOnDisk {
+    version: u32,
+    max_versions: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetentionReadState {
+    Valid(Option<usize>),
+    DefaultLimit,
+    MissingWithV2Packs(String),
+    Broken(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct VaultHistoryConfig {
     pub enabled: bool,
     pub share_in_git: bool,
-    #[serde(default, skip_serializing, skip_deserializing)]
+    pub max_versions: Option<usize>,
+    pub retention_broken: bool,
+    pub history_bytes: u64,
     pub warning: Option<String>,
+    #[serde(skip)]
+    pub(crate) config_error: bool,
+}
+
+impl Default for VaultHistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            share_in_git: false,
+            max_versions: Some(MAX_SNAPSHOTS_PER_NOTE),
+            retention_broken: false,
+            history_bytes: 0,
+            warning: None,
+            config_error: false,
+        }
+    }
+}
+
+impl VaultHistoryConfig {
+    pub fn is_config_error(&self) -> bool {
+        self.config_error
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryRetentionPreview {
+    pub max_versions: Option<usize>,
+    pub versions_to_delete: usize,
+    pub notes_affected: usize,
+    pub history_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryRetentionUpdateOutcome {
+    pub config: VaultHistoryConfig,
+    pub deleted_versions: usize,
+    pub notes_updated: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -291,6 +374,7 @@ pub enum CaptureOutcome {
         note_id: String,
         record_id: u64,
         deduplicated: bool,
+        warning: Option<String>,
     },
     Coalesced,
     Disabled,
@@ -312,8 +396,6 @@ struct DecodedPackRecord {
 #[derive(Debug)]
 struct PackReadResult {
     records: Vec<DecodedPackRecord>,
-    valid_prefix_len: usize,
-    truncated_tail: bool,
 }
 
 #[derive(Debug)]
@@ -344,10 +426,52 @@ struct CoalesceEntry {
     last_saved_hash: String,
 }
 
+#[derive(Debug, Clone)]
+struct PackRecordMeta {
+    record_id: u64,
+    timestamp_ms: u64,
+    trigger: HistoryTrigger,
+    flags: u8,
+    content_hash: u64,
+    original_len: u32,
+    ref_record_id: Option<u64>,
+    frame_offset: u64,
+    frame_len: u64,
+    payload_offset: u64,
+    payload_len: u32,
+}
+
+impl HasEvictionMeta for PackRecordMeta {
+    fn record_id(&self) -> u64 {
+        self.record_id
+    }
+    fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
+    }
+    fn trigger(&self) -> HistoryTrigger {
+        self.trigger
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackScanMode {
+    FullVerify,
+    FastMetaVerifyTail,
+}
+
+#[derive(Debug)]
+struct PackMetaScanResult {
+    version: u16,
+    records: Vec<PackRecordMeta>,
+    valid_prefix_len: u64,
+    truncated_tail: bool,
+}
+
 #[derive(Default)]
 struct VaultHistoryMemState {
     config: Option<VaultHistoryConfig>,
     config_stamp: Option<(u128, u64)>,
+    retention_stamp: Option<(u128, u64)>,
     index_stamp: Option<(u128, u64)>,
     case_sensitive: Option<bool>,
     coalesce: HashMap<String, CoalesceEntry>,
@@ -358,9 +482,28 @@ struct InProcessGate {
     cvar: Condvar,
 }
 
+#[derive(Clone, Copy)]
+struct PackFormatCacheEntry {
+    len: u64,
+    modified: SystemTime,
+    version: u16,
+}
+
 static HISTORY_MEM_STATE: OnceLock<Mutex<HashMap<PathBuf, VaultHistoryMemState>>> = OnceLock::new();
+static PACK_FORMAT_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, HashMap<std::ffi::OsString, PackFormatCacheEntry>>>,
+> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    static HAS_V2_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 static IN_PROCESS_VAULT_GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<InProcessGate>>>> =
     OnceLock::new();
+
+fn pack_format_cache(
+) -> &'static Mutex<HashMap<PathBuf, HashMap<std::ffi::OsString, PackFormatCacheEntry>>> {
+    PACK_FORMAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn history_mem_map() -> &'static Mutex<HashMap<PathBuf, VaultHistoryMemState>> {
     HISTORY_MEM_STATE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -498,6 +641,7 @@ fn allocate_unique_note_id(existing: &[NoteHistoryEntry], rel_path: &str, now_ms
     }
 }
 
+#[allow(dead_code)]
 fn allocate_record_id(existing: &[DecodedPackRecord], now_ms: u64) -> u64 {
     let base = existing.iter().map(|r| r.record_id).max().unwrap_or(0);
     let seq = NEXT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -688,45 +832,364 @@ fn ensure_history_dir_and_gitignore(
     Ok(())
 }
 
+fn validate_retention_choice(max_versions: Option<usize>) -> Result<(), String> {
+    if let Some(n) = max_versions {
+        if !VALID_RETENTION_LIMITS.contains(&n) {
+            return Err(format!(
+                "Invalid history retention limit {n}. Choose 10, 25, 50, 100, or No limit."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn has_any_v2_pack(history_dir: &Path) -> bool {
+    let rd = match fs::read_dir(history_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        // When unsure whether extended packs exist, keep everything.
+        Err(_) => return true,
+    };
+
+    let mut cached_dir = pack_format_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(history_dir).cloned())
+        .unwrap_or_default();
+    let mut next_cache: HashMap<std::ffi::OsString, PackFormatCacheEntry> = HashMap::new();
+    let mut header = [0u8; SWHST_HEADER_LEN];
+    let mut found_v2 = false;
+
+    for item in rd {
+        let Ok(item) = item else {
+            return true;
+        };
+        let name = item.file_name();
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("swhst") {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            return true;
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        let ver = if let Some(mtime) = modified {
+            if let Some(entry) = cached_dir.get(&name) {
+                if entry.len == len && entry.modified == mtime {
+                    next_cache.insert(name, *entry);
+                    if entry.version >= SWHST_VERSION_V2 {
+                        found_v2 = true;
+                    }
+                    continue;
+                }
+            }
+            #[cfg(test)]
+            HAS_V2_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+            let Ok(mut f) = File::open(&path) else {
+                // Temporarily unreadable file may be a v2 pack from a sync tool.
+                return true;
+            };
+            match f.read_exact(&mut header) {
+                Ok(()) => {
+                    if &header[0..8] == SWHST_MAGIC {
+                        u16::from_le_bytes([header[8], header[9]])
+                    } else {
+                        0
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+                Err(_) => return true,
+            }
+        } else {
+            #[cfg(test)]
+            HAS_V2_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+            let Ok(mut f) = File::open(&path) else {
+                return true;
+            };
+            match f.read_exact(&mut header) {
+                Ok(()) => {
+                    if &header[0..8] == SWHST_MAGIC {
+                        u16::from_le_bytes([header[8], header[9]])
+                    } else {
+                        0
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+                Err(_) => return true,
+            }
+        };
+        if let Some(mtime) = modified {
+            next_cache.insert(
+                name,
+                PackFormatCacheEntry {
+                    len,
+                    modified: mtime,
+                    version: ver,
+                },
+            );
+        }
+        if ver >= SWHST_VERSION_V2 {
+            found_v2 = true;
+        }
+    }
+
+    if let Ok(mut map) = pack_format_cache().lock() {
+        map.insert(history_dir.to_path_buf(), next_cache);
+    }
+    cached_dir.clear();
+    found_v2
+}
+
+fn read_retention_from_dir(history_dir: &Path) -> RetentionReadState {
+    let path = history_dir.join(RETENTION_FILE_NAME);
+    if path.is_dir() {
+        return RetentionReadState::Broken(RETENTION_UNREADABLE_WARN.to_string());
+    }
+    match fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<RetentionFileOnDisk>(&raw) {
+            Ok(parsed) if parsed.version == 1 => {
+                if validate_retention_choice(parsed.max_versions).is_ok() {
+                    RetentionReadState::Valid(parsed.max_versions)
+                } else {
+                    RetentionReadState::Broken(RETENTION_UNREADABLE_WARN.to_string())
+                }
+            }
+            Ok(_) | Err(_) => RetentionReadState::Broken(RETENTION_UNREADABLE_WARN.to_string()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if has_any_v2_pack(history_dir) {
+                RetentionReadState::MissingWithV2Packs(RETENTION_UNREADABLE_WARN.to_string())
+            } else {
+                RetentionReadState::DefaultLimit
+            }
+        }
+        Err(_) => RetentionReadState::Broken(RETENTION_UNREADABLE_WARN.to_string()),
+    }
+}
+
+fn save_retention_to_dir(history_dir: &Path, max_versions: Option<usize>) -> Result<(), String> {
+    validate_retention_choice(max_versions)?;
+    let cfg = read_config_from_dir(history_dir);
+    if cfg.config_error {
+        return Err(cfg
+            .warning
+            .unwrap_or_else(|| CONFIG_UNREADABLE_WARN.to_string()));
+    }
+    ensure_history_dir_and_gitignore(history_dir, &cfg)?;
+    let payload = RetentionFileOnDisk {
+        version: 1,
+        max_versions,
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize history limit file: {e}"))?;
+    write_atomic_durable(&history_dir.join(RETENTION_FILE_NAME), json.as_bytes())
+        .map_err(|e| format!("Failed to save history limit file: {e}"))
+}
+
+fn limits_for_retention_choice(max_versions: Option<usize>) -> HistoryRetentionLimits {
+    match max_versions {
+        Some(limit) => HistoryRetentionLimits {
+            max_snapshots_per_note: limit,
+            max_bytes_per_note: MAX_BYTES_PER_NOTE,
+            max_vault_bytes: MAX_VAULT_HISTORY_BYTES,
+            tombstone_retention_ms: TOMBSTONE_RETENTION_MS,
+            coalesce_window_ms: AUTO_COALESCE_WINDOW_MS,
+        },
+        None => HistoryRetentionLimits {
+            max_snapshots_per_note: usize::MAX,
+            max_bytes_per_note: u64::MAX,
+            max_vault_bytes: u64::MAX,
+            tombstone_retention_ms: TOMBSTONE_RETENTION_MS,
+            coalesce_window_ms: AUTO_COALESCE_WINDOW_MS,
+        },
+    }
+}
+
+fn resolve_limits_from_state(
+    state: &RetentionReadState,
+    base_limits: Option<HistoryRetentionLimits>,
+) -> (HistoryRetentionLimits, Option<String>) {
+    let base = base_limits.unwrap_or_default();
+    if let Some(explicit) = base_limits {
+        return match state {
+            RetentionReadState::MissingWithV2Packs(warn) | RetentionReadState::Broken(warn) => (
+                HistoryRetentionLimits {
+                    max_snapshots_per_note: usize::MAX,
+                    max_bytes_per_note: u64::MAX,
+                    max_vault_bytes: u64::MAX,
+                    tombstone_retention_ms: explicit.tombstone_retention_ms,
+                    coalesce_window_ms: explicit.coalesce_window_ms,
+                },
+                Some(warn.clone()),
+            ),
+            RetentionReadState::Valid(_) | RetentionReadState::DefaultLimit => (explicit, None),
+        };
+    }
+    match state {
+        RetentionReadState::Valid(None) => (
+            HistoryRetentionLimits {
+                max_snapshots_per_note: usize::MAX,
+                max_bytes_per_note: u64::MAX,
+                max_vault_bytes: u64::MAX,
+                tombstone_retention_ms: base.tombstone_retention_ms,
+                coalesce_window_ms: base.coalesce_window_ms,
+            },
+            None,
+        ),
+        RetentionReadState::Valid(Some(limit)) => (
+            HistoryRetentionLimits {
+                max_snapshots_per_note: *limit,
+                max_bytes_per_note: MAX_BYTES_PER_NOTE,
+                max_vault_bytes: MAX_VAULT_HISTORY_BYTES,
+                tombstone_retention_ms: base.tombstone_retention_ms,
+                coalesce_window_ms: base.coalesce_window_ms,
+            },
+            None,
+        ),
+        RetentionReadState::DefaultLimit => (base, None),
+        RetentionReadState::MissingWithV2Packs(warn) | RetentionReadState::Broken(warn) => (
+            HistoryRetentionLimits {
+                max_snapshots_per_note: usize::MAX,
+                max_bytes_per_note: u64::MAX,
+                max_vault_bytes: u64::MAX,
+                tombstone_retention_ms: base.tombstone_retention_ms,
+                coalesce_window_ms: base.coalesce_window_ms,
+            },
+            Some(warn.clone()),
+        ),
+    }
+}
+
+pub(crate) fn effective_retention_limits_for_root(
+    canon_root: &Path,
+) -> (HistoryRetentionLimits, Option<String>) {
+    let history_dir = history_dir_for_root(canon_root);
+    let state = read_retention_from_dir(&history_dir);
+    resolve_limits_from_state(&state, None)
+}
+
+fn read_config_file_only(history_dir: &Path) -> (bool, bool, bool, Option<String>) {
+    if history_dir.exists() && !history_dir.is_dir() {
+        return (
+            false,
+            false,
+            true,
+            Some(HISTORY_DIR_BLOCKED_WARN.to_string()),
+        );
+    }
+    let path = history_dir.join(CONFIG_FILE_NAME);
+    match fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<ConfigFileOnDisk>(&raw) {
+            Ok(cfg) => (cfg.enabled, cfg.share_in_git, false, None),
+            Err(_) => (false, false, true, Some(CONFIG_UNREADABLE_WARN.to_string())),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false, false, None),
+        Err(_) => (false, false, true, Some(CONFIG_UNREADABLE_WARN.to_string())),
+    }
+}
+
+pub(crate) struct WriteHistorySettings {
+    pub(crate) cfg: VaultHistoryConfig,
+    retention_state: RetentionReadState,
+    pub(crate) limits: HistoryRetentionLimits,
+    cfg_stamp: Option<(u128, u64)>,
+    ret_stamp: Option<(u128, u64)>,
+}
+
+pub(crate) fn read_history_settings_for_write(canon_root: &Path) -> WriteHistorySettings {
+    let history_dir = history_dir_for_root(canon_root);
+    let (enabled, share_in_git, config_error, cfg_warning) = read_config_file_only(&history_dir);
+    let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME));
+    let ret_stamp = file_stamp(&history_dir.join(RETENTION_FILE_NAME));
+    let retention_state = if enabled {
+        read_retention_from_dir(&history_dir)
+    } else {
+        RetentionReadState::DefaultLimit
+    };
+    let (limits, ret_warning) = if enabled {
+        resolve_limits_from_state(&retention_state, None)
+    } else {
+        (HistoryRetentionLimits::default(), None)
+    };
+    let (max_versions, retention_broken) = match &retention_state {
+        RetentionReadState::Valid(choice) => (*choice, false),
+        RetentionReadState::DefaultLimit => (Some(MAX_SNAPSHOTS_PER_NOTE), false),
+        RetentionReadState::MissingWithV2Packs(_) | RetentionReadState::Broken(_) => (None, true),
+    };
+    let warning = match (cfg_warning, ret_warning) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    WriteHistorySettings {
+        cfg: VaultHistoryConfig {
+            enabled,
+            share_in_git,
+            max_versions,
+            retention_broken,
+            history_bytes: 0,
+            warning,
+            config_error,
+        },
+        retention_state,
+        limits,
+        cfg_stamp,
+        ret_stamp,
+    }
+}
+
 fn read_config_from_dir(history_dir: &Path) -> VaultHistoryConfig {
     if history_dir.exists() && !history_dir.is_dir() {
         return VaultHistoryConfig {
             enabled: false,
             share_in_git: false,
-            warning: Some(
-                "Version history directory .skillweaver/history is blocked by a non-directory entry; capture is disabled."
-                    .to_string(),
-            ),
+            max_versions: Some(MAX_SNAPSHOTS_PER_NOTE),
+            retention_broken: false,
+            history_bytes: 0,
+            warning: Some(HISTORY_DIR_BLOCKED_WARN.to_string()),
+            config_error: true,
         };
     }
-    let path = history_dir.join(CONFIG_FILE_NAME);
-    match fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<VaultHistoryConfig>(&raw) {
-            Ok(mut cfg) => {
-                cfg.warning = None;
-                cfg
-            }
-            Err(err) => VaultHistoryConfig {
-                enabled: false,
-                share_in_git: false,
-                warning: Some(format!(
-                    "History settings file is corrupted ({err}); capture is disabled until repaired."
-                )),
-            },
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => VaultHistoryConfig::default(),
-        Err(err) => VaultHistoryConfig {
-            enabled: false,
-            share_in_git: false,
-            warning: Some(format!(
-                "History settings file is unreadable ({err}); capture is disabled until repaired."
-            )),
-        },
+    let (enabled, share_in_git, config_error, cfg_warning) = read_config_file_only(history_dir);
+
+    let retention_state = read_retention_from_dir(history_dir);
+    let (max_versions, retention_broken, ret_warning) = match retention_state {
+        RetentionReadState::Valid(choice) => (choice, false, None),
+        RetentionReadState::DefaultLimit => (Some(MAX_SNAPSHOTS_PER_NOTE), false, None),
+        RetentionReadState::MissingWithV2Packs(w) | RetentionReadState::Broken(w) => {
+            (None, true, Some(w))
+        }
+    };
+    let warning = match (cfg_warning, ret_warning) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let history_bytes = if history_dir.is_dir() {
+        sum_physical_swhst_bytes(history_dir)
+    } else {
+        0
+    };
+    VaultHistoryConfig {
+        enabled,
+        share_in_git,
+        max_versions,
+        retention_broken,
+        history_bytes,
+        warning,
+        config_error,
     }
 }
 
 fn save_config_to_dir(history_dir: &Path, config: &VaultHistoryConfig) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(config)
+    let file_cfg = ConfigFileOnDisk {
+        enabled: config.enabled,
+        share_in_git: config.share_in_git,
+    };
+    let json = serde_json::to_string_pretty(&file_cfg)
         .map_err(|e| format!("Failed to serialize history config: {e}"))?;
     let gitignore_path = history_dir.join(GITIGNORE_FILE_NAME);
     let prev_gitignore = fs::read(&gitignore_path).ok();
@@ -922,10 +1385,18 @@ fn publish_staged_index(
         .map_err(|e| format!("Failed to save history index: {e}"))
 }
 
-fn encode_pack_header(note_id: u64) -> [u8; SWHST_HEADER_LEN] {
+fn required_pack_version(record_count: usize, total_bytes: u64) -> u16 {
+    if record_count > MAX_SNAPSHOTS_PER_NOTE || total_bytes > MAX_BYTES_PER_NOTE {
+        SWHST_VERSION_V2
+    } else {
+        SWHST_VERSION_V1
+    }
+}
+
+fn encode_pack_header_with_version(note_id: u64, version: u16) -> [u8; SWHST_HEADER_LEN] {
     let mut header = [0u8; SWHST_HEADER_LEN];
     header[0..8].copy_from_slice(SWHST_MAGIC);
-    header[8..10].copy_from_slice(&SWHST_VERSION.to_le_bytes());
+    header[8..10].copy_from_slice(&version.to_le_bytes());
     header[10] = SWHST_ENDIAN_LITTLE;
     header[11] = 0;
     header[12..20].copy_from_slice(&note_id.to_le_bytes());
@@ -934,7 +1405,18 @@ fn encode_pack_header(note_id: u64) -> [u8; SWHST_HEADER_LEN] {
     header
 }
 
-fn validate_pack_header(bytes: &[u8], expected_note_id: u64) -> Result<(), PackError> {
+fn encode_pack_header(note_id: u64) -> [u8; SWHST_HEADER_LEN] {
+    encode_pack_header_with_version(note_id, SWHST_VERSION_V1)
+}
+
+fn finalize_pack_header_version(buf: &mut [u8], note_id: u64, record_count: usize) {
+    if buf.len() >= SWHST_HEADER_LEN {
+        let ver = required_pack_version(record_count, buf.len() as u64);
+        buf[0..SWHST_HEADER_LEN].copy_from_slice(&encode_pack_header_with_version(note_id, ver));
+    }
+}
+
+fn validate_pack_header(bytes: &[u8], expected_note_id: u64) -> Result<u16, PackError> {
     if bytes.len() < SWHST_HEADER_LEN {
         return Err(PackError::CorruptHeader(
             "Header shorter than 24 bytes".to_string(),
@@ -944,7 +1426,7 @@ fn validate_pack_header(bytes: &[u8], expected_note_id: u64) -> Result<(), PackE
         return Err(PackError::CorruptHeader("Invalid magic bytes".to_string()));
     }
     let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if version == 0 || version > SWHST_VERSION {
+    if version == 0 || version > SWHST_VERSION_V2 {
         return Err(PackError::UnsupportedVersion(version));
     }
     if bytes[10] != SWHST_ENDIAN_LITTLE {
@@ -965,7 +1447,7 @@ fn validate_pack_header(bytes: &[u8], expected_note_id: u64) -> Result<(), PackE
             "Header note ID mismatch".to_string(),
         ));
     }
-    Ok(())
+    Ok(version)
 }
 
 fn encode_record_frame(rec: &DecodedPackRecord) -> Result<Vec<u8>, String> {
@@ -1012,6 +1494,7 @@ fn encode_record_frame(rec: &DecodedPackRecord) -> Result<Vec<u8>, String> {
     Ok(frame)
 }
 
+#[allow(dead_code, unused_assignments, unused_variables)]
 fn decode_pack_bytes(bytes: &[u8], expected_note_id: u64) -> Result<PackReadResult, PackError> {
     validate_pack_header(bytes, expected_note_id)?;
     let mut records = Vec::new();
@@ -1124,24 +1607,327 @@ fn decode_pack_bytes(bytes: &[u8], expected_note_id: u64) -> Result<PackReadResu
         cursor = frame_end;
     }
 
-    Ok(PackReadResult {
+    Ok(PackReadResult { records })
+}
+
+fn fnv1a_64_step(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn max_pack_bytes_for_version(version: u16) -> u64 {
+    if version >= SWHST_VERSION_V2 {
+        MAX_FORMAT_V2_PACK_BYTES
+    } else {
+        MAX_BYTES_PER_NOTE.saturating_mul(2)
+    }
+}
+
+fn scan_pack_file(
+    path: &Path,
+    expected_note_id: u64,
+    mode: PackScanMode,
+) -> Result<PackMetaScanResult, PackError> {
+    let mut file = File::open(path).map_err(PackError::Io)?;
+    let file_len = file.metadata().map_err(PackError::Io)?.len();
+    if file_len < SWHST_HEADER_LEN as u64 {
+        return Err(PackError::CorruptHeader(
+            "Header shorter than 24 bytes".to_string(),
+        ));
+    }
+    let mut header = [0u8; SWHST_HEADER_LEN];
+    file.read_exact(&mut header).map_err(PackError::Io)?;
+    let version = validate_pack_header(&header, expected_note_id)?;
+    let max_file_len = max_pack_bytes_for_version(version);
+    if file_len > max_file_len {
+        return Err(PackError::CorruptHeader(
+            "Pack file exceeds safety allocation bound".to_string(),
+        ));
+    }
+
+    let full_verify_all = mode == PackScanMode::FullVerify || file_len <= FULL_SCAN_FAST_THRESHOLD;
+    let mut records: Vec<PackRecordMeta> = Vec::new();
+    let mut known_full: HashMap<u64, (u64, u32)> = HashMap::new();
+    let mut cursor = SWHST_HEADER_LEN as u64;
+    let mut truncated_tail = false;
+    let mut stream_buf = vec![0u8; STREAM_BUF_LEN];
+    let mut utf8_pending: Vec<u8> = Vec::with_capacity(4);
+
+    while cursor < file_len {
+        if records.len() >= MAX_RECORDS_PER_PACK {
+            truncated_tail = true;
+            break;
+        }
+        if file_len - cursor < 4 {
+            truncated_tail = true;
+            break;
+        }
+        let mut len_buf = [0u8; 4];
+        if file.read_exact(&mut len_buf).is_err() {
+            truncated_tail = true;
+            break;
+        }
+        let body_len = u32::from_le_bytes(len_buf) as usize;
+        if !(MIN_RECORD_BODY_LEN..=RECORD_META_LEN + MAX_RECORD_PAYLOAD_BYTES + RECORD_CHECKSUM_LEN)
+            .contains(&body_len)
+        {
+            truncated_tail = true;
+            break;
+        }
+        let frame_start = cursor + 4;
+        let Some(frame_end) = frame_start.checked_add(body_len as u64) else {
+            truncated_tail = true;
+            break;
+        };
+        if frame_end > file_len {
+            truncated_tail = true;
+            break;
+        }
+        let mut meta_buf = [0u8; RECORD_META_LEN];
+        if file.read_exact(&mut meta_buf).is_err() {
+            truncated_tail = true;
+            break;
+        }
+        let payload_len = u32::from_le_bytes(meta_buf[32..36].try_into().unwrap()) as usize;
+        if payload_len > MAX_RECORD_PAYLOAD_BYTES
+            || RECORD_META_LEN + payload_len + RECORD_CHECKSUM_LEN != body_len
+        {
+            truncated_tail = true;
+            break;
+        }
+        let record_id = u64::from_le_bytes(meta_buf[0..8].try_into().unwrap());
+        let timestamp_ms = u64::from_le_bytes(meta_buf[8..16].try_into().unwrap());
+        let Some(trigger) = HistoryTrigger::from_u8(meta_buf[16]) else {
+            truncated_tail = true;
+            break;
+        };
+        if meta_buf[17] != ENCODING_UTF8_FULL {
+            truncated_tail = true;
+            break;
+        }
+        let flags = meta_buf[18];
+        let content_hash = u64::from_le_bytes(meta_buf[20..28].try_into().unwrap());
+        let original_len = u32::from_le_bytes(meta_buf[28..32].try_into().unwrap());
+        let is_dedup = (flags & FLAG_DEDUP_REF) != 0;
+        let is_last_frame = frame_end == file_len;
+        let verify_this_frame = full_verify_all || is_last_frame || is_dedup;
+
+        let payload_offset = frame_start + RECORD_META_LEN as u64;
+        let ref_record_id = if is_dedup {
+            if payload_len != 8 {
+                truncated_tail = true;
+                break;
+            }
+            let mut ref_buf = [0u8; 8];
+            if file.read_exact(&mut ref_buf).is_err() {
+                truncated_tail = true;
+                break;
+            }
+            let ref_id = u64::from_le_bytes(ref_buf);
+            let Some(&(base_hash, base_len)) = known_full.get(&ref_id) else {
+                truncated_tail = true;
+                break;
+            };
+            if base_hash != content_hash || base_len != original_len {
+                truncated_tail = true;
+                break;
+            }
+            let mut csum_buf = [0u8; 8];
+            if file.read_exact(&mut csum_buf).is_err() {
+                truncated_tail = true;
+                break;
+            }
+            let stored_csum = u64::from_le_bytes(csum_buf);
+            let mut calc_csum = fnv1a_64_step(0xcbf29ce484222325, &meta_buf);
+            calc_csum = fnv1a_64_step(calc_csum, &ref_buf);
+            if stored_csum != calc_csum {
+                if !full_verify_all {
+                    return scan_pack_file(path, expected_note_id, PackScanMode::FullVerify);
+                }
+                truncated_tail = true;
+                break;
+            }
+            Some(ref_id)
+        } else {
+            if payload_len != original_len as usize {
+                truncated_tail = true;
+                break;
+            }
+            if verify_this_frame {
+                let mut frame_csum = fnv1a_64_step(0xcbf29ce484222325, &meta_buf);
+                let mut payload_csum = 0xcbf29ce484222325u64;
+                utf8_pending.clear();
+                let mut remaining = payload_len;
+                let mut bad_frame = false;
+                while remaining > 0 {
+                    let take = remaining.min(stream_buf.len());
+                    if file.read_exact(&mut stream_buf[..take]).is_err() {
+                        bad_frame = true;
+                        break;
+                    }
+                    let chunk = &stream_buf[..take];
+                    frame_csum = fnv1a_64_step(frame_csum, chunk);
+                    payload_csum = fnv1a_64_step(payload_csum, chunk);
+                    // Validate UTF-8 incrementally without allocating the full payload.
+                    let slice = if utf8_pending.is_empty() {
+                        chunk
+                    } else {
+                        utf8_pending.extend_from_slice(chunk);
+                        utf8_pending.as_slice()
+                    };
+                    match std::str::from_utf8(slice) {
+                        Ok(_) => utf8_pending.clear(),
+                        Err(e) => {
+                            if e.error_len().is_some() {
+                                bad_frame = true;
+                                break;
+                            }
+                            let valid_up_to = e.valid_up_to();
+                            if utf8_pending.is_empty() {
+                                utf8_pending.extend_from_slice(&chunk[valid_up_to..]);
+                            } else {
+                                utf8_pending.drain(..valid_up_to);
+                            }
+                        }
+                    }
+                    remaining -= take;
+                }
+                if !bad_frame && !utf8_pending.is_empty() {
+                    bad_frame = true;
+                }
+                let mut csum_buf = [0u8; 8];
+                if !bad_frame && file.read_exact(&mut csum_buf).is_err() {
+                    bad_frame = true;
+                }
+                if bad_frame
+                    || payload_csum != content_hash
+                    || u64::from_le_bytes(csum_buf) != frame_csum
+                {
+                    if !full_verify_all {
+                        return scan_pack_file(path, expected_note_id, PackScanMode::FullVerify);
+                    }
+                    truncated_tail = true;
+                    break;
+                }
+            } else if file.seek(SeekFrom::Start(frame_end)).is_err() {
+                truncated_tail = true;
+                break;
+            }
+            known_full.insert(record_id, (content_hash, original_len));
+            None
+        };
+
+        records.push(PackRecordMeta {
+            record_id,
+            timestamp_ms,
+            trigger,
+            flags,
+            content_hash,
+            original_len,
+            ref_record_id,
+            frame_offset: cursor,
+            frame_len: 4 + body_len as u64,
+            payload_offset,
+            payload_len: payload_len as u32,
+        });
+        cursor = frame_end;
+    }
+
+    Ok(PackMetaScanResult {
+        version,
         records,
         valid_prefix_len: cursor,
         truncated_tail,
     })
 }
 
-fn read_pack_file(path: &Path, note_id: u64) -> Result<PackReadResult, PackError> {
-    let meta = fs::metadata(path).map_err(PackError::Io)?;
-    if meta.len() > MAX_BYTES_PER_NOTE.saturating_mul(2) {
+fn read_single_record_text(
+    path: &Path,
+    expected_note_id: u64,
+    meta: &PackRecordMeta,
+    all_metas: &[PackRecordMeta],
+) -> Result<String, PackError> {
+    let base = if (meta.flags & FLAG_DEDUP_REF) != 0 {
+        let ref_id = meta.ref_record_id.ok_or_else(|| {
+            PackError::CorruptHeader("Dedup record missing target record_id".to_string())
+        })?;
+        all_metas
+            .iter()
+            .find(|m| m.record_id == ref_id && (m.flags & FLAG_DEDUP_REF) == 0)
+            .ok_or_else(|| PackError::CorruptHeader(format!("Dangling dedup reference {ref_id}")))?
+    } else {
+        meta
+    };
+    let payload_len = base.payload_len as usize;
+    if payload_len > MAX_RECORD_PAYLOAD_BYTES || payload_len != base.original_len as usize {
         return Err(PackError::CorruptHeader(
-            "Pack file exceeds safety allocation bound".to_string(),
+            "Record payload length exceeds safety bound".to_string(),
         ));
     }
-    let bytes = fs::read(path).map_err(PackError::Io)?;
-    decode_pack_bytes(&bytes, note_id)
+    let mut file = File::open(path).map_err(PackError::Io)?;
+    let mut header = [0u8; SWHST_HEADER_LEN];
+    file.read_exact(&mut header).map_err(PackError::Io)?;
+    let _ = validate_pack_header(&header, expected_note_id)?;
+    file.seek(SeekFrom::Start(base.frame_offset + 4))
+        .map_err(PackError::Io)?;
+    let mut meta_buf = [0u8; RECORD_META_LEN];
+    file.read_exact(&mut meta_buf).map_err(PackError::Io)?;
+    let mut payload = vec![0u8; payload_len];
+    file.read_exact(&mut payload).map_err(PackError::Io)?;
+    let mut csum_buf = [0u8; 8];
+    file.read_exact(&mut csum_buf).map_err(PackError::Io)?;
+
+    let mut frame_csum = fnv1a_64_step(0xcbf29ce484222325, &meta_buf);
+    frame_csum = fnv1a_64_step(frame_csum, &payload);
+    if u64::from_le_bytes(csum_buf) != frame_csum {
+        return Err(PackError::CorruptHeader(
+            "Record checksum mismatch".to_string(),
+        ));
+    }
+    if fnv1a_64(&payload) != base.content_hash {
+        return Err(PackError::CorruptHeader(
+            "Record content hash mismatch".to_string(),
+        ));
+    }
+    String::from_utf8(payload)
+        .map_err(|_| PackError::CorruptHeader("Record payload is not valid UTF-8".to_string()))
 }
 
+fn read_pack_file(path: &Path, note_id: u64) -> Result<PackReadResult, PackError> {
+    let scan = scan_pack_file(path, note_id, PackScanMode::FullVerify)?;
+    let mut file = File::open(path).map_err(PackError::Io)?;
+    let mut records = Vec::with_capacity(scan.records.len());
+    for m in scan.records {
+        let text = if (m.flags & FLAG_DEDUP_REF) != 0 {
+            None
+        } else {
+            file.seek(SeekFrom::Start(m.payload_offset))
+                .map_err(PackError::Io)?;
+            let mut payload = vec![0u8; m.payload_len as usize];
+            file.read_exact(&mut payload).map_err(PackError::Io)?;
+            let txt = String::from_utf8(payload).map_err(|_| {
+                PackError::CorruptHeader("Record payload is not valid UTF-8".to_string())
+            })?;
+            Some(txt)
+        };
+        records.push(DecodedPackRecord {
+            record_id: m.record_id,
+            timestamp_ms: m.timestamp_ms,
+            trigger: m.trigger,
+            flags: m.flags,
+            content_hash: m.content_hash,
+            original_len: m.original_len,
+            ref_record_id: m.ref_record_id,
+            text,
+        });
+    }
+    Ok(PackReadResult { records })
+}
+
+#[allow(dead_code)]
 fn resolve_record_text(records: &[DecodedPackRecord], record_id: u64) -> Option<String> {
     let rec = records.iter().find(|r| r.record_id == record_id)?;
     if let Some(ref txt) = rec.text {
@@ -1228,24 +2014,178 @@ fn rebuild_normalized_pack_bytes(
         let frame = encode_record_frame(&normalized)?;
         out.extend_from_slice(&frame);
     }
+    finalize_pack_header_version(&mut out, note_id, records.len());
     Ok(out)
 }
 
-type RetainedPackSelection = (Vec<DecodedPackRecord>, Vec<u8>);
+trait HasEvictionMeta {
+    fn record_id(&self) -> u64;
+    fn timestamp_ms(&self) -> u64;
+    fn trigger(&self) -> HistoryTrigger;
+}
+
+impl HasEvictionMeta for DecodedPackRecord {
+    fn record_id(&self) -> u64 {
+        self.record_id
+    }
+    fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
+    }
+    fn trigger(&self) -> HistoryTrigger {
+        self.trigger
+    }
+}
+
+/// Chooses the next record index to drop from a slice ordered oldest to newest:
+/// 1. Never drop `protected_incoming_id`.
+/// 2. Protect the newest strong checkpoints (PreAiEdit, PreRestore, PreDelete), up to `floor(limit / 2)`.
+/// 3. Among unprotected records, drop the one with the shortest time gap to the next newer record (older on tie).
+fn pick_eviction_index<T: HasEvictionMeta>(
+    records: &[T],
+    max_snapshots_per_note: usize,
+    protected_incoming_id: Option<u64>,
+    allow_drop_strong_fallback: bool,
+) -> Option<usize> {
+    let n = records.len();
+    if n == 0 {
+        return None;
+    }
+    let mut protected = vec![false; n];
+    for (i, rec) in records.iter().enumerate() {
+        if protected_incoming_id == Some(rec.record_id()) {
+            protected[i] = true;
+        }
+    }
+
+    let strong_quota = if max_snapshots_per_note == usize::MAX {
+        usize::MAX
+    } else {
+        max_snapshots_per_note / 2
+    };
+    let mut strong_protected = 0usize;
+    for i in (0..n).rev() {
+        if protected[i] && records[i].trigger().is_strong_checkpoint() {
+            strong_protected = strong_protected.saturating_add(1);
+        }
+    }
+    for i in (0..n).rev() {
+        if strong_protected >= strong_quota {
+            break;
+        }
+        if !protected[i] && records[i].trigger().is_strong_checkpoint() {
+            protected[i] = true;
+            strong_protected = strong_protected.saturating_add(1);
+        }
+    }
+
+    let gap_key = |i: usize| -> (u64, u64, usize) {
+        let gap = if i + 1 < n {
+            records[i + 1]
+                .timestamp_ms()
+                .saturating_sub(records[i].timestamp_ms())
+        } else {
+            u64::MAX
+        };
+        (gap, records[i].timestamp_ms(), i)
+    };
+
+    let best_unprotected = (0..n)
+        .filter(|&i| !protected[i])
+        .min_by_key(|&i| gap_key(i));
+    if best_unprotected.is_some() {
+        return best_unprotected;
+    }
+    if allow_drop_strong_fallback {
+        return (0..n)
+            .filter(|&i| protected_incoming_id != Some(records[i].record_id()))
+            .min_by_key(|&i| gap_key(i));
+    }
+    None
+}
+
+/// Collapses duplicate texts to a single row per unique text, moving the row to the newer timestamp
+/// while preserving strong protection labels if either duplicate was a strong checkpoint.
+fn dedup_records_by_text(
+    records: Vec<DecodedPackRecord>,
+    full_texts: &HashMap<u64, String>,
+    incoming_record_id: Option<u64>,
+) -> (Vec<DecodedPackRecord>, bool) {
+    let mut out: Vec<DecodedPackRecord> = Vec::with_capacity(records.len());
+    let mut incoming_deduped = false;
+
+    for rec in records {
+        let Some(txt) = rec
+            .text
+            .clone()
+            .or_else(|| full_texts.get(&rec.record_id).cloned())
+        else {
+            continue;
+        };
+        let dup_pos = out.iter().position(|existing| {
+            existing.content_hash == rec.content_hash
+                && existing.original_len == rec.original_len
+                && existing.text.as_deref() == Some(txt.as_str())
+        });
+        if let Some(old_idx) = dup_pos {
+            let older = out.remove(old_idx);
+            let merged_trigger =
+                if older.trigger.is_strong_checkpoint() && !rec.trigger.is_strong_checkpoint() {
+                    older.trigger
+                } else {
+                    rec.trigger
+                };
+            let merged_flags = if merged_trigger.is_strong_checkpoint() {
+                FLAG_EXPLICIT_CHECKPOINT
+            } else {
+                0
+            };
+            if Some(rec.record_id) == incoming_record_id {
+                incoming_deduped = true;
+            }
+            out.push(DecodedPackRecord {
+                record_id: rec.record_id,
+                timestamp_ms: rec.timestamp_ms,
+                trigger: merged_trigger,
+                flags: merged_flags,
+                content_hash: rec.content_hash,
+                original_len: rec.original_len,
+                ref_record_id: None,
+                text: Some(txt),
+            });
+        } else {
+            let flags = if rec.trigger.is_strong_checkpoint() {
+                FLAG_EXPLICIT_CHECKPOINT
+            } else {
+                0
+            };
+            out.push(DecodedPackRecord {
+                record_id: rec.record_id,
+                timestamp_ms: rec.timestamp_ms,
+                trigger: rec.trigger,
+                flags,
+                content_hash: rec.content_hash,
+                original_len: rec.original_len,
+                ref_record_id: None,
+                text: Some(txt),
+            });
+        }
+    }
+
+    out.sort_by_key(|r| r.timestamp_ms);
+    (out, incoming_deduped)
+}
+
+type RetainedPackSelection = (Vec<DecodedPackRecord>, Vec<u8>, bool);
 
 fn select_retained_records_with_incoming(
-    mut records: Vec<DecodedPackRecord>,
+    records: Vec<DecodedPackRecord>,
     limits: HistoryRetentionLimits,
     note_id: u64,
     incoming_record_id: Option<u64>,
 ) -> Result<Option<RetainedPackSelection>, String> {
     let full_texts = resolve_all_records_full_text(&records);
-    records.retain(|r| r.text.is_some() || full_texts.contains_key(&r.record_id));
-    let incoming_is_explicit = incoming_record_id.is_some_and(|inc| {
-        records
-            .iter()
-            .any(|r| r.record_id == inc && (r.flags & FLAG_EXPLICIT_CHECKPOINT) != 0)
-    });
+    let (mut records, _) = dedup_records_by_text(records, &full_texts, incoming_record_id);
+    let mut size_pruned = false;
 
     loop {
         let encoded = rebuild_normalized_pack_bytes(note_id, &records, &full_texts)?;
@@ -1257,7 +2197,7 @@ fn select_retained_records_with_incoming(
                     return Ok(None);
                 }
             }
-            return Ok(Some((records, encoded)));
+            return Ok(Some((records, encoded, size_pruned)));
         }
         if records.len() <= 1 {
             if (encoded.len() as u64) > limits.max_bytes_per_note {
@@ -1268,23 +2208,20 @@ fn select_retained_records_with_incoming(
                     return Ok(None);
                 }
             }
-            return Ok(Some((records, encoded)));
+            return Ok(Some((records, encoded, size_pruned)));
         }
-        // Prefer pruning the oldest automatic snapshot while keeping explicit checkpoints.
-        // If all slots are explicit and the incoming record is explicit, evict the oldest other explicit checkpoint.
-        let prune_idx = records
-            .iter()
-            .position(|r| (r.flags & FLAG_EXPLICIT_CHECKPOINT) == 0)
-            .or_else(|| {
-                if incoming_is_explicit {
-                    records
-                        .iter()
-                        .position(|r| Some(r.record_id) != incoming_record_id)
-                } else {
-                    Some(0)
-                }
-            })
-            .unwrap_or(0);
+        let over_byte_cap = (encoded.len() as u64) > limits.max_bytes_per_note;
+        if over_byte_cap && records.len() <= limits.max_snapshots_per_note {
+            size_pruned = true;
+        }
+        let Some(prune_idx) = pick_eviction_index(
+            &records,
+            limits.max_snapshots_per_note,
+            incoming_record_id,
+            over_byte_cap,
+        ) else {
+            return Ok(None);
+        };
         let removed = records.remove(prune_idx);
         if Some(removed.record_id) == incoming_record_id {
             return Ok(None);
@@ -1302,17 +2239,93 @@ fn stage_validated_pack(
     if INJECT_STAGE_PACK_FAILURE.with(|flag| flag.get()) {
         return Err("Failed to stage history pack: injected permission error".to_string());
     }
-    if (encoded_bytes.len() as u64) > limits.max_bytes_per_note.saturating_add(64 * 1024) {
+    let max_stage = if limits.max_bytes_per_note == u64::MAX {
+        MAX_FORMAT_V2_PACK_BYTES
+    } else {
+        limits.max_bytes_per_note.saturating_add(64 * 1024)
+    };
+    if (encoded_bytes.len() as u64) > max_stage {
         return Err("Compacted history pack exceeds staging byte bound".to_string());
     }
     let guard = create_exclusive_sibling_temp(history_dir, encoded_bytes, true)
         .map_err(|e| format!("Failed to stage history pack: {e}"))?;
-    let staged_res = read_pack_file(&guard.path, note_id)
+    let staged_res = scan_pack_file(&guard.path, note_id, PackScanMode::FullVerify)
         .map_err(|e| format!("Staged history pack validation failed: {e}"))?;
     if staged_res.truncated_tail {
         return Err("Staged history pack failed completeness check".to_string());
     }
     Ok(guard)
+}
+
+fn stage_stream_rewritten_pack(
+    history_dir: &Path,
+    src_pack: &Path,
+    note_id: u64,
+    retained_metas: &[PackRecordMeta],
+    new_frame: Option<&[u8]>,
+    new_timestamp_ms: u64,
+) -> Result<(OwnedTempGuard, u64), String> {
+    #[cfg(test)]
+    if INJECT_STAGE_PACK_FAILURE.with(|flag| flag.get()) {
+        return Err("Failed to stage history pack: injected permission error".to_string());
+    }
+    let total_records = retained_metas.len() + usize::from(new_frame.is_some());
+    let total_bytes = (SWHST_HEADER_LEN as u64)
+        .saturating_add(retained_metas.iter().map(|m| m.frame_len).sum::<u64>())
+        .saturating_add(new_frame.map(|f| f.len() as u64).unwrap_or(0));
+    let version = required_pack_version(total_records, total_bytes);
+    let header = encode_pack_header_with_version(note_id, version);
+
+    let guard = create_exclusive_sibling_temp(history_dir, &header, false)
+        .map_err(|e| format!("Failed to stage history pack: {e}"))?;
+    {
+        let mut src = File::open(src_pack)
+            .map_err(|e| format!("Failed to open source history pack for rewrite: {e}"))?;
+        let dst_file = OpenOptions::new()
+            .write(true)
+            .open(&guard.path)
+            .map_err(|e| format!("Failed to open staged history pack: {e}"))?;
+        let mut dst = BufWriter::with_capacity(STREAM_BUF_LEN, dst_file);
+        dst.seek(SeekFrom::Start(SWHST_HEADER_LEN as u64))
+            .map_err(|e| format!("Failed to seek staged history pack: {e}"))?;
+        let mut buf = vec![0u8; STREAM_BUF_LEN];
+        let mut wrote_new = false;
+        for m in retained_metas {
+            if !wrote_new && new_timestamp_ms < m.timestamp_ms {
+                if let Some(frame) = new_frame {
+                    dst.write_all(frame)
+                        .map_err(|e| format!("Failed to write new history frame: {e}"))?;
+                    wrote_new = true;
+                }
+            }
+            src.seek(SeekFrom::Start(m.frame_offset))
+                .map_err(|e| format!("Failed to seek source history frame: {e}"))?;
+            let mut remaining = m.frame_len;
+            while remaining > 0 {
+                let take = remaining.min(buf.len() as u64) as usize;
+                src.read_exact(&mut buf[..take])
+                    .map_err(|e| format!("Failed to read source history frame: {e}"))?;
+                dst.write_all(&buf[..take])
+                    .map_err(|e| format!("Failed to copy history frame: {e}"))?;
+                remaining -= take as u64;
+            }
+        }
+        if !wrote_new {
+            if let Some(frame) = new_frame {
+                dst.write_all(frame)
+                    .map_err(|e| format!("Failed to write new history frame: {e}"))?;
+            }
+        }
+        dst.flush()
+            .and_then(|()| dst.get_ref().sync_all())
+            .map_err(|e| format!("Failed to sync staged history pack: {e}"))?;
+    }
+    let staged_res = scan_pack_file(&guard.path, note_id, PackScanMode::FullVerify)
+        .map_err(|e| format!("Staged history pack validation failed: {e}"))?;
+    if staged_res.truncated_tail || staged_res.records.len() != total_records {
+        return Err("Staged history pack failed completeness check".to_string());
+    }
+    Ok((guard, total_bytes))
 }
 
 fn write_validated_pack_atomic(
@@ -1342,6 +2355,16 @@ enum PreparedNotePackPlan {
         new_snapshot_count: usize,
         projected_pack_bytes: u64,
         deduped: bool,
+        size_pruned: bool,
+    },
+    StreamRewritePack {
+        retained_metas: Vec<PackRecordMeta>,
+        new_frame: Option<Vec<u8>>,
+        new_timestamp_ms: u64,
+        new_snapshot_count: usize,
+        projected_pack_bytes: u64,
+        deduped: bool,
+        size_pruned: bool,
     },
     Skipped(String),
 }
@@ -1357,6 +2380,7 @@ fn prepare_note_pack_plan(
         let mut bytes = Vec::with_capacity(SWHST_HEADER_LEN + 128);
         bytes.extend_from_slice(&encode_pack_header(note_id));
         bytes.extend_from_slice(&encode_record_frame(&new_rec)?);
+        finalize_pack_header_version(&mut bytes, note_id, 1);
         if limits.max_snapshots_per_note == 0 {
             return Ok(PreparedNotePackPlan::Skipped(
                 "Per-note snapshot limit is zero".to_string(),
@@ -1373,6 +2397,165 @@ fn prepare_note_pack_plan(
             new_snapshot_count: 1,
             projected_pack_bytes,
             deduped: false,
+            size_pruned: false,
+        });
+    }
+
+    let scan = match scan_pack_file(pack_file, note_id, PackScanMode::FastMetaVerifyTail) {
+        Ok(res) => res,
+        Err(PackError::UnsupportedVersion(v)) => {
+            return Err(format!(
+                "History pack uses newer unsupported format version {v}"
+            ));
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let metas = scan.records;
+    let has_legacy_dedup = metas.iter().any(|r| (r.flags & FLAG_DEDUP_REF) != 0);
+
+    // Check only matching (content_hash, original_len) candidates on disk instead of reading the whole pack.
+    let mut has_existing_dup = false;
+    let mut seen_keys: HashMap<(u64, u32), Vec<usize>> = HashMap::with_capacity(metas.len());
+    for (idx, m) in metas.iter().enumerate() {
+        if (m.flags & FLAG_DEDUP_REF) != 0 {
+            has_existing_dup = true;
+            break;
+        }
+        let key = (m.content_hash, m.original_len);
+        let entry = seen_keys.entry(key).or_default();
+        if !entry.is_empty() {
+            if let Ok(cur_txt) = read_single_record_text(pack_file, note_id, m, &metas) {
+                for &prev_idx in entry.iter() {
+                    if read_single_record_text(pack_file, note_id, &metas[prev_idx], &metas)
+                        .ok()
+                        .as_deref()
+                        == Some(cur_txt.as_str())
+                    {
+                        has_existing_dup = true;
+                        break;
+                    }
+                }
+            }
+            if has_existing_dup {
+                break;
+            }
+        }
+        entry.push(idx);
+    }
+
+    let mut deduped = false;
+    if let Some(cands) = seen_keys.get(&(new_rec.content_hash, new_rec.original_len)) {
+        for &idx in cands {
+            if read_single_record_text(pack_file, note_id, &metas[idx], &metas)
+                .ok()
+                .as_deref()
+                == Some(previous_bytes)
+            {
+                deduped = true;
+                break;
+            }
+        }
+    }
+
+    let frame = encode_record_frame(&new_rec)?;
+    let projected_bytes = scan.valid_prefix_len.saturating_add(frame.len() as u64);
+    let projected_count = metas.len() + 1;
+    let required_ver = required_pack_version(projected_count, projected_bytes);
+    let out_of_order_ts = metas
+        .last()
+        .is_some_and(|last| new_rec.timestamp_ms < last.timestamp_ms);
+    let need_compact = scan.truncated_tail
+        || has_legacy_dedup
+        || has_existing_dup
+        || deduped
+        || out_of_order_ts
+        || projected_count > limits.max_snapshots_per_note
+        || projected_bytes > limits.max_bytes_per_note
+        || scan.version != required_ver;
+
+    if !need_compact {
+        return Ok(PreparedNotePackPlan::AppendInPlace {
+            seek_offset: scan.valid_prefix_len,
+            frame,
+            new_snapshot_count: projected_count,
+            projected_pack_bytes: projected_bytes,
+            deduped: false,
+        });
+    }
+
+    // Fast streaming rewrite for large packs when no legacy dedup / incoming collision needs full-text merging.
+    if !has_legacy_dedup
+        && !has_existing_dup
+        && !deduped
+        && !scan.truncated_tail
+        && (scan.valid_prefix_len > MAX_BYTES_PER_NOTE || projected_bytes > MAX_BYTES_PER_NOTE)
+    {
+        let mut combined: Vec<PackRecordMeta> = metas.clone();
+        let incoming_id = new_rec.record_id;
+        let new_ts = new_rec.timestamp_ms;
+        let incoming_meta = PackRecordMeta {
+            record_id: incoming_id,
+            timestamp_ms: new_ts,
+            trigger: new_rec.trigger,
+            flags: new_rec.flags,
+            content_hash: new_rec.content_hash,
+            original_len: new_rec.original_len,
+            ref_record_id: None,
+            frame_offset: 0,
+            frame_len: frame.len() as u64,
+            payload_offset: 0,
+            payload_len: new_rec.original_len,
+        };
+        combined.push(incoming_meta);
+        combined.sort_by_key(|m| m.timestamp_ms);
+        let mut size_pruned = false;
+        let mut total_bytes: u64 = (SWHST_HEADER_LEN as u64)
+            .saturating_add(combined.iter().map(|m| m.frame_len).sum::<u64>());
+        while combined.len() > limits.max_snapshots_per_note
+            || total_bytes > limits.max_bytes_per_note
+        {
+            if combined.len() <= 1 {
+                if total_bytes > limits.max_bytes_per_note {
+                    return Err("Snapshot exceeds per-note history byte cap".to_string());
+                }
+                break;
+            }
+            let over_byte_cap = total_bytes > limits.max_bytes_per_note;
+            if over_byte_cap && combined.len() <= limits.max_snapshots_per_note {
+                size_pruned = true;
+            }
+            let Some(prune_idx) = pick_eviction_index(
+                &combined,
+                limits.max_snapshots_per_note,
+                Some(incoming_id),
+                over_byte_cap,
+            ) else {
+                return Ok(PreparedNotePackPlan::Skipped(
+                    "Per-note snapshot limit reached with protected checkpoints".to_string(),
+                ));
+            };
+            let removed = combined.remove(prune_idx);
+            if removed.record_id == incoming_id {
+                return Ok(PreparedNotePackPlan::Skipped(
+                    "Per-note snapshot limit reached with protected checkpoints".to_string(),
+                ));
+            }
+            total_bytes = total_bytes.saturating_sub(removed.frame_len);
+        }
+        let new_snapshot_count = combined.len();
+        let retained_metas: Vec<PackRecordMeta> = combined
+            .into_iter()
+            .filter(|m| m.record_id != incoming_id)
+            .collect();
+        return Ok(PreparedNotePackPlan::StreamRewritePack {
+            retained_metas,
+            new_frame: Some(frame),
+            new_timestamp_ms: new_ts,
+            new_snapshot_count,
+            projected_pack_bytes: total_bytes,
+            deduped: false,
+            size_pruned,
         });
     }
 
@@ -1385,52 +2568,14 @@ fn prepare_note_pack_plan(
         }
         Err(err) => return Err(err.to_string()),
     };
-
     let incoming_id = new_rec.record_id;
     let mut records = read_res.records;
-    let mut effective_rec = new_rec;
-
-    // Content deduplication: match FNV-1a hash + length AND verify exact candidate bytes.
-    let dedup_base_id = records.iter().find_map(|r| {
-        if (r.flags & FLAG_DEDUP_REF) == 0
-            && r.content_hash == effective_rec.content_hash
-            && r.original_len == effective_rec.original_len
-            && r.text.as_deref() == Some(previous_bytes)
-        {
-            Some(r.record_id)
-        } else {
-            None
-        }
-    });
-    let deduped = dedup_base_id.is_some();
-    if let Some(base_id) = dedup_base_id {
-        effective_rec.flags |= FLAG_DEDUP_REF;
-        effective_rec.ref_record_id = Some(base_id);
-        effective_rec.text = None;
-    }
-
-    let frame = encode_record_frame(&effective_rec)?;
-    let projected_bytes = (read_res.valid_prefix_len as u64) + (frame.len() as u64);
-    let need_compact = read_res.truncated_tail
-        || records.len() + 1 > limits.max_snapshots_per_note
-        || projected_bytes > limits.max_bytes_per_note;
-
-    if !need_compact {
-        return Ok(PreparedNotePackPlan::AppendInPlace {
-            seek_offset: read_res.valid_prefix_len as u64,
-            frame,
-            new_snapshot_count: records.len() + 1,
-            projected_pack_bytes: projected_bytes,
-            deduped,
-        });
-    }
-
-    records.push(effective_rec);
-    let Some((retained, encoded)) =
+    records.push(new_rec);
+    let Some((retained, encoded, size_pruned)) =
         select_retained_records_with_incoming(records, limits, note_id, Some(incoming_id))?
     else {
         return Ok(PreparedNotePackPlan::Skipped(
-            "Per-note snapshot limit reached with explicit checkpoints".to_string(),
+            "Per-note snapshot limit reached with protected checkpoints".to_string(),
         ));
     };
     let projected_pack_bytes = encoded.len() as u64;
@@ -1439,6 +2584,7 @@ fn prepare_note_pack_plan(
         new_snapshot_count: retained.len(),
         projected_pack_bytes,
         deduped,
+        size_pruned,
     })
 }
 
@@ -1470,7 +2616,7 @@ fn reconcile_physical_pack_bytes_and_orphans(history_dir: &Path, index: &mut His
                     clear_entry_coalesce_state(entry);
                 } else if size_changed || entry.snapshot_count == 0 {
                     if let Ok(id_u64) = parse_note_id_hex(&entry.note_id) {
-                        match read_pack_file(&p, id_u64) {
+                        match scan_pack_file(&p, id_u64, PackScanMode::FullVerify) {
                             Ok(res) => {
                                 entry.snapshot_count = res.records.len();
                                 if res.records.is_empty() {
@@ -1566,6 +2712,8 @@ struct PersistedPruneTxn {
     rollback_index_file_name: Option<String>,
     #[serde(default)]
     rollback_temp_file_name: Option<String>,
+    #[serde(default)]
+    target_retention_json: Option<String>,
     ops: Vec<PersistedPruneOp>,
     pre_commit_index: HistoryIndex,
     committed_index: HistoryIndex,
@@ -1654,7 +2802,7 @@ fn verify_index_packs_intact(history_dir: &Path, index: &HistoryIndex) -> Result
                 entry.note_id
             ));
         }
-        let read_res = read_pack_file(&p, note_id_u64).map_err(|e| {
+        let read_res = scan_pack_file(&p, note_id_u64, PackScanMode::FullVerify).map_err(|e| {
             format!(
                 "Pre-commit history pack {} validation failed: {e}",
                 p.display()
@@ -1750,67 +2898,69 @@ fn execute_prune_rollback_locked(
     }
 
     // R2: Undo the target note pack change with explicit error propagation.
-    let target_pack = pack_path(history_dir, &txn.target_note_id)?;
-    if txn.target_pack_created {
-        match fs::remove_file(&target_pack) {
-            Ok(()) => {
-                let _ = sync_parent_dir(&target_pack);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(format!(
-                    "Failed to remove target pack {} during rollback: {err}",
-                    target_pack.display()
-                ));
-            }
-        }
-    } else if let Some(prev_len) = txn.target_prev_len {
-        if target_pack.is_file() {
-            let cur_len = fs::metadata(&target_pack)
-                .map_err(|e| {
-                    format!(
-                        "Failed to stat target pack {} during rollback: {e}",
+    if !txn.target_note_id.is_empty() {
+        let target_pack = pack_path(history_dir, &txn.target_note_id)?;
+        if txn.target_pack_created {
+            match fs::remove_file(&target_pack) {
+                Ok(()) => {
+                    let _ = sync_parent_dir(&target_pack);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to remove target pack {} during rollback: {err}",
                         target_pack.display()
-                    )
-                })?
-                .len();
-            if cur_len != prev_len {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&target_pack)
-                    .map_err(|e| {
-                        format!(
-                            "Failed to open target pack {} for rollback truncation: {e}",
-                            target_pack.display()
-                        )
-                    })?;
-                file.set_len(prev_len)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|e| {
-                        format!(
-                            "Failed to truncate target pack {} during rollback: {e}",
-                            target_pack.display()
-                        )
-                    })?;
+                    ));
+                }
             }
+        } else if let Some(prev_len) = txn.target_prev_len {
+            if target_pack.is_file() {
+                let cur_len = fs::metadata(&target_pack)
+                    .map_err(|e| {
+                        format!(
+                            "Failed to stat target pack {} during rollback: {e}",
+                            target_pack.display()
+                        )
+                    })?
+                    .len();
+                if cur_len != prev_len {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(&target_pack)
+                        .map_err(|e| {
+                            format!(
+                                "Failed to open target pack {} for rollback truncation: {e}",
+                                target_pack.display()
+                            )
+                        })?;
+                    file.set_len(prev_len)
+                        .and_then(|()| file.sync_all())
+                        .map_err(|e| {
+                            format!(
+                                "Failed to truncate target pack {} during rollback: {e}",
+                                target_pack.display()
+                            )
+                        })?;
+                }
+            }
+        } else {
+            let target_bak = txn.target_backup_file_name.clone();
+            restore_pack_from_backup_file(
+                history_dir,
+                txn_path,
+                txn,
+                &target_pack,
+                target_bak.as_deref(),
+            )?;
         }
-    } else {
-        let target_bak = txn.target_backup_file_name.clone();
-        restore_pack_from_backup_file(
-            history_dir,
-            txn_path,
-            txn,
-            &target_pack,
-            target_bak.as_deref(),
-        )?;
-    }
 
-    // R3: Ensure any newly created target pack is gone and verify all pre-commit packs on disk.
-    if txn.target_pack_created && target_pack.exists() {
-        return Err(format!(
-            "Target history pack {} still exists before restoring pre-commit index",
-            target_pack.display()
-        ));
+        // R3: Ensure any newly created target pack is gone and verify all pre-commit packs on disk.
+        if txn.target_pack_created && target_pack.exists() {
+            return Err(format!(
+                "Target history pack {} still exists before restoring pre-commit index",
+                target_pack.display()
+            ));
+        }
     }
     verify_index_packs_intact(history_dir, &txn.pre_commit_index)?;
     let mut restored_index = txn.pre_commit_index.clone();
@@ -1861,6 +3011,7 @@ fn execute_prune_rollback_locked(
 struct VaultPrunePlan {
     next_index: HistoryIndex,
     changed: bool,
+    pruned_non_expired: bool,
     ops: Vec<StagedPruneOp>,
 }
 
@@ -2018,11 +3169,13 @@ fn plan_vault_prune_locked(
         return Ok(Some(VaultPrunePlan {
             next_index,
             changed: false,
+            pruned_non_expired: false,
             ops: Vec::new(),
         }));
     }
 
     let mut any_index_change = false;
+    let mut pruned_non_expired = false;
     let mut ops = Vec::new();
 
     // 1. Plan expired tombstone removals (> tombstone_retention_ms) without touching disk yet.
@@ -2059,6 +3212,7 @@ fn plan_vault_prune_locked(
         return Ok(Some(VaultPrunePlan {
             next_index,
             changed: any_index_change,
+            pruned_non_expired: false,
             ops,
         }));
     }
@@ -2104,10 +3258,12 @@ fn plan_vault_prune_locked(
         let mut candidate_encoded: Option<Vec<u8>> = None;
 
         while current_total > limits.max_vault_bytes {
-            let Some(p_idx) = candidate_records
-                .iter()
-                .position(|r| (r.flags & FLAG_EXPLICIT_CHECKPOINT) == 0)
-            else {
+            let Some(p_idx) = pick_eviction_index(
+                &candidate_records,
+                limits.max_snapshots_per_note,
+                None,
+                false,
+            ) else {
                 break;
             };
             candidate_records.remove(p_idx);
@@ -2140,6 +3296,7 @@ fn plan_vault_prune_locked(
             entry.snapshot_count = 0;
             clear_entry_coalesce_state(entry);
             any_index_change = true;
+            pruned_non_expired = true;
         } else if let Some(encoded) = candidate_encoded {
             let staged = stage_validated_pack(history_dir, note_id_u64, &encoded, limits)?;
             let staged_len = fs::metadata(&staged.path)
@@ -2156,6 +3313,7 @@ fn plan_vault_prune_locked(
             entry.pack_bytes = staged_len;
             clear_entry_coalesce_state(entry);
             any_index_change = true;
+            pruned_non_expired = true;
         }
     }
 
@@ -2166,6 +3324,7 @@ fn plan_vault_prune_locked(
         return Ok(Some(VaultPrunePlan {
             next_index,
             changed: any_index_change,
+            pruned_non_expired,
             ops,
         }));
     }
@@ -2235,6 +3394,7 @@ fn plan_vault_prune_locked(
     Ok(Some(VaultPrunePlan {
         next_index,
         changed: any_index_change,
+        pruned_non_expired: pruned_non_expired || !removed_indices.is_empty(),
         ops,
     }))
 }
@@ -2365,67 +3525,70 @@ fn recover_pending_prune_txn_locked(
     }
 
     if *index == txn.committed_index {
-        let target_u64 = parse_note_id_hex(&txn.target_note_id)?;
-        let target_pack = pack_path(history_dir, &txn.target_note_id)?;
-        if !target_pack.is_file() {
-            if txn.target_pack_created {
-                match verify_index_packs_intact(history_dir, &txn.pre_commit_index) {
-                    Ok(()) => {
-                        *index = execute_prune_rollback_locked(
-                            canon_root,
-                            history_dir,
-                            &txn_path,
-                            &mut txn,
-                        )?;
-                        return Ok(true);
-                    }
-                    Err(verify_err) => {
-                        return Err(format!(
-                            "Committed target history pack {} is missing during compaction recovery (pre-commit packs not intact: {verify_err})",
-                            target_pack.display()
-                        ));
+        if !txn.target_note_id.is_empty() {
+            let target_u64 = parse_note_id_hex(&txn.target_note_id)?;
+            let target_pack = pack_path(history_dir, &txn.target_note_id)?;
+            if !target_pack.is_file() {
+                if txn.target_pack_created {
+                    match verify_index_packs_intact(history_dir, &txn.pre_commit_index) {
+                        Ok(()) => {
+                            *index = execute_prune_rollback_locked(
+                                canon_root,
+                                history_dir,
+                                &txn_path,
+                                &mut txn,
+                            )?;
+                            return Ok(true);
+                        }
+                        Err(verify_err) => {
+                            return Err(format!(
+                                "Committed target history pack {} is missing during compaction recovery (pre-commit packs not intact: {verify_err})",
+                                target_pack.display()
+                            ));
+                        }
                     }
                 }
+                return Err(format!(
+                    "Committed target history pack {} is missing during compaction recovery",
+                    target_pack.display()
+                ));
             }
-            return Err(format!(
-                "Committed target history pack {} is missing during compaction recovery",
-                target_pack.display()
-            ));
-        }
-        let target_res = read_pack_file(&target_pack, target_u64).map_err(|e| {
-            format!("Committed target history pack validation failed during recovery: {e}")
-        })?;
-        if target_res.truncated_tail || target_res.records.is_empty() {
-            return Err(
-                "Committed target history pack failed completeness check during recovery"
-                    .to_string(),
-            );
-        }
-        let committed_target_count = txn
-            .committed_index
-            .entries
-            .iter()
-            .find(|e| e.note_id == txn.target_note_id)
-            .map(|e| e.snapshot_count);
-        if let Some(expected_count) = committed_target_count {
-            if target_res.records.len() != expected_count {
-                match verify_index_packs_intact(history_dir, &txn.pre_commit_index) {
-                    Ok(()) => {
-                        *index = execute_prune_rollback_locked(
-                            canon_root,
-                            history_dir,
-                            &txn_path,
-                            &mut txn,
-                        )?;
-                        return Ok(true);
-                    }
-                    Err(verify_err) => {
-                        return Err(format!(
-                            "Committed target history pack {} count mismatch (expected {}, found {}) during compaction recovery (pre-commit packs not intact: {verify_err})",
-                            target_pack.display(),
-                            expected_count,
-                            target_res.records.len()
-                        ));
+            let target_res = scan_pack_file(&target_pack, target_u64, PackScanMode::FullVerify)
+                .map_err(|e| {
+                    format!("Committed target history pack validation failed during recovery: {e}")
+                })?;
+            if target_res.truncated_tail || target_res.records.is_empty() {
+                return Err(
+                    "Committed target history pack failed completeness check during recovery"
+                        .to_string(),
+                );
+            }
+            let committed_target_count = txn
+                .committed_index
+                .entries
+                .iter()
+                .find(|e| e.note_id == txn.target_note_id)
+                .map(|e| e.snapshot_count);
+            if let Some(expected_count) = committed_target_count {
+                if target_res.records.len() != expected_count {
+                    match verify_index_packs_intact(history_dir, &txn.pre_commit_index) {
+                        Ok(()) => {
+                            *index = execute_prune_rollback_locked(
+                                canon_root,
+                                history_dir,
+                                &txn_path,
+                                &mut txn,
+                            )?;
+                            return Ok(true);
+                        }
+                        Err(verify_err) => {
+                            return Err(format!(
+                                "Committed target history pack {} count mismatch (expected {}, found {}) during compaction recovery (pre-commit packs not intact: {verify_err})",
+                                target_pack.display(),
+                                expected_count,
+                                target_res.records.len()
+                            ));
+                        }
                     }
                 }
             }
@@ -2448,12 +3611,13 @@ fn recover_pending_prune_txn_locked(
                     let dest_pack = pack_path(history_dir, note_id)?;
                     if staged_path.is_file() {
                         let staged_res =
-                            read_pack_file(&staged_path, note_id_u64).map_err(|e| {
-                                format!(
-                                    "Staged compacted pack {} validation failed during recovery: {e}",
-                                    staged_path.display()
-                                )
-                            })?;
+                            scan_pack_file(&staged_path, note_id_u64, PackScanMode::FullVerify)
+                                .map_err(|e| {
+                                    format!(
+                                "Staged compacted pack {} validation failed during recovery: {e}",
+                                staged_path.display()
+                            )
+                                })?;
                         if staged_res.truncated_tail {
                             return Err(format!(
                                 "Staged compacted pack {} failed completeness check",
@@ -2474,12 +3638,15 @@ fn recover_pending_prune_txn_locked(
                             dest_pack.display()
                         ));
                     }
-                    let dest_res = read_pack_file(&dest_pack, note_id_u64).map_err(|e| {
-                        format!(
-                            "Compacted history pack {} decode failed during recovery: {e}",
-                            dest_pack.display()
-                        )
-                    })?;
+                    let dest_res =
+                        scan_pack_file(&dest_pack, note_id_u64, PackScanMode::FullVerify).map_err(
+                            |e| {
+                                format!(
+                                    "Compacted history pack {} decode failed during recovery: {e}",
+                                    dest_pack.display()
+                                )
+                            },
+                        )?;
                     let expected_op_count = txn
                         .committed_index
                         .entries
@@ -2528,6 +3695,12 @@ fn recover_pending_prune_txn_locked(
             persist_txn_file(&txn_path, &txn)?;
             refresh_idx_guard.armed = false;
             publish_staged_index(history_dir, &mut refresh_idx_guard)?;
+        }
+        if let Some(ref ret_json) = txn.target_retention_json {
+            write_atomic_durable(&history_dir.join(RETENTION_FILE_NAME), ret_json.as_bytes())
+                .map_err(|e| {
+                    format!("Failed to finalize history limit file during recovery: {e}")
+                })?;
         }
         fs::remove_file(&txn_path).map_err(|e| {
             format!(
@@ -2808,11 +3981,15 @@ fn try_fast_coalesced_hit(
         return None;
     }
     let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME))?;
+    let ret_stamp = file_stamp(&history_dir.join(RETENTION_FILE_NAME))?;
     let idx_stamp = file_stamp(&history_dir.join(INDEX_FILE_NAME))?;
     let (note_pack, expected_pack_stamp, key_for_update) = {
         let map = history_mem_map().lock().ok()?;
         let mem = map.get(canon_root)?;
-        if mem.config_stamp != Some(cfg_stamp) || mem.index_stamp != Some(idx_stamp) {
+        if mem.config_stamp != Some(cfg_stamp)
+            || mem.retention_stamp != Some(ret_stamp)
+            || mem.index_stamp != Some(idx_stamp)
+        {
             return None;
         }
         let cfg = mem.config.as_ref()?;
@@ -2852,12 +4029,14 @@ fn try_fast_coalesced_hit(
     Some(CaptureOutcome::Coalesced)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_mem_coalesce_after_write(
     canon_root: &Path,
     rel_path: &str,
     case_sensitive: bool,
     cfg: &VaultHistoryConfig,
     config_stamp: Option<(u128, u64)>,
+    retention_stamp: Option<(u128, u64)>,
     index_stamp: Option<(u128, u64)>,
     entry: CoalesceEntry,
 ) {
@@ -2865,6 +4044,7 @@ fn update_mem_coalesce_after_write(
         let mem = map.entry(canon_root.to_path_buf()).or_default();
         mem.config = Some(cfg.clone());
         mem.config_stamp = config_stamp;
+        mem.retention_stamp = retention_stamp;
         mem.index_stamp = index_stamp;
         mem.case_sensitive = Some(case_sensitive);
         let key = path_lookup_key(rel_path, case_sensitive);
@@ -2892,15 +4072,62 @@ pub(crate) fn update_coalesce_post_write_hash(
 /// Captures `previous_bytes` into version history under an already-held `VaultWriteLock`.
 pub fn capture_pre_write_locked(
     canon_root: &Path,
-    _lock: &VaultWriteLock,
+    lock: &VaultWriteLock,
     rel_path: &str,
     previous_bytes: &str,
     new_disk_hash: &str,
     trigger: HistoryTrigger,
     limits: HistoryRetentionLimits,
 ) -> Result<CaptureOutcome, String> {
+    capture_pre_write_locked_at(
+        canon_root,
+        lock,
+        rel_path,
+        previous_bytes,
+        new_disk_hash,
+        trigger,
+        limits,
+        now_unix_ms(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn capture_pre_write_locked_at(
+    canon_root: &Path,
+    lock: &VaultWriteLock,
+    rel_path: &str,
+    previous_bytes: &str,
+    new_disk_hash: &str,
+    trigger: HistoryTrigger,
+    limits: HistoryRetentionLimits,
+    now_ms: u64,
+) -> Result<CaptureOutcome, String> {
+    capture_pre_write_locked_with_settings(
+        canon_root,
+        lock,
+        rel_path,
+        previous_bytes,
+        new_disk_hash,
+        trigger,
+        limits,
+        now_ms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_pre_write_locked_with_settings(
+    canon_root: &Path,
+    _lock: &VaultWriteLock,
+    rel_path: &str,
+    previous_bytes: &str,
+    new_disk_hash: &str,
+    trigger: HistoryTrigger,
+    limits: HistoryRetentionLimits,
+    now_ms: u64,
+    preloaded: Option<&WriteHistorySettings>,
+) -> Result<CaptureOutcome, String> {
     let norm = normalize_rel_path(rel_path)?;
-    let now_ms = now_unix_ms();
     let prev_hash_u64 = fnv1a_64(previous_bytes.as_bytes());
     let prev_hash_hex = format_hash_hex(prev_hash_u64);
 
@@ -2917,26 +4144,41 @@ pub fn capture_pre_write_locked(
     }
 
     let history_dir = history_dir_for_root(canon_root);
-    let cfg = read_config_from_dir(&history_dir);
-    let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME));
+    let owned_settings;
+    let ws = match preloaded {
+        Some(s) => s,
+        None => {
+            owned_settings = read_history_settings_for_write(canon_root);
+            &owned_settings
+        }
+    };
+    let cfg = ws.cfg.clone();
+    let cfg_stamp = ws.cfg_stamp;
+    let ret_stamp = ws.ret_stamp;
     if !cfg.enabled {
         let idx_stamp = file_stamp(&history_dir.join(INDEX_FILE_NAME));
         if let Ok(mut map) = history_mem_map().lock() {
             let mem = map.entry(canon_root.to_path_buf()).or_default();
             mem.config = Some(cfg.clone());
             mem.config_stamp = cfg_stamp;
+            mem.retention_stamp = ret_stamp;
             mem.index_stamp = idx_stamp;
             mem.coalesce.clear();
         }
-        if let Some(warn) = cfg.warning {
-            return Err(warn);
+        if cfg.config_error {
+            if let Some(warn) = cfg.warning {
+                return Err(warn);
+            }
         }
         return Ok(CaptureOutcome::Disabled);
     }
 
+    let (limits, retention_warning) = resolve_limits_from_state(&ws.retention_state, Some(limits));
+
     if previous_bytes.len() > MAX_RECORD_PAYLOAD_BYTES
-        || (previous_bytes.len() as u64) + (SWHST_HEADER_LEN + MIN_RECORD_BODY_LEN) as u64
-            > limits.max_bytes_per_note
+        || (limits.max_bytes_per_note != u64::MAX
+            && (previous_bytes.len() as u64) + (SWHST_HEADER_LEN + MIN_RECORD_BODY_LEN) as u64
+                > limits.max_bytes_per_note)
     {
         return Ok(CaptureOutcome::SkippedOverCap(
             "Note snapshot exceeds per-note history byte cap".to_string(),
@@ -3003,8 +4245,14 @@ pub fn capture_pre_write_locked(
                 (parse_note_id_hex(&id_str), pack_path(&history_dir, &id_str))
             {
                 if p_path.is_file() {
-                    if let Ok(res) = read_pack_file(&p_path, id_u64) {
-                        if resolve_record_text(&res.records, expected_baseline_id).is_some() {
+                    if let Ok(scan) =
+                        scan_pack_file(&p_path, id_u64, PackScanMode::FastMetaVerifyTail)
+                    {
+                        if scan
+                            .records
+                            .iter()
+                            .any(|r| r.record_id == expected_baseline_id)
+                        {
                             baseline_usable = true;
                             validated_pack = Some(p_path);
                         }
@@ -3026,6 +4274,7 @@ pub fn capture_pre_write_locked(
                         case_sensitive,
                         &cfg,
                         cfg_stamp,
+                        ret_stamp,
                         idx_stamp,
                         CoalesceEntry {
                             pack_path: validated_pack_path,
@@ -3048,8 +4297,8 @@ pub fn capture_pre_write_locked(
     let pack_file = pack_path(&history_dir, &note_id_str)?;
     let pack_existed_before = pack_file.exists();
 
-    let existing_records = if pack_existed_before {
-        match read_pack_file(&pack_file, note_id_u64) {
+    let existing_metas = if pack_existed_before {
+        match scan_pack_file(&pack_file, note_id_u64, PackScanMode::FastMetaVerifyTail) {
             Ok(r) => r.records,
             Err(PackError::UnsupportedVersion(v)) => {
                 return Err(format!(
@@ -3062,9 +4311,16 @@ pub fn capture_pre_write_locked(
         Vec::new()
     };
 
-    let record_id = allocate_record_id(&existing_records, now_ms);
+    let record_id = {
+        let mut id = now_ms.max(1);
+        let used: HashSet<u64> = existing_metas.iter().map(|r| r.record_id).collect();
+        while used.contains(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        id
+    };
     let mut flags = 0u8;
-    if trigger.is_explicit_checkpoint() {
+    if trigger.is_strong_checkpoint() {
         flags |= FLAG_EXPLICIT_CHECKPOINT;
     }
 
@@ -3081,7 +4337,7 @@ pub fn capture_pre_write_locked(
     };
 
     let plan = prepare_note_pack_plan(&pack_file, note_id_u64, new_rec, previous_bytes, limits)?;
-    let (projected_pack_bytes, planned_snap_count, deduped) = match &plan {
+    let (projected_pack_bytes, planned_snap_count, deduped, per_note_size_pruned) = match &plan {
         PreparedNotePackPlan::Skipped(reason) => {
             if entry_created {
                 index.entries.remove(entry_idx);
@@ -3093,42 +4349,59 @@ pub fn capture_pre_write_locked(
             new_snapshot_count,
             deduped,
             ..
-        }
-        | PreparedNotePackPlan::WriteFullPack {
+        } => (*projected_pack_bytes, *new_snapshot_count, *deduped, false),
+        PreparedNotePackPlan::WriteFullPack {
             projected_pack_bytes,
             new_snapshot_count,
             deduped,
+            size_pruned,
             ..
-        } => (*projected_pack_bytes, *new_snapshot_count, *deduped),
+        }
+        | PreparedNotePackPlan::StreamRewritePack {
+            projected_pack_bytes,
+            new_snapshot_count,
+            deduped,
+            size_pruned,
+            ..
+        } => (
+            *projected_pack_bytes,
+            *new_snapshot_count,
+            *deduped,
+            *size_pruned,
+        ),
     };
 
-    let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut index);
-    let quick_other_sum: u64 = index
-        .entries
-        .iter()
-        .filter(|e| e.note_id != note_id_str)
-        .map(|e| e.pack_bytes)
-        .sum::<u64>()
-        .saturating_add(orphan_bytes);
     let mut prune_plan: Option<VaultPrunePlan> = None;
-    if quick_other_sum.saturating_add(projected_pack_bytes) > limits.max_vault_bytes {
-        match plan_vault_prune_locked(
-            &history_dir,
-            &index,
-            &note_id_str,
-            projected_pack_bytes,
-            limits,
-            now_ms,
-        )? {
-            Some(plan_out) => {
-                index = plan_out.next_index.clone();
-                prune_plan = Some(plan_out);
-            }
-            None => {
-                return Ok(CaptureOutcome::SkippedOverCap(
-                    "Vault history cap reached and no eligible revisions could be pruned"
-                        .to_string(),
-                ));
+    let mut vault_size_pruned = false;
+    if limits.max_vault_bytes < u64::MAX {
+        let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut index);
+        let quick_other_sum: u64 = index
+            .entries
+            .iter()
+            .filter(|e| e.note_id != note_id_str)
+            .map(|e| e.pack_bytes)
+            .sum::<u64>()
+            .saturating_add(orphan_bytes);
+        if quick_other_sum.saturating_add(projected_pack_bytes) > limits.max_vault_bytes {
+            match plan_vault_prune_locked(
+                &history_dir,
+                &index,
+                &note_id_str,
+                projected_pack_bytes,
+                limits,
+                now_ms,
+            )? {
+                Some(plan_out) => {
+                    vault_size_pruned = plan_out.pruned_non_expired;
+                    index = plan_out.next_index.clone();
+                    prune_plan = Some(plan_out);
+                }
+                None => {
+                    return Ok(CaptureOutcome::SkippedOverCap(
+                        "Vault history cap reached and no eligible revisions could be pruned"
+                            .to_string(),
+                    ));
+                }
             }
         }
     }
@@ -3155,18 +4428,21 @@ pub fn capture_pre_write_locked(
     let txn_path = history_dir.join(PRUNE_TXN_FILE_NAME);
     let mut target_backup_guard: Option<OwnedTempGuard> = None;
     let mut target_prev_bytes: Option<Vec<u8>> = None;
-    if let PreparedNotePackPlan::WriteFullPack { .. } = &plan {
-        if pack_existed_before {
+    if let PreparedNotePackPlan::WriteFullPack { .. }
+    | PreparedNotePackPlan::StreamRewritePack { .. } = &plan
+    {
+        if pack_existed_before && prune_plan.is_some() {
             let prev = fs::read(&pack_file).ok();
-            if prune_plan.is_some() {
-                if let Some(ref bytes) = prev {
-                    target_backup_guard = Some(
-                        create_exclusive_sibling_temp(&history_dir, bytes, true)
-                            .map_err(|e| format!("Failed to stage target backup: {e}"))?,
-                    );
-                }
+            if let Some(ref bytes) = prev {
+                target_backup_guard = Some(
+                    create_exclusive_sibling_temp(&history_dir, bytes, true)
+                        .map_err(|e| format!("Failed to stage target backup: {e}"))?,
+                );
             }
             target_prev_bytes = prev;
+        } else if pack_existed_before && matches!(&plan, PreparedNotePackPlan::WriteFullPack { .. })
+        {
+            target_prev_bytes = fs::read(&pack_file).ok();
         }
     }
 
@@ -3204,6 +4480,7 @@ pub fn capture_pre_write_locked(
             staged_index_file_name,
             rollback_index_file_name: None,
             rollback_temp_file_name: None,
+            target_retention_json: None,
             ops: plan_out.to_persisted_ops()?,
             pre_commit_index: pre_commit_index.clone(),
             committed_index: index.clone(),
@@ -3279,6 +4556,39 @@ pub fn capture_pre_write_locked(
             if let Err(err) =
                 write_validated_pack_atomic(&history_dir, &pack_file, note_id_u64, &encoded, limits)
             {
+                if persisted_txn.is_some() {
+                    let _ = fs::remove_file(&txn_path);
+                }
+                drop(staged_index_guard);
+                drop(target_backup_guard);
+                drop(prune_plan);
+                return Err(err);
+            }
+            if pack_existed_before {
+                PackRollback::RestoreFullPack(target_prev_bytes)
+            } else {
+                PackRollback::RemoveNewPack
+            }
+        }
+        PreparedNotePackPlan::StreamRewritePack {
+            retained_metas,
+            new_frame,
+            new_timestamp_ms,
+            ..
+        } => {
+            let staged_res = stage_stream_rewritten_pack(
+                &history_dir,
+                &pack_file,
+                note_id_u64,
+                &retained_metas,
+                new_frame.as_deref(),
+                new_timestamp_ms,
+            )
+            .and_then(|(mut guard, _)| {
+                publish_staged_temp_durable(&mut guard, &pack_file, true)
+                    .map_err(|e| format!("Failed to publish compacted history pack: {e}"))
+            });
+            if let Err(err) = staged_res {
                 if persisted_txn.is_some() {
                     let _ = fs::remove_file(&txn_path);
                 }
@@ -3482,27 +4792,29 @@ pub fn capture_pre_write_locked(
             }
             return Err(err);
         }
-        let physical_total = sum_physical_swhst_bytes(&history_dir);
-        if physical_total > limits.max_vault_bytes {
-            let rb_res = rollback_target_pack(&pack_file, rollback_action);
-            if rb_res.is_ok() {
-                let mut restored_index = pre_commit_index;
-                reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut restored_index);
-                let _ = write_index(&history_dir, &restored_index);
-            }
-            if let Ok(mut map) = history_mem_map().lock() {
-                map.remove(canon_root);
-            }
-            if let Err(rb_err) = rb_res {
+        if limits.max_vault_bytes < u64::MAX {
+            let physical_total = sum_physical_swhst_bytes(&history_dir);
+            if physical_total > limits.max_vault_bytes {
+                let rb_res = rollback_target_pack(&pack_file, rollback_action);
+                if rb_res.is_ok() {
+                    let mut restored_index = pre_commit_index;
+                    reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut restored_index);
+                    let _ = write_index(&history_dir, &restored_index);
+                }
+                if let Ok(mut map) = history_mem_map().lock() {
+                    map.remove(canon_root);
+                }
+                if let Err(rb_err) = rb_res {
+                    return Err(format!(
+                        "Verified physical history bytes ({physical_total}) exceed vault limit ({}) (target rollback failed: {rb_err})",
+                        limits.max_vault_bytes
+                    ));
+                }
                 return Err(format!(
-                    "Verified physical history bytes ({physical_total}) exceed vault limit ({}) (target rollback failed: {rb_err})",
+                    "Verified physical history bytes ({physical_total}) exceed vault limit ({})",
                     limits.max_vault_bytes
                 ));
             }
-            return Err(format!(
-                "Verified physical history bytes ({physical_total}) exceed vault limit ({})",
-                limits.max_vault_bytes
-            ));
         }
     }
 
@@ -3521,6 +4833,7 @@ pub fn capture_pre_write_locked(
         case_sensitive,
         &cfg,
         cfg_stamp,
+        ret_stamp,
         idx_stamp,
         CoalesceEntry {
             pack_path: pack_file,
@@ -3531,10 +4844,21 @@ pub fn capture_pre_write_locked(
         },
     );
 
+    let mut warnings = Vec::new();
+    if let Some(w) = retention_warning {
+        warnings.push(w);
+    }
+    if per_note_size_pruned {
+        warnings.push(PER_NOTE_SIZE_WARN.to_string());
+    }
+    if vault_size_pruned {
+        warnings.push(VAULT_SIZE_WARN.to_string());
+    }
     Ok(CaptureOutcome::Captured {
         note_id: note_id_str,
         record_id,
         deduplicated: deduped,
+        warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
     })
 }
 
@@ -3557,10 +4881,12 @@ pub fn get_history_settings(root: &Path) -> Result<VaultHistoryConfig, String> {
     let history_dir = history_dir_for_root(&canon_root);
     let cfg = read_config_from_dir(&history_dir);
     let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME));
+    let ret_stamp = file_stamp(&history_dir.join(RETENTION_FILE_NAME));
     if let Ok(mut map) = history_mem_map().lock() {
         let mem = map.entry(canon_root).or_default();
         mem.config = Some(cfg.clone());
         mem.config_stamp = cfg_stamp;
+        mem.retention_stamp = ret_stamp;
     }
     Ok(cfg)
 }
@@ -3574,22 +4900,561 @@ pub fn update_history_settings(
         .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
     let _lock = acquire_vault_write_lock(&canon_root)?;
     let history_dir = history_dir_for_root(&canon_root);
-    let cfg = VaultHistoryConfig {
+    let file_cfg = VaultHistoryConfig {
         enabled,
         share_in_git,
-        warning: None,
+        ..VaultHistoryConfig::default()
     };
-    save_config_to_dir(&history_dir, &cfg)?;
+    save_config_to_dir(&history_dir, &file_cfg)?;
+    let cfg = read_config_from_dir(&history_dir);
     let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME));
+    let ret_stamp = file_stamp(&history_dir.join(RETENTION_FILE_NAME));
     if let Ok(mut map) = history_mem_map().lock() {
         let mem = map.entry(canon_root).or_default();
         mem.config = Some(cfg.clone());
         mem.config_stamp = cfg_stamp;
+        mem.retention_stamp = ret_stamp;
         if !enabled {
             mem.coalesce.clear();
         }
     }
     Ok(cfg)
+}
+
+/// Counts how many older versions across the folder would be deleted under `max_versions`
+/// without modifying any files on disk.
+pub fn preview_history_retention_limit(
+    root: &Path,
+    max_versions: Option<usize>,
+) -> Result<HistoryRetentionPreview, String> {
+    validate_retention_choice(max_versions)?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let history_dir = history_dir_for_root(&canon_root);
+    if !history_dir.is_dir() {
+        return Ok(HistoryRetentionPreview {
+            max_versions,
+            versions_to_delete: 0,
+            notes_affected: 0,
+            history_bytes: 0,
+        });
+    }
+    let _lock = acquire_vault_write_lock(&canon_root)?;
+    let case_sensitive = detect_case_sensitive(&canon_root, &history_dir);
+    let mut index = read_index(&history_dir)?;
+    let _ =
+        reconcile_and_commit_journal_locked(&canon_root, &history_dir, &mut index, case_sensitive)?;
+    let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut index);
+    let history_bytes = sum_physical_swhst_bytes(&history_dir);
+
+    let Some(limit) = max_versions else {
+        return Ok(HistoryRetentionPreview {
+            max_versions: None,
+            versions_to_delete: 0,
+            notes_affected: 0,
+            history_bytes,
+        });
+    };
+
+    let target_limits = limits_for_retention_choice(Some(limit));
+    let mut versions_to_delete = 0usize;
+    let mut notes_affected = 0usize;
+    let mut simulated: Vec<(usize, Vec<PackRecordMeta>, u64)> = Vec::new();
+    let mut total_projected_bytes = orphan_bytes;
+
+    for (idx, entry) in index.entries.iter().enumerate() {
+        let Ok(note_id_u64) = parse_note_id_hex(&entry.note_id) else {
+            continue;
+        };
+        let Ok(p_path) = pack_path(&history_dir, &entry.note_id) else {
+            continue;
+        };
+        if !p_path.is_file() {
+            continue;
+        }
+        let Ok(scan) = scan_pack_file(&p_path, note_id_u64, PackScanMode::FastMetaVerifyTail)
+        else {
+            continue;
+        };
+        if scan.records.is_empty() {
+            continue;
+        }
+        let orig_count = scan.records.len();
+        let has_legacy_dedup = scan.records.iter().any(|r| (r.flags & FLAG_DEDUP_REF) != 0);
+        let mut recs = if has_legacy_dedup {
+            let Ok(read_res) = read_pack_file(&p_path, note_id_u64) else {
+                continue;
+            };
+            let full_texts = resolve_all_records_full_text(&read_res.records);
+            let (deduped, _) = dedup_records_by_text(read_res.records, &full_texts, None);
+            deduped
+                .into_iter()
+                .map(|r| PackRecordMeta {
+                    record_id: r.record_id,
+                    timestamp_ms: r.timestamp_ms,
+                    trigger: r.trigger,
+                    flags: r.flags,
+                    content_hash: r.content_hash,
+                    original_len: r.original_len,
+                    ref_record_id: None,
+                    frame_offset: 0,
+                    frame_len: (4 + MIN_RECORD_BODY_LEN + r.original_len as usize) as u64,
+                    payload_offset: 0,
+                    payload_len: r.original_len,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let mut r = scan.records;
+            r.sort_by_key(|m| m.timestamp_ms);
+            r
+        };
+        let mut pack_bytes: u64 =
+            (SWHST_HEADER_LEN as u64).saturating_add(recs.iter().map(|r| r.frame_len).sum::<u64>());
+        while recs.len() > limit || pack_bytes > target_limits.max_bytes_per_note {
+            if recs.len() <= 1 {
+                break;
+            }
+            let over_bytes = pack_bytes > target_limits.max_bytes_per_note;
+            let Some(drop_idx) = pick_eviction_index(&recs, limit, None, over_bytes) else {
+                break;
+            };
+            let removed = recs.remove(drop_idx);
+            pack_bytes = pack_bytes.saturating_sub(removed.frame_len);
+        }
+        let dropped = orig_count.saturating_sub(recs.len());
+        if dropped > 0 {
+            versions_to_delete = versions_to_delete.saturating_add(dropped);
+            notes_affected = notes_affected.saturating_add(1);
+        }
+        total_projected_bytes = total_projected_bytes.saturating_add(pack_bytes);
+        simulated.push((idx, recs, pack_bytes));
+    }
+
+    if total_projected_bytes > target_limits.max_vault_bytes {
+        let now_ms = now_unix_ms();
+        let mut affected_set: HashSet<usize> = HashSet::new();
+        for (idx, recs, _) in &simulated {
+            let e = &index.entries[*idx];
+            if recs.len() < e.snapshot_count {
+                affected_set.insert(*idx);
+            }
+        }
+        // Expired tombstones go first under the 250 MB cap.
+        for (idx, recs, pack_bytes) in &mut simulated {
+            if total_projected_bytes <= target_limits.max_vault_bytes {
+                break;
+            }
+            if let NoteHistoryStatus::Deleted { deleted_at_ms } = index.entries[*idx].status {
+                if now_ms.saturating_sub(deleted_at_ms) >= target_limits.tombstone_retention_ms
+                    && !recs.is_empty()
+                {
+                    versions_to_delete = versions_to_delete.saturating_add(recs.len());
+                    total_projected_bytes = total_projected_bytes.saturating_sub(*pack_bytes);
+                    recs.clear();
+                    *pack_bytes = 0;
+                    affected_set.insert(*idx);
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..simulated.len()).collect();
+        order.sort_by_key(|&pos| {
+            let e = &index.entries[simulated[pos].0];
+            let is_deleted = matches!(e.status, NoteHistoryStatus::Deleted { .. });
+            (!is_deleted, e.last_updated_ms)
+        });
+        for pos in order {
+            if total_projected_bytes <= target_limits.max_vault_bytes {
+                break;
+            }
+            let (idx, recs, pack_bytes) = &mut simulated[pos];
+            while total_projected_bytes > target_limits.max_vault_bytes {
+                let Some(drop_idx) = pick_eviction_index(recs, limit, None, false) else {
+                    break;
+                };
+                let removed = recs.remove(drop_idx);
+                versions_to_delete = versions_to_delete.saturating_add(1);
+                affected_set.insert(*idx);
+                if recs.is_empty() {
+                    total_projected_bytes = total_projected_bytes.saturating_sub(*pack_bytes);
+                    *pack_bytes = 0;
+                    break;
+                }
+                *pack_bytes = pack_bytes.saturating_sub(removed.frame_len);
+                total_projected_bytes = total_projected_bytes.saturating_sub(removed.frame_len);
+            }
+        }
+        notes_affected = affected_set.len();
+    }
+
+    Ok(HistoryRetentionPreview {
+        max_versions: Some(limit),
+        versions_to_delete,
+        notes_affected,
+        history_bytes,
+    })
+}
+
+/// Saves the per-vault retention limit in `retention.json`. When lowering a limit removes older
+/// versions, stages all rewritten packs and commits them under `prune-txn.json` crash safety.
+pub fn set_history_retention_limit(
+    root: &Path,
+    max_versions: Option<usize>,
+) -> Result<HistoryRetentionUpdateOutcome, String> {
+    validate_retention_choice(max_versions)?;
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let _lock = acquire_vault_write_lock(&canon_root)?;
+    let history_dir = history_dir_for_root(&canon_root);
+    let existing_cfg = read_config_from_dir(&history_dir);
+    if existing_cfg.config_error {
+        return Err(existing_cfg
+            .warning
+            .unwrap_or_else(|| CONFIG_UNREADABLE_WARN.to_string()));
+    }
+    ensure_history_dir_and_gitignore(&history_dir, &existing_cfg)?;
+
+    let case_sensitive = detect_case_sensitive(&canon_root, &history_dir);
+    let mut index = read_index(&history_dir)?;
+    let _ =
+        reconcile_and_commit_journal_locked(&canon_root, &history_dir, &mut index, case_sensitive)?;
+    let pre_commit_index = index.clone();
+    let orphan_bytes = reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut index);
+
+    let clear_cache = || {
+        if let Ok(mut map) = history_mem_map().lock() {
+            map.remove(&canon_root);
+        }
+    };
+
+    let Some(limit) = max_versions else {
+        save_retention_to_dir(&history_dir, None)?;
+        clear_cache();
+        return Ok(HistoryRetentionUpdateOutcome {
+            config: read_config_from_dir(&history_dir),
+            deleted_versions: 0,
+            notes_updated: 0,
+        });
+    };
+
+    let target_limits = limits_for_retention_choice(Some(limit));
+    let mut next_index = index.clone();
+    struct NoteRetentionPlan {
+        idx: usize,
+        p_path: PathBuf,
+        note_id_u64: u64,
+        recs: Vec<PackRecordMeta>,
+        pack_bytes: u64,
+        needs_rewrite: bool,
+        pre_encoded: Option<Vec<u8>>,
+    }
+    let mut per_note_retained: Vec<NoteRetentionPlan> = Vec::new();
+    let mut deleted_versions = 0usize;
+    let mut modified_note_ids: HashSet<String> = HashSet::new();
+    let mut total_projected_bytes = orphan_bytes;
+
+    for (idx, entry) in next_index.entries.iter().enumerate() {
+        let Ok(note_id_u64) = parse_note_id_hex(&entry.note_id) else {
+            continue;
+        };
+        let Ok(p_path) = pack_path(&history_dir, &entry.note_id) else {
+            continue;
+        };
+        if !p_path.is_file() {
+            continue;
+        }
+        let Ok(scan) = scan_pack_file(&p_path, note_id_u64, PackScanMode::FullVerify) else {
+            continue;
+        };
+        if scan.records.is_empty() {
+            continue;
+        }
+        let orig_count = scan.records.len();
+        let has_legacy_dedup = scan.records.iter().any(|r| (r.flags & FLAG_DEDUP_REF) != 0);
+        if has_legacy_dedup {
+            let Ok(read_res) = read_pack_file(&p_path, note_id_u64) else {
+                continue;
+            };
+            let Ok(Some((retained, encoded, _))) = select_retained_records_with_incoming(
+                read_res.records,
+                target_limits,
+                note_id_u64,
+                None,
+            ) else {
+                continue;
+            };
+            let pack_bytes = encoded.len() as u64;
+            let dropped = orig_count.saturating_sub(retained.len());
+            if dropped > 0 {
+                deleted_versions = deleted_versions.saturating_add(dropped);
+                modified_note_ids.insert(entry.note_id.clone());
+            }
+            let recs: Vec<PackRecordMeta> = retained
+                .into_iter()
+                .map(|r| PackRecordMeta {
+                    record_id: r.record_id,
+                    timestamp_ms: r.timestamp_ms,
+                    trigger: r.trigger,
+                    flags: r.flags,
+                    content_hash: r.content_hash,
+                    original_len: r.original_len,
+                    ref_record_id: None,
+                    frame_offset: 0,
+                    frame_len: (4 + MIN_RECORD_BODY_LEN + r.original_len as usize) as u64,
+                    payload_offset: 0,
+                    payload_len: r.original_len,
+                })
+                .collect();
+            total_projected_bytes = total_projected_bytes.saturating_add(pack_bytes);
+            per_note_retained.push(NoteRetentionPlan {
+                idx,
+                p_path,
+                note_id_u64,
+                recs,
+                pack_bytes,
+                needs_rewrite: true,
+                pre_encoded: Some(encoded),
+            });
+            continue;
+        }
+        let mut recs = scan.records;
+        recs.sort_by_key(|r| r.timestamp_ms);
+        let mut pack_bytes: u64 =
+            (SWHST_HEADER_LEN as u64).saturating_add(recs.iter().map(|r| r.frame_len).sum::<u64>());
+        while recs.len() > limit || pack_bytes > target_limits.max_bytes_per_note {
+            if recs.len() <= 1 {
+                break;
+            }
+            let over_bytes = pack_bytes > target_limits.max_bytes_per_note;
+            let Some(drop_idx) = pick_eviction_index(&recs, limit, None, over_bytes) else {
+                break;
+            };
+            let removed = recs.remove(drop_idx);
+            pack_bytes = pack_bytes.saturating_sub(removed.frame_len);
+        }
+        let dropped = orig_count.saturating_sub(recs.len());
+        let needs_rewrite = dropped > 0
+            || scan.truncated_tail
+            || scan.version != required_pack_version(recs.len(), pack_bytes);
+        if dropped > 0 {
+            deleted_versions = deleted_versions.saturating_add(dropped);
+            modified_note_ids.insert(entry.note_id.clone());
+        }
+        total_projected_bytes = total_projected_bytes.saturating_add(pack_bytes);
+        per_note_retained.push(NoteRetentionPlan {
+            idx,
+            p_path,
+            note_id_u64,
+            recs,
+            pack_bytes,
+            needs_rewrite,
+            pre_encoded: None,
+        });
+    }
+
+    if total_projected_bytes > target_limits.max_vault_bytes {
+        let now_ms = now_unix_ms();
+        for plan in &mut per_note_retained {
+            if total_projected_bytes <= target_limits.max_vault_bytes {
+                break;
+            }
+            if let NoteHistoryStatus::Deleted { deleted_at_ms } =
+                next_index.entries[plan.idx].status
+            {
+                if now_ms.saturating_sub(deleted_at_ms) >= target_limits.tombstone_retention_ms
+                    && !plan.recs.is_empty()
+                {
+                    deleted_versions = deleted_versions.saturating_add(plan.recs.len());
+                    total_projected_bytes = total_projected_bytes.saturating_sub(plan.pack_bytes);
+                    plan.recs.clear();
+                    plan.pack_bytes = 0;
+                    plan.needs_rewrite = true;
+                    modified_note_ids.insert(next_index.entries[plan.idx].note_id.clone());
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..per_note_retained.len()).collect();
+        order.sort_by_key(|&pos| {
+            let e = &next_index.entries[per_note_retained[pos].idx];
+            let is_deleted = matches!(e.status, NoteHistoryStatus::Deleted { .. });
+            (!is_deleted, e.last_updated_ms)
+        });
+        for pos in order {
+            if total_projected_bytes <= target_limits.max_vault_bytes {
+                break;
+            }
+            let plan = &mut per_note_retained[pos];
+            while total_projected_bytes > target_limits.max_vault_bytes {
+                let Some(drop_idx) = pick_eviction_index(&plan.recs, limit, None, false) else {
+                    break;
+                };
+                let removed = plan.recs.remove(drop_idx);
+                deleted_versions = deleted_versions.saturating_add(1);
+                plan.needs_rewrite = true;
+                modified_note_ids.insert(next_index.entries[plan.idx].note_id.clone());
+                if plan.recs.is_empty() {
+                    total_projected_bytes = total_projected_bytes.saturating_sub(plan.pack_bytes);
+                    plan.pack_bytes = 0;
+                    break;
+                }
+                plan.pack_bytes = plan.pack_bytes.saturating_sub(removed.frame_len);
+                total_projected_bytes = total_projected_bytes.saturating_sub(removed.frame_len);
+            }
+        }
+    }
+
+    let mut ops: Vec<StagedPruneOp> = Vec::new();
+    for plan in per_note_retained {
+        if !plan.needs_rewrite {
+            continue;
+        }
+        let idx = plan.idx;
+        let p_path = plan.p_path;
+        let note_id_u64 = plan.note_id_u64;
+        let recs = plan.recs;
+        let note_id = next_index.entries[idx].note_id.clone();
+        let orig_bytes = read_pack_backup_if_present(&p_path)
+            .map_err(|()| format!("Failed to read backup for {}", p_path.display()))?;
+        let backup_guard = stage_pack_backup_guard(&history_dir, orig_bytes.as_deref())?;
+        if recs.is_empty() {
+            ops.push(StagedPruneOp::RemovePack {
+                note_id,
+                pack_path: p_path,
+                backup_guard,
+            });
+            next_index.entries[idx].pack_bytes = 0;
+            next_index.entries[idx].snapshot_count = 0;
+            clear_entry_coalesce_state(&mut next_index.entries[idx]);
+        } else if let Some(encoded) = plan.pre_encoded {
+            let staged = if recs.len() < {
+                read_pack_file(&p_path, note_id_u64)
+                    .map(|r| r.records.len())
+                    .unwrap_or(recs.len())
+            } {
+                let keep_ids: HashSet<u64> = recs.iter().map(|m| m.record_id).collect();
+                let read_res = read_pack_file(&p_path, note_id_u64).map_err(|e| e.to_string())?;
+                let full_texts = resolve_all_records_full_text(&read_res.records);
+                let (deduped, _) = dedup_records_by_text(read_res.records, &full_texts, None);
+                let kept: Vec<DecodedPackRecord> = deduped
+                    .into_iter()
+                    .filter(|r| keep_ids.contains(&r.record_id))
+                    .collect();
+                let re_encoded = rebuild_normalized_pack_bytes(note_id_u64, &kept, &full_texts)?;
+                stage_validated_pack(&history_dir, note_id_u64, &re_encoded, target_limits)?
+            } else {
+                stage_validated_pack(&history_dir, note_id_u64, &encoded, target_limits)?
+            };
+            let staged_len = fs::metadata(&staged.path)
+                .map(|m| m.len())
+                .unwrap_or(encoded.len() as u64);
+            ops.push(StagedPruneOp::ReplacePack {
+                note_id,
+                pack_path: p_path,
+                staged,
+                backup_guard,
+            });
+            next_index.entries[idx].pack_bytes = staged_len;
+            next_index.entries[idx].snapshot_count = recs.len();
+            clear_entry_coalesce_state(&mut next_index.entries[idx]);
+        } else {
+            let (staged, staged_len) =
+                stage_stream_rewritten_pack(&history_dir, &p_path, note_id_u64, &recs, None, 0)?;
+            ops.push(StagedPruneOp::ReplacePack {
+                note_id,
+                pack_path: p_path,
+                staged,
+                backup_guard,
+            });
+            next_index.entries[idx].pack_bytes = staged_len;
+            next_index.entries[idx].snapshot_count = recs.len();
+            clear_entry_coalesce_state(&mut next_index.entries[idx]);
+        }
+    }
+
+    if ops.is_empty() {
+        save_retention_to_dir(&history_dir, Some(limit))?;
+        clear_cache();
+        return Ok(HistoryRetentionUpdateOutcome {
+            config: read_config_from_dir(&history_dir),
+            deleted_versions: 0,
+            notes_updated: 0,
+        });
+    }
+
+    next_index
+        .entries
+        .retain(|e| !matches!(e.status, NoteHistoryStatus::Deleted { .. }) || e.snapshot_count > 0);
+    let ret_json = serde_json::to_string_pretty(&RetentionFileOnDisk {
+        version: 1,
+        max_versions: Some(limit),
+    })
+    .map_err(|e| format!("Failed to serialize history limit file: {e}"))?;
+
+    let mut plan_out = VaultPrunePlan {
+        next_index: next_index.clone(),
+        changed: true,
+        pruned_non_expired: true,
+        ops,
+    };
+    let txn_path = history_dir.join(PRUNE_TXN_FILE_NAME);
+    let mut staged_index_guard = stage_index_temp(&history_dir, &next_index)?;
+    let staged_index_file_name = owned_guard_file_name(Some(&staged_index_guard))?;
+    let mut txn = PersistedPruneTxn {
+        version: 1,
+        phase: PersistedPrunePhase::Committing,
+        max_vault_bytes: u64::MAX,
+        target_note_id: String::new(),
+        target_pack_created: false,
+        target_prev_len: None,
+        target_backup_file_name: None,
+        staged_index_file_name,
+        rollback_index_file_name: None,
+        rollback_temp_file_name: None,
+        target_retention_json: Some(ret_json.clone()),
+        ops: plan_out.to_persisted_ops()?,
+        pre_commit_index,
+        committed_index: next_index,
+    };
+    persist_txn_file(&txn_path, &txn)?;
+
+    if let Err(err) = publish_staged_index(&history_dir, &mut staged_index_guard) {
+        plan_out.disarm_all();
+        txn.phase = PersistedPrunePhase::RollingBack;
+        let _ = persist_txn_file(&txn_path, &txn);
+        let _ = execute_prune_rollback_locked(&canon_root, &history_dir, &txn_path, &mut txn);
+        clear_cache();
+        return Err(err);
+    }
+
+    if let Err(err) = plan_out.apply_ops_checked(&history_dir, u64::MAX) {
+        plan_out.disarm_all();
+        txn.phase = PersistedPrunePhase::RollingBack;
+        let _ = persist_txn_file(&txn_path, &txn);
+        let _ = execute_prune_rollback_locked(&canon_root, &history_dir, &txn_path, &mut txn);
+        clear_cache();
+        return Err(err);
+    }
+
+    if let Err(err) =
+        write_atomic_durable(&history_dir.join(RETENTION_FILE_NAME), ret_json.as_bytes())
+            .map_err(|e| format!("Failed to save history limit file: {e}"))
+    {
+        clear_cache();
+        return Err(err);
+    }
+    fs::remove_file(&txn_path).map_err(|e| {
+        format!(
+            "Failed to clear committed retention transaction {}: {e}",
+            txn_path.display()
+        )
+    })?;
+    drop(plan_out);
+    clear_cache();
+
+    Ok(HistoryRetentionUpdateOutcome {
+        config: read_config_from_dir(&history_dir),
+        deleted_versions,
+        notes_updated: modified_note_ids.len(),
+    })
 }
 
 pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList, String> {
@@ -3615,7 +5480,7 @@ pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList
     let _ =
         reconcile_and_commit_journal_locked(&canon_root, &history_dir, &mut index, case_sensitive)?;
 
-    let Some(entry) = index.entries.iter().find(|e| {
+    let Some(entry_idx) = index.entries.iter().position(|e| {
         matches!(e.status, NoteHistoryStatus::Active)
             && paths_match_for_history(&canon_root, &e.rel_path, &norm, case_sensitive)
     }) else {
@@ -3629,11 +5494,12 @@ pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList
         });
     };
 
-    let note_id_u64 = parse_note_id_hex(&entry.note_id)?;
-    let p_path = pack_path(&history_dir, &entry.note_id)?;
+    let note_id = index.entries[entry_idx].note_id.clone();
+    let note_id_u64 = parse_note_id_hex(&note_id)?;
+    let p_path = pack_path(&history_dir, &note_id)?;
     if !p_path.exists() {
         return Ok(NoteHistoryList {
-            note_id: Some(entry.note_id.clone()),
+            note_id: Some(note_id),
             rel_path: norm,
             enabled: cfg.enabled,
             share_in_git: cfg.share_in_git,
@@ -3642,8 +5508,17 @@ pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList
         });
     }
 
-    match read_pack_file(&p_path, note_id_u64) {
+    match scan_pack_file(&p_path, note_id_u64, PackScanMode::FullVerify) {
         Ok(res) => {
+            let actual_len = fs::metadata(&p_path).map(|m| m.len()).unwrap_or(0);
+            if !res.truncated_tail
+                && (index.entries[entry_idx].snapshot_count != res.records.len()
+                    || index.entries[entry_idx].pack_bytes != actual_len)
+            {
+                index.entries[entry_idx].snapshot_count = res.records.len();
+                index.entries[entry_idx].pack_bytes = actual_len;
+                let _ = write_index(&history_dir, &index);
+            }
             let mut versions: Vec<HistoryVersionMeta> = res
                 .records
                 .into_iter()
@@ -3653,7 +5528,7 @@ pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList
                     trigger: r.trigger,
                     content_hash: format_hash_hex(r.content_hash),
                     byte_len: r.original_len as usize,
-                    explicit: (r.flags & FLAG_EXPLICIT_CHECKPOINT) != 0,
+                    explicit: r.trigger.is_strong_checkpoint(),
                     deduplicated: (r.flags & FLAG_DEDUP_REF) != 0,
                 })
                 .collect();
@@ -3668,7 +5543,7 @@ pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList
                 );
             }
             Ok(NoteHistoryList {
-                note_id: Some(entry.note_id.clone()),
+                note_id: Some(note_id),
                 rel_path: norm,
                 enabled: cfg.enabled,
                 share_in_git: cfg.share_in_git,
@@ -3683,7 +5558,7 @@ pub fn list_note_versions(root: &Path, rel_path: &str) -> Result<NoteHistoryList
             }
             warnings.push(err.to_string());
             Ok(NoteHistoryList {
-                note_id: Some(entry.note_id.clone()),
+                note_id: Some(note_id),
                 rel_path: norm,
                 enabled: cfg.enabled,
                 share_in_git: cfg.share_in_git,
@@ -3744,6 +5619,12 @@ pub fn list_recoverable_notes_with_limits(
     index.entries = retained;
     if pruned_any {
         write_index(&history_dir, &index)?;
+    }
+
+    let before_reconcile = index.entries.clone();
+    reconcile_physical_pack_bytes_and_orphans(&history_dir, &mut index);
+    if index.entries != before_reconcile {
+        let _ = write_index(&history_dir, &index);
     }
 
     let mut items = Vec::new();
@@ -3808,7 +5689,8 @@ pub fn list_versions_by_note_id(
     if !p_path.exists() {
         return Ok(Vec::new());
     }
-    let res = read_pack_file(&p_path, note_id_u64).map_err(|e| e.to_string())?;
+    let res = scan_pack_file(&p_path, note_id_u64, PackScanMode::FullVerify)
+        .map_err(|e| e.to_string())?;
     let mut out: Vec<HistoryVersionMeta> = res
         .records
         .into_iter()
@@ -3818,7 +5700,7 @@ pub fn list_versions_by_note_id(
             trigger: r.trigger,
             content_hash: format_hash_hex(r.content_hash),
             byte_len: r.original_len as usize,
-            explicit: (r.flags & FLAG_EXPLICIT_CHECKPOINT) != 0,
+            explicit: r.trigger.is_strong_checkpoint(),
             deduplicated: (r.flags & FLAG_DEDUP_REF) != 0,
         })
         .collect();
@@ -3850,15 +5732,15 @@ pub fn read_version_content(
     if !p_path.exists() {
         return Err(format!("History pack not found for note id {note_id}"));
     }
-    let read_res = read_pack_file(&p_path, note_id_u64).map_err(|e| e.to_string())?;
-    let meta = read_res
+    let scan = scan_pack_file(&p_path, note_id_u64, PackScanMode::FullVerify)
+        .map_err(|e| e.to_string())?;
+    let meta = scan
         .records
         .iter()
         .find(|r| r.record_id == record_id)
-        .ok_or_else(|| format!("History version {record_id} not found"))?
-        .clone();
-    let content = resolve_record_text(&read_res.records, record_id)
-        .ok_or_else(|| format!("Failed to decode history version {record_id}"))?;
+        .ok_or_else(|| format!("History version {record_id} not found"))?;
+    let content = read_single_record_text(&p_path, note_id_u64, meta, &scan.records)
+        .map_err(|e| e.to_string())?;
     Ok(HistorySnapshotContent {
         note_id: note_id.to_string(),
         record_id,
@@ -3880,6 +5762,7 @@ pub fn record_external_reload_baseline(
     let norm = normalize_rel_path(rel_path)?;
     let disk_now = super::notes::read_note(&canon_root, &norm).unwrap_or_default();
     let disk_hash = super::notes::content_hash(&disk_now);
+    let (limits, _) = effective_retention_limits_for_root(&canon_root);
     let lock = acquire_vault_write_lock(&canon_root)?;
     capture_pre_write_locked(
         &canon_root,
@@ -3888,7 +5771,7 @@ pub fn record_external_reload_baseline(
         previous_md,
         &disk_hash,
         HistoryTrigger::ExternalReload,
-        HistoryRetentionLimits::default(),
+        limits,
     )
 }
 
@@ -3898,13 +5781,16 @@ pub fn record_external_reload_baseline_detailed(
     previous_md: &str,
 ) -> Result<ExternalReloadOutcome, String> {
     match record_external_reload_baseline(root, rel_path, previous_md) {
-        Ok(CaptureOutcome::Captured { .. } | CaptureOutcome::Coalesced) => {
-            Ok(ExternalReloadOutcome {
-                captured: true,
-                disabled: false,
-                warning: None,
-            })
-        }
+        Ok(CaptureOutcome::Captured { warning, .. }) => Ok(ExternalReloadOutcome {
+            captured: true,
+            disabled: false,
+            warning,
+        }),
+        Ok(CaptureOutcome::Coalesced) => Ok(ExternalReloadOutcome {
+            captured: true,
+            disabled: false,
+            warning: None,
+        }),
         Ok(CaptureOutcome::Disabled) => Ok(ExternalReloadOutcome {
             captured: false,
             disabled: true,
@@ -3962,13 +5848,16 @@ pub fn restore_history_version(
     target_rel_path: &str,
     expected_current_hash: Option<&str>,
 ) -> Result<RestoreHistoryOutcome, String> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Invalid vault root {}: {e}", root.display()))?;
+    let (limits, _) = effective_retention_limits_for_root(&canon_root);
     restore_history_version_with_limits(
-        root,
+        &canon_root,
         note_id,
         record_id,
         target_rel_path,
         expected_current_hash,
-        HistoryRetentionLimits::default(),
+        limits,
     )
 }
 
@@ -4020,9 +5909,15 @@ pub fn restore_history_version_checked(
         .ok_or_else(|| format!("History entry {note_id} no longer exists"))?;
 
     let p_path = pack_path(&history_dir, note_id)?;
-    let read_res = read_pack_file(&p_path, note_id_u64).map_err(|e| e.to_string())?;
-    let restored_content = resolve_record_text(&read_res.records, record_id)
+    let scan = scan_pack_file(&p_path, note_id_u64, PackScanMode::FullVerify)
+        .map_err(|e| e.to_string())?;
+    let meta = scan
+        .records
+        .iter()
+        .find(|r| r.record_id == record_id)
         .ok_or_else(|| format!("History version {record_id} not found"))?;
+    let restored_content = read_single_record_text(&p_path, note_id_u64, meta, &scan.records)
+        .map_err(|e| e.to_string())?;
     let restored_hash = super::notes::content_hash(&restored_content);
 
     let full_target = super::paths::resolve_vault_path(&canon_root, &norm_target)?;
@@ -4099,6 +5994,7 @@ pub fn restore_history_version_checked(
             "Restore aborted: {reason}, so a pre-restore rollback checkpoint cannot be recorded."
         ));
     }
+    let mut history_warning = None;
     if disk_now != restored_content {
         match capture_pre_write_locked(
             &canon_root,
@@ -4112,9 +6008,11 @@ pub fn restore_history_version_checked(
             CaptureOutcome::Captured {
                 note_id: cap_note_id,
                 record_id: cap_record_id,
+                warning,
                 ..
             } => {
                 verify_captured_record_bytes(&canon_root, &cap_note_id, cap_record_id, &disk_now)?;
+                history_warning = warning;
             }
             CaptureOutcome::SkippedOverCap(reason) => {
                 return Err(format!(
@@ -4144,7 +6042,7 @@ pub fn restore_history_version_checked(
         created_new: false,
         sidecar_error,
         publish_warning: publish_outcome.combined_warning(),
-        history_warning: None,
+        history_warning,
     })
 }
 
@@ -4320,9 +6218,10 @@ pub(crate) fn current_unix_ms() -> u64 {
 pub(crate) fn is_history_enabled(canon_root: &Path) -> bool {
     let history_dir = history_dir_for_root(canon_root);
     let cfg_stamp = file_stamp(&history_dir.join(CONFIG_FILE_NAME));
-    if let (Some(stamp), Ok(map)) = (cfg_stamp, history_mem_map().lock()) {
+    let ret_stamp = file_stamp(&history_dir.join(RETENTION_FILE_NAME));
+    if let (Some(stamp), Some(rstamp), Ok(map)) = (cfg_stamp, ret_stamp, history_mem_map().lock()) {
         if let Some(mem) = map.get(canon_root) {
-            if mem.config_stamp == Some(stamp) {
+            if mem.config_stamp == Some(stamp) && mem.retention_stamp == Some(rstamp) {
                 if let Some(cfg) = mem.config.as_ref() {
                     return cfg.enabled;
                 }
@@ -4334,6 +6233,7 @@ pub(crate) fn is_history_enabled(canon_root: &Path) -> bool {
         let mem = map.entry(canon_root.to_path_buf()).or_default();
         mem.config = Some(cfg.clone());
         mem.config_stamp = cfg_stamp;
+        mem.retention_stamp = ret_stamp;
         if !cfg.enabled {
             mem.coalesce.clear();
         }
@@ -4341,16 +6241,15 @@ pub(crate) fn is_history_enabled(canon_root: &Path) -> bool {
     cfg.enabled
 }
 
-pub(crate) fn read_history_config_for_root(canon_root: &Path) -> VaultHistoryConfig {
-    let history_dir = history_dir_for_root(canon_root);
-    read_config_from_dir(&history_dir)
-}
-
 #[doc(hidden)]
 pub fn clear_history_mem_cache_for_tests(root: &Path) {
     if let Ok(canon) = fs::canonicalize(root) {
         if let Ok(mut map) = history_mem_map().lock() {
             map.remove(&canon);
+        }
+        let history_dir = history_dir_for_root(&canon);
+        if let Ok(mut pmap) = pack_format_cache().lock() {
+            pmap.remove(&history_dir);
         }
     }
 }
@@ -4421,7 +6320,7 @@ mod tests {
             other => panic!("unexpected plan for differing colliding bytes: {other:?}"),
         }
 
-        // Same hash + length + identical text -> MUST deduplicate cleanly against pack_file.
+        // Under V1, matching bytes trigger WriteFullPack to collapse the duplicate row instead of appending FLAG_DEDUP_REF.
         let rec3_same = DecodedPackRecord {
             record_id: 12,
             timestamp_ms: 3000,
@@ -4441,11 +6340,16 @@ mod tests {
         )
         .unwrap();
         match plan_same {
-            PreparedNotePackPlan::AppendInPlace { deduped, .. } => {
+            PreparedNotePackPlan::WriteFullPack {
+                deduped,
+                new_snapshot_count,
+                ..
+            } => {
                 assert!(
                     deduped,
                     "identical bytes with matching hash+len should dedup"
                 );
+                assert_eq!(new_snapshot_count, 1);
             }
             other => panic!("unexpected plan for matching bytes: {other:?}"),
         }
@@ -4845,5 +6749,93 @@ mod tests {
         assert!(sum_physical_swhst_bytes(&history_dir_for_root(&root)) <= 175);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n2_pack_format_cache_skips_unchanged_and_detects_new_v2_pack() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "skillweaver_n2_cache_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for i in 1u64..=100 {
+            let hdr = encode_pack_header_with_version(i, SWHST_VERSION_V1);
+            fs::write(dir.join(format!("{i:016x}.swhst")), hdr).unwrap();
+        }
+
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        assert!(!has_any_v2_pack(&dir));
+        assert_eq!(
+            HAS_V2_OPEN_COUNT.with(|c| c.get()),
+            100,
+            "first scan should open all 100 packs"
+        );
+
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        assert!(!has_any_v2_pack(&dir));
+        assert_eq!(
+            HAS_V2_OPEN_COUNT.with(|c| c.get()),
+            0,
+            "second scan must not reopen unchanged packs"
+        );
+
+        // Simulate a sync tool adding a format-v2 pack while the app runs.
+        let v2_hdr = encode_pack_header_with_version(999, SWHST_VERSION_V2);
+        fs::write(dir.join(format!("{:016x}.swhst", 999u64)), v2_hdr).unwrap();
+        HAS_V2_OPEN_COUNT.with(|c| c.set(0));
+        assert!(has_any_v2_pack(&dir), "new format-v2 pack must be detected");
+        assert_eq!(
+            HAS_V2_OPEN_COUNT.with(|c| c.get()),
+            1,
+            "only the newly added pack should be opened"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        if let Ok(mut pmap) = pack_format_cache().lock() {
+            pmap.remove(&dir);
+        }
+    }
+
+    #[test]
+    fn item8_plain_messages_for_corrupt_retention_and_config_and_config_repair() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("skillweaver_item8_{}_{nanos}", std::process::id()));
+        let hist_dir = history_dir_for_root(&root);
+        fs::create_dir_all(&hist_dir).unwrap();
+
+        // Truncated retention.json
+        fs::write(hist_dir.join(RETENTION_FILE_NAME), r#"{"version":1,"#).unwrap();
+        match read_retention_from_dir(&hist_dir) {
+            RetentionReadState::Broken(msg) => {
+                assert_eq!(msg, RETENTION_UNREADABLE_WARN);
+                assert!(!msg.contains("EOF"));
+                assert!(!msg.contains("retention.json"));
+            }
+            other => panic!("expected Broken, got {other:?}"),
+        }
+
+        // Truncated config.json (alone)
+        let _ = fs::remove_file(hist_dir.join(RETENTION_FILE_NAME));
+        fs::write(hist_dir.join(CONFIG_FILE_NAME), r#"{"enabled":tr"#).unwrap();
+        let cfg = read_config_from_dir(&hist_dir);
+        assert!(cfg.config_error);
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.warning.as_deref(), Some(CONFIG_UNREADABLE_WARN));
+        assert!(!cfg.warning.as_deref().unwrap_or("").contains("EOF"));
+
+        // Turning history back on repairs corrupted config.json
+        let repaired = update_history_settings(&root, true, false).unwrap();
+        assert!(!repaired.config_error);
+        assert!(repaired.enabled);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

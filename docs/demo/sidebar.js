@@ -228,6 +228,7 @@ export class ModalDialog {
       this.confirmBtn.textContent = confirmLabel;
       this.confirmBtn.style.background = "";
       this.confirmBtn.classList.remove("is-danger");
+      this.cancelBtn.hidden = false;
       this.cancelBtn.textContent = "Cancel";
       if (this.altBtn) {
         this.altBtn.hidden = true;
@@ -244,6 +245,7 @@ export class ModalDialog {
     description = "",
     confirmLabel = "Delete",
     cancelLabel = "Cancel",
+    hideCancel = false,
     altLabel = "",
     altDanger = false,
     danger = false,
@@ -265,6 +267,7 @@ export class ModalDialog {
         this.panelEl?.removeAttribute("aria-describedby");
       }
       this.fieldEl.hidden = true;
+      this.cancelBtn.hidden = Boolean(hideCancel);
       this.cancelBtn.textContent = cancelLabel || "Cancel";
       if (this.altBtn) {
         if (altLabel) {
@@ -280,7 +283,7 @@ export class ModalDialog {
       this.confirmBtn.style.background = "";
       this.confirmBtn.classList.toggle("is-danger", Boolean(danger));
       this.backdropEl.hidden = false;
-      if (focusCancel || danger) {
+      if ((focusCancel || danger) && !hideCancel) {
         this.cancelBtn.focus();
       } else {
         this.confirmBtn.focus();
